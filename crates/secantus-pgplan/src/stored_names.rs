@@ -80,24 +80,39 @@ fn stores_expressions(node: &N) -> bool {
     }
 }
 
+type Visit<'a> = &'a mut dyn FnMut(&mut Node) -> crate::Result<()>;
+
 /// Write each user function and sequence `node` names in an expression it
 /// stores with its schema. Whether `node` stores expressions.
 pub(crate) fn pin(node: &mut N) -> crate::Result<bool> {
     if !stores_expressions(node) {
         return Ok(false);
     }
+    each_expression(node, &mut |n| pin_expr(n))?;
     match node {
-        N::CreateStmt(c) => pin_table(c)?,
+        N::ViewStmt(v) => pin_query(v.query.as_deref_mut()),
+        N::CreateTableAsStmt(c) => pin_query(c.query.as_deref_mut()),
+        N::RuleStmt(r) => r.actions.iter_mut().for_each(|a| pin_query(Some(a))),
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// Each expression a definition keeps outside a query: a default, a check, an
+/// index's key, a trigger's WHEN. pg_query's own walk reaches none of them.
+pub(crate) fn each_expression(node: &mut N, visit: Visit<'_>) -> crate::Result<()> {
+    match node {
+        N::CreateStmt(c) => table_expressions(c, visit)?,
         N::CreateForeignTableStmt(c) => {
             if let Some(c) = c.base_stmt.as_mut() {
-                pin_table(c)?;
+                table_expressions(c, visit)?;
             }
         }
         N::AlterTableStmt(a) => {
             for cmd in &mut a.cmds {
                 if let Some(N::AlterTableCmd(cmd)) = cmd.node.as_mut() {
                     if let Some(def) = cmd.def.as_deref_mut() {
-                        pin_definition(def)?;
+                        definition_expressions(def, visit)?;
                     }
                 }
             }
@@ -105,50 +120,55 @@ pub(crate) fn pin(node: &mut N) -> crate::Result<bool> {
         N::IndexStmt(i) => {
             for elem in &mut i.index_params {
                 if let Some(N::IndexElem(e)) = elem.node.as_mut() {
-                    pin_expr(e.expr.as_deref_mut())?;
+                    one(visit, e.expr.as_deref_mut())?;
                 }
             }
-            pin_expr(i.where_clause.as_deref_mut())?;
+            one(visit, i.where_clause.as_deref_mut())?;
         }
-        N::CreateDomainStmt(d) => d.constraints.iter_mut().try_for_each(pin_definition)?,
+        N::CreateDomainStmt(d) => d
+            .constraints
+            .iter_mut()
+            .try_for_each(|n| definition_expressions(n, visit))?,
         N::AlterDomainStmt(d) => {
             if let Some(def) = d.def.as_deref_mut() {
-                pin_definition(def)?;
+                definition_expressions(def, visit)?;
             }
         }
-        N::CreateTrigStmt(t) => pin_expr(t.when_clause.as_deref_mut())?,
+        N::CreateTrigStmt(t) => one(visit, t.when_clause.as_deref_mut())?,
         N::CreatePolicyStmt(p) => {
-            pin_expr(p.qual.as_deref_mut())?;
-            pin_expr(p.with_check.as_deref_mut())?;
+            one(visit, p.qual.as_deref_mut())?;
+            one(visit, p.with_check.as_deref_mut())?;
         }
         N::AlterPolicyStmt(p) => {
-            pin_expr(p.qual.as_deref_mut())?;
-            pin_expr(p.with_check.as_deref_mut())?;
+            one(visit, p.qual.as_deref_mut())?;
+            one(visit, p.with_check.as_deref_mut())?;
         }
         N::CreateStatsStmt(s) => {
             for e in &mut s.exprs {
                 if let Some(N::StatsElem(e)) = e.node.as_mut() {
-                    pin_expr(e.expr.as_deref_mut())?;
+                    one(visit, e.expr.as_deref_mut())?;
                 }
             }
         }
-        N::ViewStmt(v) => pin_query(v.query.as_deref_mut()),
-        N::CreateTableAsStmt(c) => pin_query(c.query.as_deref_mut()),
         N::RuleStmt(r) => {
-            pin_expr(r.where_clause.as_deref_mut())?;
-            r.actions.iter_mut().for_each(|a| pin_query(Some(a)));
+            one(visit, r.where_clause.as_deref_mut())?;
         }
         _ => {}
     }
-    Ok(true)
+    Ok(())
 }
 
-fn pin_table(c: &mut pg_query::protobuf::CreateStmt) -> crate::Result<()> {
-    c.table_elts.iter_mut().try_for_each(pin_definition)?;
+fn table_expressions(
+    c: &mut pg_query::protobuf::CreateStmt,
+    visit: Visit<'_>,
+) -> crate::Result<()> {
+    c.table_elts
+        .iter_mut()
+        .try_for_each(|n| definition_expressions(n, visit))?;
     if let Some(spec) = c.partspec.as_mut() {
         for p in &mut spec.part_params {
             if let Some(N::PartitionElem(e)) = p.node.as_mut() {
-                pin_expr(e.expr.as_deref_mut())?;
+                one(visit, e.expr.as_deref_mut())?;
             }
         }
     }
@@ -157,26 +177,29 @@ fn pin_table(c: &mut pg_query::protobuf::CreateStmt) -> crate::Result<()> {
 
 /// A column, a constraint, or an expression where a statement takes one
 /// (`SET DEFAULT`).
-fn pin_definition(n: &mut Node) -> crate::Result<()> {
+fn definition_expressions(n: &mut Node, visit: Visit<'_>) -> crate::Result<()> {
     match n.node.as_mut() {
         Some(N::ColumnDef(c)) => {
-            pin_expr(c.raw_default.as_deref_mut())?;
-            c.constraints.iter_mut().try_for_each(pin_definition)?;
+            one(visit, c.raw_default.as_deref_mut())?;
+            c.constraints
+                .iter_mut()
+                .try_for_each(|n| definition_expressions(n, visit))?;
         }
         Some(N::Constraint(c)) => {
-            pin_expr(c.raw_expr.as_deref_mut())?;
-            pin_expr(c.where_clause.as_deref_mut())?;
+            one(visit, c.raw_expr.as_deref_mut())?;
+            one(visit, c.where_clause.as_deref_mut())?;
         }
         Some(N::PartitionCmd(_) | N::RangeVar(_) | N::List(_)) | None => {}
-        Some(_) => pin_expr(Some(n))?,
+        Some(_) => visit(n)?,
     }
     Ok(())
 }
 
-fn pin_expr(n: Option<&mut Node>) -> crate::Result<()> {
-    let Some(n) = n else {
-        return Ok(());
-    };
+fn one(visit: Visit<'_>, n: Option<&mut Node>) -> crate::Result<()> {
+    n.map_or(Ok(()), visit)
+}
+
+fn pin_expr(n: &mut Node) -> crate::Result<()> {
     crate::walk_expr(n, &mut |n| {
         match n.node.as_mut() {
             Some(N::FuncCall(f)) => pin_call(f),

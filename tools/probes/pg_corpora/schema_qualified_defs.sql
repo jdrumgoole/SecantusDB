@@ -17,7 +17,7 @@ create type en as enum ('a','b')
 create table e(x en, y en[] default '{a}', z int default nextval('sq'))
 create statistics st on a, b from t
 create policy po on t using (b > 1)
-select indexname, tablename, indexdef from pg_indexes where indexname ~ '^t[ij]|^t_' order by 1
+select indexname, tablename, indexdef from pg_indexes where schemaname='sqd' and indexname ~ '^t[ij]|^t_' order by 1
 select pg_get_indexdef('ti'::regclass), pg_get_indexdef('ti'::regclass, 0, true), pg_get_indexdef('t_pkey'::regclass), pg_get_indexdef('t_a_key'::regclass)
 select pg_get_triggerdef(oid), pg_get_triggerdef(oid, true) from pg_trigger where tgname in ('tr','tr2') order by tgname
 select pg_get_functiondef('f(int)'::regprocedure)
@@ -47,3 +47,7 @@ select tgrelid::regclass, tgfoid::regproc, tgfoid::regprocedure from pg_trigger 
 select pg_get_expr(adbin, adrelid) from pg_attrdef d join pg_class c on c.oid=d.adrelid where c.relname='e' order by adnum
 select format_type(a.atttypid, a.atttypmod) from pg_attribute a join pg_class c on c.oid=a.attrelid where c.relname='e' and attnum>0 order by attnum
 select trigger_name, event_object_table, action_statement from information_schema.triggers where trigger_name in ('tr','tr2') order by 1,2
+# Leave nothing for the next corpus's catalogue reads to find.
+set search_path = public
+set client_min_messages = warning
+drop schema if exists sqd cascade

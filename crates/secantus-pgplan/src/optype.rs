@@ -1566,7 +1566,13 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
     // `point <-> point`, `box <-> box` and the rest all take two untyped
     // literals.
     let untyped = |n: Option<&pg_query::protobuf::Node>| n.is_some_and(is_untyped_literal);
-    if op == "<->" && untyped(e.lexpr.as_deref()) && untyped(e.rexpr.as_deref()) {
+    // `pg_trgm`'s is over two texts, which two literals prefer to be
+    // (`func_select_candidate`'s string category).
+    if op == "<->"
+        && !crate::extension_visible("pg_trgm")
+        && untyped(e.lexpr.as_deref())
+        && untyped(e.rexpr.as_deref())
+    {
         set_error_location(e.location);
         return Err(Error::Sqlstate(
             "42725",

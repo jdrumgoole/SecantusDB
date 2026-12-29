@@ -3445,6 +3445,13 @@ pub(crate) fn regclass_constants_visible(sql: &str) -> String {
                 out.push_str(&sql[cursor..t[i].start as usize]);
                 out.push_str(&crate::schemas::visible_name(name));
                 cursor = t[i].end as usize;
+            } else if qualified && t[i + 2].token == Token::Ident as i32 {
+                let key = format!("{name}.{}", text(i + 2));
+                if crate::user_type_or_array_oid(&key).is_some() {
+                    out.push_str(&sql[cursor..t[i].start as usize]);
+                    out.push_str(&crate::schemas::visible_name(&key));
+                    cursor = t[i + 2].end as usize;
+                }
             }
             continue;
         }

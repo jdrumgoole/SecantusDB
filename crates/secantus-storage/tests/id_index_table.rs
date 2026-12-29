@@ -392,13 +392,14 @@ fn many_dropped_tables_do_not_wait_for_the_next_checkpoint() {
             .count()
     };
     let before = files();
-    for i in 0..200 {
+    for i in 0..400 {
         let name = format!("c{i}");
         insert(&st, &name, &[doc! {"_id": 1}]);
         assert!(st.drop_collection("app", &name).unwrap());
     }
     let started = std::time::Instant::now();
-    while files() > before + 20 {
+    // Fewer than `DropPending::crowded` counts wait for the interval.
+    while files() > before + 256 {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(20),
             "{} files still there",

@@ -231,9 +231,9 @@ create table g3(a int, b text, c text generated always as (b || 'x') stored)
 alter table g3 add column d text generated always as (now()::text) stored
 alter table g3 add column d int generated always as (a * 2) stored
 select indexname, indexdef from pg_indexes where tablename='im' order by 1
-select i.indexrelid::regclass, indnatts, indnkeyatts, indnullsnotdistinct, pg_get_expr(indexprs,indrelid), pg_get_expr(indpred,indrelid) from pg_index i where indrelid='im'::regclass order by 1::text
+select i.indexrelid::regclass, indnatts, indnkeyatts, indnullsnotdistinct, pg_get_expr(indexprs,indrelid), pg_get_expr(indpred,indrelid) from pg_index i where indrelid='im'::regclass order by i.indexrelid::regclass::text
 select c.relname, a.attnum, a.attname, a.atttypid::regtype from pg_attribute a join pg_class c on c.oid=a.attrelid where c.relname ~ '^im' and c.relkind='i' order by 1,2
-select a.indexrelid::regclass, (select array_agg((select attname from pg_attribute x where x.attrelid=a.indrelid and x.attnum=a.indkey[s])) from generate_subscripts(a.indkey,1) s) from pg_index a where indrelid='im'::regclass order by 1::text
+select a.indexrelid::regclass, (select array_agg((select attname from pg_attribute x where x.attrelid=a.indrelid and x.attnum=a.indkey[s])) from generate_subscripts(a.indkey,1) s) from pg_index a where indrelid='im'::regclass order by a.indexrelid::regclass::text
 begin
 create sequence sq1
 select nextval('sq1')
@@ -264,3 +264,13 @@ select current_schema(), 'zz'::regclass
 create schema if not exists public
 select count(*) from pg_class where relname like 'zz%'
 SET search_path = public
+# Leave nothing for the next corpus's catalogue reads to find.
+set search_path = public
+set client_min_messages = warning
+drop schema if exists daj cascade
+drop schema if exists daj1 cascade
+drop schema if exists daj2 cascade
+drop schema if exists daj3 cascade
+drop schema if exists daj4 cascade
+drop schema if exists daj5 cascade
+drop schema if exists rs cascade

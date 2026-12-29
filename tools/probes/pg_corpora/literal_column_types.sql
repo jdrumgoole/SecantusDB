@@ -104,3 +104,7 @@ insert into l(id, tt) values (5, '10:00:00+01')
 insert into l(id, tt) values (6, '09:00:00+00')
 select id from l where id > 1 order by id
 SET search_path = public
+# Leave nothing for the next corpus's catalogue reads to find.
+set search_path = public
+set client_min_messages = warning
+drop schema if exists lct cascade

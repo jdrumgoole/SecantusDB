@@ -508,6 +508,24 @@ impl PgHandler {
             &[(EXTENSION, *oid, 0)],
             cascade,
         )?;
+        self.drop_found(&found)
+    }
+
+    /// `DROP SEQUENCE`: what depends on the sequence `name` (a column's
+    /// default, a view) refuses the drop, or under CASCADE goes with it.
+    pub(crate) fn drop_sequence_dependents(&self, name: &str, cascade: bool) -> PgWireResult<()> {
+        let shown = secantus_pgplan::schemas::visible_name(name);
+        let found = self.normal_dependents_of(
+            &format!("sequence {shown}"),
+            &[(1259, self.sequence_relid(name), 0)],
+            cascade,
+        )?;
+        self.drop_found(&found)
+    }
+
+    /// Name each of `found` in the CASCADE's notice and drop it, what
+    /// depends on another first.
+    fn drop_found(&self, found: &[(String, Address)]) -> PgWireResult<()> {
         let descs: Vec<String> = found.iter().map(|(d, _)| d.clone()).collect();
         self.cascade_notice(&descs);
         // Each one's DROP is written before any runs, while the catalogs

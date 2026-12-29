@@ -514,6 +514,38 @@ impl PgHandler {
         let Some((mut order, dedup)) = self.stream_order(sel, def) else {
             return Ok(None);
         };
+        // The few rows an ORDER BY with a LIMIT returns, off an index.
+        if dedup.is_none() && sel.limit.is_some() && !order.is_empty() {
+            let first = if in_block {
+                self.in_open_transaction(|| self.first_rows_of(sel))?
+            } else {
+                self.first_rows_of(sel)?
+            };
+            if let Some(first) = first {
+                let mut docs = first
+                    .iter()
+                    .map(|b| crate::decode_doc(b))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| Self::storage_err("could not decode a row", e))?;
+                crate::sort_rows(&mut docs, &order);
+                let count = |n: i64| usize::try_from(n.max(0)).unwrap_or(usize::MAX);
+                let docs: Vec<PgWireResult<Document>> = docs
+                    .into_iter()
+                    .skip(count(sel.offset))
+                    .take(sel.limit.map_or(usize::MAX, count))
+                    .map(Ok)
+                    .collect();
+                self.streamed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return Ok(Some(Response::Query(self.project_stream(
+                    stream::iter(docs).boxed(),
+                    schema,
+                    fields,
+                    sel.casts.clone(),
+                    env,
+                ))));
+            }
+        }
         // An unordered scan of a heap whose tuples have moved reads them in
         // ctid order, as a sequential scan does (RP-192): sorted in bounded
         // memory like any ORDER BY.

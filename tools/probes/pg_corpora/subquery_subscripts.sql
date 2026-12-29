@@ -26,3 +26,8 @@ select (select a2.x[s] from a a2 where a2.id=a.id) from a, generate_series(1,3) 
 select (select a.x[s] from a a2 where a2.id=a.id) from a, generate_series(1,3) s
 select a.x[s] from a, generate_series(1,3) s
 SET search_path = public
+# Leave nothing for the next corpus's catalogue reads to find.
+set search_path = public
+set client_min_messages = warning
+drop schema if exists sqs cascade
+drop schema if exists sqs1 cascade

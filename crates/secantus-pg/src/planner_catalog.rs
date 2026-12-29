@@ -94,6 +94,20 @@ impl PlannerCatalog for ServerCatalog<'_> {
         let def = h.lookup(table)?;
         let c = def.columns.iter().find(|c| c.field() == field)?;
         let base = c.pg_type.trim_start_matches("pg_catalog.");
+        if let Some(ends) = h.column_ends(table, c) {
+            let (low, high) = ends?;
+            return Some((
+                PgHandler::stats_key(base, &low)?,
+                PgHandler::stats_key(base, &high)?,
+            ));
+        }
+        // No index tells (a NaN, a `numeric` past Decimal128): a small
+        // table's rows do. For a large one the statistics' own ends stand,
+        // as they do where PostgreSQL's look at the index gives up.
+        const SMALL: usize = 10_000;
+        h.storage
+            .collection_count_at_most(h.db(), table, SMALL)
+            .ok()??;
         let mut keys: Vec<Vec<u8>> = h
             .table_docs(table)
             .ok()?

@@ -81,6 +81,7 @@ mod ext_members;
 mod external_sort;
 mod extstats;
 mod fdw;
+mod first_rows;
 mod fsm;
 mod gin_index;
 mod gist_index;
@@ -542,6 +543,18 @@ struct IndexRelation {
 }
 
 impl IndexRelation {
+    /// Is it the index `key` names: `name` in `public`, `s.name` in schema
+    /// `s`, which is its table's?
+    fn is_named(&self, key: &str) -> bool {
+        let (schema, bare) = secantus_pgplan::schemas::split_key(key);
+        self.name == bare && self.schema() == schema
+    }
+
+    /// Its schema, its table's.
+    fn schema(&self) -> String {
+        secantus_pgplan::schemas::split_key(&self.table.name).0
+    }
+
     /// Its key's stored fields, in key order: each column's own, or for an
     /// index keyed on one expression alone, the hidden field holding the
     /// expression's value (`expr_where`). `None` for an index whose keys
@@ -8086,47 +8099,31 @@ impl PgHandler {
                 .user_wire_type(&base)
                 .or_else(|| Some(wire_type(&base)));
         }
-        let enums = self.enums().ok()?;
-        // An enum ARRAY: `inttestenum[]` reports the type's typarray oid
-        // (derived, oid + 100_000), so a client that registered the array
-        // decodes it rather than reading varchar. A `[]` suffix that matches
-        // no enum falls through (composite arrays are handled below), so this
-        // must NOT `?`-short-circuit the whole function on a miss.
-        if let Some(element) = pg_type.strip_suffix("[]") {
-            if let Some((name, oid, _)) = enums.iter().find(|(n, _, _)| n == element) {
-                return Some(Type::new(
-                    format!("_{name}"),
-                    u32::try_from(*oid + Self::USER_TYPE_ARRAY_OID_OFFSET).ok()?,
-                    postgres_types::Kind::Array(Type::new(
-                        name.clone(),
-                        u32::try_from(*oid).ok()?,
-                        postgres_types::Kind::Enum(Vec::new()),
-                        "public".to_string(),
-                    )),
-                    "public".to_string(),
-                ));
-            }
-        }
-        if let Some((name, oid, _)) = enums.iter().find(|(n, _, _)| n == pg_type) {
-            return Some(Type::new(
-                name.clone(),
-                u32::try_from(*oid).ok()?,
-                postgres_types::Kind::Enum(Vec::new()),
-                "public".to_string(),
-            ));
-        }
-        // An enum outside `public`, by its qualified name (`s.e`), which went
-        // out as varchar.
+        // An enum by its key (`e`, or `s.e` outside `public`), or its ARRAY,
+        // which reports the type's typarray oid (derived, oid + 100_000), so
+        // a client that registered the array decodes it rather than reading
+        // varchar. A `[]` suffix that matches no enum falls through:
+        // composite arrays are handled below.
+        let element = pg_type.strip_suffix("[]");
         if let Some((schema, name, oid, _)) = self
             .enums_with_schema()
             .ok()?
             .into_iter()
-            .find(|(sc, n, _, _)| Self::type_resolution(sc, n) == pg_type)
+            .find(|(sc, n, _, _)| Self::type_resolution(sc, n) == element.unwrap_or(pg_type))
         {
-            return Some(Type::new(
-                name,
+            let own = Type::new(
+                name.clone(),
                 u32::try_from(oid).ok()?,
                 postgres_types::Kind::Enum(Vec::new()),
+                schema.clone(),
+            );
+            if element.is_none() {
+                return Some(own);
+            }
+            return Some(Type::new(
+                format!("_{name}"),
+                u32::try_from(oid + Self::USER_TYPE_ARRAY_OID_OFFSET).ok()?,
+                postgres_types::Kind::Array(own),
                 schema,
             ));
         }
@@ -9432,12 +9429,20 @@ impl PgHandler {
                 .virtual_rows_checked(&agg.table, &agg.filter)?
                 .expect("checked"),
             None if agg.group_by.is_empty() && agg.grouping_sets.is_none() => {
-                match self.ungrouped_in_bounded_memory(agg)? {
+                let ends = self.min_max_rows(agg)?;
+                let folded = match &ends {
+                    Some(_) => None,
+                    None => self.ungrouped_in_bounded_memory(agg)?,
+                };
+                match folded {
                     Some(vals) => {
                         return self.finish_groups(agg, vec![(Vec::new(), vals)], max_rows)
                     }
                     None => {
-                        let raw = self.scan_table(&agg.table, &agg.filter, true)?;
+                        let raw = match ends {
+                            Some(rows) => rows,
+                            None => self.scan_table(&agg.table, &agg.filter, true)?,
+                        };
                         raw.iter()
                             .map(|b| decode_doc(b))
                             .collect::<Result<_, _>>()
@@ -21431,23 +21436,29 @@ impl PgHandler {
         let Some(def) = Self::virtual_table("pg_indexes") else {
             return Vec::new();
         };
-        let (Some(name_f), Some(def_f)) = (def.field_of("indexname"), def.field_of("indexdef"))
-        else {
+        let (Some(schema_f), Some(name_f), Some(def_f)) = (
+            def.field_of("schemaname"),
+            def.field_of("indexname"),
+            def.field_of("indexdef"),
+        ) else {
             return Vec::new();
         };
-        // By name, the first row of a name deciding: a scan of the rows per
-        // index was quadratic in the indexes, on every new connection.
-        let mut by_name: HashMap<&str, &str> = HashMap::new();
+        // By schema and name, which two schemas may each use: a scan of the
+        // rows per index was quadratic in the indexes, on every new
+        // connection.
+        let mut by_name: HashMap<(&str, &str), &str> = HashMap::new();
         for r in &rows {
-            if let (Ok(n), Ok(d)) = (r.get_str(&name_f), r.get_str(&def_f)) {
-                by_name.entry(n).or_insert(d);
+            if let (Ok(s), Ok(n), Ok(d)) =
+                (r.get_str(&schema_f), r.get_str(&name_f), r.get_str(&def_f))
+            {
+                by_name.entry((s, n)).or_insert(d);
             }
         }
         relations
             .into_iter()
             .filter_map(|ix| {
                 by_name
-                    .get(ix.name.as_str())
+                    .get(&(ix.schema().as_str(), ix.name.as_str()))
                     .map(|d| (ix.oid, d.to_string()))
             })
             .chain(system())
@@ -26467,7 +26478,10 @@ impl PgHandler {
                         } else {
                             ""
                         };
-                        let text = format!("CHECK (({})){suffix}", upper_value(&expr));
+                        let text = secantus_pgplan::stored_names::printed(&format!(
+                            "CHECK (({})){suffix}",
+                            upper_value(&expr)
+                        ));
                         (oid, name, type_oid, d.name.clone(), text)
                     })
                     .collect::<Vec<_>>()
@@ -28182,7 +28196,8 @@ impl PgHandler {
         self.mint_global_oids(n)
     }
 
-    /// Every enum type: `(name, oid, labels)`, name-sorted for stable output.
+    /// Every enum type: `(key, oid, labels)`, name-sorted for stable output;
+    /// the key is `s.e` for one outside `public` ([`Self::type_resolution`]).
     /// [`Self::enums`] when `wanted`, else none.
     fn enums_if(&self, wanted: bool) -> Option<Vec<(String, i64, Vec<String>)>> {
         if wanted {
@@ -28197,24 +28212,11 @@ impl PgHandler {
     const FIRST_USER_TYPE_OID: i64 = 16384;
 
     fn enums(&self) -> PgWireResult<Vec<(String, i64, Vec<String>)>> {
-        let mut out = Vec::new();
-        for d in self.type_catalog_docs(Self::ENUM_COLLECTION)?.iter() {
-            let name = d.get_str("enum").unwrap_or_default().to_string();
-            let oid = d
-                .get_i64("oid")
-                .or_else(|_| d.get_i32("oid").map(i64::from))
-                .unwrap_or(0);
-            let labels = d
-                .get_array("labels")
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            out.push((name, oid, labels));
-        }
+        let mut out: Vec<_> = self
+            .enums_with_schema()?
+            .into_iter()
+            .map(|(schema, name, oid, labels)| (Self::type_resolution(&schema, &name), oid, labels))
+            .collect();
         out.sort();
         Ok(out)
     }
@@ -29459,11 +29461,15 @@ impl PgHandler {
                         );
                         d.insert(
                             f("domain_schema"),
-                            domain.map_or(Bson::Null, |_| Bson::String("public".into())),
+                            domain.map_or(Bson::Null, |n| {
+                                Bson::String(secantus_pgplan::schemas::split_type_key(n).0)
+                            }),
                         );
                         d.insert(
                             f("domain_name"),
-                            domain.map_or(Bson::Null, |n| Bson::String(n.to_string())),
+                            domain.map_or(Bson::Null, |n| {
+                                Bson::String(secantus_pgplan::schemas::split_type_key(n).1)
+                            }),
                         );
                         let generated = c.extra.get_str("generated").ok();
                         d.insert(
@@ -29485,10 +29491,10 @@ impl PgHandler {
                         );
                         // A user type outside `public` is named by its own
                         // schema (`s.e` is schema `s`, name `e`).
-                        let qualified = (data_type == "USER-DEFINED")
-                            .then(|| ty.split_once('.'))
+                        let qualified = matches!(data_type.as_str(), "USER-DEFINED" | "ARRAY")
+                            .then(|| ty.trim_end_matches("[]").split_once('.'))
                             .flatten();
-                        if let Some((_, bare)) = qualified {
+                        if let Some((_, bare)) = qualified.filter(|_| data_type != "ARRAY") {
                             d.insert(f("udt_name"), bare);
                         }
                         let udt_schema = match qualified {
@@ -29569,15 +29575,15 @@ impl PgHandler {
                             d.insert(f(k), Bson::Null);
                         }
                         // A user type outside `public` by its own schema.
-                        let qualified = (data_type == "USER-DEFINED")
-                            .then(|| ty.split_once('.'))
+                        let qualified = matches!(data_type.as_str(), "USER-DEFINED" | "ARRAY")
+                            .then(|| ty.trim_end_matches("[]").split_once('.'))
                             .flatten();
                         let udt_schema = match qualified {
                             Some((schema, _)) => schema,
                             None if data_type == "USER-DEFINED" => "public",
                             None => "pg_catalog",
                         };
-                        match qualified {
+                        match qualified.filter(|_| data_type != "ARRAY") {
                             Some((_, bare)) => d.insert(f("udt_name"), bare),
                             None => d.insert(f("udt_name"), udt_name),
                         };
@@ -30631,7 +30637,10 @@ impl PgHandler {
                         d.insert(f("tablename"), t.name.as_str());
                         d.insert(f("indexname"), ix.get_str("name").unwrap_or_default());
                         d.insert(f("tablespace"), Bson::Null);
-                        d.insert(f("indexdef"), indexdef);
+                        d.insert(
+                            f("indexdef"),
+                            secantus_pgplan::stored_names::shown(&indexdef),
+                        );
                         rows.push(d);
                     }
                     for u in &t.unique_constraints {
@@ -30752,7 +30761,10 @@ impl PgHandler {
                         continue;
                     }
                     let mut d = Document::new();
-                    d.insert(def.field_of("typname").expect("column"), name);
+                    d.insert(
+                        def.field_of("typname").expect("column"),
+                        secantus_pgplan::schemas::split_type_key(&name).1,
+                    );
                     d.insert(def.field_of("oid").expect("column"), Bson::Int64(oid));
                     d.insert(
                         def.field_of("typarray").expect("column"),
@@ -31148,30 +31160,33 @@ impl PgHandler {
                 // array named before it (in creation, i.e. oid, order). So
                 // `custom`'s array is `__custom` once a type is itself
                 // named `_custom` (whose array is `___custom`), as
-                // PostgreSQL 15 renames them (`moveArrayTypeName`).
+                // PostgreSQL 15 renames them (`moveArrayTypeName`). Another
+                // schema's types take no name in this one.
                 let array_names: HashMap<i64, String> = {
-                    let mut taken: HashSet<String> = rows
+                    let space = |d: &Document| d.get(f("typnamespace")).and_then(Bson::as_i64);
+                    let mut taken: HashSet<(Option<i64>, String)> = rows
                         .iter()
-                        .filter_map(|d| d.get_str(f("typname")).ok().map(str::to_string))
+                        .filter_map(|d| Some((space(d), d.get_str(f("typname")).ok()?.to_string())))
                         .collect();
-                    let mut wanted: Vec<(i64, i64, String)> = rows
+                    let mut wanted: Vec<(i64, i64, Option<i64>, String)> = rows
                         .iter()
                         .filter_map(|d| {
                             let oid = d.get(f("oid")).and_then(Bson::as_i64)?;
                             let array = d.get(f("typarray")).and_then(Bson::as_i64)?;
                             let name = d.get_str(f("typname")).ok()?.to_string();
-                            (array != 0 && !have.contains(&array)).then_some((oid, array, name))
+                            (array != 0 && !have.contains(&array))
+                                .then(|| (oid, array, space(d), name))
                         })
                         .collect();
                     wanted.sort();
                     let mut out = HashMap::new();
-                    for (_, array, name) in wanted {
-                        let mut candidate = format!("_{name}");
+                    for (_, array, space, name) in wanted {
+                        let mut candidate = (space, format!("_{name}"));
                         while taken.contains(&candidate) {
-                            candidate.insert(0, '_');
+                            candidate.1.insert(0, '_');
                         }
                         taken.insert(candidate.clone());
-                        out.insert(array, candidate);
+                        out.insert(array, candidate.1);
                     }
                     out
                 };
@@ -38404,10 +38419,9 @@ impl PgHandler {
     /// captures the index definitions of.
     fn index_ddl_tables(&self, stmt: &Statement) -> Vec<String> {
         let of_index = |name: &str| -> Option<String> {
-            let bare = secantus_pgplan::schemas::split_key(name).1;
             self.index_relations()
                 .into_iter()
-                .find(|ix| ix.name == bare)
+                .find(|ix| ix.is_named(name))
                 .map(|ix| ix.table.name.clone())
         };
         match stmt {
@@ -40529,7 +40543,10 @@ impl PgHandler {
             .and_then(|rest| rest.strip_suffix("')"))
         {
             Some(name) => format!("nextval('{name}'::regclass)"),
-            None => expr.to_string(),
+            // ruleutils puts an operator expression in parentheses.
+            None => secantus_pgplan::generation_expression(expr)
+                .filter(|shown| shown.starts_with('('))
+                .unwrap_or_else(|| expr.to_string()),
         };
         let keywords = [
             "current_date",
@@ -48111,6 +48128,8 @@ impl PgHandler {
                     });
                     deferred_seq = held;
                     raw?
+                } else if let Some(first) = self.first_rows_of(sel)? {
+                    first
                 } else {
                     self.scan_table(&sel.table, &sel.filter, sel.lock.is_none())?
                 };
@@ -54346,7 +54365,11 @@ impl PgHandler {
                 Ok(vec![Response::Execution(Tag::new("ALTER SEQUENCE"))])
             }
 
-            Statement::DropSequence { names, if_exists } => {
+            Statement::DropSequence {
+                names,
+                if_exists,
+                cascade,
+            } => {
                 self.ensure_collection(SEQUENCE_COLLECTION)?;
                 let names =
                     self.check_drop_kinds(&names, drop_kind::RelKind::Sequence, if_exists)?;
@@ -54369,6 +54392,7 @@ impl PgHandler {
                             format!("sequence \"{name}\" does not exist"),
                         ))));
                     }
+                    self.drop_sequence_dependents(name, cascade)?;
                     self.drop_sequence_storage(name, "could not drop the sequence")?;
                     self.catalog_steps(1);
                     self.note_uncommitted_type(SEQUENCE_COLLECTION, name, None);
@@ -59676,19 +59700,8 @@ impl PgHandler {
                 // Every relation named was passed over: nothing is vacuumed,
                 // not every table, as a bare VACUUM would.
                 let all_skipped = named_any && tables.is_empty();
-                // An index named by its key: `name` in `public`, `s.name` in
-                // schema `s` (the index's own name, its table's schema).
-                let names_index = |ix: &IndexRelation, key: &str| {
-                    let (schema, bare) = secantus_pgplan::schemas::split_key(key);
-                    ix.name == bare
-                        && secantus_pgplan::schemas::split_key(&ix.table.name).0 == schema
-                };
                 for index in &indexes {
-                    if !self
-                        .index_relations()
-                        .iter()
-                        .any(|ix| names_index(ix, index))
-                    {
+                    if !self.index_relations().iter().any(|ix| ix.is_named(index)) {
                         return Err(Self::relation_missing(index));
                     }
                 }
@@ -59705,7 +59718,7 @@ impl PgHandler {
                         if let Some(ix) = self
                             .index_relations()
                             .into_iter()
-                            .find(|ix| names_index(ix, index))
+                            .find(|ix| ix.is_named(index))
                         {
                             if !self.current_role_owns(&self.table_owner(&ix.table)) {
                                 return Err(owner_checks::not_owner("index", &ix.name));
@@ -59790,7 +59803,7 @@ impl PgHandler {
                         let owner = self
                             .index_relations()
                             .into_iter()
-                            .find(|ix| names_index(ix, index))
+                            .find(|ix| ix.is_named(index))
                             .map(|ix| (ix.table.name.clone(), ix.name));
                         if let Some((t, name)) = owner {
                             self.btree_reindex_one(&t, &name)?;
