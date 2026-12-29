@@ -200,8 +200,10 @@ token.
   from one transaction share the commit's `clusterTime`.
 - `$changeStreamSplitLargeEvent` is supported: the server adds `splitEvent`
   only to an event it split, as `mongod` 8.2.11 does.
-- `noop` heartbeats are off by default, so resume tokens advance only on real
-  operations; `--noop-heartbeat-seconds N` turns them on.
+- When nothing else has been written to the oplog for
+  `periodicNoopIntervalSecs` (10 by default), the server writes a no-op
+  there, as `mongod` does, so resume tokens keep up with the clock.
+  `writePeriodicNoops: false` turns that off.
 - The expanded events (`createIndexes`, `dropIndexes` and the other DDL
   events) are delivered only when the stream is opened with
   `show_expanded_events=True`, as on `mongod`. Without it the events are
