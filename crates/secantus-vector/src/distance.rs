@@ -96,6 +96,20 @@ impl Kernels {
     }
 }
 
+/// Have the start of `v` in the processor's cache by the time it is read.
+#[inline]
+pub(crate) fn prefetch(v: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    for line in v.chunks(64).take(8) {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: a prefetch reads nothing the program can see, and SSE is
+        // part of x86-64.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = v;
+}
+
 /// Element `i` of a vector.
 #[inline]
 pub fn element(v: &[u8], i: usize) -> f32 {
