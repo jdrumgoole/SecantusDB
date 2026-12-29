@@ -31,11 +31,94 @@ pub(crate) struct IndexInfo {
     pub geo: Option<secantus_core::geoorder::GeoIndex>,
     /// A wildcard index; see [`Wildcard`].
     pub wildcard: Option<Arc<Wildcard>>,
+    /// The entry is one term's keys in a text index, which a `$text` scans.
+    pub text: Option<Arc<TextKeys>>,
+    /// A text index as the catalog holds it, which a query without a `$text`
+    /// reads only when hinted, and then whole.
+    pub whole_text: Option<Arc<secantus_core::fts::TextSpec>>,
     /// The entry stands for the collection's clustered key (the table is
     /// keyed by `_id`, so no index of its own): the name the collection
     /// was created with, which a hint names. mongod's planner reads it as
     /// a bounded collection scan, never as an index.
     pub clustered: Option<String>,
+}
+
+/// One term's keys in a text index.
+#[derive(Clone, Debug)]
+pub(crate) struct TextKeys {
+    /// The `$text`'s argument, its index in it (`secantus_core::fts::Clause`).
+    pub argument: Document,
+    pub term: String,
+    /// The fields ahead of the text's, each with the value the query gives.
+    pub prefix: Vec<(String, Bson)>,
+}
+
+impl TextKeys {
+    /// The score of the document's key for the term, `None` when it has none
+    /// among the ones scanned.
+    pub fn score_of(&self, doc: &Document) -> Option<f64> {
+        let clause = secantus_core::fts::Clause::read(&self.argument)?;
+        let term = secantus_core::fts::key_term(&self.term);
+        let wanted: Vec<Vec<u8>> = self
+            .prefix
+            .iter()
+            .map(|(_, value)| super::bounds::sort_key(value))
+            .collect();
+        let at = wanted.len();
+        clause.spec.keys(doc).ok()?.into_iter().find_map(|key| {
+            let found = key.get(at) == Some(&term)
+                && key
+                    .iter()
+                    .zip(&wanted)
+                    .all(|(held, value)| super::bounds::sort_key(held) == *value);
+            key.get(at + 1).and_then(Bson::as_f64).filter(|_| found)
+        })
+    }
+}
+
+/// What a TEXT_MATCH stage prints of its search.
+#[derive(Clone, Debug)]
+pub(crate) struct TextSearch {
+    pub index: String,
+    pub prefix: Document,
+    pub argument: Document,
+}
+
+impl TextSearch {
+    /// The search as mongod parsed it (`parsedTextQuery`).
+    fn parsed(&self) -> Document {
+        let Some(clause) = secantus_core::fts::Clause::read(&self.argument) else {
+            return Document::new();
+        };
+        let q = &clause.query;
+        let terms = |set: &std::collections::BTreeSet<String>| -> Vec<Bson> {
+            set.iter().cloned().map(Bson::String).collect()
+        };
+        let list = |of: &[String]| -> Vec<Bson> { of.iter().cloned().map(Bson::String).collect() };
+        bson::doc! {
+            "terms": terms(&q.terms),
+            "negatedTerms": terms(&q.negated_terms),
+            "phrases": list(&q.phrases),
+            "negatedPhrases": list(&q.negated_phrases),
+        }
+    }
+}
+
+/// `node`'s documents with the score of the search below it, which a stage
+/// above reads as [`crate::text::SCORE`]. `None`: no search is below it.
+pub(crate) fn scored_by(node: &Node) -> Option<std::rc::Rc<secantus_core::fts::Clause>> {
+    match node {
+        Node::TextMatch { search, .. } => secantus_core::fts::Clause::read(&search.argument),
+        Node::Fetch { input, .. }
+        | Node::Sort { input, .. }
+        | Node::Projection { input, .. }
+        | Node::Skip(_, input)
+        | Node::Limit(_, input)
+        | Node::SortKeyGenerator(input)
+        | Node::Subplan(input) => scored_by(input),
+        Node::Or(inputs) => inputs.iter().find_map(scored_by),
+        _ => None,
+    }
 }
 
 /// What the planner knows of a wildcard index, which it plans one path at
@@ -71,8 +154,13 @@ impl IndexInfo {
         self.key.values().any(|v| v.as_str() == Some("2d"))
     }
 
+    pub fn is_text(&self) -> bool {
+        self.text.is_some() || self.whole_text.is_some()
+    }
+
     pub fn is_multikey(&self) -> bool {
-        self.multikey_paths.iter().any(|p| !p.is_empty())
+        // A text index is from its first day (measured 8.2.11).
+        self.is_text() || self.multikey_paths.iter().any(|p| !p.is_empty())
     }
 
     pub fn fields(&self) -> Vec<(&str, i64)> {
@@ -107,7 +195,9 @@ impl IndexInfo {
     pub fn holds_value(&self, field: &str) -> bool {
         self.position(field).is_some_and(|i| {
             // A hashed field's key is its hash, not its value.
-            !self.is_hashed(i) && self.multikey_paths.get(i).is_none_or(|p| p.is_empty())
+            !self.is_hashed(i)
+                && !self.is_text()
+                && self.multikey_paths.get(i).is_none_or(|p| p.is_empty())
         })
     }
 
@@ -122,7 +212,7 @@ impl IndexInfo {
         out.insert("isMultiKey", self.is_multikey());
         // The `_id` index cannot be multikey, and mongod prints no paths for
         // it, nor for an index with a hashed field (it tracks none).
-        if self.name != "_id_" && !self.has_hashed() && !self.is_two_d() {
+        if self.name != "_id_" && !self.has_hashed() && !self.is_two_d() && !self.is_text() {
             let mut paths = Document::new();
             for (field, parts) in self.key.keys().zip(&self.multikey_paths) {
                 paths.insert(
@@ -377,6 +467,15 @@ pub(crate) enum Node {
         /// drops from its FETCH filter (RM-1056).
         bounds: Vec<Vec<super::bounds::Interval>>,
     },
+    /// A `$text`'s search: what is left to look for in each document the
+    /// index's entries found (`TEXT_MATCH`).
+    TextMatch {
+        search: Arc<TextSearch>,
+        input: Box<Node>,
+    },
+    /// The terms' scans, each document's score added up over them
+    /// (`TEXT_OR`): it returns documents, once every scan has ended.
+    TextOr(Vec<Node>),
     Eof(&'static str),
     /// A point lookup through a unique index: `path == value`.
     Express {
@@ -454,6 +553,30 @@ impl Stats {
 
 fn child(stats: Option<&Stats>, i: usize) -> Option<&Stats> {
     stats.and_then(|s| s.children.get(i))
+}
+
+/// `filter` as a stage prints it: the predicates mongod derives of an
+/// `$expr` are taken out of every `$and` under it, below an `$or` too but
+/// not below a `$nor`, and an `$and` one leaves with one clause stays an
+/// `$and` (measured 8.2.11, 2026-12-29).
+pub(crate) fn without_twins(filter: &Document) -> Document {
+    let mut out = filter.clone();
+    for (key, value) in out.iter_mut() {
+        if let ("$and" | "$or", Bson::Array(children)) = (key.as_str(), value) {
+            if key == "$and" {
+                let kept = |c: &Bson| !c.as_document().is_some_and(super::plan::is_expr_twin);
+                if children.iter().any(kept) {
+                    children.retain(kept);
+                }
+            }
+            for child in children {
+                if let Bson::Document(d) = child {
+                    *d = without_twins(d);
+                }
+            }
+        }
+    }
+    out
 }
 
 impl Node {
@@ -538,7 +661,7 @@ impl Node {
                     },
                 );
                 if let Some(f) = filter {
-                    out.insert("filter", f.clone());
+                    out.insert("filter", without_twins(f));
                 }
                 counted(&mut out);
                 out.insert("direction", if *backward { "backward" } else { "forward" });
@@ -573,7 +696,7 @@ impl Node {
             Node::IxScan(ix) => {
                 out.insert("stage", "IXSCAN");
                 if let Some(f) = &ix.filter {
-                    out.insert("filter", f.clone());
+                    out.insert("filter", without_twins(f));
                 }
                 counted(&mut out);
                 ix.index.describe(&mut out, None);
@@ -591,14 +714,18 @@ impl Node {
             Node::Fetch { filter, input } => {
                 out.insert("stage", "FETCH");
                 if let Some(f) = filter {
-                    out.insert("filter", f.clone());
+                    out.insert("filter", without_twins(f));
                 }
                 counted(&mut out);
                 if let Some(s) = stats {
                     out.insert("docsExamined", num(s.docs));
                 }
                 if work.is_some() {
-                    out.insert("alreadyHasObj", 0_i32);
+                    let held = stats.and_then(|s| s.extra.get(super::exec::HELD));
+                    out.insert(
+                        super::exec::HELD,
+                        held.cloned().unwrap_or(bson::Bson::Int32(0)),
+                    );
                 }
                 input_of(&mut out, input);
             }
@@ -727,6 +854,28 @@ impl Node {
                 if let Some(s) = stats {
                     out.insert("keysExamined", num(s.keys));
                     out.insert("docsExamined", num(s.docs));
+                }
+            }
+            Node::TextMatch { search, input } => {
+                out.insert("stage", "TEXT_MATCH");
+                counted(&mut out);
+                out.insert("indexPrefix", search.prefix.clone());
+                out.insert("indexName", search.index.clone());
+                out.insert("parsedTextQuery", search.parsed());
+                out.insert("textIndexVersion", 3_i32);
+                extra(&mut out);
+                input_of(&mut out, input);
+            }
+            Node::TextOr(inputs) => {
+                out.insert("stage", "TEXT_OR");
+                counted(&mut out);
+                if let Some(s) = stats {
+                    out.insert("docsExamined", num(s.docs));
+                }
+                extra(&mut out);
+                match inputs.as_slice() {
+                    [one] => input_of(&mut out, one),
+                    _ => inputs_of(&mut out, inputs),
                 }
             }
             Node::ExpressWrite { index, delete, .. } => {

@@ -2225,6 +2225,7 @@ dependencies = [
  "fancy-regex",
  "geo",
  "libc",
+ "md-5 0.10.6",
  "rand 0.9.4",
  "regex",
  "regex-automata",
@@ -2286,6 +2287,7 @@ dependencies = [
  "flate2",
  "libc",
  "secantus-core",
+ "secantus-vector",
  "secantus-wt",
  "serde_json",
  "tar",
@@ -2300,6 +2302,10 @@ dependencies = [
  "secantus-commands",
  "secantus-storage",
 ]
+
+[[package]]
+name = "secantus-vector"
+version = "0.5.3-beta.200"
 
 [[package]]
 name = "secantus-wire"

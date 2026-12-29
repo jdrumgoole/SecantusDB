@@ -11,7 +11,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::distance::{norm, to_bytes, Kernels};
+use crate::distance::{hamming, int8, norm, to_bytes, Kernels};
 
 pub const MIN_M: usize = 2;
 pub const MAX_M: usize = 100;
@@ -39,21 +39,60 @@ pub enum Metric {
     InnerProduct,
     /// `<=>`: the inner product of normalised vectors, as they are stored.
     Cosine,
+    /// [`Metric::L2`] of vectors of signed bytes.
+    L2Int8,
+    /// [`Metric::InnerProduct`] of vectors of signed bytes.
+    InnerProductInt8,
+    /// One less the cosine of vectors of signed bytes, stored as they are.
+    CosineInt8,
+    /// The bits two packed bit vectors differ in, which is the square of
+    /// their L2 distance.
+    Hamming,
 }
 
 impl Metric {
+    pub const ALL: [Metric; 7] = [
+        Metric::L2,
+        Metric::InnerProduct,
+        Metric::Cosine,
+        Metric::L2Int8,
+        Metric::InnerProductInt8,
+        Metric::CosineInt8,
+        Metric::Hamming,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Metric::L2 => "l2",
             Metric::InnerProduct => "ip",
             Metric::Cosine => "cosine",
+            Metric::L2Int8 => "l2Int8",
+            Metric::InnerProductInt8 => "ipInt8",
+            Metric::CosineInt8 => "cosineInt8",
+            Metric::Hamming => "hamming",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Metric> {
-        [Metric::L2, Metric::InnerProduct, Metric::Cosine]
-            .into_iter()
-            .find(|m| m.name() == name)
+        Metric::ALL.into_iter().find(|m| m.name() == name)
+    }
+
+    /// The bytes of a vector of `dimensions`.
+    pub fn width(self, dimensions: usize) -> usize {
+        match self {
+            Metric::L2 | Metric::InnerProduct | Metric::Cosine => dimensions * 4,
+            Metric::L2Int8 | Metric::InnerProductInt8 | Metric::CosineInt8 => dimensions,
+            Metric::Hamming => dimensions.div_ceil(8),
+        }
+    }
+
+    /// The dimensions of a vector of `width` bytes.
+    pub fn dimensions(self, width: usize) -> usize {
+        match self {
+            Metric::L2 | Metric::InnerProduct | Metric::Cosine => width / 4,
+            Metric::L2Int8 | Metric::InnerProductInt8 | Metric::CosineInt8 => width,
+            Metric::Hamming => width * 8,
+        }
     }
 
     /// The distance the index compares.
@@ -62,14 +101,20 @@ impl Metric {
         match self {
             Metric::L2 => kernels.l2_squared(a, b),
             Metric::InnerProduct | Metric::Cosine => -kernels.inner_product(a, b),
+            Metric::L2Int8 => int8::l2_squared(a, b) as f32,
+            Metric::InnerProductInt8 => -(int8::inner_product(a, b) as f32),
+            Metric::CosineInt8 => 1.0 - int8::cosine(a, b),
+            Metric::Hamming => hamming(a, b) as f32,
         }
     }
 
     /// `v` as the index stores it, or `None` for one it does not hold (a
     /// zero vector has no cosine).
     pub fn stored(self, v: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
-        if self != Metric::Cosine {
-            return Some(v.into());
+        match self {
+            Metric::CosineInt8 => return v.iter().any(|b| *b != 0).then(|| v.into()),
+            Metric::Cosine => {}
+            _ => return Some(v.into()),
         }
         let norm = norm(v);
         if norm > 0.0 {

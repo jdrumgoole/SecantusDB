@@ -72,6 +72,7 @@ fn enc(d: &Document) -> Vec<u8> {
 fn index(m: usize, ef_construction: usize) -> VectorIndex {
     VectorIndex {
         field: "v".into(),
+        search: false,
         metric: Metric::L2,
         dimensions: DIM,
         m,

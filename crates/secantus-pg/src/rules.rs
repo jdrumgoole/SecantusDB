@@ -4,6 +4,8 @@
 //! into the ones PostgreSQL's rewriter produces; this module is their
 //! catalog.
 
+use std::collections::HashMap;
+
 use bson::{Bson, Document};
 use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
@@ -868,6 +870,25 @@ impl PgHandler {
     /// `pg_rules`: each rule's definition as ruleutils prints it.
     pub(crate) fn pg_rules_rows(&self, def: &TableDef) -> Vec<Document> {
         let f = |name: &str| def.field_of(name).expect("column");
+        self.rule_docs()
+            .iter()
+            .map(rule_of)
+            .map(|(r, _, _)| {
+                let mut d = Document::new();
+                d.insert(f("schemaname"), "public");
+                d.insert(f("tablename"), r.table.as_str());
+                d.insert(f("rulename"), r.name.as_str());
+                d.insert(f("definition"), self.rule_text(&r, false));
+                d
+            })
+            .collect()
+    }
+
+    /// `f` over the catalog ruleutils prints from.
+    pub(crate) fn with_ruleutils_catalog<R>(
+        &self,
+        f: impl FnOnce(&secantus_pgplan::ruleutils::Catalog<'_>) -> R,
+    ) -> R {
         let views = self.views().unwrap_or_default();
         let lookup = |n: &str| self.lookup(n);
         let view_sql = |n: &str| views.iter().find(|(v, _)| v == n).map(|(_, d)| d.clone());
@@ -878,54 +899,165 @@ impl PgHandler {
             .map(crate::user_fn_of)
             .collect();
         let functions = |n: &str| user_fns.iter().filter(|u| u.name == n).cloned().collect();
-        let cat = secantus_pgplan::ruleutils::Catalog {
+        f(&secantus_pgplan::ruleutils::Catalog {
             lookup: &lookup,
             view_sql: &view_sql,
             functions: &functions,
+        })
+    }
+
+    /// The CREATE RULE that makes `r`.
+    fn rule_text(&self, r: &Rule, pretty: bool) -> String {
+        secantus_pgplan::stored_names::printed(&self.rule_as_stored(r, pretty))
+    }
+
+    fn rule_as_stored(&self, r: &Rule, pretty: bool) -> String {
+        let printed = self.with_ruleutils_catalog(|cat| {
+            secantus_pgplan::ruleutils::rule_def(
+                &r.name,
+                &r.table,
+                &r.event,
+                r.instead,
+                r.condition.as_deref(),
+                &r.actions,
+                cat,
+                pretty,
+            )
+        });
+        if let Some(text) = printed {
+            return text;
+        }
+        let condition = r
+            .condition
+            .as_ref()
+            .map(|c| format!("\n   WHERE ({c})"))
+            .unwrap_or_default();
+        let kind = if r.instead { "INSTEAD" } else { "" };
+        let body = match r.actions.as_slice() {
+            [] => " NOTHING".to_string(),
+            [one] => format!(" {one}"),
+            many => format!(" ({})", many.join("; ")),
         };
-        self.rule_docs()
+        format!(
+            "CREATE RULE {} AS\n    ON {} TO {}{condition} DO {kind}{body};",
+            secantus_pgplan::scalar::quote_identifier(&r.name),
+            r.event,
+            secantus_pgplan::ruleutils::rule_table(&r.table, pretty)
+        )
+    }
+
+    /// `pg_get_ruledef(rule [, pretty])`, NULL where no rule has the oid.
+    /// `view` prints a view's query by the view's oid, plain (0) or pretty
+    /// (1); `memo` holds the statement's rules by oid.
+    pub(crate) fn ruledef_call(
+        &self,
+        args: &[Bson],
+        memo: &std::cell::OnceCell<HashMap<i64, RuleSource>>,
+        view: &dyn Fn(i64, u8) -> Result<Option<String>, secantus_pgplan::Error>,
+    ) -> Result<Bson, secantus_pgplan::Error> {
+        let Some(oid) = args.first().and_then(crate::oid_argument) else {
+            return Ok(Bson::Null);
+        };
+        let pretty = match args.get(1) {
+            Some(Bson::Null) => return Ok(Bson::Null),
+            other => matches!(other, Some(Bson::Boolean(true))),
+        };
+        match memo.get_or_init(|| self.rule_sources()).get(&oid) {
+            None => Ok(Bson::Null),
+            Some(RuleSource::User(r)) => Ok(Bson::String(self.rule_text(r, pretty))),
+            Some(RuleSource::View(relid, name)) => {
+                Ok(view(*relid, u8::from(pretty))?.map_or(Bson::Null, |query| {
+                    Bson::String(format!(
+                        "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO {} DO INSTEAD {query}",
+                        secantus_pgplan::ruleutils::rule_table(name, pretty)
+                    ))
+                }))
+            }
+            Some(RuleSource::System(name)) => {
+                Ok(system_rule_text(name, pretty).map_or(Bson::Null, Bson::String))
+            }
+        }
+    }
+
+    /// Every rule `pg_rewrite` lists, by oid.
+    fn rule_sources(&self) -> HashMap<i64, RuleSource> {
+        let def = pg_rewrite_def();
+        let f = |name: &str| def.field_of(name).expect("column");
+        let users: HashMap<i64, Rule> = self
+            .rule_docs()
             .iter()
             .map(rule_of)
-            .map(|(r, _, _)| {
-                if let Some(text) = secantus_pgplan::ruleutils::rule_def(
-                    &r.name,
-                    &r.table,
-                    &r.event,
-                    r.instead,
-                    r.condition.as_deref(),
-                    &r.actions,
-                    &cat,
-                ) {
-                    let mut d = Document::new();
-                    d.insert(f("schemaname"), "public");
-                    d.insert(f("tablename"), r.table.as_str());
-                    d.insert(f("rulename"), r.name.as_str());
-                    d.insert(f("definition"), text);
-                    return d;
-                }
-                let condition = r
-                    .condition
-                    .as_ref()
-                    .map(|c| format!("\n   WHERE ({c})"))
-                    .unwrap_or_default();
-                let kind = if r.instead { "INSTEAD" } else { "" };
-                let body = match r.actions.as_slice() {
-                    [] => " NOTHING".to_string(),
-                    [one] => format!(" {one}"),
-                    many => format!(" ({})", many.join("; ")),
+            .map(|(r, _, oid)| (oid, r))
+            .collect();
+        let views: HashMap<i64, String> = self
+            .views()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(v, _)| (self.view_relid(&v), v))
+            .chain(
+                self.matviews()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(v, _, _)| Some((self.relation_oid(&v)?, v))),
+            )
+            .collect();
+        self.pg_rewrite_rows(&def)
+            .iter()
+            .filter_map(|d| {
+                let oid = d.get(f("oid")).and_then(crate::bson_i64)?;
+                let relid = d.get(f("ev_class")).and_then(crate::bson_i64)?;
+                let name = d.get_str(f("rulename")).unwrap_or_default();
+                let source = if let Some(r) = users.get(&oid) {
+                    RuleSource::User(r.clone())
+                } else if name != "_RETURN" {
+                    RuleSource::System(name.to_string())
+                } else {
+                    let key = views
+                        .get(&relid)
+                        .cloned()
+                        .or_else(|| system_relation_name(relid))?;
+                    RuleSource::View(relid, key)
                 };
-                let definition = format!(
-                    "CREATE RULE {} AS\n    ON {} TO public.{}{condition} DO {kind}{body};",
-                    r.name, r.event, r.table
-                );
-                let mut d = Document::new();
-                d.insert(f("schemaname"), "public");
-                d.insert(f("tablename"), r.table.as_str());
-                d.insert(f("rulename"), r.name.as_str());
-                d.insert(f("definition"), definition);
-                d
+                Some((oid, source))
             })
             .collect()
+    }
+}
+
+/// What a `pg_rewrite` row is the rule of.
+pub(crate) enum RuleSource {
+    User(Rule),
+    /// A view's `_RETURN`: the view's oid and its key.
+    View(i64, String),
+    /// One of `initdb`'s rules on `pg_settings`, by name.
+    System(String),
+}
+
+/// `schema.name` of a relation `initdb` made.
+fn system_relation_name(oid: i64) -> Option<String> {
+    crate::catalog_meta::system_class_lines().find_map(|l| {
+        let mut c = l.split('\t');
+        let (o, rel, nsp) = (c.next()?, c.next()?, c.next()?);
+        (o.parse() == Ok(oid)).then(|| format!("{nsp}.{rel}"))
+    })
+}
+
+/// `system_views.sql`'s two rules that are no view's.
+fn system_rule_text(name: &str, pretty: bool) -> Option<String> {
+    let table = secantus_pgplan::ruleutils::rule_table("pg_catalog.pg_settings", pretty);
+    match name {
+        "pg_settings_n" => Some(format!(
+            "CREATE RULE pg_settings_n AS\n    ON UPDATE TO {table} DO INSTEAD NOTHING;"
+        )),
+        "pg_settings_u" => {
+            let (open, close) = if pretty { ("", "") } else { ("(", ")") };
+            Some(format!(
+                "CREATE RULE pg_settings_u AS\n    ON UPDATE TO {table}\n   WHERE \
+                 {open}new.name = old.name{close} DO  SELECT set_config(old.name, new.setting, \
+                 false) AS set_config;"
+            ))
+        }
+        _ => None,
     }
 }
 

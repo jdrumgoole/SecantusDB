@@ -20,7 +20,10 @@
 //! stage counted during the trial is kept for `allPlansExecution`.
 
 use super::bounds::Interval;
-use super::exec::{entries, fixed_extra, merge_head, Entry, Env, Head, Scan, Step, Work};
+use super::exec::{
+    between_ends, entries, fixed_extra, holds_documents, merge_head, Entry, Env, Head, Scan, Step,
+    Work, HELD,
+};
 use super::node::{num, IxScan, Node, Stats, WorkCounts};
 use bson::Document;
 use secantus_core::heap::Heap;
@@ -29,8 +32,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 /// Each index's entries, by name and direction.
 /// By index name and direction, and whether its keys hold the slot of a
-/// compound wildcard entry that names no path.
-type Entries = HashMap<(String, bool, bool), Vec<Entry>>;
+/// compound wildcard entry that names no path; for a text index, the term.
+type Entries = HashMap<(String, bool, bool, Option<String>), Vec<Entry>>;
 
 /// A stage being stepped one work at a time.
 struct Stage<'a> {
@@ -38,6 +41,8 @@ struct Stage<'a> {
     inputs: Vec<Stage<'a>>,
     scan: Option<Scan>,
     pos: usize,
+    /// An `OR`'s or a SORT_MERGE's rows that came with their document.
+    held: BTreeSet<usize>,
     seen: BTreeSet<usize>,
     /// A DISTINCT_SCAN: the values it has handed over.
     prefixes: BTreeSet<Vec<Vec<u8>>>,
@@ -51,6 +56,8 @@ struct Stage<'a> {
     /// An AND_SORTED's target: the child that named it, and the RecordId.
     target: Option<(usize, usize)>,
     count: i64,
+    /// A TEXT_OR has done the work that begins it.
+    begun: bool,
     /// The stage has reported that it is done.
     ended: bool,
     returned: i64,
@@ -82,15 +89,17 @@ impl<'a> Stage<'a> {
             | Node::Eof(_) => vec![],
             Node::Fetch { input, .. }
             | Node::Sort { input, .. }
+            | Node::TextMatch { input, .. }
             | Node::Projection { input, .. }
             | Node::Skip(_, input)
             | Node::Limit(_, input)
             | Node::ReturnKey(input)
             | Node::SortKeyGenerator(input)
             | Node::Subplan(input) => vec![input],
-            Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-                inputs.iter().collect()
-            }
+            Node::Or(inputs)
+            | Node::TextOr(inputs)
+            | Node::AndSorted(inputs)
+            | Node::SortMerge { inputs, .. } => inputs.iter().collect(),
             _ => return None,
         };
         let scan = match node {
@@ -103,9 +112,10 @@ impl<'a> Stage<'a> {
                             .wildcard
                             .as_ref()
                             .is_some_and(|w| w.value_at.is_some()),
+                        ix.index.text.as_ref().map(|t| t.term.clone()),
                     ))
                     .or_insert_with(|| entries(&ix.index, ix.backward, env));
-                Some(Scan::over(ix, all))
+                Some(Scan::over(ix, &between_ends(ix, all, env)))
             }
             _ => None,
         };
@@ -128,6 +138,7 @@ impl<'a> Stage<'a> {
             scan,
             pos: 0,
             seen: BTreeSet::new(),
+            held: BTreeSet::new(),
             prefixes: BTreeSet::new(),
             pending: Vec::new(),
             buffer: None,
@@ -135,6 +146,7 @@ impl<'a> Stage<'a> {
             heads: Heap::new(),
             target: None,
             count: 0,
+            begun: false,
             ended: false,
             returned: 0,
             docs: 0,
@@ -193,12 +205,31 @@ impl<'a> Stage<'a> {
         }
     }
 
+    /// Whether `row` came up from here as a document, not as the key an
+    /// index scan found (an `OR` keeps the first copy of a repeat).
+    fn holds(&self, row: usize) -> bool {
+        match self.node {
+            Node::Or(_) | Node::SortMerge { .. } => self.held.contains(&row),
+            Node::IxScan(_) => false,
+            _ => {
+                self.inputs.is_empty()
+                    || holds_documents(self.node)
+                    || self.inputs.iter().any(|i| i.holds(row))
+            }
+        }
+    }
+
     fn work(&mut self, env: &Env) -> Work {
         // `FetchStage::doWork` answers IS_EOF without working its input
         // once that input is at its end -- a SORT_MERGE that handed over its
         // last head knows it is (RM-437). `SubplanStage::doWork` does the
-        // same, so a filled LIMIT below it is not worked again (RM-1064).
-        let out = if matches!(self.node, Node::Fetch { .. } | Node::Subplan(_)) && self.is_eof() {
+        // same, so a filled LIMIT below it is not worked again (RM-1064), and
+        // `TextMatchStage`'s.
+        let passes = matches!(
+            self.node,
+            Node::Fetch { .. } | Node::Subplan(_) | Node::TextMatch { .. }
+        );
+        let out = if passes && self.is_eof() {
             Work::Eof
         } else {
             self.step(env)
@@ -221,6 +252,7 @@ impl<'a> Stage<'a> {
     fn is_eof(&self) -> bool {
         match self.node {
             Node::Fetch { .. }
+            | Node::TextMatch { .. }
             | Node::Projection { .. }
             | Node::Skip(..)
             | Node::ReturnKey(_)
@@ -313,6 +345,9 @@ impl<'a> Stage<'a> {
             Node::Fetch { filter, .. } => match self.inputs[0].work(env) {
                 Work::Advanced(row) => {
                     self.docs += 1;
+                    if self.inputs[0].holds(row) {
+                        bump(&mut self.extra, HELD);
+                    }
                     if env.matches(row, filter) {
                         Work::Advanced(row)
                     } else {
@@ -321,19 +356,38 @@ impl<'a> Stage<'a> {
                 }
                 other => other,
             },
-            Node::Projection { name, spec, .. }
+            Node::Projection { name, spec, input }
                 if self.evaluates && *name == "PROJECTION_DEFAULT" && env.known.is_none() =>
             {
                 match self.inputs[0].work(env) {
                     Work::Advanced(row) => {
                         let none = secantus_core::vars::Vars::new();
                         let vars = env.vars.unwrap_or(&none);
-                        let projected = secantus_core::projection::apply_projection_with(
-                            &env.docs[row],
-                            spec,
-                            env.query,
-                            vars,
-                        );
+                        let scores = spec
+                            .values()
+                            .any(crate::text::reads_score)
+                            .then(|| super::node::scored_by(input))
+                            .flatten();
+                        let projected = match scores {
+                            Some(clause) => {
+                                let mut doc = env.docs[row].clone();
+                                if let Some(score) = clause.score(&doc) {
+                                    doc.insert(crate::text::SCORE, score);
+                                }
+                                secantus_core::projection::apply_projection_with(
+                                    &doc,
+                                    &crate::text::projection_reading_score(spec),
+                                    env.query,
+                                    vars,
+                                )
+                            }
+                            None => secantus_core::projection::apply_projection_with(
+                                &env.docs[row],
+                                spec,
+                                env.query,
+                                vars,
+                            ),
+                        };
                         match projected.as_ref().map_err(|e| e.as_mongo()) {
                             Err(Some((code, msg))) => {
                                 self.error = Some((code, msg.to_string()));
@@ -410,6 +464,42 @@ impl<'a> Stage<'a> {
                 self.pos += 1;
                 next.map_or(Work::Eof, Work::Advanced)
             }
+            Node::TextMatch { search, .. } => match self.inputs[0].work(env) {
+                Work::Advanced(row) if !env.text_matches(row, &search.argument) => {
+                    bump(&mut self.extra, "docsRejected");
+                    Work::NeedTime
+                }
+                other => other,
+            },
+            // `TextOrStage`: a work to begin, one for each work of each scan
+            // in turn, then one per document (measured 8.2.11, 2026-12-29).
+            Node::TextOr(_) => {
+                if let Some(ready) = &self.buffer {
+                    let next = ready.get(self.count as usize).copied();
+                    self.count += 1;
+                    return next.map_or(Work::Eof, Work::Advanced);
+                }
+                if !std::mem::replace(&mut self.begun, true) {
+                    return Work::NeedTime;
+                }
+                match self.inputs.get_mut(self.pos).map(|i| i.work(env)) {
+                    Some(Work::Advanced(row)) => {
+                        if self.seen.insert(row) {
+                            self.docs += 1;
+                            self.pending.push(row);
+                        }
+                    }
+                    Some(Work::NeedTime) => {}
+                    Some(Work::Eof) | None => {
+                        self.pos += 1;
+                        if self.pos >= self.inputs.len() {
+                            let met = std::mem::take(&mut self.pending);
+                            self.buffer = Some(env.text_or_order(met));
+                        }
+                    }
+                }
+                Work::NeedTime
+            }
             Node::Or(_) => {
                 if self.pos >= self.inputs.len() {
                     return Work::Eof;
@@ -419,6 +509,9 @@ impl<'a> Stage<'a> {
                     Work::Advanced(row) => {
                         bump(&mut self.extra, "dupsTested");
                         if self.seen.insert(row) {
+                            if self.inputs[self.pos].holds(row) {
+                                self.held.insert(row);
+                            }
                             Work::Advanced(row)
                         } else {
                             bump(&mut self.extra, "dupsDropped");
@@ -500,6 +593,9 @@ impl<'a> Stage<'a> {
                                 bump(&mut self.extra, "dupsTested");
                             }
                             if self.seen.insert(row) {
+                                if self.inputs[child].holds(row) {
+                                    self.held.insert(row);
+                                }
                                 queue.pop_front();
                                 self.heads.push(merge_head(pattern, env, row, child));
                             } else if *dedup {
@@ -598,15 +694,17 @@ fn holds(node: &Node, pick: &dyn Fn(&Node) -> bool) -> bool {
     match node {
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Projection { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::ReturnKey(input)
         | Node::SortKeyGenerator(input)
         | Node::Subplan(input) => holds(input, pick),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().any(|n| holds(n, pick))
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().any(|n| holds(n, pick)),
         _ => false,
     }
 }
@@ -801,6 +899,7 @@ fn kind_and_children(node: &Node) -> (String, Vec<&Node>) {
     let children: Vec<&Node> = match node {
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Projection { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
@@ -810,9 +909,10 @@ fn kind_and_children(node: &Node) -> (String, Vec<&Node>) {
         | Node::Count(input)
         | Node::Update(input)
         | Node::Delete { input, .. } => vec![input],
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().collect()
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().collect(),
         _ => vec![],
     };
     (kind, children)
@@ -1212,6 +1312,32 @@ pub(crate) fn commanded(plan: &Node, env: &Env, tried: i64) -> Option<Stats> {
         work: Some(work),
         ..Stats::default()
     })
+}
+
+/// A `count`'s stage over a read that ran as `read`, `n` documents long.
+pub(crate) fn count_over(read: Stats, n: i64, skip: i64, limit: i64) -> Stats {
+    let below = read.work.unwrap_or_default();
+    // A count that has its limit is worked once more to end.
+    let full = limit > 0 && n >= skip + limit;
+    let works = below.works + i64::from(full);
+    let mut counted = (n - skip).max(0);
+    if limit > 0 {
+        counted = counted.min(limit);
+    }
+    let mut extra = Document::new();
+    extra.insert("nCounted", num(counted));
+    extra.insert("nSkipped", num(skip.min(n)));
+    Stats {
+        extra,
+        children: vec![read],
+        work: Some(WorkCounts {
+            works,
+            need_time: works - 1,
+            eof: true,
+            ..WorkCounts::default()
+        }),
+        ..Stats::default()
+    }
 }
 
 /// Adds one to the count `key` in `extra`.

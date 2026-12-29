@@ -4,6 +4,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The least `--worker-disk-mb`: half of it is the database's cache.
+const LEAST_DISK_MB: u32 = 256;
+
 pub const USAGE: &str = "\
 secantusd-cloud: serve very many MongoDB and PostgreSQL databases from one host
 
@@ -38,11 +41,15 @@ OPTIONS:
                              use (default 256, mongod's least; with 128 or less a
                              single 15 MB insert has stalled the server)
     --worker-memory-mb N     The most memory an awake database may use, its cache
-                             included; one that asks for more is stopped, and its
-                             next connection wakes it (default 1024)
+                             included; a statement that needs more is refused
+                             (default 1024)
     --worker-processors N    The most processors it may use, such as 0.5 or 2
                              (default: no more than its share when others want
                              them)
+    --worker-disk-mb N       The most of this host's disk an awake database may
+                             use, for its cache (half, but no more than 1024)
+                             and what it sorts there; a statement that needs more
+                             is refused (default 4096)
     --max-connections N      The most connections logged in to one database
                              (default 500)
     --keep-history-days N    How far back a database can be branched
@@ -76,6 +83,9 @@ pub struct Config {
     pub cache_mb: u32,
     pub worker_memory_mb: u32,
     pub worker_processors: Option<f64>,
+    /// Of this host's disk, for one awake database's cache and temporary
+    /// files.
+    pub worker_disk_mb: u32,
     /// To one database.
     pub max_connections: usize,
     pub keep_history: Duration,
@@ -132,7 +142,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let (mut mongodb_worker, mut postgresql_worker) = (None, None);
     let (mut pool_size, mut max_awake, mut cache_mb) = (4, 256, 256_u32);
     let (mut worker_memory_mb, mut worker_processors) = (1024, None);
-    let mut max_connections = 500;
+    let (mut max_connections, mut worker_disk_mb) = (500, 4096);
     let mut keep_days: u32 = 7;
     let mut idle = Duration::from_secs(60);
     let mut open_timeout = Duration::from_secs(60);
@@ -175,6 +185,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
                         .ok_or_else(|| format!("{flag} takes a number such as 0.5, not {s:?}"))?,
                 );
             }
+            "--worker-disk-mb" => worker_disk_mb = number(&flag, &value()?)?,
             "--max-connections" => max_connections = number(&flag, &value()?)?,
             "--keep-history-days" => keep_days = number(&flag, &value()?)?,
             "--idle-seconds" => idle = seconds(&flag, &value()?)?,
@@ -218,6 +229,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             cache_mb.saturating_add(128)
         ));
     }
+    if worker_disk_mb < LEAST_DISK_MB {
+        return Err(format!("--worker-disk-mb must be at least {LEAST_DISK_MB}"));
+    }
     let beside = |name: &str| -> Result<PathBuf, String> {
         let me = std::env::current_exe().map_err(|e| format!("where this program is: {e}"))?;
         Ok(me.with_file_name(name))
@@ -249,6 +263,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         cache_mb,
         worker_memory_mb,
         worker_processors,
+        worker_disk_mb,
         max_connections,
         keep_history: Duration::from_secs(86_400 * u64::from(keep_days)),
         open_timeout,

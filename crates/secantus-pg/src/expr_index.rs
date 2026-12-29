@@ -456,6 +456,7 @@ impl PgHandler {
         };
         let keyed = def.as_ref().filter(|d| d.has_bpchar_key());
         rows.map(|row| {
+            self.check_cancel()?;
             // With expression indexes, the row as `with_expr_fields`
             // reads it back from its encoding, and fills.
             let filled = if indexes.is_empty() {

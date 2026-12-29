@@ -742,6 +742,17 @@ pub fn remaining_ms() -> Option<f64> {
     })
 }
 
+/// Whether the process still has memory for the running operation: in every
+/// loop that keeps something for each row. It is no yield point, so it is for
+/// the loops where mongod has none too; [`check`] does it as well. Many
+/// operations at once can take what is left between two yields.
+pub fn check_memory() -> Result<(), MaxTimeMsExpired> {
+    if crate::process_memory::exhausted_often() && kill_for_memory() {
+        return Err(trip());
+    }
+    Ok(())
+}
+
 /// The plan executor's yield point, called from every loop whose length is
 /// driven by the data -- the storage scans, the pipeline, the sorter, the
 /// index build.
@@ -755,6 +766,7 @@ pub fn remaining_ms() -> Option<f64> {
 /// statement's locks again ([`yield_with`]). The clock is read every
 /// [`POLL_EVERY`] calls, so the poll costs a thread-local increment.
 pub fn check() -> Result<(), MaxTimeMsExpired> {
+    check_memory()?;
     let tick = INTERRUPT_TICKS.with(|t| {
         let n = t.get().wrapping_add(1);
         t.set(n);

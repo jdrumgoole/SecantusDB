@@ -203,17 +203,6 @@ fn compound_index_entries() {
     });
 }
 
-#[test]
-fn reject_text_indexes() {
-    with_db(|st| {
-        assert!(matches!(
-            st.create_index("app", "c", "t_text", &doc! {"t": "text"}, &doc! {})
-                .unwrap_err(),
-            StorageError::CreateIndexUnsupported(_)
-        ));
-    });
-}
-
 /// A hashed index holds the `NumberLong` hash of each value (RM-732): a
 /// missing field hashes as null, and an array is refused as mongod refuses
 /// it (16766).

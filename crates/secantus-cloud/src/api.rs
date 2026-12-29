@@ -7,6 +7,7 @@
 //! DELETE /v1/databases/{id}
 //! POST   /v1/databases/{id}/branches   {"name"?, "at"?: segment number | RFC 3339 time}
 //! POST   /v1/databases/{id}/sleep
+//! POST   /v1/databases/{id}/password   a new one, in place of the old
 //! GET    /v1/stats
 //! ```
 
@@ -165,7 +166,7 @@ async fn route(shared: &Shared, request: Request<Incoming>) -> Answer {
             _ => Err(wrong_method()),
         },
         ["v1", "databases", id] => {
-            let record = find(shared, id)?;
+            let record = find(shared, id).await?;
             match method {
                 Method::GET => Ok((StatusCode::OK, describe(shared, &record)?)),
                 Method::DELETE => delete(shared, record).await,
@@ -173,14 +174,15 @@ async fn route(shared: &Shared, request: Request<Incoming>) -> Answer {
             }
         }
         ["v1", "databases", id, action] => {
-            let record = find(shared, id)?;
+            let record = find(shared, id).await?;
             match (action, method == Method::POST) {
                 ("branches", true) => branch(shared, record, read(request).await?).await,
                 ("sleep", true) => match shared.manager.sleep(&record.id).await {
                     Ok(()) => Ok((StatusCode::OK, describe(shared, &record)?)),
                     Err(why) => Err(Error(StatusCode::CONFLICT, format!("it is in use: {why}"))),
                 },
-                ("branches" | "sleep", false) => Err(wrong_method()),
+                ("password", true) => change_password(shared, &record.id).await,
+                ("branches" | "sleep" | "password", false) => Err(wrong_method()),
                 _ => Err(Error(StatusCode::NOT_FOUND, "no such path".into())),
             }
         }
@@ -188,12 +190,12 @@ async fn route(shared: &Shared, request: Request<Incoming>) -> Answer {
     }
 }
 
-fn find(shared: &Shared, id: &str) -> Result<Record, Error> {
-    DbId::parse(id)
-        .map(|id| shared.manager.catalogue.get(&id))
-        .transpose()?
-        .flatten()
-        .ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("no database {id:?}")))
+async fn find(shared: &Shared, id: &str) -> Result<Record, Error> {
+    let found = match DbId::parse(id) {
+        Some(id) => shared.manager.record(&id).await?,
+        None => None,
+    };
+    found.ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("no database {id:?}")))
 }
 
 fn time(ms: i64) -> Value {
@@ -250,6 +252,7 @@ fn list(shared: &Shared, query: &str) -> Answer {
             (name, _) => return Err(Error::bad(format!("no parameter {name:?}"))),
         }
     }
+    let complete = shared.manager.catalogue.is_complete();
     let records = shared.manager.catalogue.list(after.as_ref(), limit)?;
     let next = (records.len() == limit).then(|| records.last().map(|r| &r.id));
     let databases = records
@@ -258,7 +261,12 @@ fn list(shared: &Shared, query: &str) -> Answer {
         .collect::<Result<Vec<_>, _>>()?;
     Ok((
         StatusCode::OK,
-        json!({"databases": databases, "next": next.flatten()}),
+        json!({
+            "databases": databases,
+            "next": next.flatten(),
+            // Not until a server that took over from another knows them all.
+            "complete": complete,
+        }),
     ))
 }
 
@@ -310,8 +318,8 @@ fn new_record(
     Ok((record, password))
 }
 
-/// A connection string for a database, with the password only its creation
-/// ever shows.
+/// A connection string for a database, with the password only its making ever
+/// shows.
 fn connection_string(shared: &Shared, record: &Record, password: &str) -> String {
     let config = &shared.config;
     let address = match record.engine {
@@ -344,6 +352,23 @@ fn connection_string(shared: &Shared, record: &Record, password: &str) -> String
             if tls { "?sslmode=require" } else { "" }
         ),
     }
+}
+
+/// Who is connected stays so; a login from now on needs the new password.
+async fn change_password(shared: &Shared, id: &DbId) -> Answer {
+    let password = new_password();
+    let verifier = Verifier::derive(&password)
+        .map_err(|e| Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _changing = shared.manager.changing(id).await;
+    let mut record = find(shared, id.as_str()).await?;
+    if record.deleting {
+        return Err(Error(StatusCode::CONFLICT, "it is being deleted".into()));
+    }
+    record.verifier = verifier;
+    shared.manager.volumes.put(&record).await?;
+    shared.manager.catalogue.put(&record).await?;
+    let (_, out) = created(shared, &record, &password)?;
+    Ok((StatusCode::OK, out))
 }
 
 fn created(shared: &Shared, record: &Record, password: &str) -> Answer {
@@ -405,9 +430,19 @@ async fn branch(shared: &Shared, parent: Record, asked: Branch) -> Answer {
     created(shared, &record, &password)
 }
 
-async fn delete(shared: &Shared, mut record: Record) -> Answer {
+async fn delete(shared: &Shared, record: Record) -> Answer {
     let catalogue = &shared.manager.catalogue;
+    let changing = shared.manager.changing(&record.id).await;
+    let mut record = find(shared, record.id.as_str()).await?;
     // A branch reads the segments it shares with its parent.
+    if !catalogue.is_complete() {
+        return Err(Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this server is still learning which databases exist, and so whether this one has \
+             branches; try again soon"
+                .into(),
+        ));
+    }
     if let Some(child) = catalogue.a_branch_of(&record.id)? {
         return Err(Error(
             StatusCode::CONFLICT,
@@ -417,6 +452,7 @@ async fn delete(shared: &Shared, mut record: Record) -> Answer {
     record.deleting = true;
     shared.manager.volumes.put(&record).await?;
     catalogue.put(&record).await?;
+    drop(changing);
     // From here nobody logs in and nothing wakes it.
     shared.manager.kill(&record.id).await;
     shared.manager.volumes.delete(&record).await?;
@@ -464,6 +500,7 @@ fn stats(shared: &Shared) -> Answer {
         StatusCode::OK,
         json!({
             "databases": manager.catalogue.len()?,
+            "complete": manager.catalogue.is_complete(),
             "awake": awake,
             "waking": waking,
             "max_awake": manager.config.max_awake,

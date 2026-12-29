@@ -20,6 +20,9 @@ const HOST: &str = "host";
 const RECORDS: &str = "databases/";
 /// Records read at once when a new host learns what exists.
 const READERS: usize = 64;
+const RECORDS_AT_ONCE: usize = 2_000;
+/// Keys asked for at once. A store of files looks at all of them each time.
+const KEYS_AT_ONCE: usize = 50_000;
 
 /// Why the store could not do what was asked of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,19 +179,41 @@ impl Volumes {
             .await
     }
 
-    /// Fill an empty catalogue with every record in the store: this host has
-    /// taken over from one that was lost. Returns how many.
+    /// The store's own copy of a record.
+    pub async fn get(&self, id: &DbId) -> Result<Option<Record>> {
+        let id = id.clone();
+        self.blocking(move |s| read(s, &id)).await
+    }
+
+    /// Fill the catalogue with every record of the store: this host has taken
+    /// over from one that was lost. Returns how many it lacked. One that was
+    /// stopped part way carries on where it was.
     pub async fn recover(&self, catalogue: &Catalogue) -> Result<u64> {
         let mut after: Option<String> = None;
         let mut found = 0;
         loop {
             let from = after.clone();
-            let (records, last) = self.blocking(move |s| page(s, from.as_deref())).await?;
-            let Some(last) = last else { return Ok(found) };
-            found += records.len() as u64;
-            catalogue.put_all(records).await?;
-            after = Some(last);
+            let keys = self
+                .blocking(move |s| Ok(s.list(RECORDS, from.as_deref(), KEYS_AT_ONCE)?))
+                .await?;
+            let Some(last) = keys.last() else { break };
+            after = Some(last.clone());
+            let ids = keys
+                .iter()
+                .map(|key| {
+                    DbId::parse(&key[RECORDS.len()..])
+                        .ok_or_else(|| StoreError::Failed(format!("{key} is not a record")))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for some in catalogue.unknown(ids)?.chunks(RECORDS_AT_ONCE) {
+                let some = some.to_vec();
+                let records = self.blocking(move |s| read_all(s, &some)).await?;
+                found += records.len() as u64;
+                catalogue.learn(records).await?;
+            }
         }
+        catalogue.set_complete().await?;
+        Ok(found)
     }
 
     /// Take the store over from whichever gateway had it, which stops when it
@@ -231,37 +256,37 @@ impl Volumes {
     }
 }
 
-/// Up to 1000 records after the key `after`, and the last key looked at.
-fn page(store: &dyn ObjectStore, after: Option<&str>) -> Result<(Vec<Record>, Option<String>)> {
-    let keys = store.list(RECORDS, after, 1000)?;
-    let mut records = Vec::new();
-    for some in keys.chunks(READERS) {
-        let read: Vec<Result<Option<Record>>> = std::thread::scope(|scope| {
-            let readers: Vec<_> = some
-                .iter()
-                .map(|key| {
-                    scope.spawn(move || {
-                        // Deleted since the listing: not there.
-                        let Some(bytes) = store.get(key)? else {
-                            return Ok(None);
-                        };
-                        serde_json::from_slice(&bytes)
-                            .map(Some)
-                            .map_err(|e| StoreError::Failed(format!("{key} is not a record: {e}")))
-                    })
+fn read(store: &dyn ObjectStore, id: &DbId) -> Result<Option<Record>> {
+    let key = record_key(id);
+    let Some(bytes) = store.get(&key)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| StoreError::Failed(format!("{key} is not a record: {e}")))
+}
+
+/// These records, less those deleted since they were listed.
+fn read_all(store: &dyn ObjectStore, ids: &[DbId]) -> Result<Vec<Record>> {
+    let share = ids.len().div_ceil(READERS).max(1);
+    let read = std::thread::scope(|scope| {
+        let readers: Vec<_> = ids
+            .chunks(share)
+            .map(|some| {
+                scope.spawn(move || {
+                    some.iter()
+                        .filter_map(|id| read(store, id).transpose())
+                        .collect::<Result<Vec<_>>>()
                 })
-                .collect();
-            readers
-                .into_iter()
-                .map(|r| {
-                    r.join()
-                        .unwrap_or_else(|_| Err(StoreError::Failed("a reader panicked".into())))
-                })
-                .collect()
-        });
-        for record in read {
-            records.extend(record?);
-        }
-    }
-    Ok((records, keys.last().cloned()))
+            })
+            .collect();
+        readers
+            .into_iter()
+            .map(|r| {
+                r.join()
+                    .unwrap_or_else(|_| Err(StoreError::Failed("a reader panicked".into())))
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    Ok(read.into_iter().flatten().collect())
 }

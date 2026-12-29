@@ -1,0 +1,3 @@
+# reference-version: 15
+DROP SCHEMA IF EXISTS nin CASCADE
+CREATE SCHEMA nin

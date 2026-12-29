@@ -12,7 +12,7 @@ import time
 import bson
 import pymongo
 import pytest
-from conftest import wait_for
+from conftest import wait_for, with_port
 from pymongo import monitoring
 from pymongo.cursor import CursorType
 from pymongo.errors import OperationFailure
@@ -479,11 +479,6 @@ def test_a_database_that_does_not_open_says_so_and_keeps_the_reason(start):
     about = gateway.ask("GET", f"/v1/databases/{database['id']}").body
     assert f"{database['id']}/seg/" in about["last_error"]["error"]
     assert about["state"] == "asleep"
-
-
-def with_port(database, gateway):
-    before, _, after = database["connection_string"].rpartition(":")
-    return f"{before}:{gateway.ports['mongodb']}/{after.partition('/')[2]}"
 
 
 @pytest.mark.parametrize("how", [signal.SIGTERM, signal.SIGKILL])

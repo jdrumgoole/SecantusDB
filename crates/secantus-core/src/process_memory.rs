@@ -19,8 +19,13 @@ static WATCH: OnceLock<Watch> = OnceLock::new();
 /// What the kernel counts memory in.
 const PAGE: usize = 4096;
 
-/// How many calls of [`exhausted_often`] on one thread share one look.
-const EVERY: u32 = 16;
+/// How many calls of [`exhausted_often`] on one thread share one look, while
+/// it takes little.
+const EVERY: u32 = 64;
+
+/// How much one thread may take between two looks: several times this for
+/// every thread there may be is what a limit leaves free below the host's own.
+const TAKEN: usize = 256 << 10;
 
 /// Hold this process to `limit` bytes of memory of its own from here on. What
 /// it holds now is not counted: it is shared with the process it was copied
@@ -63,17 +68,31 @@ impl Watch {
 
 thread_local! {
     static CALLS: Cell<u32> = const { Cell::new(0) };
+    static TOOK: Cell<usize> = const { Cell::new(0) };
     static REFUSED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// [`exhausted`], for a cancellation point that each row passes.
+/// The process's allocator hands this thread `bytes`.
+#[inline]
+pub fn took(bytes: usize) {
+    TOOK.with(|t| t.set(t.get().saturating_add(bytes)));
+}
+
+/// [`exhausted`], for a cancellation point that each row passes: it looks once
+/// the thread took enough to matter, and every so often in any case.
 pub fn exhausted_often() -> bool {
-    WATCH.get().is_some()
-        && CALLS.with(|c| {
-            c.set(c.get().wrapping_add(1));
-            c.get().is_multiple_of(EVERY)
-        })
-        && exhausted()
+    if WATCH.get().is_none() {
+        return false;
+    }
+    let calls = CALLS.with(|c| {
+        c.set(c.get().wrapping_add(1));
+        c.get()
+    });
+    if TOOK.with(Cell::get) < TAKEN && !calls.is_multiple_of(EVERY) {
+        return false;
+    }
+    TOOK.with(|t| t.set(0));
+    exhausted()
 }
 
 /// Whether the operation running on this thread must end because the process
@@ -123,6 +142,13 @@ mod tests {
         let taken = vec![1_u8; limit as usize + (64 << 20)];
         assert!(exhausted());
         assert!((0..EVERY).any(|_| exhausted_often()));
+        // At once after it took much, whatever the count is at.
+        while CALLS.with(Cell::get) % EVERY != 1 {
+            exhausted_often();
+        }
+        assert!(!exhausted_often());
+        took(TAKEN);
+        assert!(exhausted_often() && !exhausted_often());
         assert_eq!(taken[taken.len() - 1], 1);
         drop(taken);
         assert!(!exhausted());

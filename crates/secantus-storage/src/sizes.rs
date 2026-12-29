@@ -579,7 +579,7 @@ impl SizeStorer {
                 }
             }
             // Each secondary index's own table (`index-<UUID>`).
-            for (name, ident) in &placement.indexes {
+            for (name, ident) in &placement.catalogued().indexes {
                 let cur = match session.open_cursor(&crate::mdb_catalog::table_uri(ident), None) {
                     Ok(c) => c,
                     Err(e) if e.is_missing_table() => continue,

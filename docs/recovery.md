@@ -251,10 +251,10 @@ name, and `mongod` can open the directory again afterwards (and opens one
 SecantusDB wrote). Never both at once: WiredTiger's lock makes the second
 server exit. What it cannot serve yet is refused by name before anything is
 written: a set of more than one member, a time-series collection, an index
-build `mongod` left unfinished, `hashed` and text indexes, a `2dsphere`
-index of version 1 or 2, users and roles, and a feature compatibility
-version other than 8.2. (`2d`, version 3 `2dsphere` and wildcard indexes are
-served.)
+build `mongod` left unfinished, a text index or a `2dsphere` index of
+version 1 or 2, users and roles, and a feature compatibility
+version other than 8.2. (`2d`, `hashed`, wildcard and version 3 text and
+`2dsphere` indexes are served.)
 
 ## Change-stream resume continuity
 

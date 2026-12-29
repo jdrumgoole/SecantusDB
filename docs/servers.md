@@ -89,7 +89,6 @@ error the real product gives for it, never accepted and ignored.
 The Rust MongoDB server passes 99.5% of pymongo's suite. The remaining *feature* differences (full matrix in the
 [Feature comparison](feature-comparison.md)) are:
 
-- **Text search** — text indexes (error 67) and `$text` (error 27).
 - **Server-side JavaScript** — `$where`, `$function`, `$accumulator` and
   `mapReduce` with JavaScript functions; the server answers as
   `mongod --noscripting` does (error 31264).

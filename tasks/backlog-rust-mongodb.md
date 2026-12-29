@@ -203,7 +203,7 @@ These are explicit non-goals. Don't add them without a reason.
 
     **Reading from a secondary is part of that non-goal** (decided 2026-09-27). There is no secondary to read from, so anything whose behaviour is defined by one is out of scope, not deferred. Three driver-gauge tests fail permanently on this and are accepted rather than tracked: `test_transactions_unified.py::TestUnifiedReadPref::test_secondary_readPreference` and the two `TestUnifiedRunCommand` read-preference cases (`test_run_command_fails_with_explicit_secondary_read_preference`, `test_run_command_fails_with_secondary_read_preference`). A permanently-red gauge test with a reason written down beats one quietly deselected — the pymongo pass rate carries the cost honestly.
 - **`OP_COMPRESSED`** — no longer out of scope: the Rust server negotiates snappy, zstd and zlib since 2026-10-15; its `serverStatus` counters are RM-147.
-- **Text search** (`$text`, `$meta: "textScore"`, text indexes) — would need a full-text index implementation.
+- **Text search** (`$text`, `$meta: "textScore"`, text indexes) — no longer out of scope: built 2026-12-29 (`tools/probes/text_search.py`). A text index of version 1 or 2, which `mongod` makes only when asked by number, is refused by name.
 - **Geo: exact mongod error-string matching** — chase work without a clear payoff unless a driver test pins exact wording.
 - **`$where`** — runs JavaScript. We don't ship a JS runtime (confirmed by Joe 2026-10-16; MongoDB deprecated it in 8.0).
 - **`$function`, `$accumulator`** (aggregation expressions) — same reason: both evaluate user-supplied JavaScript and need an embedded JS engine + sandbox + BSON↔JS shim layer. Would also require a `--javascriptEnabled` gate (mongod gates JS behind this; many prod deployments disable it). Adding the runtime would let us implement these three operators + `mapReduce` together for ~600–1000 LOC + a heavyweight binary dep (PythonMonkey / QuickJS / V8 — each with maintenance trade-offs). Most pipelines that reach for `$function` can be expressed in the existing aggregation expression library. **`lang: "python"` as a SecantusDB extension was considered and rejected (May 2026)**: would break the conformance contract (pipelines that work locally would explode in production with `Unrecognized lang value: 'python'`), and CPython's sandboxing story is worse than embedded JS engines. If a real user need ever surfaces, the right escape hatch is a server-side trusted-plugin registry — `{$secantusFunction: {name: "<pre-registered>", args: [...]}}` — not user code at query time.
@@ -1672,10 +1672,11 @@ These are explicit non-goals. Don't add them without a reason.
         of the first buckets reads 16 or 17. This server reads its own
         insert order, so its count for such a filter is one mongod can
         print, not the one it usually does.
-      (A `$text` read is out of scope with text search, §4.)
+      (A `$text` read of a time-series collection is refused as mongod
+      8.2.11 refuses it, 27, measured 2026-12-29.)
       Measured 2026-11-30.
       Backlog-ID: RM-363
-      Verify: none -- the skip and limit shape is closed (2026-12-16); what is left is a `$text` read, out of scope with text search
+      Verify: none -- the skip and limit shape is closed (2026-12-16) and a `$text` read is refused, as on mongod; contested geo and hinted writes are not compared
 - [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
       mongod 8.2.11's WiredTiger splits a cache wait into the share spent
       in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
@@ -2975,8 +2976,8 @@ compressed column, placed by mongod's bucket catalog
 `tools/probes/collation.py`, mongod 8.2.11: 764 scenarios (reads under 29
 collations, 39 malformed specs on every command, the expression and query
 operators, and a fresh database per scenario for defaults, indexes, views and
-writes). The Rust server differs on 1 (2026-11-09): text indexes, which it does not
-build (hashed indexes are built since RM-732). It
+writes). The Rust server differs on 1 (2026-11-09): text indexes, built since
+2026-12-29 (hashed ones since RM-732). It
 compares through the ICU
 57.1 mongod links, built from mongo's own copy (`crates/secantus-icu`,
 `vendor/icu4c-57.1`), so locales, per-locale defaults, order and sort-key
@@ -3073,8 +3074,8 @@ wording filed under 7.067) and 2 TTL results
 ### 7.067 Index management -- 2026-10-10
 
 `tools/probes/index_admin.py`, mongod 8.2.11: the Rust server differed on 5
-of 90 (2026-10-10): `text` (out of scope) is not built and so cannot be
-dropped, `hashed` was not built either (it is, since RM-732), and
+of 90 (2026-10-10): `text` was not built and so could not be
+dropped (it is, since 2026-12-29), `hashed` was not built either (it is, since RM-732), and
 `listIndexes` lists by name.
 
 `listIndexes` order is RM-081 (RM-107 was the same item, folded in 2026-10-16).

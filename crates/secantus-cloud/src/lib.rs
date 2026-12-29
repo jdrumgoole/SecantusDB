@@ -18,6 +18,7 @@ pub mod api;
 pub mod auth;
 pub mod catalogue;
 pub mod config;
+pub mod disk;
 pub mod gate;
 pub mod gateway;
 pub mod limits;
@@ -29,3 +30,9 @@ pub mod pool;
 pub mod process;
 pub mod volumes;
 pub mod worker;
+
+/// The maps and rings stay whole across a panic elsewhere: every change to
+/// them is one insert or remove.
+pub(crate) fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}

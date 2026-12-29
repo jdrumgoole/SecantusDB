@@ -12,7 +12,7 @@ fn a_length_no_allocation_may_have_is_the_statements_error() {
     let home = tempfile::tempdir().unwrap();
     let storage = Storage::open(home.path().to_str().unwrap()).unwrap();
     let databases = Arc::new(DatabaseRegistry::new("postgres", Vec::new()));
-    let server = bind("127.0.0.1:0", storage, databases).unwrap();
+    let mut server = bind("127.0.0.1:0", storage, databases).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let (client, connection) = tokio_postgres::connect(&server.dsn(), tokio_postgres::NoTls)
@@ -42,5 +42,5 @@ fn a_length_no_allocation_may_have_is_the_statements_error() {
             assert_eq!(row.get::<_, i32>(0), length, "{sql}");
         }
     });
-    server.stop().unwrap();
+    server.stop();
 }

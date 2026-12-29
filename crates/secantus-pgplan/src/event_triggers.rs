@@ -246,8 +246,7 @@ pub(crate) fn plan_create(c: &pg_query::protobuf::CreateEventTrigStmt) -> Result
             }
         }
     }
-    let function = crate::string_list(&c.funcname)
-        .pop()
+    let function = crate::trigger_function_name(&c.funcname)
         .ok_or_else(|| Error::Parse("an event trigger needs a function".into()))?;
     Ok(Statement::CreateEventTrigger {
         name: c.trigname.clone(),

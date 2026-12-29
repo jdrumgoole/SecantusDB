@@ -186,11 +186,36 @@ fn params(metric: Metric) -> Params {
     }
 }
 
+/// Float vectors of [`clustered`] as `metric` reads them.
+fn as_read(metric: Metric, of: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let signed = |x: f32| ((x - 8.0) * 15.0) as i8;
+    let convert = |v: Vec<u8>| -> Vec<u8> {
+        let mut values = crate::distance::elements(&v);
+        match metric {
+            Metric::L2 | Metric::InnerProduct | Metric::Cosine => v.clone(),
+            Metric::L2Int8 | Metric::InnerProductInt8 | Metric::CosineInt8 => {
+                values.map(|x| signed(x) as u8).collect()
+            }
+            Metric::Hamming => (0..values.len() / 8)
+                .map(|_| {
+                    let bits = values.by_ref().take(8);
+                    bits.fold(0, |b, x| b << 1 | u8::from(x > 8.0))
+                })
+                .collect(),
+        }
+    };
+    of.into_iter().map(convert).collect()
+}
+
 #[test]
 fn a_graph_built_one_by_one_finds_the_nearest() {
-    let data = clustered(1200, 16, 7);
-    let queries = clustered(30, 16, 8);
-    for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+    for metric in Metric::ALL {
+        let dim = if metric == Metric::Hamming { 256 } else { 16 };
+        let data = as_read(metric, clustered(1200, dim, 7));
+        let queries = as_read(metric, clustered(30, dim, 8));
+        assert_eq!(data[0].len(), metric.width(dim));
+        assert_eq!(metric.dimensions(data[0].len()), dim);
+        assert_eq!(Metric::from_name(metric.name()), Some(metric));
         let p = params(metric);
         let (mut store, mut rng, mut s) = (Store::default(), Rng(3), Scratch::default());
         for (i, v) in data.iter().enumerate() {
@@ -201,11 +226,8 @@ fn a_graph_built_one_by_one_finds_the_nearest() {
         let recall = store.recall(&p, &rows, &queries);
         // The largest inner products are far from their own nodes, which
         // pgvector's graph finds less well too.
-        let least = if metric == Metric::InnerProduct {
-            0.7
-        } else {
-            0.95
-        };
+        let inner = matches!(metric, Metric::InnerProduct | Metric::InnerProductInt8);
+        let least = if inner { 0.7 } else { 0.95 };
         assert!(recall > least, "{metric:?}: {recall}");
     }
 }

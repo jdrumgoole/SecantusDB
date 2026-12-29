@@ -1055,13 +1055,18 @@ const VALUE_OPERATORS: [&str; 26] = [
     "$nearSphere",
 ];
 
+/// Whether a `$pull`'s document tests an element's value rather than being a
+/// filter over the element.
+fn tests_the_value(criterion: &Document) -> bool {
+    criterion
+        .keys()
+        .next()
+        .is_some_and(|k| VALUE_OPERATORS.contains(&k.as_str()))
+}
+
 fn pull_matches(element: &Bson, criterion: &Bson) -> R<bool> {
     match criterion {
-        Bson::Document(c)
-            if c.keys()
-                .next()
-                .is_some_and(|k| VALUE_OPERATORS.contains(&k.as_str())) =>
-        {
+        Bson::Document(c) if tests_the_value(c) => {
             let d = doc! { "__e": element.clone() };
             let q = doc! { "__e": criterion.clone() };
             crate::query::matches(&d, &q, &Vars::new(), None)
@@ -2327,6 +2332,11 @@ pub fn update_path_fault(update: &Document) -> Option<UpdatePathFault> {
             if let Some(problem) = operator_argument_error(op, field, value) {
                 return Some(UpdatePathFault::Invalid(2, problem));
             }
+            if let ("$pull", Bson::Document(criterion)) = (op.as_str(), value) {
+                if let Some((code, problem)) = pull_criterion_error(criterion) {
+                    return Some(UpdatePathFault::Invalid(code, problem));
+                }
+            }
             let mut paths = vec![field.clone()];
             if op == "$rename" {
                 if let Some(dest) = value.as_str() {
@@ -2374,6 +2384,19 @@ pub fn update_path_fault(update: &Document) -> Option<UpdatePathFault> {
         }
     }
     None
+}
+
+/// What mongod refuses about a `$pull`'s condition when it parses the update,
+/// whatever documents it is given (measured 8.2.11, 2026-12-29).
+fn pull_criterion_error(criterion: &Document) -> Option<(i32, String)> {
+    let parsed = if tests_the_value(criterion) {
+        crate::query::filter_parses(&doc! { "": criterion.clone() }, &|_| Ok(()))
+    } else {
+        crate::query::inner_filter_parses(criterion, None)
+    };
+    parsed
+        .err()
+        .and_then(|fault| fault.as_mongo().map(|(c, m)| (c, m.to_string())))
 }
 
 /// What mongod refuses about one `field: value` of an operator when it parses

@@ -30,6 +30,7 @@
 //! Two writers of one index never conflict: each neighbour list is written
 //! under [`State::link`], from what it holds then.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,8 +42,8 @@ use secantus_core::vars::Vars;
 use secantus_vector::build::Builder;
 use secantus_vector::distance::kernels;
 use secantus_vector::hnsw::{
-    layer_m, level_of, link, needs_repair, place, search, Element, Entry, Graph, NodeId, Params,
-    Scratch, ELEMENT_ROWS,
+    layer_m, level_of, link, needs_repair, place, search, Element as Neighbour, Entry, Graph,
+    NodeId, Params, Scratch, ELEMENT_ROWS,
 };
 pub use secantus_vector::hnsw::{Metric, DEFAULT_EF_SEARCH};
 use secantus_wt::{Cursor, Session};
@@ -75,7 +76,12 @@ const ENTRY_MARK: &[u8] = b"\xffvector\xff";
 /// A vector index's definition, as its catalog options hold it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorIndex {
+    /// The column, or a search index's dotted path.
     pub field: String,
+    /// A search index's graph: it takes every form a document's vector may
+    /// have ([`element_bytes`]) and passes over a document whose vector is
+    /// of another kind or size.
+    pub search: bool,
     pub metric: Metric,
     pub dimensions: usize,
     pub m: usize,
@@ -85,13 +91,17 @@ pub struct VectorIndex {
 impl VectorIndex {
     /// The value [`VECTOR_OPT`] has for this index.
     pub fn option(&self) -> Document {
-        bson::doc! {
+        let mut option = bson::doc! {
             "method": "hnsw",
             "metric": self.metric.name(),
             "dimensions": self.dimensions as i32,
             "m": self.m as i32,
             "efConstruction": self.ef_construction as i32,
+        };
+        if self.search {
+            option.insert("search", true);
         }
+        option
     }
 
     /// The definition an index's key and options hold, if it is one of
@@ -101,6 +111,7 @@ impl VectorIndex {
         let int = |k: &str| usize::try_from(opt.get_i32(k).ok()?).ok();
         Some(VectorIndex {
             field: key_spec.keys().next()?.clone(),
+            search: opt.get_bool("search").unwrap_or(false),
             metric: Metric::from_name(opt.get_str("metric").ok()?)?,
             dimensions: int("dimensions")?,
             m: int("m")?,
@@ -117,30 +128,58 @@ impl VectorIndex {
         }
     }
 
-    /// A row's vector, if it has one.
-    fn of<'a>(&self, value: Option<&'a Bson>) -> Option<&'a [u8]> {
-        match value? {
-            Bson::Binary(b) if b.subtype == BinarySubtype::Vector => b.bytes.strip_prefix(&FLOAT32),
-            _ => None,
+    /// A row's vector, if it has one this index holds.
+    fn of<'a>(&self, row: &'a Document) -> Option<Cow<'a, [u8]>> {
+        if !self.search {
+            return match row.get(&self.field)? {
+                Bson::Binary(b) if b.subtype == BinarySubtype::Vector => {
+                    b.bytes.strip_prefix(&FLOAT32).map(Cow::from)
+                }
+                _ => None,
+            };
         }
+        let mut parts = self.field.split('.');
+        let mut value = row.get(parts.next()?)?;
+        for part in parts {
+            value = value.as_document()?.get(part)?;
+        }
+        self.wanted(match value {
+            Bson::Binary(b) if b.subtype == BinarySubtype::Vector => element_bytes(&b.bytes),
+            Bson::Array(a) => floats(a.len(), a.iter().map(number)),
+            _ => None,
+        })
     }
 
-    fn of_raw<'a>(&self, row: &'a bson::RawDocument) -> Option<&'a [u8]> {
-        match row.get(&self.field).ok()?? {
-            RawBsonRef::Binary(b) if b.subtype == BinarySubtype::Vector => {
-                b.bytes.strip_prefix(&FLOAT32)
-            }
-            _ => None,
+    fn of_raw<'a>(&self, row: &'a bson::RawDocument) -> Option<Cow<'a, [u8]>> {
+        if !self.search {
+            return match row.get(&self.field).ok()?? {
+                RawBsonRef::Binary(b) if b.subtype == BinarySubtype::Vector => {
+                    b.bytes.strip_prefix(&FLOAT32).map(Cow::from)
+                }
+                _ => None,
+            };
         }
+        self.wanted(vector_at(row, &self.field))
+    }
+
+    /// A search graph's vector: one of its kind and size.
+    fn wanted<'a>(&self, found: Option<(Element, Cow<'a, [u8]>)>) -> Option<Cow<'a, [u8]>> {
+        let (kind, v) = found?;
+        (kind == Element::of(self.metric) && v.len() == self.width()).then_some(v)
+    }
+
+    /// The bytes of its vectors.
+    fn width(&self) -> usize {
+        self.metric.width(self.dimensions)
     }
 
     fn check(&self, vector: &[u8]) -> Result<()> {
-        if vector.len() == self.dimensions * 4 {
+        if vector.len() == self.width() {
             Ok(())
         } else {
             Err(StorageError::Internal(format!(
                 "different vector dimensions {} and {}",
-                vector.len() / 4,
+                self.metric.dimensions(vector.len()),
                 self.dimensions
             )))
         }
@@ -148,17 +187,17 @@ impl VectorIndex {
 
     /// The entry `doc` gives the index, `None` for one with no vector.
     pub(crate) fn entry(&self, doc: &Document, recordid: &RecordId) -> Result<Option<EntryKey>> {
-        let Some(vector) = self.of(doc.get(&self.field)) else {
+        let Some(vector) = self.of(doc) else {
             return Ok(None);
         };
-        self.check(vector)?;
+        self.check(&vector)?;
         let RecordId::Long(row) = recordid else {
             return Err(StorageError::CreateIndexUnsupported(
                 "a vector index on a clustered collection is not supported".into(),
             ));
         };
         let mut key = row.to_be_bytes().to_vec();
-        key.extend_from_slice(vector);
+        key.extend_from_slice(&vector);
         let mut type_bits = ENTRY_MARK.to_vec();
         type_bits.push(self.metric as u8);
         type_bits.extend((self.m as u16).to_le_bytes());
@@ -172,16 +211,103 @@ impl VectorIndex {
         let [metric, m0, m1, ef0, ef1] = *entry.type_bits.strip_prefix(ENTRY_MARK)? else {
             return None;
         };
+        let metric = Metric::ALL.into_iter().find(|x| *x as u8 == metric)?;
         let index = VectorIndex {
             field: String::new(),
-            metric: [Metric::L2, Metric::InnerProduct, Metric::Cosine]
-                .into_iter()
-                .find(|x| *x as u8 == metric)?,
-            dimensions: vector.len() / 4,
+            search: false,
+            metric,
+            dimensions: metric.dimensions(vector.len()),
             m: usize::from(u16::from_le_bytes([m0, m1])),
             ef_construction: usize::from(u16::from_le_bytes([ef0, ef1])),
         };
         Some((i64::from_be_bytes(*row), vector, index))
+    }
+}
+
+/// What a stored vector's elements are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Element {
+    Float32,
+    Int8,
+    /// Bits, eight to a byte.
+    Bit,
+}
+
+impl Element {
+    /// What `metric` compares.
+    pub fn of(metric: Metric) -> Element {
+        match metric {
+            Metric::L2 | Metric::InnerProduct | Metric::Cosine => Element::Float32,
+            Metric::L2Int8 | Metric::InnerProductInt8 | Metric::CosineInt8 => Element::Int8,
+            Metric::Hamming => Element::Bit,
+        }
+    }
+
+    /// The elements in `width` bytes.
+    pub fn count(self, width: usize) -> usize {
+        match self {
+            Element::Float32 => width / 4,
+            Element::Int8 => width,
+            Element::Bit => width * 8,
+        }
+    }
+}
+
+/// The elements of a BSON binary vector (subtype 9): its kind and padding
+/// bytes, then them. A bit vector's last byte must be whole.
+pub fn element_bytes(binary: &[u8]) -> Option<(Element, Cow<'_, [u8]>)> {
+    let ([kind, padding], v) = binary.split_first_chunk()?;
+    let kind = match kind {
+        0x27 if v.len() % 4 == 0 => Element::Float32,
+        0x03 => Element::Int8,
+        0x10 => Element::Bit,
+        _ => return None,
+    };
+    (*padding == 0).then_some((kind, v.into()))
+}
+
+/// The vector an array of numbers is, as `float32`.
+fn floats<'a>(
+    len: usize,
+    mut of: impl Iterator<Item = Option<f64>>,
+) -> Option<(Element, Cow<'a, [u8]>)> {
+    let mut out = Vec::with_capacity(len * 4);
+    of.try_for_each(|x| {
+        out.extend_from_slice(&(x? as f32).to_le_bytes());
+        Some(())
+    })?;
+    Some((Element::Float32, out.into()))
+}
+
+fn number(v: &Bson) -> Option<f64> {
+    match v {
+        Bson::Double(x) => Some(*x),
+        Bson::Int32(x) => Some(f64::from(*x)),
+        Bson::Int64(x) => Some(*x as f64),
+        _ => None,
+    }
+}
+
+/// The vector `row` has at the dotted `path`, through subdocuments: a
+/// binary vector, or an array of numbers.
+pub fn vector_at<'a>(row: &'a bson::RawDocument, path: &str) -> Option<(Element, Cow<'a, [u8]>)> {
+    let mut parts = path.split('.');
+    let mut value = row.get(parts.next()?).ok()??;
+    for part in parts {
+        value = value.as_document()?.get(part).ok()??;
+    }
+    match value {
+        RawBsonRef::Binary(b) if b.subtype == BinarySubtype::Vector => element_bytes(b.bytes),
+        RawBsonRef::Array(a) => floats(
+            a.as_bytes().len() / 11,
+            a.into_iter().map(|v| match v.ok()? {
+                RawBsonRef::Double(x) => Some(x),
+                RawBsonRef::Int32(x) => Some(f64::from(x)),
+                RawBsonRef::Int64(x) => Some(x as f64),
+                _ => None,
+            }),
+        ),
+        _ => None,
     }
 }
 
@@ -466,7 +592,7 @@ impl Graph for Table {
     fn elements(
         &mut self,
         nodes: &[NodeId],
-        mut visit: impl FnMut(usize, Element<'_>),
+        mut visit: impl FnMut(usize, Neighbour<'_>),
     ) -> Result<()> {
         // In key order: a node on the page of the one before it is found
         // there.
@@ -480,7 +606,7 @@ impl Graph for Table {
                 let n = NodeRow::read(v).filter(|n| n.vector.len() == self.width)?;
                 visit(
                     i,
-                    Element {
+                    Neighbour {
                         level: n.level,
                         live: !n.rows.is_empty(),
                         vector: n.vector,
@@ -546,6 +672,45 @@ pub(crate) struct State {
     link: Mutex<Option<[NodeId; 2]>>,
     entries: Mutex<Entries>,
     vacuum: Mutex<()>,
+    /// What writes give the graph while it is built.
+    side: Mutex<Option<Side>>,
+    /// The graph does not hold every row yet.
+    unfinished: AtomicBool,
+    /// The state of the table this one replaces, whose entries running
+    /// transactions may have made.
+    before: Mutex<Option<Arc<State>>>,
+    /// The graph being built is no longer wanted.
+    gone: Arc<AtomicBool>,
+}
+
+/// Entries for a graph that is still being built over an older snapshot.
+#[derive(Default)]
+struct Side {
+    /// The vectors that transactions still running have written, by row and
+    /// hash, and by how many writes.
+    open: HashMap<(i64, u64), (u32, Vec<u8>)>,
+    /// Rows whose write has committed: the document has the vector.
+    done: HashSet<i64>,
+}
+
+impl Side {
+    fn enter(&mut self, row: i64, hash: u64, vector: &[u8]) {
+        let entry = self.open.entry((row, hash));
+        entry.or_insert_with(|| (0, vector.to_vec())).0 += 1;
+    }
+
+    fn settle(&mut self, row: i64, hash: u64, committed: bool) {
+        // One noted before this began has nothing here.
+        if let Some(e) = self.open.get_mut(&(row, hash)) {
+            e.0 -= 1;
+            if e.0 == 0 {
+                self.open.remove(&(row, hash));
+            }
+            if committed {
+                self.done.insert(row);
+            }
+        }
+    }
 }
 
 /// Entries whose rows' fate a reader of the table cannot tell.
@@ -718,7 +883,7 @@ struct Target<'a> {
 
 impl Target<'_> {
     fn open(&self, session: &Session) -> Result<Table> {
-        Table::open(session, self.ident, self.index.dimensions * 4)
+        Table::open(session, self.ident, self.index.width())
     }
 
     /// Give a new node its id.
@@ -921,6 +1086,93 @@ impl Storage {
         Ok((desc, index, ident))
     }
 
+    /// Have writes note what they give the graph `ident`, which is about to
+    /// be built, in place of the table `from` if it had one.
+    pub(crate) fn begin_vector_side(&self, ident: &str, from: Option<&str>) {
+        let state = self.vector_state(ident);
+        state.unfinished.store(true, Ordering::SeqCst);
+        *hold(&state.side) = Some(Side::default());
+        *hold(&state.before) = from.map(|f| self.vector_state(f));
+    }
+
+    /// Wait for the transactions that wrote to the table `ident` replaces:
+    /// a snapshot taken after them has their rows. `false` when `go_on` says
+    /// to stop.
+    pub(crate) fn wait_for_vector_writers(&self, ident: &str, go_on: &dyn Fn() -> bool) -> bool {
+        let before = hold(&self.vector_state(ident).before).clone();
+        while before
+            .as_ref()
+            .is_some_and(|b| !hold(&b.entries).pending.is_empty())
+        {
+            if !go_on() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Whether the graph `ident` is not whole yet.
+    pub(crate) fn vector_unfinished(&self, ident: &str) -> bool {
+        self.vector_state(ident).unfinished.load(Ordering::SeqCst)
+    }
+
+    /// What stops the build of the graph `ident`.
+    pub(crate) fn vector_build_gone(&self, ident: &str) -> Arc<AtomicBool> {
+        Arc::clone(&self.vector_state(ident).gone)
+    }
+
+    /// The graph `ident` is built from its snapshot: have writes enter it
+    /// from now on, and give it what they noted meanwhile.
+    pub(crate) fn drain_vector_side(
+        &self,
+        ident: &str,
+        (db, coll): (&str, &str),
+        index: &VectorIndex,
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let state = self.vector_state(ident);
+        let target = Target {
+            index,
+            params: index.params(),
+            ident,
+            state: &state,
+        };
+        let session = self.pooled_session()?;
+        let mut table = target.open(&session)?;
+        let mut scratch = Scratch::default();
+        let side = hold(&state.side).take().unwrap_or_default();
+        for ((row, _), (_, vector)) in &side.open {
+            target.insert(&session, &mut table, *row, vector, &mut scratch)?;
+        }
+        let read = self.pooled_session()?;
+        let cur = match open_doc_cursor(&read, db, coll, None) {
+            Ok(c) => c,
+            Err(e) if e.is_missing_table() => return Err(index_gone()),
+            Err(e) => return Err(e.into()),
+        };
+        for row in side.done {
+            if !go_on() {
+                return Err(StorageError::MaxTimeExpired);
+            }
+            cur.reset()?;
+            cur.set_key_ssq(db, coll, &RecordId::Long(row));
+            let blob = match cur.search() {
+                Ok(()) => cur.get_value_u()?,
+                Err(e) if e.is_not_found() => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let raw = bson::RawDocument::from_bytes(blob.as_slice())
+                .map_err(|_| damaged("a row's BSON"))?;
+            let found = index.of_raw(raw);
+            if let Some(v) = found.as_deref().and_then(|v| index.metric.stored(v)) {
+                target.insert(&session, &mut table, row, &v, &mut scratch)?;
+            }
+        }
+        state.unfinished.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Put one row's entry into the vector index `name` ([`VectorIndex::entry`]),
     /// for the transaction `session` is in.
     pub(crate) fn put_vector_entry(
@@ -946,7 +1198,14 @@ impl Storage {
         let held = Arc::clone(&state);
         session.on_transaction_end(Box::new(move |committed| {
             hold(&held.entries).settle(row, hash, committed);
+            if let Some(side) = &mut *hold(&held.side) {
+                side.settle(row, hash, committed);
+            }
         }));
+        if let Some(side) = &mut *hold(&state.side) {
+            side.enter(row, hash, &vector);
+            return Ok(());
+        }
         if known {
             return Ok(());
         }
@@ -1007,6 +1266,11 @@ impl Storage {
     ) -> Result<()> {
         let (_, index, ident) = self.vector_index_of(session, db, coll, name)?;
         index.check(query)?;
+        if self.vector_unfinished(&ident) {
+            return Err(StorageError::Internal(format!(
+                "the vector index {name:?} is still being built"
+            )));
+        }
         let params = index.params();
         let query = index.metric.query(query);
         thread_local! {
@@ -1016,7 +1280,7 @@ impl Storage {
         // first, as pgvector returns them.
         let found: Vec<(f32, i64)> = {
             let walk = self.pooled_session()?;
-            let mut table = Table::open(&walk, &ident, index.dimensions * 4)?;
+            let mut table = Table::open(&walk, &ident, index.width())?;
             reading(&walk, || {
                 let Some(entry) = table.meta()?.entry else {
                     return Ok(Vec::new());
@@ -1050,8 +1314,10 @@ impl Storage {
                 Ok(index
                     .of_raw(raw)
                     .filter(|v| v.len() == query.len())
-                    .and_then(|v| index.metric.stored(v))
                     .is_some_and(|v| {
+                        let Some(v) = index.metric.stored(&v) else {
+                            return false;
+                        };
                         index.metric.distance(&params.kernels, &query, &v).to_bits()
                             == distance.to_bits()
                     }))
@@ -1276,7 +1542,7 @@ impl Storage {
         let session = self.op_session()?;
         let (_, index, ident) = self.vector_index_of(&session, db, coll, name)?;
         let walk = self.pooled_session()?;
-        let table = Table::open(&walk, &ident, index.dimensions * 4)?;
+        let table = Table::open(&walk, &ident, index.width())?;
         reading(&walk, || {
             Ok(table.ids()?.saturating_sub(table.meta()?.gaps))
         })
@@ -1287,7 +1553,7 @@ impl Storage {
     pub fn check_vector_index(&self, db: &str, coll: &str, name: &str) -> Result<VectorCheck> {
         let session = self.pooled_session()?;
         let (desc, index, ident) = self.vector_index_of(&session, db, coll, name)?;
-        let table = Table::open(&session, &ident, index.dimensions * 4)?;
+        let table = Table::open(&session, &ident, index.width())?;
         reading(&session, || {
             let mut check = VectorCheck::default();
             let mut entries: HashMap<i64, Vec<u64>> = HashMap::new();
@@ -1336,9 +1602,9 @@ impl Storage {
                 let (_, _, row) = cur.get_key_ssq()?;
                 let doc = decode_doc(cur.get_value_u()?.as_slice())?;
                 let wants = index
-                    .of(doc.get(&index.field))
-                    .filter(|_| matches!(doc_in_partial_of(&doc, &desc), Ok(true)))
-                    .and_then(|v| index.metric.stored(v));
+                    .of(&doc)
+                    .filter(|_| matches!(doc_in_partial_of(&doc, &desc), Ok(true)));
+                let wants = wants.as_deref().and_then(|v| index.metric.stored(v));
                 if let (Some(v), Some(row)) = (wants, row.as_long()) {
                     let hash = hash_of(&v);
                     if !entries.get(&row).is_some_and(|h| h.contains(&hash)) {
@@ -1409,7 +1675,7 @@ impl BuildScan<'_> {
             return Ok(None);
         };
         let mut batch = Batch {
-            width: self.index.dimensions * 4,
+            width: self.index.width(),
             ..Batch::default()
         };
         while batch.rows.len() < BUILD_BATCH {
@@ -1446,8 +1712,8 @@ impl BuildScan<'_> {
                     continue;
                 }
             }
-            self.index.check(vector)?;
-            if let Some(v) = self.index.metric.stored(vector) {
+            self.index.check(&vector)?;
+            if let Some(v) = self.index.metric.stored(&vector) {
                 batch.rows.push(row);
                 batch.vectors.extend_from_slice(&v);
             }
@@ -1604,10 +1870,9 @@ impl Vacuum<'_> {
                         Ok(()) => {
                             let doc = decode_doc(cur.get_value_u()?.as_slice())?;
                             doc_in_partial_of(&doc, self.desc)?
-                                && index
-                                    .of(doc.get(&index.field))
-                                    .and_then(|v| index.metric.stored(v))
-                                    .is_some_and(|v| *v == *n.vector)
+                                && index.of(&doc).is_some_and(|v| {
+                                    index.metric.stored(&v).is_some_and(|v| *v == *n.vector)
+                                })
                         }
                         Err(e) if e.is_not_found() => false,
                         Err(e) => return Err(e.into()),

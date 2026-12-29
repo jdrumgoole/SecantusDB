@@ -73,6 +73,7 @@ pub(crate) fn replanned(node: &Node) {
             Node::IxScan(scan) | Node::CountScan(scan) => Some(usize::from(!scan.whole)),
             Node::Fetch { input, .. }
             | Node::Sort { input, .. }
+            | Node::TextMatch { input, .. }
             | Node::Skip(_, input)
             | Node::Limit(_, input)
             | Node::Projection { input, .. }
@@ -137,13 +138,15 @@ fn planning_checks(node: &Node, distinct_without_query: bool) {
                 Node::IxScan(scan) => Some(usize::from(!scan.whole)),
                 Node::Fetch { input, .. }
                 | Node::Sort { input, .. }
+                | Node::TextMatch { input, .. }
                 | Node::Skip(_, input)
                 | Node::Limit(_, input)
                 | Node::Projection { input, .. }
                 | Node::SortKeyGenerator(input) => scans(input),
-                Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-                    inputs.iter().map(scans).sum::<Option<usize>>()
-                }
+                Node::Or(inputs)
+                | Node::TextOr(inputs)
+                | Node::AndSorted(inputs)
+                | Node::SortMerge { inputs, .. } => inputs.iter().map(scans).sum::<Option<usize>>(),
                 _ => None,
             }
         }
@@ -180,6 +183,7 @@ fn planning_checks(node: &Node, distinct_without_query: bool) {
             Node::IxScan(scan) | Node::CountScan(scan) => Some(usize::from(!scan.whole)),
             Node::Fetch { input, .. }
             | Node::Sort { input, .. }
+            | Node::TextMatch { input, .. }
             | Node::Skip(_, input)
             | Node::Limit(_, input)
             | Node::Projection { input, .. }
@@ -344,6 +348,11 @@ pub(crate) struct Query<'a> {
     /// documents: its bounds are as tight as a `count`'s, though it is
     /// planned and tried as a `find` (measured 8.2.11, RM-862).
     pub no_fields: bool,
+    /// The query is a branch of an `$or` whose query projects or searches
+    /// for text ([`Query::strips`]).
+    pub projected: bool,
+    /// Whether a stage behind the query reads metadata of its documents.
+    pub read_behind: bool,
     /// A field the command wants from the index itself (`distinct`'s key).
     pub wanted: Option<&'a str>,
     /// Whether the query implies an index's partial filter.
@@ -359,6 +368,19 @@ pub(crate) struct Query<'a> {
     /// plans against the data and keeps the one that finishes first, and
     /// with this the planner can count what each would read.
     pub trial: Option<&'a Trial<'a>>,
+}
+
+impl Query<'_> {
+    /// Whether an equality on a unique field leaves the planner no other
+    /// index (`stripUnneededAssignments`). It does not beside a projection,
+    /// which another index might cover, nor beside a `$text`, which only its
+    /// own index answers (measured 8.2.11, 2026-12-29).
+    fn strips(&self, parts: &[Document]) -> bool {
+        parts.len() >= 2
+            && !self.projected
+            && self.projection.is_none_or(Document::is_empty)
+            && !parts.iter().any(crate::text::holds)
+    }
 }
 
 /// Which scan of `local.oplog.rs` a query is planned as, if it reads that.
@@ -431,6 +453,8 @@ impl Failure {
     fn env<'a>(&'a self, docs: &'a Docs) -> Env<'a> {
         *self.met.borrow_mut() = None;
         Env {
+            ends: (None, None),
+            rids: None,
             failed: self.on.then_some(&self.met),
             ..docs.env()
         }
@@ -538,15 +562,17 @@ pub(crate) fn solution(node: &Node) -> String {
         let inputs: Vec<&Node> = match node {
             Node::Fetch { input, .. }
             | Node::Sort { input, .. }
+            | Node::TextMatch { input, .. }
             | Node::Skip(_, input)
             | Node::Limit(_, input)
             | Node::Projection { input, .. }
             | Node::ReturnKey(input)
             | Node::SortKeyGenerator(input)
             | Node::Subplan(input) => vec![input],
-            Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-                inputs.iter().collect()
-            }
+            Node::Or(inputs)
+            | Node::TextOr(inputs)
+            | Node::AndSorted(inputs)
+            | Node::SortMerge { inputs, .. } => inputs.iter().collect(),
             _ => vec![],
         };
         if !inputs.is_empty() {
@@ -605,6 +631,7 @@ pub(crate) fn signature(node: &Node) -> String {
             // What the rest of the query puts over the access.
             Node::Fetch { input, .. }
             | Node::Sort { input, .. }
+            | Node::TextMatch { input, .. }
             | Node::Skip(_, input)
             | Node::Limit(_, input)
             | Node::Projection { input, .. }
@@ -715,6 +742,8 @@ pub(crate) struct Docs<'a> {
 impl Docs<'_> {
     pub(crate) fn env(&self) -> Env<'_> {
         Env {
+            ends: (None, None),
+            rids: None,
             docs: &self.docs,
             collation: self.collation,
             skip: 0,
@@ -1352,6 +1381,7 @@ fn access_of_plan(node: &Node) -> Option<&Node> {
     match node {
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::Projection { input, .. } => access_of_plan(input),
@@ -1388,6 +1418,9 @@ fn serves_sort(
     sort: &Document,
     collation: Option<&Collation>,
 ) -> Option<bool> {
+    if index.is_text() {
+        return None;
+    }
     let fields = index.fields();
     let pinned = |pos: usize| matches!(bounds[pos].as_slice(), [one] if one.is_point());
     let mismatched = collation_differs(index, collation);
@@ -1587,6 +1620,8 @@ fn wildcard_entry(index: &Arc<IndexInfo>, path: Option<&str>) -> Arc<IndexInfo> 
         }
     }
     Arc::new(IndexInfo {
+        text: None,
+        whole_text: None,
         clustered: None,
         name: index.name.clone(),
         key,
@@ -1697,17 +1732,21 @@ fn residual(u: &IndexUse, parts: &[Document]) -> Option<Document> {
         .map(|(i, c)| (i, c.clone()))
         .collect();
     if !u.covered.is_empty() || !u.on_key.is_empty() || !u.tagged.is_empty() {
-        // `sortUsingTags`: a predicate tagged with the index (one that set
-        // bounds but the bounds do not decide, an inexact `$exists`) sorts
-        // ahead of the untagged ones, which follow by path (RM-439).
-        rest.sort_by_key(|(i, c)| (!u.tagged.contains(i), secantus_core::residual_key(c)));
-        // ... and recursively: the children of a logical node it rechecks
-        // sort by the same key, all untagged (RM-658, 8.2.11: the `$or` of
+        // The children of a logical node it rechecks come first, by the
+        // same key, all untagged (RM-658, 8.2.11: the `$or` of
         // `{x.a: 1}`, `{x: {$type: [4]}}`, `{x: {$not: ...}}` rechecks the
         // `$not` first, then `x`, then `x.a`).
         for (_, c) in &mut rest {
             sort_by_tags(c);
         }
+        // `sortUsingTags`: a predicate tagged with the index (one that set
+        // bounds but the bounds do not decide, an inexact `$exists`) sorts
+        // ahead of the untagged ones, which follow by path (RM-439).
+        rest.sort_by(|(i, a), (j, b)| {
+            (!u.tagged.contains(i))
+                .cmp(&!u.tagged.contains(j))
+                .then_with(|| secantus_core::residual_cmp(a, b))
+        });
     }
     assemble(rest.into_iter().map(|(_, c)| c).collect())
 }
@@ -1717,8 +1756,8 @@ fn residual(u: &IndexUse, parts: &[Document]) -> Option<Document> {
 /// clause (measured 8.2.11, 2026-12-01: `{$or: [{a: 1}, {b: 2}], c: {$gt:
 /// 1}, e: {$lt: 9}}` rechecks `c` first, where the canonical order has `e`).
 fn sort_untagged(rest: &mut [Document]) {
-    rest.sort_by_key(secantus_core::residual_key);
     rest.iter_mut().for_each(sort_by_tags);
+    rest.sort_by(secantus_core::residual_cmp);
 }
 
 /// `sortUsingTags` below the top: every `$and` / `$or` / `$nor` a residual
@@ -1731,9 +1770,9 @@ fn sort_by_tags(clause: &mut Document) {
                     sort_by_tags(d);
                 }
             }
-            children.sort_by_key(|c| match c {
-                Bson::Document(d) => secantus_core::residual_key(d),
-                _ => (String::new(), 0),
+            children.sort_by(|a, b| match (a, b) {
+                (Bson::Document(a), Bson::Document(b)) => secantus_core::residual_cmp(a, b),
+                _ => std::cmp::Ordering::Equal,
             });
         }
     }
@@ -1890,7 +1929,7 @@ fn candidate_uses(
     // (mongod r8.2.11, `planner_ixselect.cpp`; measured: `{_id: 3, a: 3}`
     // with `a_1` reports no rejected plans). A query that is one predicate
     // is no AND, and keeps every index it could read.
-    if parts.len() >= 2 {
+    if q.strips(parts) {
         for leaf in leaves.iter().filter(|l| !l.derived) {
             if leaf.pred.len() != 1 || !leaf.pred.contains_key("$eq") {
                 continue;
@@ -2037,6 +2076,57 @@ enum OrChoice<'a> {
 /// mongod's cap on the plans it enumerates for the `$or`s of one query
 /// (`internalQueryEnumerationMaxOrSolutions`).
 const MAX_OR_SOLUTIONS: usize = 10;
+
+/// The `$or` among `parts` that holds a `$text`: every plan of the query
+/// reads it, a `$text` being a predicate only its index answers. One that is
+/// all of the query is the subplanner's, unless its score is read (measured
+/// 8.2.11, 2026-12-29).
+fn text_or(parts: &[Document]) -> Option<usize> {
+    parts
+        .iter()
+        .position(|p| p.contains_key("$or") && crate::text::holds(p))
+        .filter(|at| parts.len() > 1 || crate::text::is_scored(&parts[*at]))
+}
+
+/// The plans of a query whose `$or` at `at` holds a `$text`, the clauses
+/// beside it rechecked above the `OR` (measured 8.2.11, 2026-12-29).
+fn text_or_plans(
+    parts: &[Document],
+    at: usize,
+    q: &Query,
+    catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
+) -> Vec<Access> {
+    let Ok(branches) = parts[at].get_array("$or") else {
+        return Vec::new();
+    };
+    let mut rest = parts.to_vec();
+    rest.remove(at);
+    or_variants(branches, &rest, q, catalog, cluster)
+        .into_iter()
+        .map(|(scan, recheck, kept)| {
+            let mut kept = kept.into_iter();
+            let mut above = rest.clone();
+            above.retain(|_| kept.next().unwrap_or(true));
+            sort_untagged(&mut above);
+            // The branch of the `$text` decides none of what an `$expr`
+            // derived, which is taken out as the filter is built.
+            if above.iter().any(|c| c.contains_key("$expr")) {
+                above.retain(|c| !is_expr_twin(c));
+                above.extend(rest.iter().filter(|c| is_expr_twin(c)).cloned());
+            }
+            above.extend(recheck);
+            Access {
+                sorted: matches!(scan, Node::SortMerge { .. }),
+                scan,
+                fetch_filter: assemble(above),
+                indexed: true,
+                index: None,
+                subplan: rest.is_empty(),
+            }
+        })
+        .collect()
+}
 
 /// An `$or` beside other clauses, read branch by branch, in every
 /// combination of the accesses its branches could take: mongod's
@@ -2380,9 +2470,13 @@ fn or_access_as(
     // The subplanner plans each branch in the classic engine, whatever
     // runs the query (measured 8.2.11, 2026-11-08: a rooted `$or` behind a
     // `$group` caches its branch with `worksType: "works"`).
+    let picks = matches!(choice, OrChoice::Pick);
     let plain = Query {
         sort: None,
         projection: None,
+        projected: q.projected
+            || q.projection.is_some_and(|p| !p.is_empty())
+            || (!picks && crate::text::holds(q.canonical)),
         hint: Hint::None,
         sbe: false,
         // It plans a rooted `$or`'s branches as a `find`'s, a `distinct`'s
@@ -2393,14 +2487,34 @@ fn or_access_as(
     };
     // Per index, in catalog order: the single-predicate branches reading it,
     // each its scan, whether its bounds decide it, and the branch.
-    type Branch = (IxScan, bool, Document);
+    type Branch = (IxScan, Tight, Document);
     let mut shared: Vec<(usize, Vec<Branch>)> = Vec::new();
     let mut own = Vec::new();
     let mut rechecked: Vec<bool> = outer.iter().map(|c| c.contains_key("$or")).collect();
+    let mut searched: Option<Node> = None;
     for (branch_at, branch) in branches.iter().enumerate() {
         let doc = branch.as_document()?;
         let mut parts = clauses(doc);
         let own_parts = parts.len();
+        // The branch with the `$text`: first when it is all of the branch,
+        // else where its index's place among the collection's puts it
+        // (measured 8.2.11, 2026-12-29).
+        if crate::text::holds(doc) {
+            if let Some(found) = text_branch(&parts, outer, &plain, catalog) {
+                let (tag, node, left) = found?;
+                for (at, clause) in outer.iter().enumerate() {
+                    rechecked[at] |= left.contains(clause);
+                }
+                match tag {
+                    Some(tag) => own.push((tag, node)),
+                    None => searched = Some(node),
+                }
+                if let OrChoice::Count(counts) = choice {
+                    counts.push(1);
+                }
+                continue;
+            }
+        }
         let top: BTreeSet<String> = parts
             .iter()
             .flat_map(|p| p.keys().filter(|k| !k.starts_with('$')).cloned())
@@ -2551,11 +2665,16 @@ fn or_access_as(
             });
         let mut access = match (alternatives, tried_alone) {
             (Some(found), _) | (None, Some(found)) => found,
-            (None, None) => index_access(&parts, &plain, &usable).or_else(|| {
-                branch_cluster
-                    .and_then(|c| clustered_scan(&parts, &plain, c, None))
-                    .filter(bounded)
-            })?,
+            (None, None) => match text_or(&parts) {
+                Some(at) => text_or_plans(&parts, at, &alone, &usable, branch_cluster)
+                    .into_iter()
+                    .next()?,
+                None => index_access(&parts, &plain, &usable).or_else(|| {
+                    branch_cluster
+                        .and_then(|c| clustered_scan(&parts, &plain, c, None))
+                        .filter(bounded)
+                })?,
+            },
         };
         // A branch whose winner is a walk of the sort's index that no
         // predicate of the branch is tagged for has no index tags to build
@@ -2698,14 +2817,18 @@ fn or_access_as(
                         .skip(1)
                         .all(|l| l.len() == 1 && l[0].is_all()) =>
             {
-                let exact = access.fetch_filter.is_none() && ix.filter.is_none();
+                let exact = match (&access.fetch_filter, &ix.filter) {
+                    (Some(_), _) => Tight::FetchFilter,
+                    (None, Some(_)) => Tight::IndexFilter,
+                    (None, None) => Tight::Exact,
+                };
                 match shared.iter_mut().find(|(i, _)| *i == at) {
                     Some((_, list)) => list.push((ix, exact, doc.clone())),
                     None => shared.push((at, vec![(ix, exact, doc.clone())])),
                 }
             }
-            (scan, at) => own.push((
-                branch_tag(&parts[..own_parts], &pushed, access.index.as_deref(), at),
+            (scan, _) => own.push((
+                branch_tag(&parts[..own_parts], &pushed, &indexes_read(&scan, access.index.as_ref(), catalog)),
                 match access.fetch_filter {
                     Some(f) => Node::fetch(Some(f), scan),
                     None => scan,
@@ -2717,16 +2840,13 @@ fn or_access_as(
     // A branch with a scan of its own comes in the order of the index it
     // reads too (measured 8.2.11), not the order it was written in.
     own.sort_by(|(a, _), (b, _)| tag_cmp(a, b));
-    let own: Vec<Node> = own.into_iter().map(|(_, node)| node).collect();
-    let mut scans: Vec<(Node, Option<Document>)> = shared
+    let mut scans: Vec<(usize, (Node, Option<Document>))> = shared
         .into_iter()
-        .map(|(_, list)| {
-            let inexact: Vec<Bson> = list
-                .iter()
-                .filter(|(_, exact, _)| !exact)
-                .map(|(_, _, doc)| Bson::Document(doc.clone()))
-                .collect();
-            let filter = (!inexact.is_empty()).then(|| {
+        .map(|(at, mut list)| {
+            list.sort_by(|(_, _, a), (_, _, b)| secantus_core::residual_cmp(a, b));
+            let loose = |tight: Tight| list.iter().any(|(_, t, _)| *t == tight);
+            let fetch = loose(Tight::FetchFilter);
+            let mut filter = (fetch || loose(Tight::IndexFilter)).then(|| {
                 let all: Vec<Bson> = list
                     .iter()
                     .map(|(_, _, doc)| Bson::Document(doc.clone()))
@@ -2747,21 +2867,50 @@ fn or_access_as(
                 joined.extend(other.bounds[0].iter().cloned());
                 scan.bounds[0] = union(joined);
             }
-            scan.filter = None;
-            (Node::IxScan(scan), filter)
+            // Rechecked on the keys where they answer every branch
+            // (measured 8.2.11, 2026-12-29: `{$or: [{m: 1}, {m: {$type:
+            // "string"}}]}` filters its IXSCAN).
+            scan.filter = if fetch { None } else { filter.take() };
+            (at, (Node::IxScan(scan), filter))
         })
         .collect();
-    if own.is_empty() && scans.len() == 1 {
-        return scans.pop().map(|(scan, filter)| (scan, filter, rechecked));
+    if own.is_empty() && scans.len() == 1 && searched.is_none() {
+        return (scans.pop()).map(|(_, (scan, filter))| (scan, filter, rechecked));
     }
     let fetched = |(scan, filter): (Node, Option<Document>)| match filter {
         Some(f) => Node::fetch(Some(f), scan),
         None => scan,
     };
-    let last = scans.pop().map(fetched);
-    let mut inputs: Vec<Node> = scans.into_iter().map(fetched).collect();
-    inputs.extend(own);
-    inputs.extend(last);
+    // The access planner holds a scan the leaves of one index share until a
+    // leaf of another index comes, and adds a branch that is an `AND` as it
+    // meets it, so ahead of the scan it holds (measured 8.2.11, 2026-12-29:
+    // `{$or: [{a: 1}, {b: 1, x: 1}, {c: 1}]}` reads `b_1`, `a_1`, `c_1`).
+    // A `$text` that is all of its branch is a leaf too: it ends the scan
+    // held as its index's turn comes.
+    let search_at = searched
+        .as_ref()
+        .and_then(|_| catalog.iter().position(|ix| ix.position("_fts").is_some()));
+    let mut inputs: Vec<Node> = searched.into_iter().collect();
+    let mut own = own.into_iter().peekable();
+    let mut held: Option<(usize, Node)> = None;
+    let release = |held: &mut Option<(usize, Node)>, inputs: &mut Vec<Node>, next: usize| {
+        if let Some(text) = search_at.filter(|text| *text < next) {
+            inputs.extend(held.take_if(|(at, _)| *at < text).map(|(_, node)| node));
+        }
+    };
+    for (at, scan) in scans {
+        while let Some((tag, node)) = own.next_if(|(tag, _)| tag.tag.is_some_and(|t| t <= (at, 0)))
+        {
+            release(&mut held, &mut inputs, tag.tag.map_or(at, |t| t.0));
+            inputs.push(node);
+        }
+        inputs.extend(held.replace((at, fetched(scan))).map(|(_, node)| node));
+    }
+    for (tag, node) in own {
+        release(&mut held, &mut inputs, tag.tag.map_or(usize::MAX, |t| t.0));
+        inputs.push(node);
+    }
+    inputs.extend(held.map(|(_, node)| node));
     // The access planner collapses equivalent scans as it builds the `OR`,
     // before the sort is analysed: branches that read one scan are one scan
     // that may then give the order (measured 8.2.11, 2026-12-10, RM-1108:
@@ -2783,6 +2932,54 @@ fn or_access_as(
         return Some((merged, None, rechecked));
     }
     Some((Node::Or(inputs), None, rechecked))
+}
+
+/// The branch of an `$or` whose own clauses hold the `$text`, with its place
+/// among the branches (`None`: ahead of them all) and the clauses of `outer`
+/// it leaves to test. `Some(None)`: it cannot be planned.
+#[allow(clippy::option_option, clippy::type_complexity)]
+fn text_branch(
+    parts: &[Document],
+    outer: &[Document],
+    q: &Query,
+    catalog: &[Arc<IndexInfo>],
+) -> Option<Option<(Option<TagNode>, Node, Vec<Document>)>> {
+    parts.iter().find(|p| p.contains_key("$text"))?;
+    let mut all = parts.to_vec();
+    all.extend(outer.iter().filter(|c| !c.contains_key("$or")).cloned());
+    let access = text_access(&all, q)?;
+    Some(access.ok().map(|access| {
+        let Node::TextMatch { search, .. } = &access.scan else {
+            unreachable!("a `$text` reads its index");
+        };
+        let tag = (parts.len() > 1).then(|| {
+            let at = catalog.iter().position(|ix| ix.name == search.index);
+            let index = at.map(|at| catalog[at].clone());
+            branch_tag(
+                parts,
+                &[],
+                &at.zip(index.as_deref()).into_iter().collect::<Vec<_>>(),
+            )
+        });
+        // A recheck holds a logical clause with its children sorted.
+        let mut sorted = parts.to_vec();
+        sorted.iter_mut().for_each(sort_by_tags);
+        // The clauses beside the `$or` are tested above it.
+        let (mut own, left): (Vec<_>, _) = access
+            .fetch_filter
+            .iter()
+            .flat_map(clauses)
+            .partition(|c| parts.contains(c) || sorted.contains(c));
+        // What an `$expr` derived is taken out as the filter is built.
+        if own.iter().any(|c| c.contains_key("$expr")) {
+            own.extend(parts.iter().filter(|c| is_expr_twin(c)).cloned());
+        }
+        let node = match assemble(own) {
+            Some(filter) => Node::fetch(Some(filter), access.scan),
+            None => access.scan,
+        };
+        (tag, node, left)
+    }))
 }
 
 /// Whether `clause` bounds `field` by a comparison (`{t: {$gte: 0}}`).
@@ -2833,19 +3030,31 @@ fn tag_cmp(a: &TagNode, b: &TagNode) -> std::cmp::Ordering {
 /// `{$or: [{b: {$in: [0, 1]}}, {t: 6, b: {$in: [2, 3]}}, {b: {$gte: 1},
 /// c: {$lt: 0}}], b: 2}` over `b_1` reads the third branch first, the
 /// first second, and so collapses no two scans).
-fn branch_tag(
-    own: &[Document],
-    pushed: &[Document],
-    index: Option<&IndexInfo>,
-    at: Option<usize>,
-) -> TagNode {
-    let leaf = |c: &Document| {
+fn branch_tag(own: &[Document], pushed: &[Document], indexes: &[(usize, &IndexInfo)]) -> TagNode {
+    fn leaf(c: &Document, indexes: &[(usize, &IndexInfo)]) -> TagNode {
         let (kind, path, _) = secantus_core::clause_rank(c);
-        let tag = index.zip(at).and_then(|(ix, at)| {
+        // A `$not` is a node of its own over the predicate the index is
+        // assigned to: no path, and its child's index at position 0
+        // (`tagForSort`; measured 8.2.11, 2026-12-29: `{$or: [{q: 1, m:
+        // {$ne: 2}}, {q: 1, m: {$gt: 5}}]}` over `q_1_m_1` reads the `$ne`'s
+        // branch first).
+        if let Some((_, Bson::Document(pred))) = c.iter().next() {
+            if let (1, Some(inner)) = (pred.len(), pred.get("$not")) {
+                let under = leaf(&doc! { path: inner.clone() }, indexes);
+                return TagNode {
+                    tag: under.tag.map(|(at, _)| (at, 0)),
+                    path: String::new(),
+                    kind,
+                    children: vec![under],
+                };
+            }
+        }
+        let searches = c.contains_key("$text");
+        let tag = indexes.iter().find_map(|(at, ix)| {
             ix.fields()
                 .iter()
-                .position(|(f, _)| *f == path)
-                .map(|pos| (at, pos))
+                .position(|(f, _)| if searches { *f == "_fts" } else { *f == path })
+                .map(|pos| (*at, pos))
         });
         TagNode {
             tag,
@@ -2853,8 +3062,8 @@ fn branch_tag(
             kind,
             children: Vec::new(),
         }
-    };
-    let mut leaves: Vec<TagNode> = own.iter().map(leaf).collect();
+    }
+    let mut leaves: Vec<TagNode> = own.iter().map(|c| leaf(c, indexes)).collect();
     if let ([only], true) = (leaves.as_slice(), pushed.is_empty()) {
         let _ = only;
         return leaves.pop().expect("one leaf");
@@ -2869,7 +3078,7 @@ fn branch_tag(
             })
     };
     let own_tag = lowest(&leaves);
-    let pushed_leaves: Vec<TagNode> = pushed.iter().map(leaf).collect();
+    let pushed_leaves: Vec<TagNode> = pushed.iter().map(|c| leaf(c, indexes)).collect();
     let tag = if own.len() == 1 {
         own_tag
             .or_else(|| lowest(&pushed_leaves))
@@ -3070,6 +3279,47 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
     // A `$near` is the geo index's ring search (RM-578).
     if let Some(found) = geo_near_access(&parts, q, catalog) {
         return found;
+    }
+    // A `$text` every document found must match: the text index and nothing
+    // else.
+    if let Some(Ok(found)) = text_access(&parts, q) {
+        return found;
+    }
+    // A text index hinted for a query without a `$text` is read whole, its
+    // keys neither bounded nor in any order asked for (measured 8.2.11,
+    // 2026-12-29).
+    if let Hint::Index(name) = &q.hint {
+        if let Some(ix) = catalog
+            .iter()
+            .find(|ix| ix.whole_text.is_some() && ix.name == *name)
+        {
+            return Access {
+                scan: Node::IxScan(IxScan {
+                    no_bounds: q.min_max,
+                    whole: !q.min_max,
+                    ..IxScan::full(ix.clone())
+                }),
+                fetch_filter: whole(),
+                indexed: true,
+                index: Some(ix.clone()),
+                sorted: false,
+                subplan: false,
+            };
+        }
+    }
+    // One that holds a `$text` whose score is read is planned whole.
+    if let Some(at) = text_or(&parts) {
+        if let Some(trial) = q.trial {
+            if let Some(found) = tried(&parts, q, catalog, cluster, trial, whole()) {
+                return found;
+            }
+        }
+        let first = text_or_plans(&parts, at, q, catalog, cluster)
+            .into_iter()
+            .next();
+        if let Some(found) = first {
+            return found;
+        }
     }
     let mut only_or = false;
     // A filter that is only an `$or` is planned branch by branch.
@@ -3331,6 +3581,138 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
         sorted: false,
         subplan: false,
     })
+}
+
+/// The access of a `$text` among the clauses: a scan of each term's keys,
+/// backward, put together by an OR under a FETCH, or by a TEXT_OR when the
+/// score is asked for, and what is left to look for in a TEXT_MATCH (mongod
+/// 8.2.11, 2026-12-29). `Err`: why the planner has none.
+fn text_access(parts: &[Document], q: &Query) -> Option<Result<Access, &'static str>> {
+    let found = match crate::text::access(parts, q.implies)? {
+        Ok(found) => found,
+        Err(why) => return Some(Err(why)),
+    };
+    let terms: Vec<String> = secantus_core::fts::Clause::read(&found.argument)?
+        .query
+        .index_terms
+        .iter()
+        .cloned()
+        .collect();
+    let filter = assemble(found.on_keys.clone());
+    let mut scans: Vec<Node> = terms
+        .into_iter()
+        .map(|term| {
+            Node::IxScan(IxScan {
+                index: Arc::new(IndexInfo {
+                    name: found.name.clone(),
+                    key: found.key.clone(),
+                    unique: found.unique,
+                    sparse: found.sparse,
+                    partial: found.partial.clone(),
+                    multikey_paths: Vec::new(),
+                    version: 2,
+                    collation: None,
+                    plain: false,
+                    geo: None,
+                    wildcard: None,
+                    text: Some(Arc::new(super::node::TextKeys {
+                        argument: found.argument.clone(),
+                        term,
+                        prefix: found.prefix.clone(),
+                    })),
+                    whole_text: None,
+                    clustered: None,
+                }),
+                bounds: Vec::new(),
+                backward: true,
+                filter: filter.clone(),
+                no_bounds: true,
+                whole: false,
+                built: 1,
+            })
+        })
+        .collect();
+    let input = if scans.is_empty() {
+        Node::fetch(None, Node::Eof("predicateEvalsToFalse"))
+    } else if found.scored {
+        Node::TextOr(scans)
+    } else if scans.len() == 1 {
+        Node::fetch(None, scans.swap_remove(0))
+    } else {
+        Node::fetch(None, Node::Or(scans))
+    };
+    let mut rest = found.rest;
+    sort_untagged(&mut rest);
+    let fetch_filter = assemble(rest);
+    Some(Ok(Access {
+        scan: Node::TextMatch {
+            search: Arc::new(super::node::TextSearch {
+                index: found.name,
+                prefix: crate::text::shown_prefix(&found.argument, &found.prefix),
+                argument: found.argument,
+            }),
+            input: Box::new(input),
+        },
+        indexed: fetch_filter.is_some(),
+        fetch_filter,
+        index: None,
+        sorted: false,
+        subplan: false,
+    }))
+}
+
+/// Why mongod's planner has no plan for a query with a `$text`, when `plan`,
+/// ours, reads no text index: the `$text` cannot read one, or another branch
+/// of its `$or` has no index.
+pub(crate) fn text_refusal(q: &Query, plan: &Node) -> Option<&'static str> {
+    fn searches(node: &Node) -> bool {
+        match node {
+            Node::TextMatch { .. } => true,
+            Node::Fetch { input, .. }
+            | Node::Sort { input, .. }
+            | Node::Projection { input, .. }
+            | Node::Skip(_, input)
+            | Node::Limit(_, input)
+            | Node::ReturnKey(input)
+            | Node::SortKeyGenerator(input)
+            | Node::Subplan(input)
+            | Node::Count(input)
+            | Node::Update(input)
+            | Node::Delete { input, .. } => searches(input),
+            Node::Or(inputs) | Node::SortMerge { inputs, .. } | Node::AndSorted(inputs) => {
+                inputs.iter().any(searches)
+            }
+            // A filter no document passes is not planned.
+            Node::Eof(_) => true,
+            _ => false,
+        }
+    }
+    fn why(filter: &Document, beside: &[Document], q: &Query) -> Option<&'static str> {
+        let mut parts = clauses(filter);
+        parts.extend(beside.iter().cloned());
+        if let Some(access) = text_access(&parts, q) {
+            return access.err();
+        }
+        parts.iter().enumerate().find_map(|(at, part)| {
+            let branches = part.get_array("$or").ok()?;
+            let mut beside = parts.clone();
+            beside.remove(at);
+            branches
+                .iter()
+                .filter_map(Bson::as_document)
+                .find_map(|branch| why(branch, &beside, q))
+        })
+    }
+    if !crate::text::holds(q.canonical) || searches(plan) {
+        return None;
+    }
+    Some(why(q.canonical, &[], q).unwrap_or_else(|| {
+        if crate::text::is_or_branch(q.canonical) {
+            crate::text::OR_NOT_INDEXED
+        } else {
+            crate::text::NO_SOLUTIONS
+        }
+    }))
 }
 
 /// Why mongod's planner finds no GEO_NEAR plan for a `$near`, which it
@@ -3627,9 +4009,13 @@ fn hinted_scan_exists(
             | Node::Limit(_, input)
             | Node::Projection { input, .. }
             | Node::Sort { input, .. }
+            | Node::TextMatch { input, .. }
             | Node::SortKeyGenerator(input)
             | Node::Subplan(input) => bounded(input, name),
-            Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
+            Node::Or(inputs)
+            | Node::TextOr(inputs)
+            | Node::AndSorted(inputs)
+            | Node::SortMerge { inputs, .. } => {
                 !inputs.is_empty() && inputs.iter().all(|n| bounded(n, name))
             }
             _ => false,
@@ -3651,6 +4037,8 @@ fn hinted_scan_exists(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         implies,
         oplog: OplogRead::No,
@@ -3734,6 +4122,10 @@ fn candidates(
     cluster: Option<&Arc<IndexInfo>>,
     filter: Option<Document>,
 ) -> Vec<(Access, Option<Preference>)> {
+    if let Some(at) = text_or(parts) {
+        let found = text_or_plans(parts, at, q, catalog, cluster);
+        return found.into_iter().map(|access| (access, None)).collect();
+    }
     let mut out = index_plans(parts, q, catalog, filter);
     // A clustered collection's scan is one more plan to try where it is
     // bounded by an `_id` the query names, or where it returns the sort
@@ -3750,16 +4142,51 @@ fn candidates(
     out
 }
 
-/// An `AND_SORTED`'s recheck: the clauses its scans were assigned first,
-/// then the rest, each in the canonical order (measured 8.2.11,
-/// 2026-12-01: `{$or: [{a: 1}, {b: 2}], e: 3, f: 4}` over the four fields'
-/// indexes rechecks `e`, `f`, then the `$or` above `AND_SORTED(e_1, f_1)`).
-fn own_first(parts: &[Document], own: &BTreeSet<usize>) -> Vec<Document> {
+/// The indexes a branch's scans read, each with its place in the catalog:
+/// an `AND_SORTED`'s several.
+fn indexes_read<'a>(
+    scan: &'a Node,
+    index: Option<&'a Arc<IndexInfo>>,
+    catalog: &[Arc<IndexInfo>],
+) -> Vec<(usize, &'a IndexInfo)> {
+    let read: Vec<&Arc<IndexInfo>> = match (index, scan) {
+        (Some(ix), _) => vec![ix],
+        (None, Node::AndSorted(scans)) => scans
+            .iter()
+            .filter_map(|s| match s {
+                Node::IxScan(ix) => Some(&ix.index),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    read.into_iter()
+        .filter_map(|ix| {
+            let at = catalog.iter().position(|c| Arc::ptr_eq(c, ix))?;
+            Some((at, ix.as_ref()))
+        })
+        .collect()
+}
+
+/// An `AND_SORTED`'s recheck: the clauses its scans were assigned first, in
+/// the order of the scans, then the rest in the canonical order (measured
+/// 8.2.11, 2026-12-01: `{$or: [{a: 1}, {b: 2}], e: 3, f: 4}` over the four
+/// fields' indexes rechecks `e`, `f`, then the `$or` above `AND_SORTED(e_1,
+/// f_1)`; 2026-12-29: `{m: 1, n: 1}` rechecks `n`, `m` above `AND_SORTED(n_1,
+/// m_1)`).
+fn own_first(parts: &[Document], own: &BTreeSet<usize>, scans: &[Node]) -> Vec<Document> {
+    let read_by = |clause: &Document| {
+        let path = secantus_core::clause_rank(clause).1;
+        scans.iter().position(
+            |s| matches!(s, Node::IxScan(ix) if ix.index.fields().iter().any(|(f, _)| *f == path)),
+        )
+    };
     let (mut first, rest): (Vec<_>, Vec<_>) = parts
         .iter()
         .cloned()
         .enumerate()
         .partition(|(i, _)| own.contains(i));
+    first.sort_by_key(|(_, c)| read_by(c).unwrap_or(usize::MAX));
     first.extend(rest);
     first.into_iter().map(|(_, c)| c).collect()
 }
@@ -3913,12 +4340,12 @@ fn index_plans(
         if !group.clone().all(|at| points(&out[at].0)) {
             continue;
         }
-        let scans = group.clone().map(|at| out[at].0.scan.clone()).collect();
+        let scans: Vec<Node> = group.clone().map(|at| out[at].0.scan.clone()).collect();
         let own: BTreeSet<usize> = group.clone().flat_map(|at| tagged[at].clone()).collect();
         out.push((
             Access {
+                fetch_filter: assemble(own_first(parts, &own, &scans)),
                 scan: Node::AndSorted(scans),
-                fetch_filter: assemble(own_first(parts, &own)),
                 indexed: true,
                 index: None,
                 sorted: false,
@@ -3970,8 +4397,8 @@ fn index_plans(
             let own: BTreeSet<usize> = tagged[x].union(&tagged[y]).copied().collect();
             out.push((
                 Access {
+                    fetch_filter: assemble(own_first(parts, &own, &scans)),
                     scan: Node::AndSorted(scans),
-                    fetch_filter: assemble(own_first(parts, &own)),
                     indexed: true,
                     index: None,
                     sorted: false,
@@ -4544,7 +4971,7 @@ fn covers(index: &IndexInfo, bounds: &[Vec<Interval>], projection: &Document) ->
 /// it).
 fn fetched(node: &Node) -> bool {
     match node {
-        Node::Fetch { .. } => true,
+        Node::Fetch { .. } | Node::TextMatch { .. } => true,
         Node::Or(inputs) | Node::SortMerge { inputs, .. } => {
             !inputs.is_empty() && inputs.iter().all(fetched)
         }
@@ -4561,7 +4988,7 @@ fn fetched(node: &Node) -> bool {
 fn has_field(node: &Node, field: &str) -> bool {
     match node {
         Node::IxScan(ix) => provides(&ix.index, &ix.bounds, field),
-        Node::Fetch { .. } => true,
+        Node::Fetch { .. } | Node::TextMatch { .. } => true,
         Node::Or(inputs) | Node::SortMerge { inputs, .. } => {
             !inputs.is_empty() && inputs.iter().all(|i| has_field(i, field))
         }
@@ -4580,7 +5007,13 @@ fn covers_with(projection: &Document, holds: &dyn Fn(&str) -> bool) -> bool {
     // keys; `{_id: 1}` is, by an index that holds `_id` (mongod 8.2.11:
     // `find({y: 0}, {_id: 1})` over `{y: 1, _id: 1}` is
     // `PROJECTION_COVERED <- IXSCAN`, RM-573).
-    if projection.iter().all(|(f, v)| f == "_id" && !truthy(v)) {
+    // One that adds metadata and names no other field returns the whole
+    // document too (measured 8.2.11, 2026-12-29).
+    let adds = |v: &Bson| v.as_document().is_some_and(|d| d.contains_key("$meta"));
+    if projection
+        .iter()
+        .all(|(f, v)| adds(v) || (f == "_id" && !truthy(v)))
+    {
         return false;
     }
     for (field, value) in projection {
@@ -4710,6 +5143,12 @@ fn count_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
     };
     let node = match unfetched(wrap(access(&bare, catalog, cluster.as_ref()), &bare)) {
         Node::IxScan(ix) if ix.filter.is_none() && ix.single_range().is_some() => {
+            // The planner returns the plan that counts keys alone
+            // (`turnIxscanIntoCount`): nothing was tried against it
+            // (measured 8.2.11, 2026-12-29).
+            if let Some(trial) = q.trial {
+                trial.ranked.borrow_mut().clear();
+            }
             Node::CountScan(ix)
         }
         other => other,
@@ -5108,7 +5547,7 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
     // (as [`candidate_uses`] does for the plans it lists; measured 8.2.11,
     // 2026-12-11: `{_id: 1, x: 1}` over `_id_` and `x_1` counts 5 sorted by
     // `x` or not, the one scan and the planner's check).
-    let usable = if parts.len() >= 2 && q.hint == Hint::None {
+    let usable = if q.hint == Hint::None && q.strips(&parts) {
         let leaves = leaves_of(&parts);
         let unique = leaves
             .iter()
@@ -5196,7 +5635,8 @@ fn reverts_to_whole(node: &Node) -> bool {
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::Projection { input, .. }
-        | Node::Sort { input, .. } => reverts_to_whole(input),
+        | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. } => reverts_to_whole(input),
         _ => false,
     }
 }
@@ -5287,10 +5727,12 @@ fn uses_wildcard(node: &Node) -> bool {
         | Node::Limit(_, input)
         | Node::Projection { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Subplan(input) => uses_wildcard(input),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().any(uses_wildcard)
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().any(uses_wildcard),
         _ => false,
     }
 }
@@ -5310,10 +5752,12 @@ fn rooted_or_scans(
             | Node::Limit(_, input)
             | Node::Projection { input, .. }
             | Node::Sort { input, .. }
+            | Node::TextMatch { input, .. }
             | Node::Subplan(input) => composed(input),
-            Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-                inputs.iter().map(composed).sum::<Option<usize>>()
-            }
+            Node::Or(inputs)
+            | Node::TextOr(inputs)
+            | Node::AndSorted(inputs)
+            | Node::SortMerge { inputs, .. } => inputs.iter().map(composed).sum::<Option<usize>>(),
             _ => None,
         }
     }
@@ -6078,7 +6522,23 @@ fn keeps_metadata(q: &Query, projection: Option<&Document>) -> bool {
     }
     // `returnKey` keeps each member's index key, which the `simple` sort
     // would discard (measured 8.2.11, RM-566: `RETURN_KEY <- SORT default`).
-    q.return_key || q.show_record_id || projection.is_some_and(|p| p.values().any(reads_metadata))
+    q.return_key
+        || q.show_record_id
+        || q.read_behind
+        || projection.is_some_and(|p| p.values().any(reads_metadata))
+        || sort_of(q).is_some_and(|s| s.values().any(reads_metadata))
+}
+
+/// A sort's pattern as mongod's `SORT` prints it: a `$meta` in it under a
+/// made-up name (`SortPattern::serialize`; measured 8.2.11, 2026-12-28).
+pub(super) fn sort_pattern(sort: &Document) -> Document {
+    sort.iter()
+        .enumerate()
+        .map(|(at, (field, by))| match by {
+            Bson::Document(_) => (format!("$computed{at}"), by.clone()),
+            _ => (field.clone(), by.clone()),
+        })
+        .collect()
 }
 
 fn runs_below_sort(projection: &Document, sort: &Document) -> bool {
@@ -6147,7 +6607,7 @@ fn wrap(a: Access, q: &Query) -> Node {
             // A fetched branch carries every field (mongod 8.2.11's
             // `hasField`): an OR of it and index scans that hold the sort's
             // fields sorts below the FETCH (RM-575).
-            Node::Fetch { .. } => true,
+            Node::Fetch { .. } | Node::TextMatch { .. } => true,
             Node::Or(inputs) => inputs.iter().all(|i| keys_hold(i, s, in_key)),
             _ => false,
         }
@@ -6197,7 +6657,7 @@ fn wrap(a: Access, q: &Query) -> Node {
     let absorbed = (q.limit > 0 || q.spent).then_some(q.limit + q.skip);
     let keeps_metadata = keeps_metadata(q, q_projection);
     let sort_node = |input: Node, on_keys: bool| Node::Sort {
-        pattern: blocking.cloned().unwrap_or_default(),
+        pattern: blocking.map(sort_pattern).unwrap_or_default(),
         limit: absorbed,
         on_keys,
         keeps_metadata,

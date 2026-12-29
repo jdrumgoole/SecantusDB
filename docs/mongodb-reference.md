@@ -28,8 +28,7 @@ operation and silently does something else.
 | Server-side JavaScript: `mapReduce` with JS functions, `$accumulator` | 31264 | `Cannot run server-side javascript without the javascript engine enabled` |
 | `$where` | 6108304 | `no globalScriptEngine in $where parsing` |
 | `$function` | 31325 | `Unknown expression $function` |
-| A text index | 67 `CannotCreateIndex` | `text indexes (field "<f>") are not supported...` |
-| `$text` | 27 `IndexNotFound` | `text index required for $text query` |
+| `$text` with no text index | 27 `IndexNotFound` | `text index required for $text query` |
 | `$search`, `$searchMeta`, `$vectorSearch`, `$listSearchIndexes` | 31082 | `...requires additional configuration. Please connect to Atlas...` |
 
 ## Not supported
@@ -38,7 +37,6 @@ operation and silently does something else.
 | --- | --- | --- |
 | Topology | Replica sets of more than one member, sharding, elections | Single-node by design. The server answers `hello` as the primary of a one-member replica set named `secantus`, so change streams and transactions work. |
 | JavaScript | `$where`, `$function`, `$accumulator`, `mapReduce` with JS functions | There is no JavaScript engine; the server answers as `mongod --noscripting` does. |
-| Text search | Text indexes, `$text` | Not implemented. |
 | Atlas | `$search`, `$searchMeta`, `$vectorSearch`, search indexes | Atlas services, as on a self-managed `mongod`. |
 | Sharding stages | `$shardedDataDistribution`, `$listClusterCatalog` | No cluster. |
 | Authentication | LDAP, Kerberos (GSSAPI), `MONGODB-AWS`, `MONGODB-OIDC`, keyfile cluster auth | SCRAM-SHA-256, SCRAM-SHA-1 and `MONGODB-X509` are supported. |
@@ -74,7 +72,8 @@ The 126 commands `listCommands` reports.
 | Array | `$all`, `$elemMatch`, `$size` |
 | Bitwise | `$bitsAllSet`, `$bitsAnySet`, `$bitsAllClear`, `$bitsAnyClear` |
 | Geospatial | `$geoWithin`, `$geoIntersects`, `$near`, `$nearSphere`, with `$geometry`, `$center`, `$centerSphere`, `$box`, `$polygon`, `$minDistance`, `$maxDistance` (see [Geospatial](geospatial.md)) |
-| Refused | `$where`, `$text` |
+| Text | `$text`, with `$search`, `$language`, `$caseSensitive`, `$diacriticSensitive` (see [Indexes](indexes.md#text-indexes)) |
+| Refused | `$where` |
 
 ## Update operators
 

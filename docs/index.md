@@ -111,8 +111,7 @@ Anything that needs more than one node: replica sets of more than one
 member, sharding and elections on the MongoDB side; streaming replication
 and hot standby on the PostgreSQL side.
 
-Not implemented on the MongoDB server: text indexes and `$text`, server-side
-JavaScript (`$where`, `$function`, `$accumulator`, JS `mapReduce`), Atlas
+Not implemented on the MongoDB server: server-side JavaScript (`$where`, `$function`, `$accumulator`, JS `mapReduce`), Atlas
 Search, and authentication mechanisms beyond SCRAM and MONGODB-X509 (LDAP,
 Kerberos, MONGODB-AWS, MONGODB-OIDC).
 

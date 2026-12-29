@@ -381,6 +381,9 @@ pub(crate) fn finish(
         // document (RM-359).
         if let Some(run) = exec.and_then(|e| e.write_run.as_ref()) {
             if let Some(stages) = run.exec_stats(&find_and_modify_wrote(doc, reply, modified)) {
+                if holds_sort(&stages) {
+                    entry.insert("hasSortStage", true);
+                }
                 entry.insert("execStats", stages);
             }
         }
@@ -1275,11 +1278,19 @@ impl Statement {
         }
         entry.insert("millis", int32(self.millis));
         if let Some(stages) = &self.ran.exec_stats {
+            if holds_sort(stages) {
+                entry.insert("hasSortStage", true);
+            }
             entry.insert("execStats", stages.clone());
         }
         who.append(&mut entry);
         crate::opdebug::reorder(entry, crate::opdebug::PROFILE_ORDER)
     }
+}
+
+/// Whether a plan's stages, as an entry reports them, sort in memory.
+fn holds_sort(stages: &Document) -> bool {
+    stages.get_str("stage") == Ok("SORT") || stages.get_document("inputStage").is_ok_and(holds_sort)
 }
 
 impl StatementOutcome {
@@ -1478,7 +1489,7 @@ impl<'a> Statements<'a> {
         // The statement's query keys the plan cache as a `find` of it does.
         let hashes = self.storage.and_then(|s| {
             let mut query = doc! { "find": open.coll.clone(), "filter": open.command.get("q").cloned().unwrap_or(Bson::Document(Document::new())) };
-            for key in ["hint", "collation"] {
+            for key in ["hint", "collation", "sort"] {
                 if let Some(v) = open.command.get(key) {
                     query.insert(key, v.clone());
                 }

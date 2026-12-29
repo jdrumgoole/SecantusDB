@@ -18,6 +18,7 @@ use secantus_core::fallback::Fallback;
 use secantus_core::geoorder::near::{Candidate, IntervalCounts, NearSearch, Source};
 use secantus_core::geoorder::FieldBounds;
 use secantus_core::heap::Heap;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
@@ -55,9 +56,43 @@ pub(crate) struct Env<'a> {
     /// that fails with it (`plan::Trial::fails`). `None`: a filter that
     /// fails is taken for one that does not match.
     pub failed: Option<&'a RefCell<Option<Fallback>>>,
+    /// Each document's RecordId, which the order a TEXT_OR hands its
+    /// documents over in is made of. `None`: they are numbered from 1, as in
+    /// a collection nothing was deleted from.
+    pub rids: Option<&'a [i64]>,
+    /// The command's `min` and `max`, which bound the hinted index's scan
+    /// by its keys: `min` within them, `max` past them.
+    pub ends: (Option<&'a Document>, Option<&'a Document>),
 }
 
 impl Env<'_> {
+    /// `rows`, in the order a TEXT_OR met them, as it hands them over: mongod
+    /// walks the hash map it adds the scores up in. A clustered collection's
+    /// RecordIds are no numbers, and stay as they were met.
+    pub(crate) fn text_or_order(&self, rows: Vec<usize>) -> Vec<usize> {
+        if self.clustered {
+            return rows;
+        }
+        let ids: Vec<i64> = rows
+            .iter()
+            .map(|&row| self.rids.map_or(row as i64 + 1, |ids| ids[row]))
+            .collect();
+        secantus_core::absl_hash::record_id_map_order(&ids)
+            .into_iter()
+            .map(|at| rows[at])
+            .collect()
+    }
+
+    /// Whether a document a `$text`'s terms were found in is a match.
+    pub(crate) fn text_matches(&self, row: usize, argument: &Document) -> bool {
+        secantus_core::fts::Clause::read(argument).is_some_and(|clause| {
+            clause
+                .query
+                .matches(&self.docs[row], &clause.spec)
+                .unwrap_or(false)
+        })
+    }
+
     pub(crate) fn matches(&self, row: usize, filter: &Option<Document>) -> bool {
         if let (Some(known), Some(_)) = (self.known, filter) {
             return known[row];
@@ -268,6 +303,25 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
     let reversed = |dir: i64| (dir < 0) != backward;
     for (row, doc) in env.docs.iter().enumerate() {
         if partial.is_some() && !env.matches(row, &partial) {
+            continue;
+        }
+        // One term's keys in a text index: the document's score for it (one
+        // key at most, its fields past the text's holding no arrays).
+        if let Some(text) = &index.text {
+            if let Some(score) = text.score_of(doc) {
+                out.push((vec![directed(&Bson::Double(score), backward, None)], row));
+            }
+            continue;
+        }
+        if let Some(spec) = &index.whole_text {
+            for key in spec.keys(doc).unwrap_or_default() {
+                let key = key
+                    .iter()
+                    .zip(&fields)
+                    .map(|(value, (_, dir))| directed(value, reversed(*dir), None))
+                    .collect();
+                out.push((key, row));
+            }
             continue;
         }
         // A wildcard index's entries (an entry of it for one path reads them all): `$_path`, then the value
@@ -595,6 +649,18 @@ pub(crate) enum Step {
     End,
 }
 
+/// A FETCH's rows its input handed it as documents already read (mongod's
+/// `alreadyHasObj`): they count as examined again.
+pub(crate) const HELD: &str = "alreadyHasObj";
+
+/// Whether a stage hands on documents it read itself.
+pub(crate) fn holds_documents(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Fetch { .. } | Node::TextMatch { .. } | Node::TextOr(_)
+    )
+}
+
 /// What one unit of work of a stage produced, as mongod's `PlanStage::work`
 /// reports it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -672,9 +738,41 @@ pub(crate) struct Scan {
     found: Option<HashMap<usize, usize>>,
 }
 
+/// Those of an index's entries `all` that `ix` scans when the command gave
+/// `min` or `max`: from `min` to before `max`.
+pub(super) fn between_ends<'a>(ix: &IxScan, all: &'a [Entry], env: &Env) -> Cow<'a, [Entry]> {
+    let (first, past) = env.ends;
+    if !ix.no_bounds || ix.index.text.is_some() || (first.is_none() && past.is_none()) {
+        return Cow::Borrowed(all);
+    }
+    let end = |given: Option<&Document>| {
+        given.map(|given| -> Vec<Vec<u8>> {
+            let collation = ix.index.collation.as_ref();
+            given
+                .values()
+                .zip(ix.index.fields())
+                .map(|(v, (_, dir))| directed(v, (dir < 0) != ix.backward, collation))
+                .collect()
+        })
+    };
+    let (first, past) = (end(first), end(past));
+    let ahead = |key: &Vec<Vec<u8>>, of: &Vec<Vec<u8>>| match ix.backward {
+        true => key > of,
+        false => key < of,
+    };
+    all.iter()
+        .filter(|(key, _)| {
+            first.as_ref().is_none_or(|first| !ahead(key, first))
+                && past.as_ref().is_none_or(|past| ahead(key, past))
+        })
+        .cloned()
+        .collect()
+}
+
 impl Scan {
     pub(crate) fn new(ix: &IxScan, env: &Env) -> Scan {
-        Scan::over(ix, &entries(&ix.index, ix.backward, env))
+        let all = entries(&ix.index, ix.backward, env);
+        Scan::over(ix, &between_ends(ix, &all, env))
     }
 
     /// A scan of `ix` over the index's entries, `all` (unordered), which
@@ -1140,6 +1238,8 @@ pub(crate) fn clustered_reads(
 
 /// A stage being run: its own state and its inputs.
 struct Run<'a> {
+    /// An `OR`'s or a SORT_MERGE's rows that came with their document.
+    held: BTreeSet<usize>,
     node: &'a Node,
     inputs: Vec<Run<'a>>,
     scan: Option<Scan>,
@@ -1228,6 +1328,7 @@ impl<'a> Run<'a> {
         let inputs: Vec<&Node> = match node {
             Node::Fetch { input, .. }
             | Node::Sort { input, .. }
+            | Node::TextMatch { input, .. }
             | Node::Projection { input, .. }
             | Node::Delete { input, .. } => vec![input],
             Node::Skip(_, input) | Node::Limit(_, input) => vec![input],
@@ -1236,9 +1337,10 @@ impl<'a> Run<'a> {
             | Node::Subplan(input)
             | Node::Count(input)
             | Node::Update(input) => vec![input],
-            Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-                inputs.iter().collect()
-            }
+            Node::Or(inputs)
+            | Node::TextOr(inputs)
+            | Node::AndSorted(inputs)
+            | Node::SortMerge { inputs, .. } => inputs.iter().collect(),
             _ => vec![],
         };
         let scan = match node {
@@ -1283,6 +1385,7 @@ impl<'a> Run<'a> {
             pos: 0,
             done: false,
             seen: BTreeSet::new(),
+            held: BTreeSet::new(),
             prefixes: BTreeSet::new(),
             buffer: None,
             queue: None,
@@ -1318,6 +1421,20 @@ impl<'a> Run<'a> {
             Node::IxScan(ix) => Some((ix, self.scan.as_ref()?.found_at(row)?)),
             Node::Projection { .. } | Node::Or(_) => self.inputs.iter().find_map(|i| i.found(row)),
             _ => None,
+        }
+    }
+
+    /// Whether `row` came up from here as a document, not as the key an
+    /// index scan found (an `OR` keeps the first copy of a repeat).
+    fn holds(&self, row: usize) -> bool {
+        match self.node {
+            Node::Or(_) | Node::SortMerge { .. } => self.held.contains(&row),
+            Node::IxScan(_) => false,
+            _ => {
+                self.inputs.is_empty()
+                    || holds_documents(self.node)
+                    || self.inputs.iter().any(|i| i.holds(row))
+            }
         }
     }
 
@@ -1425,6 +1542,9 @@ impl<'a> Run<'a> {
             Node::Fetch { filter, .. } => loop {
                 let row = self.inputs[0].pull(env)?;
                 self.docs += 1;
+                if self.inputs[0].holds(row) {
+                    super::trial::bump(&mut self.extra, HELD);
+                }
                 if env.matches(row, filter) {
                     return Some(row);
                 }
@@ -1443,6 +1563,9 @@ impl<'a> Run<'a> {
                                 super::trial::bump(&mut self.extra, "dupsTested");
                             }
                             if self.seen.insert(row) {
+                                if self.inputs[child].holds(row) {
+                                    self.held.insert(row);
+                                }
                                 queue.pop_front();
                                 self.heads.push(merge_head(pattern, env, row, child));
                             } else if *dedup {
@@ -1479,12 +1602,41 @@ impl<'a> Run<'a> {
                 }
                 Some(target)
             }
+            Node::TextMatch { search, .. } => {
+                while let Some(row) = self.inputs[0].pull(env) {
+                    if env.text_matches(row, &search.argument) {
+                        return Some(row);
+                    }
+                    super::trial::bump(&mut self.extra, "docsRejected");
+                }
+                None
+            }
+            Node::TextOr(_) => {
+                if self.buffer.is_none() {
+                    let mut met = Vec::new();
+                    for input in &mut self.inputs {
+                        while let Some(row) = input.pull(env) {
+                            if self.seen.insert(row) {
+                                met.push(row);
+                            }
+                        }
+                    }
+                    self.docs = met.len() as i64;
+                    self.buffer = Some(env.text_or_order(met));
+                }
+                let row = self.buffer.as_ref().and_then(|b| b.get(self.pos).copied());
+                self.pos += 1;
+                row
+            }
             Node::Or(_) => {
                 while self.pos < self.inputs.len() {
                     match self.inputs[self.pos].pull(env) {
                         Some(row) => {
                             super::trial::bump(&mut self.extra, "dupsTested");
                             if self.seen.insert(row) {
+                                if self.inputs[self.pos].holds(row) {
+                                    self.held.insert(row);
+                                }
                                 return Some(row);
                             }
                             super::trial::bump(&mut self.extra, "dupsDropped");
@@ -2034,6 +2186,11 @@ pub(crate) fn sort_stats(
     keeps_metadata: bool,
     env: &Env,
 ) {
+    // A sort by the text score sorts by a number the document's size does
+    // not hold.
+    let (scored, by_score) = crate::text::sort_by_score(pattern);
+    let clause = by_score.then(|| super::node::scored_by(input)).flatten();
+    let pattern = if clause.is_some() { &scored } else { pattern };
     if !crate::explain::order::plain_sort(pattern) {
         return;
     }
@@ -2118,13 +2275,20 @@ pub(crate) fn sort_stats(
         // row's place standing for its RecordId, as `key_members`' do.
         let docs = rows
             .iter()
-            .map(|&r| (env.docs[r].clone(), record_id_of(env, r)))
+            .map(|&r| {
+                let mut doc = env.docs[r].clone();
+                if let Some(score) = clause.as_ref().and_then(|c| c.score(&doc)) {
+                    doc.insert(crate::text::SCORE, score);
+                }
+                (doc, record_id_of(env, r))
+            })
             .collect();
         let (ran, report) = secantus_core::memlimit::captured(|| {
             let _disk = secantus_core::memlimit::allow_disk_use(true);
             secantus_core::sorter::sort_rid_objs(
                 docs,
                 pattern,
+                clause.is_some().then_some(crate::text::SCORE),
                 secantus_core::memlimit::budgets().sort,
                 top.filter(|&k| k > 0),
             )
@@ -2191,7 +2355,12 @@ pub(crate) fn sort_extra(extra: &mut Document, report: &secantus_core::memlimit:
 /// The counters a stage reports whatever it read.
 pub(crate) fn fixed_extra(node: &Node, extra: &mut Document) {
     match node {
-        Node::Sort { .. } => {
+        Node::TextMatch { .. } => {
+            if !extra.contains_key("docsRejected") {
+                extra.insert("docsRejected", 0_i32);
+            }
+        }
+        Node::Sort { .. } | Node::TextOr(_) => {
             if !extra.contains_key("usedDisk") {
                 extra.insert("usedDisk", false);
                 extra.insert("spills", 0_i32);
@@ -2412,6 +2581,8 @@ mod clustered_tests {
 
     fn env(docs: &[Document]) -> Env<'_> {
         Env {
+            ends: (None, None),
+            rids: None,
             failed: None,
             docs,
             collation: None,

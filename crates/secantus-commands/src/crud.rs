@@ -887,6 +887,9 @@ pub(crate) fn text_arg_problem(arg: &Bson) -> Option<(i32, String)> {
     let Bson::Document(arg) = arg else {
         return Some((2, "$text expects an object".into()));
     };
+    if crate::text::is_bound(arg) {
+        return None;
+    }
     let wrong = |field: &str, expected: &str, v: &Bson| {
         Some((
             14,
@@ -986,13 +989,45 @@ pub(crate) fn count_text_problem(
         return crate::aggregate::text_match_problem(storage, db, coll, &pipeline);
     }
     if !exists {
-        return Ok(None);
+        // No index is looked for, nor the language in it.
+        return Ok(crate::text::holds(filter)
+            .then(|| {
+                crate::text::placed_problem(filter)
+                    .or_else(|| crate::text::read_problem(filter, None, None, false))
+            })
+            .flatten());
     }
     Ok(text_query_problem(storage, db, coll, filter))
 }
 
-/// A `$text` query needs a text index, and this server builds none: mongod's
-/// answer where there is none is 27 (measured 8.2.11, 2026-10-12).
+/// [`text_query_problem`], and what a write does not take beside a `$text`
+/// (measured 8.2.11, 2026-12-29). An upsert makes the collection it does not
+/// find ahead of parsing its query, so a `$text` finds one with no text index.
+pub(crate) fn text_write_problem(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    filter: &Document,
+    hint: Option<&Bson>,
+    sort: Option<&Document>,
+    upsert: bool,
+) -> Option<(i32, String)> {
+    if let Some(problem) = sort.and_then(|s| crate::text::sort_problem(s, filter)) {
+        return Some(problem);
+    }
+    text_query_problem(storage, db, coll, filter)
+        .map(
+            |(code, message)| match message.split_once(" (no such collection") {
+                Some((made, _)) if upsert && code == 27 => (code, made.to_string()),
+                _ => (code, message),
+            },
+        )
+        .or_else(|| crate::text::read_problem(filter, hint, sort, false))
+}
+
+/// What mongod's parser refuses in a filter with a `$text`: its argument, a
+/// collection with no text index to search (27; measured 8.2.11,
+/// 2026-10-12), a language there is none of, and where it stands.
 pub(crate) fn text_query_problem(
     storage: &dyn crate::Storage,
     db: &str,
@@ -1014,24 +1049,18 @@ pub(crate) fn text_query_problem(
     {
         return Some((2, "$text is not allowed in this context".to_string()));
     }
-    if !storage.collection_exists(db, coll).unwrap_or(false) {
+    if !crate::text::is_dry(coll) && !storage.collection_exists(db, coll).unwrap_or(false) {
         return Some((
             27,
             format!("text index required for $text query (no such collection '{db}.{coll}')"),
         ));
     }
-    // An index declared as text is not one this server can search; the
-    // query is left to fail as it did.
-    let declared = storage
-        .list_indexes(db, coll)
-        .unwrap_or_default()
-        .iter()
-        .any(|index| {
-            index
-                .get_document("key")
-                .is_ok_and(|key| key.values().any(|v| v.as_str() == Some("text")))
-        });
-    (!declared).then(|| (27, "text index required for $text query".to_string()))
+    if crate::text::indexes(storage, db, coll).is_ok_and(|found| found.is_empty()) {
+        return Some((27, "text index required for $text query".to_string()));
+    }
+    crate::text::argument(filter)
+        .and_then(crate::text::language_problem)
+        .or_else(|| crate::text::placed_problem(filter))
 }
 
 /// The fields `count` and `distinct` share with every sampled or mirrored
@@ -1569,7 +1598,15 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
         if refused.is_none() {
             if let Some(Bson::Document(q)) = spec.get("q") {
-                refused = text_query_problem(storage, &ctx.db_name, &coll, q);
+                refused = text_write_problem(
+                    storage,
+                    &ctx.db_name,
+                    &coll,
+                    q,
+                    argtypes::given_hint(spec),
+                    None,
+                    false,
+                );
             }
         }
         if let Some((code, errmsg)) = refused {
@@ -1625,7 +1662,8 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             }
             continue;
         }
-        let filter = doc_field(spec, "q");
+        let filter = crate::text::bind(storage, &ctx.db_name, &coll, &doc_field(spec, "q"), false)
+            .map_err(command_error)?;
         // `collation` is per-delete-statement (inside each `deletes[]` entry).
         let collation = match crate::util::effective_collation(storage, &ctx.db_name, &coll, spec) {
             Ok(c) => c,
@@ -1990,7 +2028,7 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
     }
     let storage = ctx.storage()?;
-    let filter = doc_field(doc, "query");
+    let mut filter = doc_field(doc, "query");
     let exists = crate::stats_admin::has_stats(storage, &ctx.db_name, &coll);
     // A collection that is not there is counted by mongod's EOF plan,
     // which plans nothing (RM-360).
@@ -1999,13 +2037,22 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     let hinted = argtypes::given_hint(doc).is_some_and(|h| !matches!(h, Bson::Null));
     if let Some((code, msg)) =
-        count_text_problem(storage, &ctx.db_name, &coll, &filter, hinted, false)?
+        count_text_problem(storage, &ctx.db_name, &coll, &filter, hinted, false)?.or_else(|| {
+            let hint = argtypes::given_hint(doc);
+            exists
+                .then(|| crate::text::read_problem(&filter, hint, None, false))
+                .flatten()
+        })
     {
         return Err(CommandError::new(
             code,
             crate::util::error_code_name(code),
             msg,
         ));
+    }
+    // A search of no documents, which there is no index to plan.
+    if !exists && crate::text::holds(&filter) {
+        filter = Document::new();
     }
     let collation = crate::util::effective_collation(storage, &ctx.db_name, &coll, doc)?;
     let _active = secantus_core::collation::activate(collation.as_ref());
@@ -2160,7 +2207,10 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 },
             },
         )?;
-        let counted = if filter.is_empty() {
+        filter = crate::text::bind(storage, &ctx.db_name, &coll, &filter, false)
+            .map_err(command_error)?;
+        let text = crate::text::holds(&filter);
+        let counted = if filter.is_empty() || text {
             None
         } else {
             count_read(
@@ -2190,6 +2240,27 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             summary = plan;
             paged = true;
             counted
+        } else if text {
+            planned = true;
+            crate::explain::text::counted(
+                storage,
+                &crate::explain::order::Ask {
+                    db: &ctx.db_name,
+                    coll: &coll,
+                    filter: &filter,
+                    sort: None,
+                    hint: None,
+                    collation: collation.as_ref(),
+                    vars: &Vars::new(),
+                    limit: 0,
+                    asked: Default::default(),
+                },
+                skip,
+                limit.abs(),
+            )
+            .map_err(|e| {
+                crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
+            })?
         } else if filter.is_empty() {
             // No query and no hint: mongod answers from the collection's
             // record count (`RECORD_STORE_FAST_COUNT`), read without reading
@@ -2666,10 +2737,30 @@ pub(crate) fn update_in(
         // An update with a sort reads one document (mongod 8.2.11 prints
         // `limit=1` and the sort).
         let q_spec = doc_field(spec, "q");
-        let sort_given = spec.get_document("sort").ok().filter(|s| !s.is_empty());
+        let sort_given = (spec.get_document("sort").ok())
+            .filter(|s| !s.is_empty() && !crate::text::sort_unread(s, &q_spec));
         let mut query = crate::explain::CanonicalQuery::plain(db_name, &coll, &q_spec);
         query.sort = sort_given;
         query.limit = sort_given.map(|_| 1);
+        // mongod parses a `$text` and what stands beside it before it looks
+        // for the hint's index (measured 8.2.11, 2026-12-29).
+        if let Some((code, errmsg)) = text_write_problem(
+            storage,
+            db_name,
+            &coll,
+            &q_spec,
+            argtypes::given_hint(spec),
+            sort_given,
+            spec.get_bool("upsert").unwrap_or(false),
+        ) {
+            write_errors.push(Bson::Document(doc! {
+                "index": index as i32, "code": code, "errmsg": errmsg,
+            }));
+            if ordered {
+                break;
+            }
+            continue;
+        }
         if let Err(e) = argtypes::require_natural_hint(spec.get("hint")).and_then(|()| {
             crate::util::validate_hint(storage, db_name, &coll, spec.get("hint"), &query)
         }) {
@@ -2768,6 +2859,7 @@ pub(crate) fn update_in(
         // with the advertised version. Mirrors `_update` in
         // `src/secantus/commands.py`.
         let sort_spec = match spec.get("sort") {
+            Some(Bson::Document(d)) if crate::text::sort_unread(d, &q_spec) => None,
             Some(Bson::Document(d)) => Some(d.clone()),
             None => None,
             Some(_) => {
@@ -2805,7 +2897,16 @@ pub(crate) fn update_in(
             }
         };
         let _active = secantus_core::collation::activate(collation.as_ref());
-        let mut q = doc_field(spec, "q");
+        let mut q = crate::text::bind(
+            storage,
+            db_name,
+            &coll,
+            &doc_field(spec, "q"),
+            sort_spec
+                .as_ref()
+                .is_some_and(|s| crate::text::sort_by_score(s).1),
+        )
+        .map_err(command_error)?;
         if notablescan {
             if let Err(e) = crate::notablescan::check_in(
                 storage,

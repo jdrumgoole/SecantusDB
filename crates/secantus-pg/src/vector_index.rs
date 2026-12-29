@@ -859,6 +859,7 @@ impl PgHandler {
             VECTOR_OPT,
             VectorIndex {
                 field: field.clone(),
+                search: false,
                 metric: metric(parameters.distance),
                 dimensions: parameters.dimensions.max(0) as usize,
                 m: parameters.m,

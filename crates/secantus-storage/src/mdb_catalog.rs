@@ -214,6 +214,15 @@ impl Placement {
         std::iter::once(&self.ident).chain(self.indexes.values())
     }
 
+    /// This placement as `_mdb_catalog` has it: without the tables of search
+    /// indexes.
+    pub(crate) fn catalogued(&self) -> Placement {
+        let mut p = self.clone();
+        p.indexes
+            .retain(|name, _| !crate::search_index::is_search_row(name));
+        p
+    }
+
     fn to_doc(&self) -> Document {
         let mut indexes = Document::new();
         for (name, ident) in &self.indexes {

@@ -271,9 +271,9 @@ pub fn mark_opened(home: &Path) -> Result<()> {
 /// The index kinds this server does not key as mongod does (storage-model
 /// plan, phase 4), by the value naming them in an index's key pattern: a
 /// store mongod wrote holding one is refused by name. `2d`, `2dsphere`
-/// (version 3) and wildcard indexes are keyed as mongod keys them since
-/// format 11 and adopted (RM-775).
-const UNSERVED_INDEX_KINDS: &[&str] = &["2dsphere_bucket", "text", "columnstore"];
+/// (version 3), text (version 3) and wildcard indexes are keyed as mongod
+/// keys them and adopted (RM-775).
+const UNSERVED_INDEX_KINDS: &[&str] = &["2dsphere_bucket", "columnstore"];
 
 /// The collection options of a `_mdb_catalog` entry this server keeps and
 /// serves: mongod's own (`uuid`, the oplog's `autoIndexId`), what `create`
@@ -449,9 +449,12 @@ pub(crate) fn catalog_findings_after(
             if let Some(kind) = kind {
                 out.push(format!("{ns}'s index {name} ({kind})"));
             }
-            // A `2dsphere` index of a version this server does not key (1 and
-            // 2 key by strings of their own).
-            if key.values().any(|v| v.as_str() == Some("2dsphere")) {
+            // A `2dsphere` or text index of a version this server does not
+            // key (1 and 2 of either key by strings of their own).
+            if key
+                .values()
+                .any(|v| matches!(v.as_str(), Some("2dsphere" | "text")))
+            {
                 if let Some(e) = crate::unsupported_index_type(key, spec) {
                     out.push(format!("{ns}'s index {name} ({e})"));
                 }

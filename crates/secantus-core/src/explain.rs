@@ -44,18 +44,22 @@ fn match_type_rank(op: &str) -> i32 {
         "$bitsAnyClear" => 18,
         "$not" => 19,
         "$type" => 20,
-        "$expr" => 21,
+        "$geoWithin" | "$within" | "$geoIntersects" => 21,
+        // `$where` after a geo predicate and before `$expr`, `$text` after
+        // every predicate but the twins `$expr` derives and what
+        // `$jsonSchema` parses into (8.2.11, 2026-12-29).
+        "$where" => 22,
+        "$expr" => 23,
         // GEO_NEAR follows `$expr` and precedes the twins it derives
         // (8.2.11, 2026-11-24: `$expr`, GEONEAR, `$_internalExprEq`).
-        "$geoWithin" | "$within" | "$geoIntersects" => 21,
-        "$near" | "$nearSphere" | "$geoNear" => 22,
+        "$near" | "$nearSphere" | "$geoNear" | "$text" => 24,
         // mongod's enum order for the twins `$expr` derives (8.2.11): only
         // `$_internalExprEq` beside `$_internalExprLt` was measured.
-        "$_internalExprEq" => 23,
-        "$_internalExprGt" => 24,
-        "$_internalExprGte" => 25,
-        "$_internalExprLt" => 26,
-        "$_internalExprLte" => 27,
+        "$_internalExprEq" => 25,
+        "$_internalExprGt" => 26,
+        "$_internalExprGte" => 27,
+        "$_internalExprLt" => 28,
+        "$_internalExprLte" => 29,
         // What `$jsonSchema` parses into, after every other match type, in
         // mongod's enum order (the order its tree sort uses).
         "$_internalSchemaAllElemMatchFromIndex" => 30,
@@ -242,6 +246,47 @@ pub fn residual_key(clause: &Document) -> (String, i32) {
         .and_then(Bson::as_document)
         .is_some_and(|p| p.contains_key("$not"));
     (if negated { String::new() } else { path }, rank)
+}
+
+/// [`residual_key`]'s order, and between two clauses it leaves equal that of
+/// what they hold, one by one, the one that holds fewer first (`{a: {$not:
+/// ..}}` before `{b: {$not: ..}}`; measured 8.2.11, 2026-12-29). Values are
+/// not compared: a stable sort keeps the canonical order of the rest.
+pub fn residual_cmp(a: &Document, b: &Document) -> std::cmp::Ordering {
+    residual_key(a).cmp(&residual_key(b)).then_with(|| {
+        let (a, b) = (held(a), held(b));
+        a.iter()
+            .zip(&b)
+            .map(|(a, b)| residual_cmp(a, b))
+            .find(|o| o.is_ne())
+            .unwrap_or(a.len().cmp(&b.len()))
+    })
+}
+
+/// The clauses a logical clause holds.
+fn held(clause: &Document) -> Vec<Document> {
+    match clause.iter().next() {
+        Some((key, Bson::Array(all))) if matches!(key.as_str(), "$and" | "$or" | "$nor") => {
+            all.iter().filter_map(Bson::as_document).cloned().collect()
+        }
+        Some((path, Bson::Document(pred))) => match pred.get("$not") {
+            Some(Bson::Document(ops)) => {
+                let mut all: Vec<Document> = ops
+                    .iter()
+                    .map(|(op, v)| one(path, wrap(op, v.clone())))
+                    .collect();
+                match all.len() {
+                    1 => vec![all.remove(0)],
+                    _ => vec![one(
+                        "$and",
+                        Bson::Array(all.into_iter().map(Bson::from).collect()),
+                    )],
+                }
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// `path` equal to `value`, where a regex given as a value (bare, in an
@@ -1315,5 +1360,27 @@ mod not_of_a_negation {
         for (filter, want) in cases {
             assert_eq!(super::canonical_match(&Bson::Document(filter)), want);
         }
+    }
+}
+
+#[cfg(test)]
+mod residual_cmp_tests {
+    use super::residual_cmp;
+    use bson::doc;
+
+    /// Clauses of one kind go by what they hold, the shorter first
+    /// (measured 8.2.11, 2026-12-29).
+    #[test]
+    fn nested_clauses_go_by_what_they_hold() {
+        let not = |field: &str| doc! { field: { "$not": { "$eq": 1 } } };
+        let and = |fields: &[&str]| {
+            doc! { "$and": fields.iter().map(|f| doc! { *f: { "$eq": 1 } }).collect::<Vec<_>>() }
+        };
+        assert!(residual_cmp(&not("a"), &not("b")).is_lt());
+        assert!(residual_cmp(&and(&["a", "c"]), &and(&["b", "c"])).is_lt());
+        assert!(residual_cmp(&and(&["a", "b"]), &and(&["a", "b", "c"])).is_lt());
+        // A value decides nothing.
+        let eq = |n: i32| doc! { "a": { "$eq": n } };
+        assert!(residual_cmp(&eq(2), &eq(1)).is_eq());
     }
 }

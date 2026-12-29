@@ -158,9 +158,13 @@ fn match_clause_raw(
         // BadValue, which is our implementation leaking onto the wire.
         "$where" => Err(where_refusal(cond)),
         // A top-level name mongod does not know is its own error (measured
-        // 8.2.11, 2026-10-01); `$text` and the other known ones still defer.
+        // 8.2.11, 2026-10-01); the other known ones still defer.
         _ if key.starts_with('$') && !KNOWN_TOP_LEVEL_OPERATORS.contains(&key) => {
             Err(unknown_top_level_operator(key))
+        }
+        "$text" => {
+            let doc = crate::bsondoc::from_bytes(raw.as_bytes()).map_err(|_| Fallback::Defer)?;
+            crate::fts::matches(&doc, cond).ok_or(Fallback::Defer)
         }
         _ if key.starts_with('$') => Err(Fallback::Defer),
         _ if internal_expr_split(cond).is_some() => {
@@ -428,10 +432,12 @@ fn match_clause(
         // BadValue, which is our implementation leaking onto the wire.
         "$where" => Err(where_refusal(cond)),
         // A top-level name mongod does not know is its own error (measured
-        // 8.2.11, 2026-10-01); `$text` and the other known ones still defer.
+        // 8.2.11, 2026-10-01); the other known ones still defer.
         _ if key.starts_with('$') && !KNOWN_TOP_LEVEL_OPERATORS.contains(&key) => {
             Err(unknown_top_level_operator(key))
         }
+        // With the collection's text index, which the command layer puts in.
+        "$text" => crate::fts::matches(doc, cond).ok_or(Fallback::Defer),
         _ if key.starts_with('$') => Err(Fallback::Defer),
         _ => match internal_expr_split(cond) {
             Some((internal, rest)) => {
@@ -1448,6 +1454,49 @@ pub fn filter_parses(filter: &Document, expr: ExprCheck) -> Result<(), Fallback>
         }
     }
     Ok(())
+}
+
+/// [`filter_parses`] of a filter that is no query of a collection: one a
+/// stage or an update holds, where `$text`, `$where` and, unless `expr` is
+/// given, `$expr` do not belong (measured 8.2.11, 2026-12-29).
+pub fn inner_filter_parses(filter: &Document, expr: Option<ExprCheck>) -> Result<(), Fallback> {
+    for (key, cond) in filter {
+        match key.as_str() {
+            "$and" | "$or" | "$nor" => {
+                for entry in doc_op_array(key, cond)? {
+                    inner_filter_parses(as_doc_entry(key, entry)?, expr)?;
+                }
+            }
+            "$text" | "$where" | "$expr" if key != "$expr" || expr.is_none() => {
+                let code = if key == "$expr" { 224 } else { 2 };
+                return Err(Fallback::mongo(
+                    code,
+                    format!("{key} is not allowed in this context"),
+                ));
+            }
+            _ => filter_parses(
+                &bson::doc! { key.clone(): cond.clone() },
+                expr.unwrap_or(&|_| Ok(())),
+            )?,
+        }
+    }
+    Ok(())
+}
+
+/// mongod's refusal of a `$elemMatch` projection's condition as it parses
+/// it (measured 8.2.11, 2026-12-29).
+pub fn elem_match_projection_refusal(cond: &Document) -> Option<(i32, String)> {
+    // `$where` is refused before its place is.
+    let refused = match cond.keys().next().map(String::as_str) {
+        Some("$where") => inner_filter_parses(cond, None),
+        _ => condition_parses(
+            &Bson::Document(bson::doc! { "$elemMatch": cond.clone() }),
+            "",
+        ),
+    };
+    refused
+        .err()
+        .and_then(|fault| fault.as_mongo().map(|(code, msg)| (code, msg.to_string())))
 }
 
 /// [`filter_parses`] over one field's condition.

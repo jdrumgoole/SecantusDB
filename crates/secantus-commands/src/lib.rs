@@ -119,6 +119,9 @@ mod stats_admin;
 pub mod status;
 pub mod stepdown;
 pub mod storage;
+mod text;
+mod text_index;
+mod text_pipeline;
 mod timeseries;
 mod tomcrypt_md5;
 mod ts_bucket_ns;
@@ -1005,6 +1008,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
         .map(|s| s.status.activate(status::OpKind::of(name)));
     // Which of this command's interrupt polls fail (RM-313).
     let _trips = secantus_core::deadline::trip_scope();
+    let _scores = text::ScoresScope;
     // Listed by `currentOp` and killable by `killOp` while it runs (RM-216).
     let _op = ctx
         .ops

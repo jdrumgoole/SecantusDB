@@ -9,19 +9,20 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
-use crate::catalogue::{Catalogue, DbId, Engine};
+use crate::catalogue::{Catalogue, DbId, Engine, Record};
 use crate::config::Config;
 use crate::gate::Gate;
 use crate::limits::Limits;
+use crate::locked;
 use crate::pool::Pool;
-use crate::volumes::Volumes;
+use crate::volumes::{StoreError, Volumes};
 use crate::worker::{Request, Worker, WorkerError};
 
 /// How long a worker has to answer `status`, which it answers from memory.
@@ -39,6 +40,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BUSY_RECHECK: Duration = Duration::from_secs(1);
 /// Segments between two looks for history to delete.
 const CLEAN_EVERY: u64 = 512;
+/// Between looks at what an awake database has on this host's disk.
+const DISK_LOOK: Duration = Duration::from_secs(2);
+/// Databases share this many locks on their records.
+const CHANGES_AT_ONCE: usize = 64;
 const KEPT_WAKES: usize = 1024;
 const KEPT_ERRORS: usize = 100;
 
@@ -97,6 +102,7 @@ pub struct Instance {
     clock: Instant,
     commands: mpsc::UnboundedSender<Command>,
     socket: std::sync::OnceLock<std::path::PathBuf>,
+    cache_dir: std::sync::OnceLock<std::path::PathBuf>,
     /// The last segment when it was woken, or 0.
     head: AtomicU64,
     times: std::sync::OnceLock<WakeTimes>,
@@ -194,17 +200,12 @@ pub struct Manager {
     /// How many connections are logged in to each database that has any,
     /// asleep or not.
     seats: Mutex<HashMap<DbId, usize>>,
+    changing: [tokio::sync::Mutex<()>; CHANGES_AT_ONCE],
     slots: Arc<Semaphore>,
     stopping: AtomicBool,
     clock: Instant,
     wakes: Mutex<VecDeque<WakeTimes>>,
     troubles: Mutex<VecDeque<Trouble>>,
-}
-
-/// The maps and rings stay whole across a panic elsewhere: every change to
-/// them is one insert or remove.
-fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn ms(d: Duration) -> f64 {
@@ -269,6 +270,7 @@ impl Manager {
             counters: Counters::default(),
             awake: Mutex::default(),
             seats: Mutex::default(),
+            changing: std::array::from_fn(|_| tokio::sync::Mutex::default()),
             stopping: AtomicBool::new(false),
             clock: Instant::now(),
             wakes: Mutex::default(),
@@ -293,6 +295,31 @@ impl Manager {
             at_ms: crate::config::now_ms(),
             error,
         });
+    }
+
+    /// A database's record. On a host that took over from another and has yet
+    /// to learn of every database, one it does not know is looked for in the
+    /// store.
+    pub async fn record(&self, id: &DbId) -> Result<Option<Record>, StoreError> {
+        // In this order: what is learnt last may be this one.
+        let complete = self.catalogue.is_complete();
+        if let Some(record) = self.catalogue.get(id)? {
+            return Ok(Some(record));
+        }
+        if complete {
+            return Ok(None);
+        }
+        if let Some(record) = self.volumes.get(id).await? {
+            self.catalogue.learn(vec![record]).await?;
+        }
+        Ok(self.catalogue.get(id)?)
+    }
+
+    /// Held while a database's record is read, changed and stored again, so
+    /// that of two changes neither undoes the other.
+    pub async fn changing(&self, id: &DbId) -> tokio::sync::MutexGuard<'_, ()> {
+        let sum: usize = id.as_str().bytes().map(usize::from).sum();
+        self.changing[sum % CHANGES_AT_ONCE].lock().await
     }
 
     /// A place for one more connection to a database, or `None` when it has
@@ -397,6 +424,7 @@ impl Manager {
                             clock: self.clock,
                             commands,
                             socket: Default::default(),
+                            cache_dir: Default::default(),
                             head: AtomicU64::new(0),
                             times: Default::default(),
                             replied: AtomicBool::new(false),
@@ -507,7 +535,9 @@ impl Manager {
         instance.phase.send_replace(Phase::Awake);
 
         let limit = self.config.idle;
-        let mut next = limit;
+        let mut due = tokio::time::Instant::now() + limit;
+        let mut look = tokio::time::interval(DISK_LOOK);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let ended = loop {
             tokio::select! {
                 biased;
@@ -543,14 +573,19 @@ impl Manager {
                     }
                     None => unreachable!("the instance holds the sender"),
                 },
-                () = tokio::time::sleep(next) => {
-                    let idle = instance.idle_for();
+                _ = look.tick() => {
+                    if let Some(why) = self.too_much_disk(&instance, &worker).await {
+                        break Closing::Lost(WorkerError::Greedy(why));
+                    }
+                }
+                () = tokio::time::sleep_until(due) => {
+                    let (now, idle) = (tokio::time::Instant::now(), instance.idle_for());
                     if idle < limit {
-                        next = limit - idle;
+                        due = now + (limit - idle);
                         continue;
                     }
                     match self.close(&instance, &mut worker, false).await {
-                        Closing::Busy(_) => next = BUSY_RECHECK.min(limit),
+                        Closing::Busy(_) => due = now + BUSY_RECHECK.min(limit),
                         ended => break ended,
                     }
                 }
@@ -611,6 +646,30 @@ impl Manager {
         }
         // The process and its memory are gone: another may have the slot.
         drop(slot);
+    }
+
+    /// Why its worker must be stopped, if it has filled more of this host's
+    /// disk than one database may: every other one is on the same disk.
+    async fn too_much_disk(&self, instance: &Instance, worker: &Worker) -> Option<String> {
+        let pid = worker.pid()?;
+        let dirs = [worker.dir().to_owned(), instance.cache_dir.get()?.clone()];
+        let most = self.config.worker_disk_mb;
+        let used = tokio::task::spawn_blocking(move || crate::disk::used_by(pid, &dirs)).await;
+        match used {
+            Ok(Ok(used)) if used >> 20 > u64::from(most) => Some(format!(
+                "it had {} MB on this host's disk, and --worker-disk-mb is {most}",
+                used >> 20
+            )),
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => {
+                log::warn!("database {}: what it has on disk: {e}", instance.id);
+                None
+            }
+            Err(e) => {
+                log::error!("database {}: what it has on disk: {e}", instance.id);
+                None
+            }
+        }
     }
 
     /// Every so many segments, give up the history older than is kept.
@@ -678,6 +737,7 @@ impl Manager {
                     listen: &socket,
                     cache_mb: self.config.cache_mb,
                     memory_mb: self.config.worker_memory_mb,
+                    disk_mb: self.config.worker_disk_mb,
                     head,
                 },
                 self.config.open_timeout,
@@ -703,6 +763,7 @@ impl Manager {
             .head
             .store(reply.head.unwrap_or(0), Ordering::Relaxed);
         instance.socket.set(socket).expect("set once");
+        instance.cache_dir.set(cache_dir).expect("set once");
         instance.times.set(times).expect("set once");
         self.counters.wakes.fetch_add(1, Ordering::Relaxed);
         log::info!(

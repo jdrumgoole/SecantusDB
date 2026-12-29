@@ -190,6 +190,8 @@ pub(crate) struct Asked<'a> {
     /// The read is an aggregate's front that mongod runs in SBE
     /// (`explain::plan::Query::sbe`).
     pub sbe: bool,
+    /// The read is a pipeline's, whose collation mongod prints with it.
+    pub pipeline: bool,
 }
 
 impl Found {

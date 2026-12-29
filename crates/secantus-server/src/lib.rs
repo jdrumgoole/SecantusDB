@@ -1640,12 +1640,14 @@ fn accept_loop(listeners: Vec<Listener>, shared: Arc<Shared>) {
                     let conn_shared = shared.clone();
                     // Counter Arc is independent of `Shared`, so the guard can outlive
                     // `conn_shared`'s drop (which releases this thread's storage ref).
-                    let active = shared.active.clone();
+                    // Counted before it starts, so a `stop` straight after the
+                    // accept waits for it: one counted by its own thread left
+                    // `stop` finding none, and the store open behind it.
+                    let guard = ConnGuard::new(shared.active.clone());
                     // Detached: the thread exits on EOF or when the stop flag is set
                     // (its blocking reads use READ_POLL timeouts). `stop` waits on the
                     // count, not a JoinHandle.
                     thread::spawn(move || {
-                        let guard = ConnGuard::new(active);
                         // mongod's connection-establishment rate limiter: a
                         // connection over the rate waits its turn or is closed
                         // unanswered (`ServerParams::admit_connection`); one

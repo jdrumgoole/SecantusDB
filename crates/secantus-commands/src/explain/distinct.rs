@@ -58,6 +58,8 @@ pub(crate) fn scan_values(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         sbe: false,
         implies: &implied,
@@ -94,6 +96,8 @@ pub(crate) fn scan_values(
         );
     }
     let env = Env {
+        ends: (None, None),
+        rids: None,
         failed: None,
         vars: None,
         docs: &docs,

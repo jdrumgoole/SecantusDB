@@ -65,7 +65,7 @@ pub(crate) struct Ask<'a> {
 /// ([`Lazy::reached`]).
 const TRIAL_COLLECTION: usize = 2000;
 
-type Rows = Vec<(RecordId, Vec<u8>)>;
+pub(super) type Rows = Vec<(RecordId, Vec<u8>)>;
 
 /// The stage under the ones that only pass documents along.
 fn access(node: &Node) -> &Node {
@@ -180,7 +180,9 @@ fn has_or(node: &Node) -> bool {
     match access(node) {
         Node::Or(_) => true,
         Node::AndSorted(_) => false,
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => has_or(input),
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            has_or(input)
+        }
         Node::SortMerge { inputs, .. } => inputs.iter().any(has_or),
         _ => false,
     }
@@ -196,10 +198,13 @@ fn reads_wildcard_leaves(node: &Node) -> bool {
             .wildcard
             .as_ref()
             .is_some_and(|w| w.value_at.is_some()),
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => reads_wildcard_leaves(input),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().any(reads_wildcard_leaves)
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            reads_wildcard_leaves(input)
         }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().any(reads_wildcard_leaves),
         _ => false,
     }
 }
@@ -212,10 +217,13 @@ fn key_fields(node: &Node, out: &mut BTreeSet<String>) {
                 out.insert(field.split('.').next().unwrap_or(field).to_string());
             }
         }
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => key_fields(input, out),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().for_each(|n| key_fields(n, out))
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            key_fields(input, out)
         }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().for_each(|n| key_fields(n, out)),
         _ => {}
     }
 }
@@ -281,7 +289,7 @@ fn decode_fields(blob: &[u8], fields: &BTreeSet<String>) -> Option<Document> {
 
 /// The rows `node` returns, in the order they reach a sort or the client:
 /// a sort is passed through, since the store does the sorting.
-fn reached(node: &Node, env: &Env, count: usize) -> Vec<usize> {
+pub(super) fn reached(node: &Node, env: &Env, count: usize) -> Vec<usize> {
     let union = |inputs: &[Node]| {
         let mut seen = vec![false; count];
         let mut out = Vec::new();
@@ -306,10 +314,25 @@ fn reached(node: &Node, env: &Env, count: usize) -> Vec<usize> {
         }
         Node::Sort { input, .. } => reached(input, env, count),
         Node::Or(inputs) => union(inputs),
+        Node::TextOr(inputs) => env.text_or_order(union(inputs)),
+        Node::TextMatch { search, input } => {
+            let mut rows = reached(input, env, count);
+            rows.retain(|&r| env.text_matches(r, &search.argument));
+            rows
+        }
+        Node::Eof(_) => Vec::new(),
         and @ Node::AndSorted(_) => exec::rows(and, env),
         merge @ Node::SortMerge { .. } => exec::rows(merge, env),
         _ => (0..count).collect(),
     }
+}
+
+/// Whether a stored document matches `filter`.
+pub(super) fn row_matches(blob: &[u8], filter: &Document, ask: &Ask) -> Result<bool, StorageError> {
+    let doc = secantus_core::bsondoc::from_bytes(blob)
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+    secantus_core::query::matches(&doc, filter, ask.vars, ask.collation)
+        .map_err(super::stream::fault)
 }
 
 /// Whether the plan merges sorted scans. Which of two equal documents a
@@ -318,7 +341,9 @@ fn reached(node: &Node, env: &Env, count: usize) -> Vec<usize> {
 fn has_merge(node: &Node) -> bool {
     match access(node) {
         Node::SortMerge { .. } => true,
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => has_merge(input),
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            has_merge(input)
+        }
         Node::Or(inputs) => inputs.iter().any(has_merge),
         _ => false,
     }
@@ -329,10 +354,11 @@ fn filtered(node: &Node) -> bool {
     match access(node) {
         Node::IxScan(ix) => ix.filter.is_some(),
         Node::Fetch { filter, input } => filter.is_some() || filtered(input),
-        Node::Sort { input, .. } => filtered(input),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().any(filtered)
-        }
+        Node::Sort { input, .. } | Node::TextMatch { input, .. } => filtered(input),
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().any(filtered),
         Node::CollScan { filter, .. } => filter.is_some(),
         _ => false,
     }
@@ -405,6 +431,8 @@ fn env_for<'a>(
     coll: &str,
 ) -> Env<'a> {
     Env {
+        ends: (None, None),
+        rids: None,
         failed: None,
         vars: Some(vars),
         docs,
@@ -440,6 +468,8 @@ fn merge_ranks(
         return Ok(None);
     };
     let env = Env {
+        ends: (None, None),
+        rids: None,
         failed: None,
         vars: Some(ask.vars),
         docs: &docs,
@@ -709,15 +739,17 @@ fn trial_leaves<'n>(node: &'n Node, out: &mut Vec<&'n Node>) -> bool {
         }
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Projection { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::ReturnKey(input)
         | Node::SortKeyGenerator(input)
         | Node::Subplan(input) => trial_leaves(input, out),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().all(|n| trial_leaves(n, out))
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().all(|n| trial_leaves(n, out)),
         _ => false,
     }
 }
@@ -916,6 +948,8 @@ fn consult<'a>(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -1310,6 +1344,8 @@ pub(crate) fn through_cache(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: projects(ask),
+        read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -1343,7 +1379,11 @@ fn placed(rows: Rows, order: Vec<usize>) -> Rows {
 /// sorted by `ask.sort` when there is one. Documents that compare equal are
 /// where `std::sort` puts them when the sort has no limit, and where the
 /// top-k heap does under one (RM-860).
-fn sorted_over(storage: &dyn Storage, rows: Rows, ask: &Ask) -> Result<Rows, StorageError> {
+pub(super) fn sorted_over(
+    storage: &dyn Storage,
+    rows: Rows,
+    ask: &Ask,
+) -> Result<Rows, StorageError> {
     let Some(sort) = ask.sort else {
         return Ok(rows);
     };
@@ -1467,6 +1507,12 @@ pub(crate) fn stream_tried(
     )
 }
 
+/// Whether the query has a projection, for the planner alone: the documents
+/// are read whole.
+fn projects(ask: &Ask) -> bool {
+    ask.asked.projection.is_some_and(|p| !p.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn planned_stream(
     storage: &dyn Storage,
@@ -1511,6 +1557,8 @@ fn planned_stream(
         batch_size,
         keys_only: false,
         no_fields: false,
+        projected: projects(ask),
+        read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -1660,7 +1708,8 @@ pub(crate) fn subplanned(node: &Node) -> bool {
         | Node::Skip(_, input)
         | Node::ReturnKey(input)
         | Node::SortKeyGenerator(input)
-        | Node::Sort { input, .. } => subplanned(input),
+        | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. } => subplanned(input),
         _ => false,
     }
 }
@@ -1714,6 +1763,46 @@ pub(crate) fn near_stream(
     )))
 }
 
+/// `rows` as a scan of a whole text index meets them: a document by the first
+/// of its keys, and one with none not at all (measured 8.2.11, 2026-12-29).
+fn in_text_index_order(
+    rows: Rows,
+    spec: &secantus_core::fts::TextSpec,
+    key: &Document,
+) -> Result<Rows, StorageError> {
+    let backward: Vec<bool> = key
+        .values()
+        .map(|v| secantus_core::order::cmp(v, &Bson::Int32(0)).is_lt())
+        .collect();
+    let compare = |a: &Vec<Bson>, b: &Vec<Bson>| {
+        (a.iter().zip(b).zip(&backward))
+            .map(|((x, y), back)| {
+                let order = secantus_core::order::cmp(x, y);
+                if *back {
+                    order.reverse()
+                } else {
+                    order
+                }
+            })
+            .find(|order| order.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+    let mut keyed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let doc = secantus_core::bsondoc::from_bytes(&row.1)
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
+        let first = spec
+            .keys(&doc)
+            .ok()
+            .and_then(|keys| keys.into_iter().min_by(compare));
+        if let Some(first) = first {
+            keyed.push((first, row));
+        }
+    }
+    keyed.sort_by(|(a, x), (b, y)| compare(a, b).then_with(|| x.0.cmp(&y.0)));
+    Ok(keyed.into_iter().map(|(_, row)| row).collect())
+}
+
 /// The documents `ask` matches with their RecordIds, in mongod's order.
 /// `None`: the store does not offer the matched set for this collection, or
 /// the sort is one this does not read; the caller reads as it did before.
@@ -1724,6 +1813,9 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     // answered the oldest entry, where mongod answers the newest).
     if ask.db == "local" && ask.coll == "oplog.rs" {
         return Ok(None);
+    }
+    if crate::text::holds(ask.filter) {
+        return super::text::ordered(storage, ask);
     }
     if let Some(sort) = ask.sort {
         if !plain_sort(sort) {
@@ -1752,8 +1844,13 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         Some(_) => None,
         None => geo::hinted_geo(storage, ask.db, ask.coll, ask.hint)?,
     };
+    let hinted_text = match &near {
+        Some(_) => None,
+        None => geo::hinted_text(storage, ask.db, ask.coll, ask.hint)?,
+    };
     let store_hint = if near_index.is_some()
         || hinted_geo.is_some()
+        || hinted_text.is_some()
         || (near.is_none() && geo::hinted_whole_hashed(storage, ask.db, ask.coll, ask.hint)?)
     {
         None
@@ -1837,6 +1934,10 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         // Not a scan this reads: as the store reads it.
         return Ok(None);
     }
+    if let Some((spec, key)) = hinted_text {
+        let rows = in_text_index_order(rows, &spec, &key)?;
+        return Ok(Some(sorted_over(storage, rows, ask)?));
+    }
     if rows.len() < 2 {
         // mongod builds a lone document's sort key too, and refuses one it
         // cannot build (two parallel arrays, RM-332): sorting the one row is
@@ -1883,6 +1984,8 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: projects(ask),
+        read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -2030,6 +2133,8 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
             }
         }
         let env = Env {
+            ends: (None, None),
+            rids: None,
             failed: None,
             vars: Some(ask.vars),
             docs: &docs,
@@ -2219,6 +2324,8 @@ fn untried_plan(storage: &dyn Storage, ask: &Ask) -> Option<Node> {
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: projects(ask),
+        read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -2300,9 +2407,33 @@ pub(crate) fn plan_indexes(storage: &dyn Storage, ask: &Ask) -> Vec<String> {
 fn the_scan(node: &Node) -> Option<&super::node::IxScan> {
     match access(node) {
         Node::IxScan(ix) => Some(ix),
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => the_scan(input),
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            the_scan(input)
+        }
         _ => None,
     }
+}
+
+/// The first of a document's keys in a text index of `pattern`.
+pub(crate) fn first_text_key(
+    spec: &secantus_core::fts::TextSpec,
+    pattern: &Document,
+    doc: &Document,
+) -> Document {
+    let keys = spec.keys(doc).unwrap_or_default();
+    let ordered = |key: &Vec<Bson>| -> Vec<Vec<u8>> {
+        key.iter()
+            .zip(pattern.values())
+            .map(|(value, by)| {
+                let down = crate::util::as_i64(by).is_some_and(|by| by < 0);
+                exec::directed(value, down, None)
+            })
+            .collect()
+    };
+    keys.into_iter()
+        .min_by_key(ordered)
+        .map(|key| pattern.keys().cloned().zip(key).collect())
+        .unwrap_or_default()
 }
 
 /// mongod's `{$meta: "indexKey"}` for each of `docs`, the documents the
@@ -2320,6 +2451,13 @@ pub(crate) fn index_keys(
 ) -> Option<Vec<Document>> {
     let plan = untried_plan(storage, ask)?;
     let ix = the_scan(&plan)?;
+    if let Some(spec) = &ix.index.whole_text {
+        return Some(
+            docs.iter()
+                .map(|d| first_text_key(spec, &ix.index.key, d))
+                .collect(),
+        );
+    }
     if !ix.index.plain {
         return None;
     }
@@ -2369,10 +2507,13 @@ fn index_names(node: &Node, out: &mut Vec<String>) {
     match access(node) {
         Node::IxScan(ix) => out.push(ix.index.name.clone()),
         Node::Express { index, .. } => out.push(index.name.clone()),
-        Node::Fetch { input, .. } | Node::Sort { input, .. } => index_names(input, out),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().for_each(|n| index_names(n, out))
+        Node::Fetch { input, .. } | Node::Sort { input, .. } | Node::TextMatch { input, .. } => {
+            index_names(input, out)
         }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().for_each(|n| index_names(n, out)),
         _ => {}
     }
 }
@@ -2561,6 +2702,8 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -2600,6 +2743,7 @@ fn collection_scans(node: &Node) -> i64 {
         Node::CollScan { .. } => 1,
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::Projection { input, .. }
@@ -2609,9 +2753,10 @@ fn collection_scans(node: &Node) -> i64 {
         | Node::Count(input)
         | Node::Update(input)
         | Node::Delete { input, .. } => collection_scans(input),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().map(collection_scans).sum()
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().map(collection_scans).sum(),
         _ => 0,
     }
 }
@@ -2636,6 +2781,7 @@ fn used_indexes(node: &Node, out: &mut Vec<String>) {
         Node::IdHack(_) => out.push("_id_".to_string()),
         Node::Fetch { input, .. }
         | Node::Sort { input, .. }
+        | Node::TextMatch { input, .. }
         | Node::Skip(_, input)
         | Node::Limit(_, input)
         | Node::Projection { input, .. }
@@ -2645,9 +2791,10 @@ fn used_indexes(node: &Node, out: &mut Vec<String>) {
         | Node::Count(input)
         | Node::Update(input)
         | Node::Delete { input, .. } => used_indexes(input, out),
-        Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
-            inputs.iter().for_each(|n| used_indexes(n, out))
-        }
+        Node::Or(inputs)
+        | Node::TextOr(inputs)
+        | Node::AndSorted(inputs)
+        | Node::SortMerge { inputs, .. } => inputs.iter().for_each(|n| used_indexes(n, out)),
         _ => {}
     }
 }
@@ -3139,6 +3286,8 @@ fn counted_tried(
             plain: true,
             geo: None,
             wildcard: None,
+            text: None,
+            whole_text: None,
             clustered: None,
         })];
     }
@@ -3177,6 +3326,8 @@ fn counted_tried(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
+        read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -3593,6 +3744,37 @@ pub(crate) fn write_selection(
     else {
         return Ok(None);
     };
+    if crate::text::holds(ask.filter) {
+        return super::text::selection(storage, ask, delete, multi, upsert).map(Some);
+    }
+    if let Some((spec, key)) = geo::hinted_text(storage, ask.db, ask.coll, ask.hint)? {
+        // Only the documents the index has entries for are read.
+        let of_one = Ask {
+            limit: i64::from(!multi),
+            ..*ask
+        };
+        let rows = ordered_rows(storage, &of_one)?.unwrap_or_default();
+        let mut keys_examined = 0;
+        for (_, blob) in &rows {
+            let doc = secantus_core::bsondoc::from_bytes(blob)
+                .map_err(|e| StorageError::Internal(e.to_string()))?;
+            keys_examined += spec.keys(&doc).map_or(0, |keys| keys.len() as i64);
+        }
+        return Ok(Some(Selection {
+            rids: rows.iter().map(|(rid, _)| rid.clone()).collect(),
+            first: rows.first().map(|(_, blob)| blob.clone()),
+            missed: rows.is_empty() && !upsert,
+            docs_examined: rows.len() as i64,
+            keys_examined,
+            matched: rows,
+            summary: format!(
+                "IXSCAN {}",
+                crate::argtypes::render_stage_value(&Bson::Document(key))
+            ),
+            run: None,
+            pending: None,
+        }));
+    }
     let started_ms = super::stream::clock_ms();
     let Some((plan, buffer)) = counted_tried(storage, ask, planned)? else {
         return Ok(None);
