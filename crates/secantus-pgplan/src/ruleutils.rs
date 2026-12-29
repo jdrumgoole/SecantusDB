@@ -6331,6 +6331,7 @@ pub fn trigger_when(
 
 /// `pg_get_ruledef` / `pg_rules.definition` for an INSERT / UPDATE /
 /// DELETE rule (`make_ruledef`), `pretty` as `pg_get_ruledef(rule, true)`.
+#[allow(clippy::too_many_arguments)]
 pub fn rule_def(
     name: &str,
     table: &str,

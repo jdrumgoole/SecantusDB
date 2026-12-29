@@ -21380,7 +21380,6 @@ fn integer_series_rows(
     };
     let rows = series
         .values()
-        .into_iter()
         .map(|v| {
             vec![if wide {
                 Bson::Int64(v)

@@ -13,8 +13,8 @@ copying anything. The design is in `tasks/plan-agent-cloud.md`.
   relays to it, and puts it back to sleep; an HTTP API creates, lists, branches
   and deletes databases.
 - `crates/secantus-cloud-worker`: one awake database in one process, which on
-  Linux gives up every file, network and program that is not its own database
-  before it opens it.
+  Linux gives up every file, network and program that is not its own database,
+  and every power of root's, before it opens it.
 - `crates/secantus-volume`: files over object storage (a directory or S3) as one
   ordered stream of segments. A lost host loses no acknowledged write, and a
   second writer is stopped before it can write.

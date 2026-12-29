@@ -86,7 +86,7 @@ impl NearestScan {
             .name
             .split_once(" on ")
             .map_or_else(|| sel.table.clone(), |(_, t)| t.to_string());
-        let mut node = PlanNode::new(&format!("Index Scan using {} on {table}", self.index));
+        let mut node = PlanNode::new(format!("Index Scan using {} on {table}", self.index));
         node.props = scan.props.clone();
         node.props.retain(|(k, _)| k != "Index Name");
         node.props

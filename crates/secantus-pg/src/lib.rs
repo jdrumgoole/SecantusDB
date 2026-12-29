@@ -9370,7 +9370,7 @@ impl PgHandler {
         let docs: Vec<Document> = match &agg.series {
             Some(series) => {
                 let mut docs = Vec::new();
-                for (i, v) in series.values().into_iter().enumerate() {
+                for (i, v) in series.values().enumerate() {
                     // A cancellation point every so many rows, as PostgreSQL's
                     // executor checks for interrupts row by row (RP-129).
                     if i % 64 == 63 {
@@ -48556,7 +48556,7 @@ impl PgHandler {
                 let in_sets = secantus_core::query::InSets::prepare(&sel.filter);
                 let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
                 let mut docs = Vec::new();
-                for (i, v) in series.values().into_iter().enumerate() {
+                for (i, v) in series.values().enumerate() {
                     // A cancellation point every so many rows, as PostgreSQL's
                     // executor checks for interrupts row by row (RP-129).
                     if i % 64 == 63 {

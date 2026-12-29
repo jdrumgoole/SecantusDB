@@ -90,7 +90,7 @@ fn a_composite_key_is_read_through_its_index_and_answers_as_a_scan() {
         // The same rows, in the order they were written.
         assert_eq!(got, scan, "{f}");
         assert_eq!(
-            st.count_matching("app", "t", &f, None).unwrap() as usize,
+            st.count_matching("app", "t", &f, None).unwrap(),
             scan.len(),
             "{f}"
         );
