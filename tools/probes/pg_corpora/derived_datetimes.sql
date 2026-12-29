@@ -54,7 +54,7 @@ select id, ts from c where ts = '2020-02-01 10:00:00.123457' order by 1
 update c set ts = x.ts from (select id, ts from p) x where x.id = 3 and c.id = 1
 select id, ts from c where id=1
 update c set ts = (select ts from p where id=2) where id=1 returning id, ts
-delete from c using (select ts from p where id=2) x where c.ts = x.ts returning c.id
+with d as (delete from c using (select ts from p where id=2) x where c.ts = x.ts returning c.id) select id from d order by id
 select id from p where ts = (select max(ts) from p where id<4)
 select id from p where ts in (select ts from c) order by 1
 select id from p where exists (select 1 from c where c.ts = p.ts) order by 1
@@ -132,3 +132,9 @@ select p.id from p, (select 1 as pid) c where p.id=c.pid and p.ts > '2019-01-01'
 set enable_hashjoin=off
 select p.id from p join c on p.id=c.pid where p.ts > '2019-01-01'
 SET search_path = public
+# Leave nothing for the next corpus's catalogue reads to find.
+set search_path = public
+set client_min_messages = warning
+drop schema if exists ddt cascade
+drop schema if exists ddt1 cascade
+drop schema if exists ddt2 cascade

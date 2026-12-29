@@ -477,6 +477,107 @@ impl PgHandler {
         Ok(())
     }
 
+    /// `DROP SEQUENCE`: what depends on the sequence `name` (a column's
+    /// default, a view) refuses the drop, or under CASCADE goes with it.
+    pub(crate) fn drop_sequence_dependents(&self, name: &str, cascade: bool) -> PgWireResult<()> {
+        let shown = secantus_pgplan::schemas::visible_name(name);
+        let found = self.normal_dependents_of(
+            &format!("sequence {shown}"),
+            &[(1259, self.sequence_relid(name), 0)],
+            cascade,
+        )?;
+        self.drop_found(&found)
+    }
+
+    /// Name each of `found` in the CASCADE's notice and drop it, what
+    /// depends on another first.
+    fn drop_found(&self, found: &[(String, Address)]) -> PgWireResult<()> {
+        let descs: Vec<String> = found.iter().map(|(d, _)| d.clone()).collect();
+        self.cascade_notice(&descs);
+        // Each one's DROP is written before any runs, while the catalogs
+        // still name them all.
+        let drops = found
+            .iter()
+            .rev()
+            .map(|(desc, object)| self.drop_statement_of(desc, *object))
+            .collect::<PgWireResult<Vec<_>>>()?;
+        for sql in drops {
+            self.internal_sql(&sql)?;
+        }
+        Ok(())
+    }
+
+    /// The statement that drops the object at an address, described `desc`.
+    fn drop_statement_of(&self, desc: &str, object: Address) -> PgWireResult<String> {
+        let (class, oid, sub) = object;
+        let row = |sql: String| -> PgWireResult<Vec<String>> {
+            Ok(self
+                .run_sql_rows(&sql, &[])?
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v.as_str().unwrap_or_default().to_string())
+                .collect())
+        };
+        // A relation's, a type's or a function's quoted, qualified name and
+        // its kind; for the parts of a relation, the part's name.
+        let named = match class {
+            1259 => row(format!(
+                "select quote_ident(n.nspname) || '.' || quote_ident(c.relname), c.relkind::text, \
+                 (select quote_ident(attname) from pg_catalog.pg_attribute \
+                  where attrelid = c.oid and attnum = {sub}) \
+                 from pg_catalog.pg_class c \
+                 join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.oid = {oid}"
+            ))?,
+            1247 => row(format!(
+                "select quote_ident(n.nspname) || '.' || quote_ident(t.typname), t.typtype::text \
+                 from pg_catalog.pg_type t \
+                 join pg_catalog.pg_namespace n on n.oid = t.typnamespace where t.oid = {oid}"
+            ))?,
+            1255 => row(format!("select {oid}::regprocedure::text, 'f'"))?,
+            2604 => row(format!(
+                "select quote_ident(n.nspname) || '.' || quote_ident(c.relname), 'd', \
+                 quote_ident(a.attname) from pg_catalog.pg_attrdef d \
+                 join pg_catalog.pg_class c on c.oid = d.adrelid \
+                 join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+                 join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum = d.adnum \
+                 where d.oid = {oid}"
+            ))?,
+            2606 => row(format!(
+                "select quote_ident(n.nspname) || '.' || quote_ident(r.relname), 'c', \
+                 quote_ident(c.conname) from pg_catalog.pg_constraint c \
+                 join pg_catalog.pg_class r on r.oid = c.conrelid \
+                 join pg_catalog.pg_namespace n on n.oid = r.relnamespace where c.oid = {oid}"
+            ))?,
+            _ => Vec::new(),
+        };
+        let at = |i: usize| named.get(i).map_or("", String::as_str);
+        let (name, part) = (at(0), at(2));
+        Ok(match (class, at(1)) {
+            (1259, "c") if sub > 0 => format!("ALTER TYPE {name} DROP ATTRIBUTE IF EXISTS {part}"),
+            (1259, "r" | "p" | "f") if sub > 0 => {
+                format!("ALTER TABLE {name} DROP COLUMN IF EXISTS {part}")
+            }
+            (1259, "r" | "p") => format!("DROP TABLE IF EXISTS {name}"),
+            (1259, "f") => format!("DROP FOREIGN TABLE IF EXISTS {name}"),
+            (1259, "v") => format!("DROP VIEW IF EXISTS {name}"),
+            (1259, "m") => format!("DROP MATERIALIZED VIEW IF EXISTS {name}"),
+            (1259, "i" | "I") => format!("DROP INDEX IF EXISTS {name}"),
+            (1247, "d") => format!("DROP DOMAIN IF EXISTS {name}"),
+            (1247, _) if !name.is_empty() => format!("DROP TYPE IF EXISTS {name}"),
+            (1255, _) => format!("DROP ROUTINE IF EXISTS {name}"),
+            (2604, "d") => format!("ALTER TABLE {name} ALTER COLUMN {part} DROP DEFAULT"),
+            (2606, "c") => format!("ALTER TABLE {name} DROP CONSTRAINT IF EXISTS {part}"),
+            _ => {
+                return Err(PgHandler::user_error(
+                    "0A000",
+                    format!("dropping {desc} with what it depends on is not supported yet"),
+                ))
+            }
+        })
+    }
+
     /// The names of the indexes of `table` that go when column `name` of
     /// it (as `def` still describes it) is dropped: every index that
     /// depends on the column, directly (a key, an INCLUDE column, an

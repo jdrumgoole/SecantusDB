@@ -51,3 +51,7 @@ select '10.1.2.0/20'::cidr
 select '10.1.2.0/23'::cidr
 select '10.1.3.0/23'::cidr
 SET search_path = public
+# Leave nothing for the next corpus's catalogue reads to find.
+set search_path = public
+set client_min_messages = warning
+drop schema if exists nin cascade

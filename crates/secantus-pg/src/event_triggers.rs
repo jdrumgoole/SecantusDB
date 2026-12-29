@@ -526,7 +526,7 @@ impl PgHandler {
             Statement::DropIndex { names, .. } => {
                 let indexes = self.index_relations();
                 for i in names {
-                    if let Some(ix) = indexes.iter().find(|ix| ix.name == *i) {
+                    if let Some(ix) = indexes.iter().find(|ix| ix.is_named(i)) {
                         out.push(Dropped::relation("index", ix.oid, i, true));
                     }
                 }

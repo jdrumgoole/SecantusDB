@@ -51,10 +51,16 @@ impl PgHandler {
     fn relation_name_free(&self, to: &str) -> PgWireResult<()> {
         let taken = self.lookup(to).is_some()
             || self.views()?.iter().any(|(n, _)| n == to)
-            || self.index_relations().iter().any(|ix| ix.name == to)
+            || self.index_relations().iter().any(|ix| ix.is_named(to))
             || self.sequence_doc(to)?.is_some();
         if taken {
-            return Err(error("42P07", format!("relation \"{to}\" already exists")));
+            return Err(error(
+                "42P07",
+                format!(
+                    "relation \"{}\" already exists",
+                    secantus_pgplan::schemas::relname_of(to)
+                ),
+            ));
         }
         Ok(())
     }
@@ -268,7 +274,7 @@ impl PgHandler {
                 format!("relation \"{index}\" does not exist"),
             ));
         };
-        self.relation_name_free(to)?;
+        self.relation_name_free(&secantus_pgplan::schemas::relation_key(&ix.schema(), to))?;
         let mut def = TableDef::clone(&ix.table);
         let table = def.name.clone();
         if ix.primary {

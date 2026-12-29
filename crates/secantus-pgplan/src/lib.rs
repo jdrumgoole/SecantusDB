@@ -655,6 +655,7 @@ pub enum Statement {
     DropSequence {
         names: Vec<String>,
         if_exists: bool,
+        cascade: bool,
     },
     /// `ALTER SEQUENCE`, which applies only the options it names.
     /// `ALTER SEQUENCE s OWNER TO r`.
@@ -17797,7 +17798,8 @@ pub fn resolve_fk_target(fk: &mut ForeignKey, target: &TableDef) -> Result<()> {
             ));
         }
         if pk.is_empty() {
-            return Err(Error::InvalidForeignKey(format!(
+            // undefined_object (`transformFkeyGetPrimaryKey`)
+            return Err(Error::UndefinedObject(format!(
                 "there is no primary key for referenced table \"{}\"",
                 target.name
             )));
@@ -52762,6 +52764,7 @@ fn plan_drop(d: &pg_query::protobuf::DropStmt) -> Result<Statement> {
         return Ok(Statement::DropSequence {
             names,
             if_exists: d.missing_ok,
+            cascade: DropBehavior::try_from(d.behavior) == Ok(DropBehavior::DropCascade),
         });
     }
     // `DROP INDEX` / `DROP VIEW`: each object is a List of name parts.
@@ -53625,6 +53628,11 @@ fn assign_value(value: Bson, source: &str, target: &str) -> Result<Bson> {
             if let Some(v) = timestamptz_as_local(&value, target)? {
                 return Ok(v);
             }
+        }
+        // Into the string types by `timestamptz_out`: the value alone would
+        // print as a `timestamp`, without its zone.
+        if matches!(target, "text" | "varchar" | "bpchar" | "name") {
+            return cast_value(Bson::String(typeout::cast_text(&value, source)), target);
         }
     }
     if source == "timestamptz[]" && target == "timestamptz[]" && matches!(value, Bson::Array(_)) {
@@ -55907,7 +55915,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                             }
                             _ => t.clone(),
                         };
-                        Bson::String(stored_names::shown(&text))
+                        Bson::String(stored_names::printed(&text))
                     })
             }));
         }
@@ -56099,7 +56107,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
             }) else {
                 return Ok(Bson::Null);
             };
-            let def = stored_names::shown(&def);
+            let def = stored_names::printed(&def);
             if column > 0 {
                 let key = index_def_keys(&def)
                     .into_iter()
