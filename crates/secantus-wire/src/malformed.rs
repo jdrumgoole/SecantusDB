@@ -300,6 +300,8 @@ fn column_is_valid(bytes: &[u8]) -> bool {
                 interleaved = true;
                 one_value(&mut r, 0x03)
             }
+            // Nor code with scope, since mongod 8.2.12.
+            0x0F => false,
             _ if literal => r.c_string().is_ok_and(<[u8]>::is_empty) && one_value(&mut r, control),
             // The low bits are how many blocks follow, less one.
             _ => r.skip(8 * (usize::from(control & 0x0F) + 1)).is_ok(),

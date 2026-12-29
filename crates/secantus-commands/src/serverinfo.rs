@@ -985,6 +985,8 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Int64(5),
         ),
+        // Since mongod 8.2.12.
+        (crate::ts_buckets::LAX_VALIDATOR, true, Bson::Boolean(false)),
         ("transactionLifetimeLimitSeconds", true, Bson::Int32(60)),
         ("ttlMonitorEnabled", true, Bson::Boolean(true)),
         ("ttlMonitorSleepSecs", true, Bson::Int32(60)),

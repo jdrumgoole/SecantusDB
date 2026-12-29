@@ -214,7 +214,7 @@ pub(crate) fn unpack(
         (_, Bson::Binary(b)) if b.subtype == BinarySubtype::Column => Ahead::new(b.bytes.clone())
             .map(|v| Column::Compressed(Box::new(v)))
             .map_err(|e| why.of(e.code, e.message)),
-        _ => Err(why.of(5857700, "Invalid BSON type for column")),
+        _ => Err(why.of(364, "Invalid BSON type for column")),
     };
     let none = match time {
         // The rows are counted from the object's size, eleven bytes to a
@@ -366,15 +366,7 @@ impl Iterator for Unpacked {
 
 /// A decoded column value as BSON.
 fn value_of(v: &secantus_core::bsoncolumn::Value) -> Result<Bson, CommandError> {
-    let mut raw = Vec::with_capacity(v.value.len() + 7);
-    raw.extend_from_slice(&((v.value.len() + 7) as i32).to_le_bytes());
-    raw.push(v.ty);
-    raw.push(0);
-    raw.extend_from_slice(&v.value);
-    raw.push(0);
-    let doc = decode(&raw)?;
-    doc.get("")
-        .cloned()
+    v.to_bson()
         .ok_or_else(|| CommandError::new(8, "UnknownError", "an empty column value"))
 }
 
@@ -483,6 +475,7 @@ pub(crate) fn insert(
     coll: &str,
     batches: Vec<Vec<crate::bucket_catalog::Measurement>>,
     expiry: crate::bucket_catalog::Expiry,
+    lax: bool,
 ) -> Result<std::collections::HashMap<usize, crate::bucket_catalog::Outcome>, CommandError> {
     let Some(layout) = layout_of(storage, db, coll) else {
         return Err(CommandError::new(
@@ -503,6 +496,7 @@ pub(crate) fn insert(
         coll,
         layout: &layout,
         expiry,
+        lax,
     };
     let own;
     let catalog = match storage.bucket_catalog() {
@@ -556,6 +550,7 @@ pub(crate) fn insert_or_fail(
         coll,
         vec![batch],
         crate::bucket_catalog::Expiry::default(),
+        false,
     )?;
     let mut failed: Vec<(usize, CommandError)> = outcomes
         .into_iter()
@@ -563,7 +558,17 @@ pub(crate) fn insert_or_fail(
         .collect();
     failed.sort_by_key(|(i, _)| *i);
     match failed.into_iter().next() {
-        Some((_, e)) => Err(e),
+        Some((_, mut e)) => {
+            if e.code == 364 {
+                e.errmsg = format!(
+                    "{}{db}.{} :: caused by :: {}",
+                    crate::crud::TS_INSERT_FAILED,
+                    buckets_ns(coll),
+                    e.errmsg
+                );
+            }
+            Err(e)
+        }
         None => Ok(()),
     }
 }

@@ -77,24 +77,6 @@ impl Layout {
     }
 }
 
-/// `v` with the keys of every document in it sorted, as `mongod` keeps a
-/// meta value: `{b: 1, a: 2}` and `{a: 2, b: 1}` are one series.
-pub(crate) fn sorted_keys(v: &Bson) -> Bson {
-    match v {
-        Bson::Document(d) => {
-            let mut keys: Vec<&String> = d.keys().collect();
-            keys.sort();
-            let mut out = Document::new();
-            for k in keys {
-                out.insert(k.clone(), sorted_keys(&d[k]));
-            }
-            Bson::Document(out)
-        }
-        Bson::Array(a) => Bson::Array(a.iter().map(sorted_keys).collect()),
-        other => other.clone(),
-    }
-}
-
 /// What a bucket's measurements have held at each path, as `mongod`'s
 /// bucket catalog tracks it (`timeseries::bucket_catalog::Schema`, 8.2): a
 /// scalar by its canonical type (every number is one type, so is every
@@ -212,45 +194,6 @@ impl Schema {
         doc.iter()
             .filter(|(k, _)| layout.meta.as_deref() != Some(k.as_str()))
             .all(|(k, v)| Self::field(fields, k).update(v))
-    }
-}
-
-/// Fold `v` into a bucket's running minimum (or maximum) for one field.
-/// Documents fold field by field and arrays element by element, as `mongod`
-/// computes `control.min` / `control.max`; anything else is compared whole.
-pub(crate) fn fold(acc: Option<Bson>, v: &Bson, want_max: bool) -> Bson {
-    let Some(acc) = acc else {
-        return v.clone();
-    };
-    match (acc, v) {
-        (Bson::Document(mut a), Bson::Document(b)) => {
-            for (k, bv) in b {
-                let folded = fold(a.remove(k), bv, want_max);
-                a.insert(k.clone(), folded);
-            }
-            Bson::Document(a)
-        }
-        (Bson::Array(a), Bson::Array(b)) => {
-            let mut a = a.into_iter();
-            let mut out = Vec::new();
-            for bv in b {
-                out.push(fold(a.next(), bv, want_max));
-            }
-            out.extend(a);
-            Bson::Array(out)
-        }
-        (acc, v) => {
-            let wanted = if want_max {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
-            if secantus_core::order::cmp(v, &acc) == wanted {
-                v.clone()
-            } else {
-                acc
-            }
-        }
     }
 }
 
@@ -1250,15 +1193,38 @@ pub(crate) fn unpack_stage(ts: &Document) -> Document {
     secantus_core::viewdefs::unpack_stage(ts)
 }
 
-/// The validator of `coll`, when it is the buckets of a time-series
-/// collection.
+pub(crate) use secantus_core::buckets::{fold, sorted_keys};
+
+/// Turns [`strict_validator`] off, for the schema alone ([`validator`]).
+pub(crate) const LAX_VALIDATOR: &str = "timeseriesDisableStrictBucketValidator";
+
+/// Whether the server parameter that does so is set.
+pub(crate) fn lax(ctx: &crate::CommandContext) -> bool {
+    ctx.server_params
+        .as_ref()
+        .is_some_and(|p| p.flag(LAX_VALIDATOR, false))
+}
+
+/// What a bucket written by hand into `coll` is held to, when that is the
+/// buckets of a time-series collection: its own contents, as `mongod` 8.2.12
+/// checks them, or with `lax` the bucket schema alone.
 pub(crate) fn validator_of(
     storage: &dyn crate::storage::Storage,
+    lax: bool,
     db: &str,
     coll: &str,
 ) -> Option<Document> {
     let (_, options) = bucketed(storage, db, coll)?;
-    Some(validator(&Layout::of(&options)?.time))
+    let layout = Layout::of(&options)?;
+    if lax {
+        return Some(validator(&layout.time));
+    }
+    Some(secantus_core::buckets::strict_validator(
+        &layout.time,
+        layout.rounding_ms,
+        layout.span_ms,
+        options.get_document("collation").ok(),
+    ))
 }
 
 /// The validator `mongod` gives `system.buckets.<name>`.

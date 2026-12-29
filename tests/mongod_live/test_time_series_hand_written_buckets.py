@@ -8,19 +8,25 @@ in every message (378), holds inserts and updates to the buckets' validator
 Here a column of a few kilobytes could take the server's memory, a deeply
 nested one its stack, and an update could write any shape at all
 (measured 8.2.11, 2026-12-29).
+
+From 8.2.12 (SERVER-118985) mongod also holds a bucket to its own contents:
+its times, counts, minima and maxima. The tests of reading a bucket that is
+wrong write it with `bypassDocumentValidation`, which stores it on either.
 """
 
 from __future__ import annotations
 
 import copy
 import datetime as dt
+import re
 import struct
 import time
 from typing import Any
 
 import pytest
-from bson import Binary, Int64, ObjectId
+from bson import Binary, Code, Int64, ObjectId
 from bson.datetime_ms import DatetimeMS
+from pymongo.errors import OperationFailure
 
 from tests.backlog.conftest import mongo_answer
 from tests.mongod_live.conftest import same
@@ -28,6 +34,7 @@ from tests.mongod_live.conftest import same
 T = dt.datetime(2024, 1, 1)
 _MS = int((T - dt.datetime(1970, 1, 1)).total_seconds() * 1000)
 _ID = ObjectId("659200800000000000000001")
+_OTHER = ObjectId("659200800000000000000002")
 
 
 def lit(value: int) -> bytes:
@@ -80,9 +87,35 @@ def both(rust: Any, mongod: Any, name: str, run: Any) -> None:
     same(*got)
 
 
+def store(buckets: Any, doc: dict) -> None:
+    buckets.database.get_collection(buckets.name).insert_many(
+        [copy.deepcopy(doc)], bypass_document_validation=True
+    )
+
+
+def _of_reopening(stat: str) -> bool:
+    return "eopen" in stat or stat in ("numBucketsFrozen", "numBucketsQueried")
+
+
 def series(db: Any, name: str = "ts") -> Any:
     db.create_collection(name, timeseries={"timeField": "t", "metaField": "m"})
     return db[f"system.buckets.{name}"]
+
+
+def needs_strict(mongod: Any) -> None:
+    """The reference is a mongod that checks a bucket's contents. CI's is."""
+    if mongod.server_info()["versionArray"][:3] < [8, 2, 12]:
+        pytest.skip("mongod before 8.2.12 holds a bucket to its schema alone (SERVER-118985)")
+
+
+def any_field(answer: Any) -> Any:
+    """mongod checks a bucket's fields in the order of a hash seeded for each
+    process, so which of several it names first is not an answer."""
+    if isinstance(answer, str):
+        return re.sub(r"(count for field )'\w+'", r"\1'F'", answer)
+    if isinstance(answer, tuple):
+        return tuple(any_field(a) for a in answer)
+    return answer
 
 
 _REF = struct.pack("<i", 19) + b"\x10a\0\1\0\0\0\x10b\0\1\0\0\0\0"
@@ -161,21 +194,26 @@ UPDATES: dict[str, Any] = {
 
 @pytest.mark.parametrize("bypass", [False, True])
 def test_an_update_of_a_bucket_is_validated(rust_mongo: Any, mongod: Any, bypass: bool) -> None:
+    if not bypass:
+        needs_strict(mongod)
+
     def run(db: Any) -> dict:
         buckets = series(db)
-        db.ts.insert_many([{"t": T, "x": 1}, {"t": T, "x": 5}])
-        good = buckets.find_one()
+        db.ts.insert_many([{"_id": i, "t": T, "x": x} for i, x in enumerate((1, 5))])
+        good = {**buckets.find_one(), "_id": _ID}
+        buckets.delete_many({})
+        buckets.insert_one(good)
         out = {}
         for name, u in UPDATES.items():
             for upsert in (False, True):
-                q = {"_id": _ID if upsert else good["_id"]}
+                q = {"_id": _OTHER if upsert else good["_id"]}
                 reply = db.command(
                     "update",
                     buckets.name,
                     updates=[{"q": q, "u": u, "upsert": upsert}],
                     bypassDocumentValidation=bypass,
                 )
-                errors = [(e["code"], e["errmsg"]) for e in reply.get("writeErrors", [])]
+                errors = [(e["code"], any_field(e["errmsg"])) for e in reply.get("writeErrors", [])]
                 out[f"{name} upsert={upsert}"] = (reply["n"], errors)
                 buckets.delete_many({"_id": {"$ne": good["_id"]}}, comment="reset")
                 if not errors and not upsert:
@@ -190,6 +228,7 @@ def test_an_update_of_a_bucket_is_validated(rust_mongo: Any, mongod: Any, bypass
                     bypassDocumentValidation=bypass,
                 )["ok"]
             )
+            out[f"{name} findAndModify"] = any_field(out[f"{name} findAndModify"])
             buckets.delete_many({})
             buckets.insert_one(good)
         return out
@@ -238,10 +277,11 @@ def test_a_hand_written_bucket_is_read_and_reopened(
 ) -> None:
     """What its measurements are, or the error reading them; then what an
     insert its window covers does with it."""
+    needs_strict(mongod)
 
     def run(db: Any) -> dict:
         buckets = series(db)
-        buckets.insert_one(copy.deepcopy(BUCKETS[name]))
+        store(buckets, BUCKETS[name])
         out: dict[str, Any] = {"read": mongo_answer(lambda: list(db.ts.find({}, {"_id": 0})))}
         out["project"] = mongo_answer(
             lambda: list(db.ts.aggregate([{"$project": {"x": 1, "_id": 0}}]))
@@ -249,7 +289,9 @@ def test_a_hand_written_bucket_is_read_and_reopened(
         out["insert"] = mongo_answer(lambda: db.ts.insert_one({"t": T, "x": 4}).acknowledged)
         out["buckets"] = buckets.count_documents({})
         stats = db.command("collStats", "ts")["timeseries"]
-        out["reopened"] = {k: v for k, v in stats.items() if "eopen" in k}
+        out["reopened"] = {k: v for k, v in stats.items() if _of_reopening(k)}
+        # An uncompressed bucket is compressed where it is, reopened or not.
+        out["version"] = buckets.find_one({"_id": _ID})["control"]["version"]
         return out
 
     both(rust_mongo, mongod, "hw_read", run)
@@ -260,7 +302,7 @@ def test_a_column_of_many_values_is_read_as_far_as_asked(rust_mongo: Any, mongod
 
     def run(db: Any) -> dict:
         data = {"t": column(date(), repeated(20)), "x": column(lit(7), repeated(20))}
-        series(db).insert_one(bucket(2, data, count=614401))
+        store(series(db), bucket(2, data, count=614401))
         group = [{"$group": {"_id": "$x", "n": {"$sum": 1}}}]
         return {
             "limit": list(db.ts.find({}, {"_id": 0}).limit(3)),
@@ -278,7 +320,7 @@ def test_a_column_costs_no_more_than_what_is_read_of_it(rust_mongo: Any) -> None
     rust_mongo.drop_database("hw_huge")
     db = rust_mongo["hw_huge"]
     data = {"t": column(date()), "x": column(lit(7), repeated(120_000))}
-    series(db).insert_one(bucket(2, data))
+    store(series(db), bucket(2, data))
     began = time.monotonic()
     assert [d["x"] for d in db.ts.find()] == [7]
     assert time.monotonic() - began < 10
@@ -460,3 +502,329 @@ def test_a_bypassed_bucket_still_needs_its_key(rust_mongo: Any, mongod: Any) -> 
         return out
 
     both(rust_mongo, mongod, "hw_bypass", run)
+
+
+def _changed(base: dict, *changes: tuple[str, Any]) -> dict:
+    """`base` with the values at dotted paths set, or with `...` removed."""
+    out = copy.deepcopy(base)
+    for path, value in changes:
+        *parents, last = path.split(".")
+        at = out
+        for p in parents:
+            at = at[p]
+        if value is ...:
+            del at[last]
+        else:
+            at[last] = value
+    return out
+
+
+def _uncompressed(*changes: tuple[str, Any]) -> dict:
+    ends = {"t": T, "x": 1}
+    base = {
+        "_id": _ID,
+        "control": {"version": 1, "min": dict(ends), "max": dict(ends)},
+        "data": {"t": {"0": T}, "x": {"0": 1}},
+    }
+    return _changed(base, *changes)
+
+
+_MINUTE = dt.timedelta(minutes=1)
+#: The collection each bucket goes to, and what is changed in a good one.
+CONTENTS: dict[str, tuple[str, list[tuple[str, Any]]]] = {
+    "a copy": ("ts", []),
+    "version 2.5": ("ts", [("control.version", 2.5)]),
+    "version 2.0": ("ts", [("control.version", 2.0)]),
+    "a long version": ("ts", [("control.version", Int64(2))]),
+    "no version": ("ts", [("control.version", ...)]),
+    "version 9 and a wrong min": ("ts", [("control.version", 9), ("control.min.x", 3)]),
+    "a count that wraps": ("ts", [("control.count", Int64(2**32 + 2))]),
+    "count 2.5": ("ts", [("control.count", 2.5)]),
+    "count true": ("ts", [("control.count", True)]),
+    "a wrong count": ("ts", [("control.count", 7)]),
+    "a wrong min": ("ts", [("control.min.x", 3)]),
+    "a wrong max": ("ts", [("control.max.x", 3)]),
+    "a min of another number type": ("ts", [("control.min.x", 1.0)]),
+    "a min of another type": ("ts", [("control.min.x", "a" * 200)]),
+    "a max that is an array": ("ts", [("control.max.x", [1, "z"])]),
+    "a min of a field with no data": ("ts", [("control.min.zz", 1)]),
+    "no min": ("ts", [("control.min", ...)]),
+    "a control array": ("ts", [("control", [1])]),
+    "a data array": ("ts", [("data", [1])]),
+    "a max before the min": ("ts", [("control.max.t", T - _MINUTE)]),
+    "a max past the span": ("ts", [("control.max.t", T + _MINUTE * 6000)]),
+    "a min that is not the _id's": ("ts", [("control.min.t", T + _MINUTE)]),
+    "times not a column": ("ts", [("data.t", 5)]),
+    "a column of no values": ("ts", [("data.x", Binary(b"\0", 7))]),
+    "a copy of objects": ("objects", []),
+    "an object's fields in another order": ("objects", [("control.min.x", {"b": 2, "a": 1})]),
+    "a wrong value in an object": ("objects", [("control.min.x", {"a": 1, "b": 1})]),
+    "a wrong name in an object": ("objects", [("control.min.x", {"a": 1, "c": 2})]),
+    "a copy of mixed types": ("mixed", []),
+    "mixed types the wrong way": ("mixed", [("control.min.x", "s"), ("control.max.x", 1)]),
+    "a copy under a collation": ("collated", []),
+    "equal under the collation": ("collated", [("control.min.x", "A")]),
+    "wrong under the collation": ("collated", [("control.min.x", "B")]),
+}
+UNCOMPRESSED: dict[str, dict] = {
+    "good": _uncompressed(),
+    "no times": _uncompressed(("data.t", {})),
+    "no values": _uncompressed(("data.x", {})),
+    "a column that is an array": _uncompressed(("data.x", [1])),
+    "a wrong min": _uncompressed(("control.min.x", 0)),
+    "a wrong max": _uncompressed(("control.max.x", {"a": [1, "s"]})),
+    "a time that is not one": _uncompressed(("data.t", {"0": T, "1": 5})),
+    "a wrong latest time": _uncompressed(("control.max.t", T + _MINUTE)),
+    "a row named +1": _uncompressed(("data.x", {"+1": 1})),
+    "a row past an int": _uncompressed(("data.x", {"99999999999": 1})),
+    "a row with no name": _uncompressed(("data.x", {"": 1})),
+    "no time column": _uncompressed(("data.t", ...)),
+    "a column under another name": _uncompressed(("data", {"t": {"0": T}, "y": {"0": 1}})),
+}
+
+
+def _originals(db: Any) -> dict[str, dict]:
+    """A good bucket of each collection `CONTENTS` names, as `_ID`."""
+    rows: dict[str, list] = {
+        "ts": [1, 5],
+        "objects": [{"a": 1, "b": 5}, {"b": 2, "a": 3}],
+        "mixed": [1, "s"],
+        "collated": ["a", "B"],
+    }
+    out = {}
+    for name, values in rows.items():
+        extra = {"collation": {"locale": "en", "strength": 1}} if name == "collated" else {}
+        db.create_collection(name, timeseries={"timeField": "t", "metaField": "m"}, **extra)
+        db[name].insert_many([{"_id": i, "t": T, "x": x} for i, x in enumerate(values)])
+        stored = db[f"system.buckets.{name}"].find_one()
+        # mongod writes the columns in the order of its hash, too.
+        out[name] = {**stored, "_id": _ID, "data": dict(sorted(stored["data"].items()))}
+    return out
+
+
+def test_a_bucket_is_held_to_its_contents(rust_mongo: Any, mongod: Any) -> None:
+    """Its times, counts, minima and maxima, on an insert."""
+    needs_strict(mongod)
+
+    def run(db: Any) -> dict:
+        good = _originals(db)
+        docs = {n: (c, _changed(good[c], *how)) for n, (c, how) in CONTENTS.items()}
+        docs |= {f"uncompressed {n}": ("ts", d) for n, d in UNCOMPRESSED.items()}
+        out = {}
+        for name, (coll, doc) in docs.items():
+            buckets = db[f"system.buckets.{coll}"]
+            reply = db.command("insert", buckets.name, documents=[doc])
+            out[name] = [
+                (e["code"], any_field(e["errmsg"]), e.get("errInfo"))
+                for e in reply.get("writeErrors", [])
+            ]
+            buckets.delete_many({"_id": _ID})
+        return out
+
+    both(rust_mongo, mongod, "hw_contents", run)
+
+
+def test_every_way_of_writing_a_bucket_is_checked(rust_mongo: Any, mongod_rs: Any) -> None:
+    """`bulkWrite`, `applyOps` and a transaction as much as a plain write."""
+    needs_strict(mongod_rs)
+
+    def run(db: Any) -> dict:
+        good = _originals(db)["ts"]
+        bad = _changed(good, ("control.min.x", 3))
+        buckets = db["system.buckets.ts"]
+        buckets.delete_many({})
+        buckets.insert_one({**good, "_id": _OTHER})
+        ns = f"{db.name}.{buckets.name}"
+        wrong = {"$set": {"control.min.x": 3}}
+        admin = db.client.admin
+
+        def bulk(op: dict) -> Any:
+            reply = admin.command("bulkWrite", 1, ops=[op], nsInfo=[{"ns": ns}])
+            return [
+                (r["ok"], r.get("code"), r.get("errmsg")) for r in reply["cursor"]["firstBatch"]
+            ]
+
+        def apply(entry: dict) -> Any:
+            try:
+                reply = admin.command("applyOps", [{"ns": ns, **entry}])
+            except OperationFailure as e:
+                reply = e.details
+            keys = ("ok", "applied", "results", "code", "errmsg", "errInfo")
+            return {k: reply[k] for k in keys if k in reply}
+
+        def in_transaction(command: dict) -> Any:
+            with db.client.start_session() as session:
+                session.start_transaction()
+                reply = db.command(command, session=session)
+                errors = [(e["code"], e["errmsg"]) for e in reply.get("writeErrors", [])]
+                committed = mongo_answer(session.commit_transaction)
+                return errors or committed
+
+        calls = {
+            "bulk insert": lambda: bulk({"insert": 0, "document": bad}),
+            "bulk update": lambda: bulk({"update": 0, "filter": {}, "updateMods": wrong}),
+            "applyOps insert": lambda: apply({"op": "i", "o": bad}),
+            "applyOps replace": lambda: apply({"op": "u", "o2": {"_id": _ID}, "o": bad}),
+            "applyOps good": lambda: apply({"op": "i", "o": good}),
+            "transaction insert": lambda: in_transaction(
+                {"insert": buckets.name, "documents": [good]}
+            ),
+            "transaction bad insert": lambda: in_transaction(
+                {"insert": buckets.name, "documents": [bad]}
+            ),
+            "transaction bad update": lambda: in_transaction(
+                {"update": buckets.name, "updates": [{"q": {}, "u": wrong}]}
+            ),
+            "transaction delete": lambda: in_transaction(
+                {"delete": buckets.name, "deletes": [{"q": {"_id": _ID}, "limit": 1}]}
+            ),
+        }
+        out = {}
+        for name, call in calls.items():
+            out[name] = (mongo_answer(call), buckets.count_documents({}))
+            buckets.delete_many({"_id": _ID})
+        return out
+
+    both(rust_mongo, mongod_rs, "hw_ways", run)
+
+
+@pytest.mark.parametrize("lax", [False, True])
+def test_a_bucket_is_reopened_when_its_contents_are_right(
+    rust_mongo: Any, mongod: Any, lax: bool
+) -> None:
+    """An insert goes into a stored bucket only if that passes the check."""
+    needs_strict(mongod)
+    ends = {"min": {"t": T, "x": 1}, "max": {"t": T, "x": 2}}
+    whole = {"t": column(date(), date()), "x": column(lit(1), lit(2))}
+    rows = {"t": {"0": T, "1": T}, "x": {"0": 1, "1": 2}}
+    shapes = {
+        "compressed": bucket(2, whole, count=2, **ends),
+        "out of order": bucket(3, whole, count=2, **ends),
+        "uncompressed": bucket(1, rows, **ends),
+        "a wrong max": bucket(2, whole, count=2, min=ends["min"], max={"t": T, "x": 9}),
+        "closed": bucket(2, whole, count=2, closed=True, **ends),
+        "said not to be closed": bucket(2, whole, count=2, closed=False, **ends),
+        "uncompressed, not closed": bucket(1, rows, closed=False, **ends),
+        "uncompressed, a wrong max": bucket(1, rows, min=ends["min"], max={"t": T, "x": 9}),
+    }
+
+    def run(db: Any) -> dict:
+        admin = db.client.admin
+        buckets = series(db)
+        out = {}
+        flag = "timeseriesDisableStrictBucketValidator"
+        admin.command("setParameter", 1, **{flag: lax})
+        try:
+            for name, doc in shapes.items():
+                store(buckets, doc)
+                db.ts.insert_one({"t": T, "x": 4})
+                stats = db.command("collStats", "ts")["timeseries"]
+                control = dict((buckets.find_one({"_id": _ID}) or {})["control"])
+                del control["min"], control["max"]
+                out[name] = (
+                    list(control.items()),
+                    buckets.count_documents({}),
+                    sorted(d["x"] for d in db.ts.find()),
+                    {k: v for k, v in stats.items() if _of_reopening(k)},
+                )
+                buckets.delete_many({})
+        finally:
+            admin.command("setParameter", 1, **{flag: False})
+        return out
+
+    both(rust_mongo, mongod, "hw_reopen", run)
+
+
+def test_the_check_of_contents_can_be_turned_off(rust_mongo: Any, mongod: Any) -> None:
+    needs_strict(mongod)
+    name = "timeseriesDisableStrictBucketValidator"
+
+    def run(db: Any) -> dict:
+        admin = db.client.admin
+        bad = _changed(_originals(db)["ts"], ("control.min.x", 3))
+        out = {"default": admin.command("getParameter", 1, **{name: 1})[name]}
+        admin.command("setParameter", 1, **{name: True})
+        try:
+            for shape, doc in {
+                "contents": bad,
+                "schema": _changed(bad, ("_id", _OTHER), ("control.zz", 1)),
+            }.items():
+                reply = db.command("insert", "system.buckets.ts", documents=[doc])
+                out[shape] = [(e["code"], e["errmsg"]) for e in reply.get("writeErrors", [])]
+        finally:
+            admin.command("setParameter", 1, **{name: False})
+        return out
+
+    both(rust_mongo, mongod, "hw_lax", run)
+
+
+@pytest.mark.parametrize("how", ["update", "delete"])
+@pytest.mark.parametrize("through", ["bulkWrite", "applyOps"])
+def test_a_measurement_does_not_join_a_bucket_changed_under_it(
+    rust_mongo: Any, mongod: Any, how: str, through: str
+) -> None:
+    """The server's memory of an open bucket goes when a client writes it: a
+    measurement went into one just closed."""
+
+    def run(db: Any) -> Any:
+        buckets = series(db)
+        ns = f"{db.name}.{buckets.name}"
+        db.ts.insert_one({"_id": 1, "t": T, "m": 1, "x": 1})
+        key = {"_id": buckets.find_one()["_id"]}
+        closed = {"$set": {"control.closed": True}}
+        if through == "bulkWrite":
+            op = (
+                {"update": 0, "filter": key, "updateMods": closed}
+                if how == "update"
+                else {"delete": 0, "filter": key}
+            )
+            db.client.admin.command("bulkWrite", 1, ops=[op], nsInfo=[{"ns": ns}])
+        else:
+            diff = {"$v": 2, "diff": {"scontrol": {"i": {"closed": True}}}}
+            entry = {"op": "u", "o2": key, "o": diff} if how == "update" else {"op": "d", "o": key}
+            db.client.admin.command("applyOps", [{"ns": ns, **entry}])
+        db.ts.insert_one({"_id": 2, "t": T, "m": 1, "x": 2})
+        return buckets.count_documents({}), sorted(d["x"] for d in db.ts.find())
+
+    both(rust_mongo, mongod, "hw_forget", run)
+
+
+def test_code_with_scope_fails_a_time_series_insert(rust_mongo: Any, mongod: Any) -> None:
+    """A column holds none (SERVER-129139): an ordered insert stores nothing.
+    In the meta field, or inside another value, it is stored."""
+    needs_strict(mongod)
+    code = Code("a", {"b": 1})
+
+    def run(db: Any) -> dict:
+        series(db)
+        good = {"t": T, "m": 1, "x": 1}
+        out = {}
+        for name, docs in {
+            "a value": [good, {**good, "x": code}],
+            "the meta": [{**good, "m": code}],
+            "inside a value": [{**good, "x": {"y": code}}],
+        }.items():
+            for command in ("insert", "bulkWrite"):
+                docs = [{"_id": i, **d} for i, d in enumerate(docs)]
+                if command == "insert":
+                    call = lambda docs=docs: db.command("insert", "ts", documents=docs)["n"]  # noqa: E731
+                else:
+                    call = lambda docs=docs: db.client.admin.command(  # noqa: E731
+                        "bulkWrite",
+                        1,
+                        ops=[{"insert": 0, "document": d} for d in docs],
+                        nsInfo=[{"ns": f"{db.name}.ts"}],
+                    )["nInserted"]
+                out[f"{name} {command}"] = (mongo_answer(call), db.ts.count_documents({}))
+                db["system.buckets.ts"].delete_many({})
+        column = Binary(b"\x0f\0" + struct.pack("<i", 18) + b"\2\0\0\0a\0\5\0\0\0\0\0", 7)
+        db.src.insert_one({"_id": 1, "t": T, "x": code})
+        into = {"db": db.name, "coll": "made", "timeseries": {"timeField": "t"}}
+        failed = mongo_answer(lambda: len(list(db.src.aggregate([{"$out": into}]))))
+        out["$out"] = (*failed[:2], re.sub(r"agg_out\.[0-9a-f-]+", "agg_out", str(failed[2])))
+        out["in a column"] = mongo_answer(
+            lambda: db.command("insert", "c", documents=[{"_id": 1, "a": column}])["n"]
+        )
+        return out
+
+    both(rust_mongo, mongod, "hw_code", run)

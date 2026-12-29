@@ -991,7 +991,12 @@ fn running_refusal(
         }
         _ => {}
     }
-    if is_write && coll.starts_with("system.") {
+    // mongod writes a time-series collection's buckets in a transaction
+    // (measured 8.2.12, 2026-12-29).
+    if is_write
+        && coll.starts_with("system.")
+        && !coll.starts_with(crate::ts_buckets::BUCKETS_PREFIX)
+    {
         return Some(CommandError::new(
             50791,
             "Location50791",

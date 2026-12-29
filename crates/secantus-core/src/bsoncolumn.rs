@@ -16,6 +16,12 @@
 //! Elements go in as their type byte and value bytes (the element without
 //! its field name).
 
+/// The BSON type of code with scope, which no column holds.
+pub const CODE_WITH_SCOPE: u8 = 0x0F;
+
+/// `mongod`'s message for one (`InvalidBSONColumn`, 364).
+pub const NO_CODE_WITH_SCOPE: &str = "CodeWScope is not a valid BSONColumn element type";
+
 /// One element: its BSON type byte and its value bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Element<'a> {
@@ -1930,6 +1936,19 @@ mod decoding {
         pub value: Vec<u8>,
     }
 
+    impl Value {
+        /// The value as BSON; `None` when its bytes are not a value.
+        pub fn to_bson(&self) -> Option<bson::Bson> {
+            let mut raw = Vec::with_capacity(self.value.len() + 7);
+            raw.extend_from_slice(&((self.value.len() + 7) as i32).to_le_bytes());
+            raw.push(self.ty);
+            raw.push(0);
+            raw.extend_from_slice(&self.value);
+            raw.push(0);
+            crate::bsondoc::from_bytes(&raw).ok()?.remove("")
+        }
+    }
+
     /// Why a column does not decode: `mongod`'s assertion code and message.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct DecodeError {
@@ -2255,6 +2274,14 @@ mod decoding {
             if is_literal_control(control) {
                 if buf.len() < 2 || buf[1] != 0 {
                     return Err(invalid(6067602));
+                }
+                // mongod's columns hold no code with scope since 8.2.12
+                // (SERVER-129139).
+                if control == CODE_WITH_SCOPE {
+                    return Err(DecodeError {
+                        code: 364,
+                        message: NO_CODE_WITH_SCOPE,
+                    });
                 }
                 let size = value_size(control, &buf[2..]).ok_or_else(|| invalid(6067602))?;
                 let v = Value {

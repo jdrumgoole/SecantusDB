@@ -29400,6 +29400,11 @@ fn validator_holds(
     // mongod evaluates a validator where no interrupt reaches it (RM-313):
     // an error here passes, and an interrupt must not read as one.
     let _opaque = secantus_core::deadline::opaque();
+    // Only the verdict is needed here; the command layer writes the message.
+    let unprinted = |_: &Bson| String::new();
+    if let Some(verdict) = secantus_core::buckets::strict_verdict(validator, doc, &unprinted) {
+        return Ok(verdict.is_none());
+    }
     Ok(query_matches(doc, validator, &Vars::new(), None).unwrap_or(true))
 }
 

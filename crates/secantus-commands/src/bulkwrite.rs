@@ -888,6 +888,11 @@ pub fn bulk_write(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // context rebound to that op's database, so bulk semantics cannot drift
         // from single-write semantics.
         ctx.db_name = db_name;
+        if kind != "insert" {
+            if let Some(storage) = ctx.storage.clone() {
+                crate::ts_bucket_ns::note_write(storage.as_ref(), &ctx.db_name, &coll, kind, &cmd);
+            }
+        }
         let reply = match kind {
             "insert" => crud::insert(&cmd, ctx),
             "update" => crud::update(&cmd, ctx),
@@ -898,6 +903,16 @@ pub fn bulk_write(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 
         let reply = match reply {
             Ok(r) => r,
+            // A time-series insert that fails as a whole fails the command
+            // (measured 8.2.12, 2026-12-29).
+            Err(mut err) if err.errmsg.starts_with(crud::TS_INSERT_FAILED) => {
+                err.errmsg = err.errmsg.replacen(
+                    crud::TS_INSERT_FAILED,
+                    "time-series insert in bulkWrite failed: ",
+                    1,
+                );
+                return Err(err);
+            }
             Err(err) => {
                 // A per-op failure, NOT a command failure: letting it escape
                 // would fail the whole batch and leave the driver with no
