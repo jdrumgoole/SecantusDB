@@ -96,6 +96,15 @@ pub struct TextRow {
     pub blob: Vec<u8>,
 }
 
+/// What a text search read.
+#[derive(Default)]
+pub struct TextRows {
+    pub rows: Vec<TextRow>,
+    /// The index entries it read, and the documents it fetched for them.
+    pub keys: i64,
+    pub docs: i64,
+}
+
 /// The documents a query matches, for a caller that orders them itself
 /// (`Storage::matching_rows`).
 #[derive(Debug, Default)]
@@ -1013,7 +1022,7 @@ pub trait Storage: Send + Sync {
         _db: &str,
         _coll: &str,
         _ask: &TextAsk,
-    ) -> Result<Option<Vec<TextRow>>, StorageError> {
+    ) -> Result<Option<TextRows>, StorageError> {
         Ok(None)
     }
 

@@ -4197,6 +4197,22 @@ pub(crate) struct Report {
     millis: i64,
 }
 
+impl Report {
+    /// A run whose stages counted `stats`, which took it to its end or, for
+    /// a write of one document, to that document.
+    pub(crate) fn of_run(stats: Stats) -> Self {
+        let work = stats.work.unwrap_or_default();
+        Report {
+            works: work.works,
+            advanced: work.advanced,
+            eof: work.eof,
+            eof_work: work.eof,
+            millis: 0,
+            stats,
+        }
+    }
+}
+
 /// mongod's `CommonStats` for a stage: every work advanced, needed more
 /// time, or returned EOF (the one that waits is told apart after:
 /// [`Stream::waited`]).

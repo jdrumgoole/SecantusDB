@@ -114,6 +114,7 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let filter = doc_field(doc, "query");
     if let Some((code, msg)) =
         crate::crud::parsed_text_problem(ctx.storage()?, &ctx.db_name, &coll, &filter)
+            .or_else(|| crate::text::read_problem(&filter, argtypes::given_hint(doc), None, false))
     {
         return Err(CommandError::new(
             code,
@@ -193,6 +194,9 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         };
         read.check_hint(storage, &ctx.db_name)?;
         crate::notablescan::check(ctx, &read)?;
+        let filter = crate::text::bind(storage, &ctx.db_name, &coll, &filter, false)
+            .map_err(crate::util::command_error)?;
+        let text = crate::text::holds(&filter);
         let ask = crate::explain::order::Ask {
             db: &ctx.db_name,
             coll: &coll,
@@ -212,7 +216,10 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             crate::util::read_error_on_namespace(e, "distinct", &format!("{}.{coll}", ctx.db_name))
         };
         // A plan that is a DISTINCT_SCAN answers from the index's keys.
-        let streamed = streamed_values(storage, &ask, &key).map_err(read_error)?;
+        let streamed = match text {
+            true => None,
+            false => streamed_values(storage, &ask, &key).map_err(read_error)?,
+        };
         let scanned = match streamed {
             Some((values, keys, docs, run, plan)) => {
                 examined = Some((keys, docs));
@@ -220,6 +227,7 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 summary = plan;
                 Some(values)
             }
+            None if text => None,
             None => {
                 crate::explain::distinct::scan_values(storage, &ask, &key).map_err(read_error)?
             }

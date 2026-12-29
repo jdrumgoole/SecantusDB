@@ -167,6 +167,22 @@ pub(crate) fn note_examined(keys: i64, docs: i64, summary: Option<String>) {
     });
 }
 
+/// The running command read its documents whole: what [`note_examined`]
+/// notes, and the first such read's plan summary and stages.
+pub(crate) fn note_whole_read(read: crate::ExecStats) {
+    EXAMINED.with(|e| {
+        let mut e = e.borrow_mut();
+        let stats = e.get_or_insert_with(Default::default);
+        stats.keys_examined += read.keys_examined;
+        stats.docs_examined += read.docs_examined;
+        stats.has_sort_stage |= read.has_sort_stage;
+        if stats.plan_summary.is_none() {
+            stats.plan_summary = read.plan_summary;
+            stats.exec_stages = read.exec_stages;
+        }
+    });
+}
+
 /// The running command's write read its documents so (RM-359): its
 /// profile entry's `execStats` is made from it once the write is done.
 pub(crate) fn note_write_run(run: Option<crate::explain::stream::WriteRun>) {

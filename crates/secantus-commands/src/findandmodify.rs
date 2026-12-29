@@ -333,11 +333,15 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     }
 
     let storage = ctx.storage()?;
-    // `$text` needs a text index, which this server cannot search: mongod's
-    // 27 (measured 8.2.11).
-    if let Some((code, errmsg)) =
-        crate::crud::text_query_problem(storage, &ctx.db_name, &coll, &query)
-    {
+    // `$text` needs a text index: mongod's 27 (measured 8.2.11).
+    if let Some((code, errmsg)) = crate::crud::text_write_problem(
+        storage,
+        &ctx.db_name,
+        &coll,
+        &query,
+        argtypes::given_hint(doc),
+        doc.get_document("sort").ok(),
+    ) {
         return Ok(
             CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
         );
@@ -381,6 +385,15 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     let let_vars = crate::util::command_let_vars(doc.get("let"), ctx);
     // mongod substitutes them before it plans a write's query too.
     let _constant_vars = secantus_core::expr_rewrite::constant_vars(&let_vars);
+    let query = crate::text::bind(
+        storage,
+        &ctx.db_name,
+        &coll,
+        &query,
+        sort.is_some_and(|s| crate::text::sort_by_score(s).1)
+            || fields.is_some_and(|f| f.values().any(crate::text::reads_score)),
+    )
+    .map_err(command_error)?;
     let collation = crate::util::effective_collation(storage, &ctx.db_name, &coll, doc)?;
     let _active = secantus_core::collation::activate(collation.as_ref());
     // A time-series collection's one `findAndModify`, a `remove`: the first
@@ -396,7 +409,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             collation.as_ref(),
         )?;
         let value = match gone.into_iter().next() {
-            Some(found) => project_value(found, fields, &query, &let_vars)?,
+            Some(found) => project_value(found, fields, &query, None, &let_vars)?,
             None => {
                 return Ok(doc! {
                     "lastErrorObject": { "n": 0 },
@@ -651,7 +664,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                     match outcome.post_image {
                         // The upserted doc, from the write itself — a re-`find`
                         // here races concurrent writers to the same doc.
-                        Some(post) => project_value(post, fields, &query, &let_vars)?,
+                        Some(post) => project_value(post, fields, &query, None, &let_vars)?,
                         None => Bson::Null,
                     }
                 } else {
@@ -688,6 +701,9 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         };
 
         let matched_doc = decode(&matched_bytes)?;
+        // The score it was found with, which a projection of the document as
+        // updated reads too (measured 8.2.11, 2026-12-29).
+        let score = crate::text::score(&query, &matched_doc);
         let matched_id = matched_doc.get("_id").cloned().unwrap_or(Bson::Null);
         // The write filter: the matched `_id` plus the original query re-asserted,
         // so the write only lands if the doc still satisfies the predicate.
@@ -721,7 +737,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                 crate::lock_manager::note_capped_record_lock()?;
             }
             crate::transactions::note_statement(0, crate::transactions::StmtRecord::Delete);
-            let value = project_value(matched_doc, fields, &query, &let_vars)?;
+            let value = project_value(matched_doc, fields, &query, score, &let_vars)?;
             // No `updatedExisting`: mongod reports it only for an UPDATE, and
             // drivers read `lastErrorObject` field by field.
             return Ok(doc! {
@@ -834,11 +850,11 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             match outcome.post_image {
                 // The post-image the write itself produced, captured under the
                 // storage lock — never a re-`find` a concurrent writer can beat.
-                Some(post) => project_value(post, fields, &query, &let_vars)?,
+                Some(post) => project_value(post, fields, &query, score, &let_vars)?,
                 None => Bson::Null,
             }
         } else {
-            project_value(matched_doc, fields, &query, &let_vars)?
+            project_value(matched_doc, fields, &query, score, &let_vars)?
         };
         return Ok(doc! {
             "lastErrorObject": { "n": 1, "updatedExisting": true },
@@ -901,43 +917,92 @@ fn decode(bytes: &[u8]) -> Result<Document, CommandError> {
         .map_err(|e| CommandError::new(1, "InternalError", format!("decode: {e}")))
 }
 
+/// [`project_value`] under a projection that reads the text score, which is
+/// missing without a `$text` (measured 8.2.11, 2026-12-29).
+fn project_with_score(
+    mut value: Document,
+    spec: &Document,
+    query: &Document,
+    score: Option<f64>,
+    vars: &Vars,
+) -> Result<Bson, CommandError> {
+    let mut whole: Vec<&str> = Vec::new();
+    let read: Document = spec
+        .iter()
+        .map(|(field, v)| {
+            let mut v = v.clone();
+            match secantus_core::projection::meta_spec(&v) {
+                Some("textScore" | "score") => whole.push(field),
+                _ => {
+                    crate::text::replace_score(&mut v);
+                }
+            }
+            (field.clone(), v)
+        })
+        .collect();
+    if let Some(score) = score {
+        value.insert(crate::text::SCORE, score);
+    }
+    // The metadata fields are left as they are given, which projects nothing.
+    let mut out = match project_plainly(value, &read, query, vars)? {
+        Bson::Document(out) => out,
+        other => return Ok(other),
+    };
+    out.remove(crate::text::SCORE);
+    if let Some(score) = score {
+        for field in whole {
+            secantus_core::aggregate::set_added_field(&mut out, field, &Bson::Double(score));
+        }
+    }
+    Ok(Bson::Document(out))
+}
+
 /// Apply the optional projection to a value document, returning it as `Bson`.
 fn project_value(
     value: Document,
     fields: Option<&Document>,
     query: &Document,
+    score: Option<f64>,
+    vars: &Vars,
+) -> Result<Bson, CommandError> {
+    if let Some(spec) = fields.filter(|f| f.values().any(crate::text::reads_score)) {
+        return project_with_score(value, spec, query, score, vars);
+    }
+    match fields {
+        Some(spec) if !spec.is_empty() => project_plainly(value, spec, query, vars),
+        _ => Ok(Bson::Document(value)),
+    }
+}
+
+fn project_plainly(
+    value: Document,
+    spec: &Document,
+    query: &Document,
     vars: &Vars,
 ) -> Result<Bson, CommandError> {
     let q = if query.is_empty() { None } else { Some(query) };
-    match fields {
-        Some(spec) if !spec.is_empty() => {
-            secantus_core::projection::apply_projection_with(&value, spec, q, vars)
-                .map(Bson::Document)
-                .map_err(|f| {
-                    // A Fallback carrying a mongod code is a real server error,
-                    // raised on the document: mongod's plan executor error
-                    // (measured 8.2.11, 2026-10-24). Only a bare Defer becomes
-                    // the generic refusal. Same treatment as `find` -- these
-                    // two share the engine, so a projection fix in one is a
-                    // fix in both.
-                    match f.as_mongo() {
-                        Some((code, msg)) => CommandError::new(
-                            code,
-                            crate::util::error_code_name(code),
-                            format!(
-                                "Plan executor error during findAndModify :: caused by :: {msg}"
-                            ),
-                        ),
-                        None => CommandError::new(
-                            2,
-                            "BadValue",
-                            "projection is not supported by the Rust server",
-                        ),
-                    }
-                })
-        }
-        _ => Ok(Bson::Document(value)),
-    }
+    secantus_core::projection::apply_projection_with(&value, spec, q, vars)
+        .map(Bson::Document)
+        .map_err(|f| {
+            // A Fallback carrying a mongod code is a real server error,
+            // raised on the document: mongod's plan executor error
+            // (measured 8.2.11, 2026-10-24). Only a bare Defer becomes
+            // the generic refusal. Same treatment as `find` -- these
+            // two share the engine, so a projection fix in one is a
+            // fix in both.
+            match f.as_mongo() {
+                Some((code, msg)) => CommandError::new(
+                    code,
+                    crate::util::error_code_name(code),
+                    format!("Plan executor error during findAndModify :: caused by :: {msg}"),
+                ),
+                None => CommandError::new(
+                    2,
+                    "BadValue",
+                    "projection is not supported by the Rust server",
+                ),
+            }
+        })
 }
 
 /// Shape a storage error into an `ok: 0` reply (findAndModify is single-doc, so

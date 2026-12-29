@@ -1073,7 +1073,7 @@ impl CmdStorage for StorageAdapter {
         db: &str,
         coll: &str,
         ask: &secantus_commands::storage::TextAsk,
-    ) -> Result<Option<Vec<secantus_commands::storage::TextRow>>, StorageError> {
+    ) -> Result<Option<secantus_commands::storage::TextRows>, StorageError> {
         let found = self
             .inner
             .text_rows(
@@ -1091,14 +1091,18 @@ impl CmdStorage for StorageAdapter {
             )
             .map_err(map_err)?;
         let mut view = self.sql_view(db, coll);
-        Ok(found.map(|rows| {
-            rows.into_iter()
+        Ok(found.map(|found| secantus_commands::storage::TextRows {
+            rows: found
+                .rows
+                .into_iter()
                 .map(|r| secantus_commands::storage::TextRow {
                     rid: r.rid,
                     score: r.score,
                     blob: view(r.blob),
                 })
-                .collect()
+                .collect(),
+            keys: found.keys,
+            docs: found.docs,
         }))
     }
 

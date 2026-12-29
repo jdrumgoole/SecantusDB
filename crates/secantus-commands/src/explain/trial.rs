@@ -1289,6 +1289,32 @@ pub(crate) fn commanded(plan: &Node, env: &Env, tried: i64) -> Option<Stats> {
     })
 }
 
+/// A `count`'s stage over a read that ran as `read`, `n` documents long.
+pub(crate) fn count_over(read: Stats, n: i64, skip: i64, limit: i64) -> Stats {
+    let below = read.work.unwrap_or_default();
+    // A count that has its limit is worked once more to end.
+    let full = limit > 0 && n >= skip + limit;
+    let works = below.works + i64::from(full);
+    let mut counted = (n - skip).max(0);
+    if limit > 0 {
+        counted = counted.min(limit);
+    }
+    let mut extra = Document::new();
+    extra.insert("nCounted", num(counted));
+    extra.insert("nSkipped", num(skip.min(n)));
+    Stats {
+        extra,
+        children: vec![read],
+        work: Some(WorkCounts {
+            works,
+            need_time: works - 1,
+            eof: true,
+            ..WorkCounts::default()
+        }),
+        ..Stats::default()
+    }
+}
+
 /// Adds one to the count `key` in `extra`.
 pub(crate) fn bump(extra: &mut Document, key: &str) {
     let n = extra.get(key).and_then(crate::util::as_i64).unwrap_or(0);

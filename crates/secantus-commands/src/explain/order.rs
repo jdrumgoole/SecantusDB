@@ -3672,6 +3672,9 @@ pub(crate) fn write_selection(
     else {
         return Ok(None);
     };
+    if crate::text::holds(ask.filter) {
+        return super::text::selection(storage, ask, delete, multi, upsert).map(Some);
+    }
     let started_ms = super::stream::clock_ms();
     let Some((plan, buffer)) = counted_tried(storage, ask, planned)? else {
         return Ok(None);

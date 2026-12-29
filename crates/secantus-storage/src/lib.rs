@@ -4661,6 +4661,15 @@ pub struct TextRow {
     pub blob: Vec<u8>,
 }
 
+/// What a text search read ([`Storage::text_rows`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextRows {
+    pub rows: Vec<TextRow>,
+    /// The index entries it read, and the documents it fetched for them.
+    pub keys: i64,
+    pub docs: i64,
+}
+
 /// True if any field of `key_spec` is array-valued in `doc` — either an array
 /// leaf or a dotted path descending through an array. That's the signal that
 /// marks an index multikey. Mirrors `storage._doc_makes_multikey`.
@@ -23309,7 +23318,7 @@ impl Storage {
     /// newest record first among equals), a document where it is first met.
     /// `None` when a block's rows lie over the store, or there is no such
     /// index.
-    pub fn text_rows(&self, db: &str, coll: &str, ask: &TextAsk) -> Result<Option<Vec<TextRow>>> {
+    pub fn text_rows(&self, db: &str, coll: &str, ask: &TextAsk) -> Result<Option<TextRows>> {
         if overlay_for(db, coll).is_some() {
             return Ok(None);
         }
@@ -23337,7 +23346,7 @@ impl Storage {
         db: &str,
         coll: &str,
         ask: &TextAsk,
-    ) -> Result<Option<Vec<TextRow>>> {
+    ) -> Result<Option<TextRows>> {
         if index_ident(session, db, coll, ask.index)?.is_none() {
             return Ok(None);
         }
@@ -23345,10 +23354,10 @@ impl Storage {
         let shape = self.index_shape(session, db, coll, ask.index)?;
         let docs = match open_doc_cursor(session, db, coll, None) {
             Ok(c) => c,
-            Err(e) if e.is_missing_table() => return Ok(Some(Vec::new())),
+            Err(e) if e.is_missing_table() => return Ok(Some(TextRows::default())),
             Err(e) => return Err(e.into()),
         };
-        let mut rows: Vec<TextRow> = Vec::new();
+        let mut found = TextRows::default();
         // Where each document met is in `rows`; `None` for one left out.
         let mut met: HashMap<RecordId, Option<usize>> = HashMap::new();
         for term in ask.terms {
@@ -23370,31 +23379,33 @@ impl Storage {
                     .and_then(Bson::as_f64)
                     .ok_or_else(|| StorageError::Internal("a text entry has no score".into()))?;
                 more = cur.prev()?;
+                found.keys += 1;
                 if let Some(seen) = met.get(&rid) {
                     if let Some(row) = seen {
-                        rows[*row].score += score;
+                        found.rows[*row].score += score;
                     }
                     continue;
                 }
                 docs.reset()?;
                 docs.set_key_ssq(db, coll, &rid);
                 docs.search()?;
+                found.docs += 1;
                 let blob = docs.get_value_u()?.as_slice().to_vec();
                 let raw = bson::RawDocument::from_bytes(&blob)
                     .map_err(|_| StorageError::QueryUnsupported)?;
                 let keep =
                     secantus_core::query::matches_raw(raw, ask.filter, ask.vars, ask.collation)
                         .map_err(query_fault)?;
-                met.insert(rid.clone(), keep.then_some(rows.len()));
+                met.insert(rid.clone(), keep.then_some(found.rows.len()));
                 if keep {
-                    rows.push(TextRow { rid, score, blob });
-                    if ask.max.is_some_and(|max| rows.len() >= max) {
-                        return Ok(Some(rows));
+                    found.rows.push(TextRow { rid, score, blob });
+                    if ask.max.is_some_and(|max| found.rows.len() >= max) {
+                        return Ok(Some(found));
                     }
                 }
             }
         }
-        Ok(Some(rows))
+        Ok(Some(found))
     }
 
     /// Up to `max` entries of index `name` (`_id_` too) as its table holds
