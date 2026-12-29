@@ -882,7 +882,8 @@ pub struct NearestOrder {
     pub query: Option<Vec<u8>>,
     /// The field the vector is stored in, when it is a column.
     pub field: Option<String>,
-    /// The vector as an expression over the table's columns.
+    /// The vector as an expression over the table's columns, when it is not
+    /// one of them.
     pub expression: String,
     /// The constant is a subquery's value, known only as the plan runs.
     pub from_subquery: bool,
@@ -896,7 +897,10 @@ impl NearestOrder {
             Distance::NegativeInnerProduct => "<#>",
             Distance::Cosine => "<=>",
         };
-        let query = self.query.as_deref().map_or("NULL".into(), |q| format!("'{}'", text(q)));
+        let query = self
+            .query
+            .as_deref()
+            .map_or("NULL".into(), |q| format!("'{}'", text(q)));
         let column = crate::scalar::quote_identifier(column);
         format!("({column} {op} {query}::vector)")
     }
@@ -947,7 +951,10 @@ impl NearestOrder {
             distance,
             query,
             field: column.map(|(_, f, _)| f.clone()),
-            expression: with_names(vector, fields, params)?,
+            expression: match column {
+                Some(_) => String::new(),
+                None => with_names(vector, fields, params)?,
+            },
             from_subquery,
         })
     }
@@ -1218,6 +1225,15 @@ fn fixed_value(node: &pg_query::protobuf::Node, params: &[Bson]) -> Option<Bson>
 /// `vector_out` of an expression that is one vector for every row.
 pub(crate) fn fixed_text(node: &pg_query::protobuf::Node) -> Option<String> {
     fixed_value(node, &[]).as_ref().and_then(data).map(text)
+}
+
+/// Is `e` a distance between vectors, by its operator?
+pub(crate) fn is_distance(e: &pg_query::protobuf::AExpr) -> bool {
+    in_use()
+        && e.name.last().is_some_and(|n| {
+            matches!(n.node.as_ref(), Some(N::String(s))
+                if Distance::of_operator(&s.sval).is_some())
+        })
 }
 
 /// Whether the extension has a binary operator `op`.

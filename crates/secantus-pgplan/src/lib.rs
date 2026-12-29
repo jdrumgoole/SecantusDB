@@ -48105,6 +48105,7 @@ pub fn catalog_param_types_opt(
                                 .and_then(|j| padded.get(j).cloned().flatten()),
                             Some(N::AConst(c)) => numeric_const_type(c),
                             Some(N::TypeCast(tc)) => tc.type_name.as_ref().map(type_name_of),
+                            Some(N::AExpr(d)) if vector::is_distance(d) => Some("float8".into()),
                             _ => None,
                         };
                         let resolved = other_type.zip(opname).and_then(|(t, op)| {
@@ -48115,6 +48116,15 @@ pub fn catalog_param_types_opt(
                         });
                         if let (Some(slot @ None), Some(t)) = (inferred.get_mut(i), resolved) {
                             *slot = Some(t);
+                        }
+                    }
+                }
+                // `transformLimitClause` makes both a bigint.
+                pg_query::NodeRef::SelectStmt(s) => {
+                    for n in [&s.limit_count, &s.limit_offset].into_iter().flatten() {
+                        if let Some(slot @ None) = param_index(n).and_then(|i| inferred.get_mut(i))
+                        {
+                            *slot = Some("int8".to_string());
                         }
                     }
                 }

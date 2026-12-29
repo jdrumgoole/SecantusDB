@@ -1,0 +1,305 @@
+-- What pgvector 0.6.0 answers with an hnsw index: see vector.rs.
+create extension vector;
+create table t (id int primary key, cat int, v vector(3), w vector);
+insert into t select i, i % 4, array[(i*7919 % 101) / 10.0, (i*104729 % 103) / 10.0, (i*1299709 % 107) / 10.0]::vector, array[i, 1, 2]::vector from generate_series(1, 400) i;
+insert into t values (1000, 0, null, '[1,2]');
+-- What it takes.
+create index tv on t using hnsw (v vector_l2_ops);
+create index tc on t using hnsw (v vector_cosine_ops) with (m=8, ef_construction=32);
+create index tp on t using hnsw (v vector_ip_ops) where cat = 3;
+create index tw on t using hnsw ((w::vector(3)) vector_l2_ops);
+  22000: expected 3 dimensions, not 2
+delete from t where id = 1000;
+create index tw on t using hnsw ((w::vector(3)) vector_l2_ops);
+select relname, amname, reloptions from pg_class c join pg_am a on a.oid = relam where relname in ('tv','tc','tp','tw') order by 1;
+  tc | hnsw | {m=8,ef_construction=32}
+  tp | hnsw | NULL
+  tv | hnsw | NULL
+  tw | hnsw | NULL
+create index on t using hnsw (v);
+  42704: data type vector has no default operator class for access method "hnsw"
+  hint: You must specify an operator class for the index or define a default operator class for the data type.
+create index on t using hnsw (w vector_l2_ops);
+  XX000: column does not have dimensions
+create index on t using hnsw (id);
+  42704: data type integer has no default operator class for access method "hnsw"
+  hint: You must specify an operator class for the index or define a default operator class for the data type.
+create index on t using hnsw (id vector_l2_ops);
+  42804: operator class "vector_l2_ops" does not accept data type integer
+create index on t using hnsw (v vector_ops);
+  42704: operator class "vector_ops" does not exist for access method "hnsw"
+create unique index on t using hnsw (v vector_l2_ops);
+  0A000: access method "hnsw" does not support unique indexes
+create index on t using hnsw (v vector_l2_ops, v vector_ip_ops);
+  0A000: access method "hnsw" does not support multicolumn indexes
+create index on t using hnsw (v vector_l2_ops) include (id);
+  0A000: access method "hnsw" does not support included columns
+create index on t using hnsw (v vector_l2_ops desc);
+  0A000: access method "hnsw" does not support ASC/DESC options
+create index on t using hnsw (v vector_l2_ops nulls first);
+  0A000: access method "hnsw" does not support NULLS FIRST/LAST options
+create index on t using hnsw (v vector_l2_ops) with (lists=3);
+  22023: unrecognized parameter "lists"
+create index on t using hnsw (v vector_l2_ops) with (m=1);
+  22023: value 1 out of bounds for option "m"
+  detail: Valid values are between "2" and "100".
+create index on t using hnsw (v vector_l2_ops) with (m=101);
+  22023: value 101 out of bounds for option "m"
+  detail: Valid values are between "2" and "100".
+create index on t using hnsw (v vector_l2_ops) with (ef_construction=3);
+  22023: value 3 out of bounds for option "ef_construction"
+  detail: Valid values are between "4" and "1000".
+create index on t using hnsw (v vector_l2_ops) with (ef_construction=1001);
+  22023: value 1001 out of bounds for option "ef_construction"
+  detail: Valid values are between "4" and "1000".
+create index on t using hnsw (v vector_l2_ops) with (m=16, ef_construction=31);
+  XX000: ef_construction must be greater than or equal to 2 * m
+create index on t using hnsw (v vector_l2_ops) with (m='abc');
+  22023: invalid value for integer option "m": abc
+create table wide (v vector(2001));
+create index on wide using hnsw (v vector_l2_ops);
+  XX000: column cannot have more than 2000 dimensions for hnsw index
+cluster t using tv;
+  0A000: cannot cluster on index "tv" because access method does not support clustering
+drop operator class vector_l2_ops using hnsw;
+  2BP01: cannot drop operator class vector_l2_ops for access method hnsw because extension vector requires it
+  hint: You can drop extension vector instead.
+set hnsw.ef_search = 0;
+  22023: 0 is outside the valid range for parameter "hnsw.ef_search" (1 .. 1000)
+set hnsw.ef_search = 1001;
+  22023: 1001 is outside the valid range for parameter "hnsw.ef_search" (1 .. 1000)
+set hnsw.foo = 1;
+  42602: invalid configuration parameter name "hnsw.foo"
+  detail: "hnsw" is a reserved prefix.
+show hnsw.ef_search;
+  40
+select setting, min_val, max_val, boot_val, context, short_desc, extra_desc from pg_settings where name = 'hnsw.ef_search';
+  40 | 1 | 1000 | 40 | user | Sets the size of the dynamic candidate list for search | Valid range is 1..1000.
+-- What uses it.
+analyze t;
+set enable_seqscan = off;
+explain (costs off) select id from t order by v <-> '[1,2,3]' limit 5;
+  Limit
+    ->  Index Scan using tv on t
+          Order By: (v <-> '[1,2,3]'::vector)
+select id, round((v <-> '[1,2,3]')::numeric, 6) from t order by v <-> '[1,2,3]' limit 5;
+  116 | 0.509902
+  79 | 0.911043
+  111 | 1.118034
+  121 | 1.187434
+  74 | 1.341641
+select id from t order by '[1,2,3]' <-> v limit 5;
+  116
+  79
+  111
+  121
+  74
+select id from t order by v operator(public.<->) '[1,2,3]' limit 2 offset 3;
+  121
+  74
+explain (costs off) select id from t order by v <=> '[1,2,3]' limit 5;
+  Limit
+    ->  Index Scan using tc on t
+          Order By: (v <=> '[1,2,3]'::vector)
+select id, round((v <=> '[1,2,3]')::numeric, 6) from t order by v <=> '[1,2,3]' limit 5;
+  198 | 0.000242
+  161 | 0.000553
+  311 | 0.001362
+  82 | 0.001362
+  119 | 0.001517
+explain (costs off) select id from t order by v <=> '[0,0,0]' limit 5;
+  Limit
+    ->  Index Scan using tc on t
+          Order By: (v <=> '[0,0,0]'::vector)
+explain (costs off) select id from t where cat = 3 order by v <#> '[1,2,3]' limit 5;
+  Limit
+    ->  Index Scan using tp on t
+          Order By: (v <#> '[1,2,3]'::vector)
+select id, round((v <#> '[1,2,3]')::numeric, 4) from t where cat = 3 order by v <#> '[1,2,3]' limit 5;
+  75 | -56.2000
+  295 | -55.6000
+  91 | -52.9000
+  43 | -52.3000
+  263 | -51.7000
+explain (costs off) select id from t where cat = 2 order by v <#> '[1,2,3]' limit 5;
+  Limit
+    ->  Sort
+          Sort Key: ((v <#> '[1,2,3]'::vector))
+          ->  Seq Scan on t
+                Filter: (cat = 2)
+explain (costs off) select id from t order by w::vector(3) <-> '[7,1,2]' limit 3;
+  Limit
+    ->  Index Scan using tw on t
+          Order By: ((w)::vector(3) <-> '[7,1,2]'::vector)
+select id from t order by w::vector(3) <-> '[7.1,1,2]' limit 3;
+  7
+  8
+  6
+explain (costs off) select id from t order by v <-> '[1,2,3]' desc limit 5;
+  Limit
+    ->  Sort
+          Sort Key: ((v <-> '[1,2,3]'::vector)) DESC
+          ->  Seq Scan on t
+explain (costs off) select id from t order by v <-> '[1,2,3]', id limit 5;
+  Limit
+    ->  Sort
+          Sort Key: ((v <-> '[1,2,3]'::vector)), id
+          ->  Seq Scan on t
+select id from t order by v <-> null, id limit 3;
+  1
+  2
+  3
+set hnsw.ef_search = 10;
+select count(*) from (select id from t order by v <-> '[1,2,3]' limit 100) s;
+  10
+select count(*) from (select id from t where cat = 1 order by v <-> '[1,2,3]' limit 100) s where id > 0 having count(*) < 10;
+  2
+reset hnsw.ef_search;
+create table c (id int primary key, name text);
+insert into c select i, 'c' || i from generate_series(0, 3) i;
+select t.id, c.name from t join c on c.id = t.cat order by t.v <-> '[1,2,3]' limit 4;
+  116 | c0
+  79 | c3
+  111 | c3
+  121 | c1
+select t.id, c.name from t left join c on c.id = t.cat and c.id < 2 order by t.v <-> '[1,2,3]' limit 4;
+  116 | c0
+  79 | NULL
+  111 | NULL
+  121 | c1
+select t.id from t join c on c.id = t.cat where c.name = 'c3' order by t.v <-> '[1,2,3]' limit 4;
+  79
+  111
+  271
+  303
+prepare near(vector) as select id from t order by v <-> $1 limit 3;
+execute near('[1,2,3]');
+  116
+  79
+  111
+execute near('[1,2]');
+  22000: different vector dimensions 2 and 3
+select (select id from t order by v <-> '[9,9,9]' limit 1), array(select id from t order by v <-> '[1,2,3]' limit 3);
+  113 | {116,79,111}
+with n as (select id, v <-> '[1,2,3]' d from t order by v <-> '[1,2,3]' limit 5) select id from n where d > 1 order by id;
+  74
+  111
+  121
+create function near(q vector) returns setof int language sql as $$ select id from t order by v <-> q limit 2 $$;
+select near('[1,2,3]');
+  116
+  79
+-- Writes.
+insert into t values (1001, 1, '[50,50,50]', '[1,1,1]'), (1002, 1, '[50,50,50]', '[1,1,1]');
+select id from t order by v <-> '[50,50,50]' limit 2;
+  1002
+  1001
+update t set v = '[60,60,60]' where id = 1001;
+select id from t order by v <-> '[60,60,60]' limit 1;
+  1001
+delete from t where id = 1002;
+select id from t order by v <-> '[60,60,60]' limit 1;
+  1001
+insert into t values (1003, 1, '[1,2]', null);
+  22000: expected 3 dimensions, not 2
+begin;
+insert into t values (1004, 1, '[70,70,70]', null);
+savepoint a;
+insert into t values (1005, 1, '[70,70,71]', null);
+rollback to a;
+select id from t order by v <-> '[70,70,71]' limit 1;
+  1004
+rollback;
+select id from t order by v <-> '[70,70,71]' limit 1;
+  1001
+vacuum t;
+select id from t order by v <-> '[70,70,71]' limit 1;
+  1001
+reindex index tv;
+reindex index concurrently tv;
+select id from t order by v <-> '[70,70,71]' limit 1;
+  1001
+alter index tv set (m=4, ef_construction=8);
+reindex index tv;
+select reloptions from pg_class where relname = 'tv';
+  {m=4,ef_construction=8}
+alter index tv set (m=1000);
+  22023: value 1000 out of bounds for option "m"
+  detail: Valid values are between "2" and "100".
+alter index tv rename to tv2;
+alter table t rename to t2;
+explain (costs off) select id from t2 order by v <-> '[1,2,3]' limit 5;
+  Limit
+    ->  Index Scan using tv2 on t2
+          Order By: (v <-> '[1,2,3]'::vector)
+select id from t2 order by v <-> '[70,70,71]' limit 1;
+  1001
+alter table t2 rename to t;
+vacuum full t;
+select id from t order by v <-> '[70,70,71]' limit 1;
+  1001
+alter table t alter column v type vector(2);
+  22000: expected 2 dimensions, not 3
+drop index tc;
+drop index tp;
+alter table t alter column v type vector(4) using (v::real[] || 0::real)::vector;
+select id from t order by v <-> '[60,60,60,1]' limit 1;
+  1001
+alter table t alter column v type vector;
+insert into t values (1006, 1, '[1,2]', null);
+  22000: different vector dimensions 2 and 4
+reindex index tv2;
+  XX000: column does not have dimensions
+truncate t;
+  XX000: column does not have dimensions
+alter table t alter column v type vector(4) using null;
+truncate t;
+select id from t order by v <-> '[60,60,60,1]' limit 1;
+insert into t values (1, 1, '[1,2,3,4]', null), (2, 2, null, null), (3, 3, '[4,3,2,1]', null);
+select id from t order by v <-> '[1,2,3,4]' limit 5;
+  1
+  3
+drop index tv2;
+explain (costs off) select id from t order by v <-> '[1,2,3,4]' limit 5;
+  Limit
+    ->  Sort
+          Sort Key: ((v <-> '[1,2,3,4]'::vector))
+          ->  Seq Scan on t
+drop table t;
+create table t (id int, v vector(2));
+insert into t select i, array[i, i]::vector from generate_series(1, 300) i;
+create index tv on t using hnsw (v vector_l2_ops);
+begin;
+truncate t;
+insert into t values (1, '[1,1]'), (2, '[200,200]');
+select id from t order by v <-> '[100,100]' limit 5;
+  1
+  2
+rollback;
+select id from t order by v <-> '[100.1,100.1]' limit 3;
+  100
+  101
+  99
+truncate t;
+insert into t values (1, '[1,1]'), (2, '[200,200]');
+select id from t order by v <-> '[100,100]' limit 5;
+  1
+  2
+-- The extension under a schema of its own.
+create schema s;
+create table u (v vector(2));
+create index uv on u using hnsw (v vector_l2_ops);
+alter extension vector set schema s;
+select indexdef from pg_indexes where indexname = 'uv';
+  CREATE INDEX uv ON public.u USING hnsw (v s.vector_l2_ops)
+explain (costs off) select * from u order by v operator(s.<->) '[1,2]' limit 1;
+  Limit
+    ->  Index Scan using uv on u
+          Order By: (v OPERATOR(s.<->) '[1,2]'::s.vector)
+set search_path = public, s;
+select indexdef from pg_indexes where indexname = 'uv';
+  CREATE INDEX uv ON public.u USING hnsw (v vector_l2_ops)
+select oid >= 16384 from pg_extension where extname = 'vector';
+  t
+drop extension vector cascade;
+select attname from pg_attribute where attrelid = 'u'::regclass and attnum > 0 and not attisdropped;

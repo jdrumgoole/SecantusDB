@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use bson::Document;
 use pgwire::api::results::{Response, Tag};
@@ -55,6 +56,7 @@ pub(crate) struct TakenIndex {
 
 /// An index scan that answers a SELECT's ORDER BY: the rows of the vectors
 /// nearest to a constant one.
+#[derive(Clone)]
 pub(crate) struct NearestScan {
     pub index: String,
     oid: i64,
@@ -62,11 +64,22 @@ pub(crate) struct NearestScan {
     dimensions: usize,
     /// The index's predicate implies the WHERE, which no row is tested by.
     implied: bool,
+    predicate: Option<String>,
     /// The scan's estimate, and its width where the table's is modelled.
     pub estimate: Option<Estimate>,
 }
 
 impl NearestScan {
+    /// The conditions of the WHERE its rows are tested by: not those the
+    /// index's predicate implies.
+    pub(crate) fn tested<Q: Clone>(&self, quals: &[(String, Q)]) -> Vec<(String, Q)> {
+        let holds = |(qual, _): &&(String, Q)| {
+            let implied = |p: &String| secantus_pgplan::predicate_implied(p, qual);
+            !self.implied && !self.predicate.as_ref().is_some_and(implied)
+        };
+        quals.iter().filter(holds).cloned().collect()
+    }
+
     /// Its node, for `scan`, the scan of the table a Sort would read.
     pub(crate) fn node(&self, sel: &Select, scan: &PlanNode, key: Option<String>) -> PlanNode {
         let table = scan
@@ -87,6 +100,44 @@ impl NearestScan {
         node.estimate = self.estimate;
         node
     }
+}
+
+/// The scan chosen for a query, and what it was chosen under.
+pub(crate) struct Priced {
+    state: (u64, u64, u32),
+    indexes: Arc<Vec<Document>>,
+    database: String,
+    /// Without its order and its select list's expressions.
+    sel: Select,
+    /// Without its vector.
+    order: NearestOrder,
+    scan: NearestScan,
+}
+
+impl Priced {
+    fn is_for(&self, sel: &Select, order: &NearestOrder, database: &str) -> bool {
+        let NearestOrder {
+            distance,
+            query: _,
+            field,
+            expression,
+            from_subquery,
+        } = order;
+        self.database == database
+            && self.sel.table == sel.table
+            && self.sel.columns == sel.columns
+            && self.sel.filter == sel.filter
+            && self.sel.residual == sel.residual
+            && (self.sel.limit, self.sel.offset) == (sel.limit, sel.offset)
+            && (self.order.distance, self.order.from_subquery) == (*distance, *from_subquery)
+            && (&self.order.field, &self.order.expression) == (field, expression)
+    }
+}
+
+/// `GetScanValue`: NULL is searched for as the zero vector.
+fn query_of(order: &NearestOrder, dimensions: usize) -> Vec<u8> {
+    let given = order.query.clone();
+    given.unwrap_or_else(|| vec![0; dimensions * 4])
 }
 
 /// A table of a join, read by the index that has its rows in the order of
@@ -300,11 +351,70 @@ impl PgHandler {
         NearestOrder::of(key.expr.as_ref()?).filter(|o| o.query.is_some() || o.from_subquery)
     }
 
+    /// The scan priced last serves the same query for another vector, as a
+    /// prepared statement's generic plan does, until the catalog, the
+    /// settings or the table's size change.
     fn nearest_scan_for(&self, sel: &Select, order: &NearestOrder) -> Option<NearestScan> {
+        // The table first: it is found with no lock held.
+        let blocks = self.heap_blocks(&sel.table).ok()?;
+        let generation = {
+            let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            settings.generation()
+        };
+        let catalog = &crate::catalog_cache().version;
+        let catalog = catalog.load(std::sync::atomic::Ordering::SeqCst);
+        let state = (catalog, generation, blocks);
         let stored = self
             .storage
             .list_indexes_shared(self.db(), &sel.table)
             .ok()?;
+        let last = |priced: &Mutex<Option<Priced>>| {
+            let priced = priced.lock().unwrap_or_else(|e| e.into_inner());
+            let same = priced
+                .as_ref()
+                .filter(|p| p.state == state && Arc::ptr_eq(&p.indexes, &stored))
+                .filter(|p| p.is_for(sel, order, self.db()))?;
+            Some(NearestScan {
+                query: query_of(order, same.scan.dimensions),
+                ..same.scan.clone()
+            })
+        };
+        // Its own uncommitted changes to the catalog have no version.
+        let shared = self.pending.tables_ref().is_empty() && self.pending.types().is_empty();
+        if let Some(scan) = shared.then(|| last(&self.nearest_priced)).flatten() {
+            return Some(scan);
+        }
+        let scan = self.price_nearest(sel, order, &stored)?;
+        if shared {
+            let mut priced = self
+                .nearest_priced
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *priced = Some(Priced {
+                state,
+                indexes: stored,
+                database: self.db().to_string(),
+                sel: Select {
+                    order: Vec::new(),
+                    casts: Vec::new(),
+                    ..sel.clone()
+                },
+                order: NearestOrder {
+                    query: None,
+                    ..order.clone()
+                },
+                scan: scan.clone(),
+            });
+        }
+        Some(scan)
+    }
+
+    fn price_nearest(
+        &self,
+        sel: &Select,
+        order: &NearestOrder,
+        stored: &[Document],
+    ) -> Option<NearestScan> {
         let mut candidates = stored
             .iter()
             .filter_map(|ix| self.answering(sel, order, ix))
@@ -353,12 +463,13 @@ impl PgHandler {
             index: name,
             oid,
             implied,
-            // `GetScanValue`: NULL is searched for as the zero vector.
+            predicate: stored
+                .iter()
+                .find(|d| d.get_i64("sqlOid") == Ok(oid))
+                .and_then(|d| d.get_str("sqlPredicate").ok())
+                .map(str::to_string),
             dimensions: ix.dimensions,
-            query: order
-                .query
-                .clone()
-                .unwrap_or_else(|| vec![0; ix.dimensions * 4]),
+            query: query_of(order, ix.dimensions),
             estimate: Some(estimate),
         })
     }

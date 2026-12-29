@@ -464,8 +464,12 @@ impl Graph for Table {
         nodes: &[NodeId],
         mut visit: impl FnMut(usize, Element<'_>),
     ) -> Result<()> {
-        for (i, id) in nodes.iter().enumerate() {
-            if !find(&self.nodes, &node_key(*id))? {
+        // In key order: a node on the page of the one before it is found
+        // there.
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        order.sort_unstable_by_key(|i| nodes[*i]);
+        for i in order {
+            if !find(&self.nodes, &node_key(nodes[i]))? {
                 continue;
             }
             let seen = self.nodes.with_value_u(|v| {
@@ -1163,14 +1167,16 @@ impl Storage {
 
     /// Write a graph built in memory into its empty table, in key order.
     fn write_built(&self, builder: &Builder, ident: &str) -> Result<()> {
-        let count = builder.len() as NodeId;
+        let per_page = 16;
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
         let mut next = [0, BASE];
-        let mut ids = Vec::with_capacity(builder.len());
+        let mut ids = vec![0; builder.len()];
         let mut order: [Vec<NodeId>; 2] = Default::default();
-        for n in 0..count {
-            let level = builder.built(n).map_or(0, |b| b.level);
-            let kind = usize::from(level == 0);
-            ids.push(next[kind]);
+        for n in builder.near_order(per_page) {
+            let kind = usize::from(builder.level(n) > 0) ^ 1;
+            ids[n as usize] = next[kind];
             next[kind] += 1;
             order[kind].push(n);
         }

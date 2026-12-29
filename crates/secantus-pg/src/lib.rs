@@ -5408,6 +5408,8 @@ pub struct PgHandler {
     describe_cache: Mutex<HashMap<DescribeKey, DescribeEntry>>,
     /// The vector index scan chosen for the query about to run.
     nearest_choice: Mutex<Option<(secantus_pgplan::Select, vector_index::NearestScan)>>,
+    /// The vector index scan priced last.
+    nearest_priced: Mutex<Option<vector_index::Priced>>,
     /// The last statistics read, by their stored bytes: a table's histograms
     /// take longer to decode than a small query takes to run.
     relstats_read: Mutex<Option<(Vec<u8>, Arc<Document>)>>,
@@ -6278,6 +6280,7 @@ impl PgHandler {
             last_used_seq: Mutex::new(None),
             describe_cache: Mutex::new(HashMap::new()),
             nearest_choice: Mutex::new(None),
+            nearest_priced: Mutex::new(None),
             relstats_read: Mutex::new(None),
             describe_last: Mutex::new(None),
             plan_cache: Mutex::new(HashMap::new()),
@@ -57588,10 +57591,14 @@ impl PgHandler {
                         }
                     }
                 }
+                let tested = nearest.as_ref().map(|n| n.tested(&options.scan_quals));
                 explain::attach_scan_quals(
                     &mut tree,
-                    &options.scan_quals,
-                    &options.scan_qual_ranks,
+                    tested.as_deref().unwrap_or(&options.scan_quals),
+                    match &tested {
+                        Some(some) if some.len() < options.scan_quals.len() => &[],
+                        _ => &options.scan_qual_ranks,
+                    },
                     &options.scan_or_arms,
                     &index_columns,
                 );

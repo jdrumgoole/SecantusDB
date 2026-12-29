@@ -372,3 +372,71 @@ fn the_extension_and_its_vectors_survive_a_restart() {
         assert_eq!(e.code().map(|c| c.code()), Some("23505"));
     });
 }
+
+/// One prepared search, its plan kept between runs (`plan_cache`), run for
+/// other vectors and limits, by its index and after the index has gone.
+#[test]
+fn a_prepared_search_answers_for_each_vector() {
+    let server = PgServer::builder().start().expect("start");
+    Runtime::new().expect("runtime").block_on(async {
+        let c = connect(&server.dsn()).await;
+        c.batch_execute(
+            "create extension vector; create table t (id int primary key, cat int, v vector(3)); \
+             insert into t select i, i % 3, \
+                 array[i * 7919 % 1013, i * 104729 % 1031, i * 1299 % 1069]::vector \
+             from generate_series(1, 2000) i; \
+             create index tv on t using hnsw (v vector_l2_ops); analyze t; \
+             set hnsw.ef_search = 200",
+        )
+        .await
+        .expect("create");
+        let near = "select id, v <-> $1 as d from t where cat = $2 order by v <-> $1 limit $3";
+        let texts = "select id from t where cat = $2 order by v <-> $1::text::vector limit $3";
+        let near = c.prepare(near).await.expect("prepare");
+        let texts = c.prepare(texts).await.expect("prepare");
+        // The same without the index.
+        let exact = c
+            .prepare("select id from t where cat = $2 order by (v <-> $1) + 0 limit $3")
+            .await
+            .expect("prepare");
+        let ids = |rows: Vec<tokio_postgres::Row>| -> Vec<i32> {
+            rows.iter().map(|r| r.get(0)).collect()
+        };
+        for round in 0..24 {
+            if round == 12 {
+                c.batch_execute("begin; drop index tv").await.expect("drop");
+            }
+            if round == 18 {
+                c.batch_execute("rollback").await.expect("rollback");
+            }
+            let q = v(&[
+                (round * 37 % 1000) as f32,
+                (round * 211 % 1000) as f32,
+                500.0,
+            ]);
+            let text = format!("[{},{},{}]", q.0[0], q.0[1], q.0[2]);
+            let (cat, limit) = (round % 3, 1 + i64::from(round % 4));
+            let want = ids(c.query(&exact, &[&q, &cat, &limit]).await.expect("exact"));
+            assert_eq!(want.len() as i64, limit);
+            let found = c.query(&near, &[&q, &cat, &limit]).await.expect("search");
+            assert!(found
+                .windows(2)
+                .all(|w| w[0].get::<_, f64>(1) <= w[1].get(1)));
+            assert_eq!(ids(found), want, "round {round}");
+            let found = c.query(&texts, &[&text, &cat, &limit]).await.expect("text");
+            assert_eq!(ids(found), want, "round {round}, as text");
+        }
+        // A plan kept refuses what a first one does.
+        for (params, state) in [
+            ((v(&[1.0, 2.0]), 1, 5i64), "22000"),
+            ((v(&[1.0, 2.0, 3.0]), 1, -5), "2201W"),
+        ] {
+            let (q, cat, limit) = params;
+            let e = c
+                .query(&near, &[&q, &cat, &limit])
+                .await
+                .expect_err("refused");
+            assert_eq!(e.code().map(|c| c.code()), Some(state));
+        }
+    });
+}
