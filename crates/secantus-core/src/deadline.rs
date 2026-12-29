@@ -842,6 +842,10 @@ pub fn yield_now() -> Result<bool, MaxTimeMsExpired> {
     relock()
 }
 
+/// Runs what it is given with the thread's locks and execution ticket let go,
+/// and takes them again.
+type RunWithout = fn(&mut dyn FnMut());
+
 thread_local! {
     /// How long the yield under way sleeps with its locks let go
     /// ([`yield_pause`]).
@@ -850,12 +854,12 @@ thread_local! {
     static BACKOFF_INTERRUPTED: Cell<bool> = const { Cell::new(false) };
     /// What runs a wait with the operation's execution ticket returned, for
     /// a statement with no locks of its own to yield.
-    static UNTICKETED: Cell<Option<fn(&mut dyn FnMut())>> = const { Cell::new(None) };
+    static UNTICKETED: Cell<Option<RunWithout>> = const { Cell::new(None) };
 }
 
 /// Set how this thread waits without its execution ticket; the previous way
 /// comes back, for the caller to restore.
-pub fn set_unticketed(run: Option<fn(&mut dyn FnMut())>) -> Option<fn(&mut dyn FnMut())> {
+pub fn set_unticketed(run: Option<RunWithout>) -> Option<RunWithout> {
     UNTICKETED.with(|u| u.replace(run))
 }
 
