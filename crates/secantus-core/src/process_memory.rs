@@ -75,6 +75,21 @@ thread_local! {
     static CALLS: Cell<u32> = const { Cell::new(0) };
     static TOOK: Cell<usize> = const { Cell::new(0) };
     static REFUSED: Cell<bool> = const { Cell::new(false) };
+    static NEVER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, its thread is refused nothing: what it writes is the
+/// store's own record, which no statement can be told is missing.
+pub struct Unrefused(bool);
+
+pub fn unrefused() -> Unrefused {
+    Unrefused(NEVER.with(|n| n.replace(true)))
+}
+
+impl Drop for Unrefused {
+    fn drop(&mut self) {
+        NEVER.with(|n| n.set(self.0));
+    }
 }
 
 /// The process's allocator hands this thread `bytes`.
@@ -118,7 +133,7 @@ pub fn room_for(bytes: usize) -> bool {
         return true;
     };
     let pages = (bytes / PAGE) as u64;
-    if watch.fits(pages) {
+    if watch.fits(pages) || NEVER.with(Cell::get) {
         return true;
     }
     // What an operation before this one freed may not have gone back yet.
@@ -152,6 +167,11 @@ pub fn short() -> bool {
     !watch.fits(margin)
 }
 
+/// Whether memory was refused on this thread and nobody has yet taken it.
+pub fn refused() -> bool {
+    REFUSED.with(Cell::get)
+}
+
 /// Whether memory was refused on this thread since this was last asked: an
 /// answer some caller turned into a value is still a refusal, and what was
 /// computed from it must not be sent.
@@ -181,6 +201,12 @@ mod tests {
         assert!(!exhausted_often());
         took(TAKEN);
         assert!(exhausted_often() && !exhausted_often());
+        assert!(refused() && take_refused() && !refused());
+        {
+            let _all = unrefused();
+            assert!(!exhausted() && !refused());
+        }
+        assert!(exhausted());
         assert_eq!(taken[taken.len() - 1], 1);
         drop(taken);
         assert!(!exhausted());

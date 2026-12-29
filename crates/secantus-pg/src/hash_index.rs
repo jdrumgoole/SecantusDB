@@ -532,12 +532,13 @@ impl crate::PgHandler {
                 .unwrap_or(0);
         };
         let empty = secantus_core::vars::Vars::new();
-        self.table_docs(table)
+        let held = |d: &Document| {
+            secantus_core::query::matches(d, &keyed, &empty, None).unwrap_or(false)
+                && secantus_pgplan::apply_row_expr(p, d).ok() == Some(Bson::Boolean(true))
+        };
+        self.map_rows(table, |_, _, d| held(d).then_some(()))
             .unwrap_or_default()
-            .iter()
-            .filter(|d| secantus_core::query::matches(d, &keyed, &empty, None).unwrap_or(false))
-            .filter(|d| secantus_pgplan::apply_row_expr(p, d).ok() == Some(Bson::Boolean(true)))
-            .count()
+            .len()
     }
 
     /// `hashbuild` of `shape` over `table` as it is now: estimated as the
@@ -564,11 +565,15 @@ impl crate::PgHandler {
     /// The hash codes of the rows of `table` a modelled `shape` indexes, in
     /// heap order.
     fn hash_keys(&self, table: &str, shape: &HashShape) -> Vec<u32> {
-        self.table_docs(table)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|d| shape.hashkey(d))
-            .collect()
+        let mut keys = self
+            .map_rows(table, |_, _, d| {
+                Some((crate::heap::ctid_of(d), shape.hashkey(d)?))
+            })
+            .unwrap_or_default();
+        if self.heap_scan_disordered(table) {
+            keys.sort_by_key(|k| k.0);
+        }
+        keys.into_iter().map(|k| k.1).collect()
     }
 
     /// `index`'s metapage, built over the rows now if it has none.

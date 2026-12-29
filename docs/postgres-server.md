@@ -175,7 +175,8 @@ pgvector:
   than `LIMIT`. A partial index (`... WHERE category = 3`) has no such loss;
 - `VACUUM` takes deleted rows out of the graph and mends it;
 - a build holds its graph in `maintenance_work_mem`. A larger one goes on
-  more slowly through the store, with a `NOTICE` that says so.
+  more slowly, with a `NOTICE` that says so: in a temporary file in the
+  store's directory, about as large as the index.
 
 An index is updated by the statements that write its table, and is right
 after a rollback or a crash without being rebuilt. Opening a database reads

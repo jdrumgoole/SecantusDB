@@ -236,7 +236,7 @@ pub fn run(
                 let started = Instant::now();
                 let options = Options {
                     cache_dir,
-                    cache_bytes: DISK_CACHE.min(u64::from(disk_mb) << 19),
+                    cache_bytes: disk_cache(disk_mb),
                     head,
                 };
                 let most = Most {
@@ -368,6 +368,12 @@ struct Most {
     disk_mb: u32,
 }
 
+/// What the volume keeps on the host's disk; the rest of `disk_mb` is what one
+/// file of the database's own may take.
+fn disk_cache(disk_mb: u32) -> u64 {
+    DISK_CACHE.min(u64::from(disk_mb) << 19)
+}
+
 /// A write past `bytes` of a file fails from here on, which is an error of the
 /// statement that made it; unasked, the kernel ends the process as well.
 fn limit_files(bytes: u64) -> std::io::Result<()> {
@@ -439,7 +445,7 @@ fn open(
         give_memory_back,
     )
     .map_err(|e| refusal(format!("its own memory: {e}"), false))?;
-    limit_files(u64::from(most.disk_mb) << 20)
+    limit_files((u64::from(most.disk_mb) << 20) - disk_cache(most.disk_mb))
         .map_err(|e| refusal(format!("the size of its files: {e}"), false))?;
     confine(address, own, &options.cache_dir).map_err(|e| refusal(e, false))?;
     if address.starts_with("unix://") {

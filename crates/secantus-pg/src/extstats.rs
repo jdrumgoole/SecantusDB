@@ -30,6 +30,42 @@ pub(crate) const STATEXT_DATA_COLLECTION: &str = "__sql_statext_data__";
 /// sample (`build_sorted_items`).
 const WIDTH_THRESHOLD: usize = 1024;
 
+/// The subtype of what stands for a wide value in ANALYZE's sample.
+const WIDTH_ONLY: bson::spec::BinarySubtype = bson::spec::BinarySubtype::UserDefined(0xfd);
+
+/// `d`, whose wide values are only their widths: no statistic of a plain
+/// column looks at more of them, and PostgreSQL's sample has a pointer into
+/// the TOAST table there.
+fn without_wide_values(d: &Document) -> Document {
+    let short = |v: &Bson| {
+        let width = match v {
+            Bson::Binary(b) if b.bytes.len() + 4 > WIDTH_THRESHOLD => {
+                secantus_pgplan::vector::varlena_data(v).unwrap_or(b.bytes.len())
+            }
+            // Digits take less in a numeric than in its text.
+            Bson::String(s) if s.len() > 8 * WIDTH_THRESHOLD => s.len(),
+            _ => return v.clone(),
+        };
+        Bson::Binary(bson::Binary {
+            subtype: WIDTH_ONLY,
+            bytes: (width as u64).to_le_bytes().to_vec(),
+        })
+    };
+    d.iter().map(|(k, v)| (k.clone(), short(v))).collect()
+}
+
+/// The bytes of a value [`without_wide_values`] left the width of, its
+/// varlena header aside.
+pub(crate) fn width_only(v: &Bson) -> Option<usize> {
+    match v {
+        Bson::Binary(b) if b.subtype == WIDTH_ONLY => {
+            let width = u64::from_le_bytes(b.bytes.as_slice().try_into().ok()?);
+            usize::try_from(width).ok()
+        }
+        _ => None,
+    }
+}
+
 /// One dimension of a statistics object over the sampled rows.
 struct Dim {
     attnum: i16,
@@ -320,11 +356,13 @@ impl PgHandler {
     /// PostgreSQL's draws are random, and so are these.
     ///
     /// The table is read twice, for the rows' places and for the rows drawn:
-    /// it may be more than there is memory for.
+    /// it may be more than there is memory for. Unless `with_wide`, a wide
+    /// value comes as its width ([`width_only`]).
     pub(crate) fn acquire_sample_rows(
         &self,
         table: &str,
         targrows: usize,
+        with_wide: bool,
     ) -> PgWireResult<(Vec<Document>, f64)> {
         let virtual_rows = self.virtual_rows_checked(table, &Document::new())?;
         let ctid = |d: &Document| crate::heap::ctid_of(d).unwrap_or(0);
@@ -376,7 +414,15 @@ impl PgHandler {
             }
         }
         let order: HashMap<usize, usize> = places.iter().map(|p| p.1).zip(0..).collect();
-        let drawn = |i: usize, d: &Document| Some((*order.get(&i)?, d.clone()));
+        let drawn = |i: usize, d: &Document| {
+            let at = *order.get(&i)?;
+            let row = if with_wide {
+                d.clone()
+            } else {
+                without_wide_values(d)
+            };
+            Some((at, row))
+        };
         let mut sample = match virtual_rows {
             Some(rows) => rows
                 .iter()
@@ -387,6 +433,16 @@ impl PgHandler {
         };
         sample.sort_by_key(|s| s.0);
         Ok((sample.into_iter().map(|s| s.1).collect(), totalrows))
+    }
+
+    /// Whether ANALYZE of `def` reads its values for more than its columns'
+    /// own statistics.
+    pub(crate) fn sample_is_read_whole(&self, def: &TableDef) -> bool {
+        !self.index_expression_columns(def).is_empty()
+            || self
+                .catalog_docs(catalog_objects::STATISTICS_COLLECTION)
+                .iter()
+                .any(|d| d.get_str("table") == Ok(&def.name))
     }
 
     /// `BuildRelationExtStatistics` for `table`, over ANALYZE's sample of its
@@ -474,7 +530,7 @@ impl PgHandler {
                     } else {
                         300 * target
                     };
-                    let (rows, rowsest) = self.acquire_sample_rows(t, targ)?;
+                    let (rows, rowsest) = self.acquire_sample_rows(t, targ, true)?;
                     totalrows += rowsest;
                     if t == table {
                         all.extend(rows);

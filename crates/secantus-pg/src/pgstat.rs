@@ -134,6 +134,7 @@ fn initdb_stats(created: SystemTime) -> Document {
 pub(crate) fn save_store(
     storage: &std::sync::Arc<secantus_storage::Storage>,
 ) -> Result<(), String> {
+    let _all = secantus_core::process_memory::unrefused();
     let key = std::sync::Arc::as_ptr(storage) as usize;
     Stats::flush_all(key);
     let d = Stats::dump(key);

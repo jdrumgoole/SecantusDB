@@ -1230,15 +1230,11 @@ impl PgHandler {
         index: &VectorIndex,
     ) -> PgWireResult<()> {
         let pages = self.vector_pages(table, name, index)?;
-        let rows = self
-            .storage
-            .count_matching(
-                self.db(),
-                table,
-                &bson::doc! { index.field.clone(): { "$ne": null } },
-                None,
-            )
-            .map_err(|e| Self::storage_err("could not count the rows", e))?;
+        let held = |_, _: &TableDef, d: &Document| {
+            let v = d.get(&index.field)?;
+            (*v != bson::Bson::Null).then_some(())
+        };
+        let rows = self.map_rows(table, held)?.len();
         self.record_index_size(table, name, pages as u32, rows as f64)
     }
 

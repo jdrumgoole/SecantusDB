@@ -546,6 +546,7 @@ impl Teardown {
             eprintln!("secantusd-pg: {e}");
             closed.error.get_or_insert(e);
         };
+        let _all = secantus_core::process_memory::unrefused();
         // The heaps' last changes reach the store (RP-193).
         let heaps_written = crate::heap::flush_store(&storage, true);
         // The oid counter's exact next, as a shutdown checkpoint

@@ -350,7 +350,8 @@ pub(crate) fn too_wide_vectors(
     }
     let (mut wide, mut width) = (0usize, 0f64);
     for v in values.iter().flatten().filter(|v| ***v != Bson::Null) {
-        let size = 4 + secantus_pgplan::vector::varlena_data(v)?;
+        let size = 4 + crate::extstats::width_only(v)
+            .or_else(|| secantus_pgplan::vector::varlena_data(v))?;
         if size <= 1024 {
             return None;
         }
@@ -2071,6 +2072,7 @@ fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: boo
         }
         // The checkpointer's write, which no snapshot reads: not a commit
         // a REPEATABLE READ transaction must see (`without_commit_count`).
+        let _all = secantus_core::process_memory::unrefused();
         let written = secantus_storage::without_commit_count(|| {
             storage.outside_user_transaction(|| -> secantus_storage::Result<()> {
                 if !storage.collection_exists(&db, crate::heap_store::COLLECTION)? {

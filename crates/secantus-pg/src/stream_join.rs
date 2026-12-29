@@ -511,7 +511,7 @@ impl PgHandler {
         let tz = self.session_timezone();
         let mut out = Vec::with_capacity(blobs.len());
         for b in blobs {
-            let d = decode_doc(b).map_err(|e| Self::storage_err("could not decode a row", e))?;
+            let d = decode_row(b).map_err(|e| Self::storage_err("could not decode a row", e))?;
             let mut row = Document::new();
             for (i, c) in leaf_def.columns.iter().enumerate() {
                 let v = match sel.columns.get(i) {
@@ -1159,7 +1159,7 @@ impl PgHandler {
         let decode = |batch: &[Vec<u8>]| -> PgWireResult<Vec<Document>> {
             batch
                 .iter()
-                .map(|b| decode_doc(b))
+                .map(|b| decode_row(b))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| Self::storage_err("could not decode a row", e))
         };
@@ -1224,7 +1224,7 @@ impl PgHandler {
         self.table_batches(&join.left.0, &Document::new(), &mut |blobs| {
             let docs = blobs
                 .iter()
-                .map(|b| decode_doc(b))
+                .map(|b| decode_row(b))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| Self::storage_err("could not decode a row", e))?;
             inner_sink(docs)
@@ -1311,7 +1311,7 @@ impl PgHandler {
                             self.table_batches(&join.right.0, &Document::new(), &mut |blobs| {
                                 let docs = blobs
                                     .iter()
-                                    .map(|b| decode_doc(b))
+                                    .map(|b| decode_row(b))
                                     .collect::<Result<Vec<_>, _>>()
                                     .map_err(|e| Self::storage_err("could not decode a row", e))?;
                                 s(docs)
@@ -1745,7 +1745,7 @@ impl RowBatch {
             RowBatch::Blobs(blobs) => blobs
                 .iter()
                 .map(|b| {
-                    decode_doc(b).map_err(|e| PgHandler::storage_err("could not decode a row", e))
+                    decode_row(b).map_err(|e| PgHandler::storage_err("could not decode a row", e))
                 })
                 .collect(),
             RowBatch::Docs(docs) => Ok(docs),
@@ -1758,7 +1758,7 @@ impl RowBatch {
             RowBatch::Blobs(blobs) => blobs
                 .iter()
                 .map(|b| {
-                    decode_doc(b)
+                    decode_row(b)
                         .map(|d| (d, b.len()))
                         .map_err(|e| PgHandler::storage_err("could not decode a row", e))
                 })
