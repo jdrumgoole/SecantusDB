@@ -10,10 +10,10 @@ use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use secantus_pgcatalog::TableDef;
 use secantus_pgplan::costsize::index_pages_fetched;
+use secantus_pgplan::joins::{JoinKind, JoinNode, SEP};
 use secantus_pgplan::vector::{
     normalised, row_expression_sql, Distance, IndexParameters, NearestOrder,
 };
-use secantus_pgplan::joins::{JoinKind, JoinNode, SEP};
 use secantus_pgplan::{Distinct, Nulls, OrderKey, Select, Statement};
 use secantus_storage::vector_index::{
     with_vector_build, Metric, VectorBuild, VectorIndex, DEFAULT_EF_SEARCH, VECTOR_OPT,
@@ -387,7 +387,10 @@ impl PgHandler {
         let nearest = self.nearest_scan_for(&scan, &order)?;
         scan.limit = None;
         let def = self.lookup(&scan.table)?;
-        let column = def.columns.iter().find(|c| Some(c.field()) == order.field)?;
+        let column = def
+            .columns
+            .iter()
+            .find(|c| Some(c.field()) == order.field)?;
         Some(NearestLeaf {
             alias: key.split(SEP).next()?.to_string(),
             key: order.over(&column.name),

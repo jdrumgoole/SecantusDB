@@ -547,7 +547,7 @@ impl Teardown {
             closed.error.get_or_insert(e);
         };
         // The heaps' last changes reach the store (RP-193).
-        crate::heap::flush_store(&storage, true);
+        let heaps_written = crate::heap::flush_store(&storage, true);
         // The oid counter's exact next, as a shutdown checkpoint
         // records it (RP-1876).
         if let Err(e) = crate::save_oid_counter(&storage) {
@@ -558,7 +558,7 @@ impl Teardown {
             fail(format!("could not write the statistics: {e}"));
         }
         // What the next open may skip, should nothing else write the store.
-        if self.rows_current {
+        if self.rows_current && heaps_written {
             storage.set_close_note(CLOSE_NOTE);
         }
         match Arc::try_unwrap(storage) {
@@ -850,6 +850,7 @@ pub fn bind_with(
     // A store starts with no serializable transaction (one closed before at
     // the same address left its state behind).
     crate::ssi::forget(std::sync::Arc::as_ptr(&storage) as usize);
+    crate::heap::forget_store(std::sync::Arc::as_ptr(&storage) as usize);
     // The cumulative statistics a clean shutdown kept (RP-070).
     crate::pgstat::restore_store(&storage).map_err(std::io::Error::other)?;
     // Expression indexes keep a computed field on every row; rows another
@@ -860,6 +861,9 @@ pub fn bind_with(
     let every = databases.all(&storage);
     let mut rows_current = every.is_ok();
     for info in every.unwrap_or_default() {
+        if refresh {
+            crate::heap_store::end_run(&storage, &info.name).map_err(std::io::Error::other)?;
+        }
         if !info.allow_conn {
             // Its rows are not read: only an earlier note vouches for them
             // (template0 has no table of a user's).

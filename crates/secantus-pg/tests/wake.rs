@@ -108,6 +108,11 @@ fn committed_transactions_survive_a_kill() {
             ))
             .await
             .unwrap();
+            // Its place on the table's page is not another row's.
+            assert_eq!(
+                rows(c, "SELECT count(*) = count(DISTINCT ctid) FROM t").await,
+                ["t"]
+            );
             c.batch_execute("BEGIN; INSERT INTO t VALUES (-1, 'Lost')")
                 .await
                 .unwrap();
@@ -120,6 +125,7 @@ fn committed_transactions_survive_a_kill() {
     let server = builder(&store).start().unwrap();
     let after = async |c: &Client| {
         assert_eq!(rows(c, "SELECT count(*), min(id) FROM t").await, ["201|0"]);
+        assert_eq!(rows(c, "SELECT count(DISTINCT ctid) FROM t").await, ["201"]);
         assert_eq!(
             rows(c, "SELECT id FROM t WHERE lower(s) = 'row7' ORDER BY id").await,
             ["1007", "2007"]
@@ -131,6 +137,60 @@ fn committed_transactions_survive_a_kill() {
     let server = builder(&store).start().unwrap();
     with(&rt, &server.dsn(), after);
     server.close().unwrap();
+}
+
+/// A table's pages are kept through a clean stop, whatever its last
+/// transactions did: rows go where they would have gone without one.
+#[test]
+fn a_clean_stop_leaves_every_row_its_place() {
+    let steps = [
+        "CREATE TABLE t (id int PRIMARY KEY, s text) WITH (autovacuum_enabled = false);
+         CREATE TABLE u (id int) WITH (autovacuum_enabled = false)",
+        "INSERT INTO t SELECT i, repeat('x', 90) FROM generate_series(1, 200) i",
+        "DELETE FROM t WHERE id % 3 = 0",
+        "BEGIN; INSERT INTO t SELECT i, 'gone' FROM generate_series(300, 340) i; ROLLBACK",
+        "BEGIN; DELETE FROM t WHERE id < 50; ROLLBACK",
+        "INSERT INTO u VALUES (1), (2); DELETE FROM u WHERE id = 1",
+        "UPDATE t SET s = 'short' WHERE id % 5 = 0",
+        "VACUUM t",
+        "INSERT INTO t SELECT i, repeat('y', 90) FROM generate_series(400, 460) i",
+        "VACUUM u",
+        "INSERT INTO u VALUES (3), (4)",
+        "TRUNCATE t; INSERT INTO t VALUES (1, 'one')",
+    ];
+    let rt = Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = Vec::new();
+    for restarts in [false, true] {
+        let store = dir.path().join(restarts.to_string());
+        let mut server = builder(&store).start().unwrap();
+        let mut seen = Vec::new();
+        for step in steps {
+            with(&rt, &server.dsn(), async |c| {
+                c.batch_execute(step).await.unwrap();
+            });
+            if restarts {
+                server.close().unwrap();
+                server = builder(&store).start().unwrap();
+            }
+            // Asked by another connection: a restart loses the page the
+            // last one was filling, as its end does.
+            with(&rt, &server.dsn(), async |c| {
+                for ask in [
+                    "SELECT ctid, id FROM t ORDER BY ctid",
+                    "SELECT ctid, id FROM u ORDER BY ctid",
+                    "SELECT pg_relation_size('t'), pg_relation_size('u')",
+                ] {
+                    seen.push((step, rows(c, ask).await));
+                }
+            });
+        }
+        server.close().unwrap();
+        answers.push(seen);
+    }
+    for (kept, restarted) in answers[0].iter().zip(&answers[1]) {
+        assert_eq!(kept, restarted);
+    }
 }
 
 /// A store made with a preallocated log, opened with one that is not: from
