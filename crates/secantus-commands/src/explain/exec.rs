@@ -171,20 +171,38 @@ pub(crate) fn values_at(doc: &Document, path: &str) -> (Vec<Bson>, Vec<String>) 
 
 /// Which components of each key field hold an array in some document.
 pub(crate) fn multikey_paths(docs: &[Document], key: &Document) -> Vec<Vec<String>> {
-    key.keys()
-        .map(|field| {
-            let mut found: Vec<String> = Vec::new();
-            for doc in docs {
-                for part in values_at(doc, field).1 {
-                    if !found.contains(&part) {
-                        found.push(part);
-                    }
+    let fields: Vec<&str> = key.keys().map(|k| &**k).collect();
+    let mut found: Vec<Vec<String>> = vec![Vec::new(); fields.len()];
+    for doc in docs {
+        // mongod's: a position read in an array expands nothing
+        // (`secantus_core::btree_keys`). A document it refuses (two arrays,
+        // which only a geo or hashed index holds): each path on its own.
+        let per_field: Vec<Vec<String>> = match secantus_core::btree_keys(doc, &fields, false) {
+            Ok(keys) => fields
+                .iter()
+                .zip(keys.multikey)
+                .map(|(field, at)| {
+                    let parts: Vec<&str> = field.split('.').collect();
+                    at.into_iter()
+                        .filter(|i| *i < parts.len())
+                        .map(|i| parts[..=i].join("."))
+                        .collect()
+                })
+                .collect(),
+            Err(_) => fields.iter().map(|field| values_at(doc, field).1).collect(),
+        };
+        for (have, new) in found.iter_mut().zip(per_field) {
+            for part in new {
+                if !have.contains(&part) {
+                    have.push(part);
                 }
             }
-            found.sort();
-            found
-        })
-        .collect()
+        }
+    }
+    for parts in &mut found {
+        parts.sort();
+    }
+    found
 }
 
 /// One index entry: the key per field in SCAN order, and the document.
@@ -377,77 +395,32 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
             out.extend(keys.into_iter().map(|k| (k, row)));
             continue;
         }
-        // A sparse index keys a document that holds any of its fields, and
-        // keys no null for an array element without the path (`[6, 2]` or
-        // `{}` under `a.b`), as the stored index does
-        // (`index_keys::field_keys`; mongod 8.2.11, RM-993).
-        let per_field: Vec<Vec<Bson>> = if index.sparse {
-            if fields
-                .iter()
-                .all(|(field, _)| secantus_core::get_path_values(doc, field).0.is_empty())
-            {
-                continue;
-            }
-            fields
-                .iter()
-                .map(|(field, _)| secantus_core::index_keys::field_keys(doc, field, true).mongod)
-                .collect()
-        } else {
-            fields
-                .iter()
-                .map(|(field, _)| values_at(doc, field).0)
-                .collect()
-        };
-        // A hashed field's key is the hash of its value.
-        let per_field: Vec<Vec<Bson>> = per_field
+        // mongod's keys: fields that share an array are keyed element by
+        // element, and a sparse index keys nothing where no field reaches a
+        // value (`secantus_core::btree_keys`).
+        let paths: Vec<&str> = fields.iter().map(|(field, _)| &**field).collect();
+        let tuples = secantus_core::index_keys::key_tuples(doc, &paths, index.sparse);
+        let mut keys: Vec<Vec<Vec<u8>>> = tuples
             .into_iter()
-            .enumerate()
-            .map(|(pos, values)| {
-                if index.is_hashed(pos) {
-                    vec![hashed_key(index, fields[pos].0, doc)]
-                } else {
-                    values
-                }
+            .map(|tuple| {
+                tuple
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pos, value)| {
+                        // A hashed field's key is the hash of its value.
+                        let value = if index.is_hashed(pos) {
+                            hashed_key(index, fields[pos].0, doc)
+                        } else {
+                            value
+                        };
+                        directed(&value, reversed(fields[pos].1), collation)
+                    })
+                    .collect()
             })
             .collect();
-        // One value a field: one key, built directly.
-        if per_field.iter().all(|values| values.len() <= 1) {
-            let key = per_field
-                .iter()
-                .zip(&fields)
-                .map(|(values, (_, dir))| {
-                    directed(
-                        values.first().unwrap_or(&Bson::Null),
-                        reversed(*dir),
-                        collation,
-                    )
-                })
-                .collect();
-            out.push((key, row));
-            continue;
-        }
-        let mut keys: Vec<Vec<Vec<u8>>> = vec![vec![]];
-        for (values, (_, dir)) in per_field.iter().zip(&fields) {
-            let mut encoded: Vec<Vec<u8>> = if values.is_empty() {
-                vec![directed(&Bson::Null, reversed(*dir), collation)]
-            } else {
-                values
-                    .iter()
-                    .map(|v| directed(v, reversed(*dir), collation))
-                    .collect()
-            };
-            encoded.sort();
-            encoded.dedup();
-            keys = keys
-                .into_iter()
-                .flat_map(|k| {
-                    encoded.iter().map(move |e| {
-                        let mut next = k.clone();
-                        next.push(e.clone());
-                        next
-                    })
-                })
-                .collect();
+        if keys.len() > 1 {
+            keys.sort();
+            keys.dedup();
         }
         out.extend(keys.into_iter().map(|k| (k, row)));
     }

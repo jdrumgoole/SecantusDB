@@ -123,39 +123,23 @@ fn index_entries(
 ) -> Option<Vec<(Vec<u8>, i64)>> {
     let mut entries = Vec::new();
     for (i, d) in docs.iter().enumerate() {
-        let per_field: Vec<Vec<Bson>> = key
-            .iter()
-            .map(|(path, spec)| {
-                if secantus_core::hashed::is_hashed_spec(spec) {
-                    let v = secantus_core::get_path_values(d, path).0;
-                    vec![secantus_core::hashed::index_key(
-                        v.first().copied(),
-                        collation,
-                    )]
-                } else {
-                    secantus_core::index_keys::field_keys(d, path, false).mongod
+        let paths: Vec<&str> = key.keys().map(String::as_str).collect();
+        let mut combos = secantus_core::index_keys::key_tuples(d, &paths, false);
+        for (at, (path, spec)) in key.iter().enumerate() {
+            if secantus_core::hashed::is_hashed_spec(spec) {
+                let v = secantus_core::get_path_values(d, path).0;
+                let hash = secantus_core::hashed::index_key(v.first().copied(), collation);
+                for combo in &mut combos {
+                    combo[at] = hash.clone();
                 }
-            })
-            .collect();
-        let mut combos: Vec<Vec<&Bson>> = vec![vec![]];
-        for keys in &per_field {
-            combos = combos
-                .into_iter()
-                .flat_map(|c| {
-                    keys.iter().map(move |k| {
-                        let mut c = c.clone();
-                        c.push(k);
-                        c
-                    })
-                })
-                .collect();
+            }
         }
         let mut seen: Vec<Vec<u8>> = Vec::new();
         for combo in combos {
             let values: Vec<(&Bson, bool)> = combo
                 .iter()
                 .zip(key.values())
-                .map(|(k, spec)| (*k, is_desc(spec)))
+                .map(|(k, spec)| (k, is_desc(spec)))
                 .collect();
             // A key the KeyString encoder cannot write (a regex that is not UTF-8) is not
             // one this plan can seek.

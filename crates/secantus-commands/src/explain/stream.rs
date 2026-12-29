@@ -368,19 +368,32 @@ impl Cx<'_> {
     }
 }
 
-/// Whether `part`, one field's ascending key, is one of mongod's keys for
-/// `doc` in that field of `meta`'s index (`secantus_core::index_keys`).
-fn mongod_key(meta: &IndexMeta, field: usize, doc: &Document, part: &[u8]) -> bool {
-    let keys = secantus_core::index_keys::field_keys(doc, &meta.fields[field], meta.sparse);
-    keys.mongod
-        .iter()
-        .any(|v| sortkey::encode_value(v, meta.collation.as_ref()).is_ok_and(|k| k == part))
+/// The key of `meta`'s index that `doc` gives whose every field `agrees`
+/// names is the entry's (`parts`, each field's ascending key): mongod's keys
+/// (`secantus_core::btree_keys`).
+fn entry_values(
+    meta: &IndexMeta,
+    doc: &Document,
+    parts: &[Vec<u8>],
+    agrees: impl Fn(usize) -> bool,
+) -> Option<Vec<Bson>> {
+    let paths: Vec<&str> = meta.fields.iter().map(String::as_str).collect();
+    secantus_core::index_keys::key_tuples(doc, &paths, meta.sparse)
+        .into_iter()
+        .find(|tuple| {
+            tuple.iter().enumerate().all(|(i, v)| {
+                !agrees(i)
+                    || parts.get(i).is_some_and(|part| {
+                        sortkey::encode_value(v, meta.collation.as_ref()).is_ok_and(|k| k == *part)
+                    })
+            })
+        })
 }
 
-/// Whether every field of `entry` is one of mongod's keys for `blob`.
+/// Whether `entry` is one of mongod's keys for `blob`.
 fn holds_entry(entry: &EntryKey, blob: &[u8]) -> Result<bool, StorageError> {
     let doc = secantus_core::bsondoc::from_bytes(blob).map_err(undecodable)?;
-    Ok((0..entry.parts.len()).all(|i| mongod_key(&entry.meta, i, &doc, &entry.parts[i])))
+    Ok(entry_values(&entry.meta, &doc, &entry.parts, |_| true).is_some())
 }
 
 /// An entry read from the index: its stored key, RecordId, each field's
@@ -638,9 +651,7 @@ impl IndexScan {
             return Ok(true);
         };
         let doc = secantus_core::bsondoc::from_bytes(blob.as_slice()).map_err(undecodable)?;
-        Ok(!arrays
-            .iter()
-            .all(|&i| mongod_key(&self.meta, i, &doc, &e.asc[i])))
+        Ok(entry_values(&self.meta, &doc, &e.asc, |i| arrays.contains(&i)).is_none())
     }
 
     /// [`super::exec::Scan`]'s work over the store's entries: an entry
@@ -1396,21 +1407,14 @@ fn member_values(
     };
     let doc = secantus_core::bsondoc::from_bytes(blob).map_err(undecodable)?;
     let meta = &entry.meta;
-    let values: Vec<Bson> = meta
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(at, field)| {
-            let keys = secantus_core::index_keys::field_keys(&doc, field, meta.sparse);
-            let part = entry.parts.get(at);
-            let keyed = keys.mongod.iter().find(|v| {
-                part.is_some_and(|p| {
-                    sortkey::encode_value(v, meta.collation.as_ref()).is_ok_and(|k| k == *p)
-                })
-            });
-            keyed.or(keys.mongod.first()).cloned().unwrap_or(Bson::Null)
-        })
-        .collect();
+    // The document's key at this entry, or its first where none is.
+    let values: Vec<Bson> = entry_values(meta, &doc, &entry.parts, |_| true).unwrap_or_else(|| {
+        let paths: Vec<&str> = meta.fields.iter().map(String::as_str).collect();
+        secantus_core::index_keys::key_tuples(&doc, &paths, meta.sparse)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| vec![Bson::Null; paths.len()])
+    });
     let sort_key: Vec<Bson> = pattern
         .iter()
         .map(|(field, _)| {
@@ -4937,12 +4941,9 @@ fn key_document(entry: &EntryKey, blob: &[u8]) -> Result<Document, StorageError>
     let doc = secantus_core::bsondoc::from_bytes(blob).map_err(undecodable)?;
     let meta = &entry.meta;
     let mut out = Document::new();
-    for (i, field) in meta.fields.iter().enumerate() {
-        let part = &entry.parts[i];
-        let values = secantus_core::index_keys::field_keys(&doc, field, meta.sparse).mongod;
-        let found = values
-            .into_iter()
-            .find(|v| sortkey::encode_value(v, meta.collation.as_ref()).is_ok_and(|k| k == *part));
+    let mut keyed = entry_values(meta, &doc, &entry.parts, |_| true).map(Vec::into_iter);
+    for field in &meta.fields {
+        let found = keyed.as_mut().and_then(Iterator::next);
         let value = match (found, &meta.collation) {
             (Some(Bson::String(s)), Some(c)) => Bson::String(
                 String::from_utf8_lossy(&secantus_core::collation::sort_key(&s, c)).into_owned(),

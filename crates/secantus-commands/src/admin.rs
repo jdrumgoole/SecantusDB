@@ -6684,6 +6684,15 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             "Detected {extra} extra index entries."
         )));
     }
+    let mut broken: Vec<&String> = checked
+        .iter()
+        .filter(|(_, ix)| ix.contains_key("duplicate"))
+        .map(|(name, _)| name)
+        .collect();
+    broken.sort();
+    for name in broken {
+        errors.push(Bson::String(format!("Found errors in {name}")));
+    }
     let indexes = match &checkpointed {
         // The indexes the checkpoint holds: one built since is not there.
         Some(found) => {
@@ -6746,7 +6755,12 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         keys_per_index.insert(name, int_bson(keys));
         // mongod shows no spec when it read only the catalog.
         let spec = if metadata { Document::new() } else { spec };
-        index_details.insert(name, doc! { "valid": sound, "spec": spec });
+        let mut detail = doc! { "valid": sound, "spec": spec };
+        if let Some(why) = found.and_then(|ix| ix.get_str("duplicate").ok()) {
+            detail.insert("valid", false);
+            detail.insert("errors", vec![Bson::String(why.to_string())]);
+        }
+        index_details.insert(name, detail);
         n_indexes += 1;
     }
     let ns = match &layout {
