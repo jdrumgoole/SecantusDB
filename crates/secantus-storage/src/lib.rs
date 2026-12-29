@@ -10135,11 +10135,16 @@ impl Storage {
     /// re-application is idempotent (entry inserts overwrite; entry removes
     /// tolerate not-found; the update path's entry diff recomputes from the
     /// current doc).
+    ///
+    /// The wait between tries is a yield ([`deadline::conflict_backoff`]):
+    /// a storage lock `f` takes it must take itself, so that it is not held
+    /// while the wait lets the statement's other locks go.
     fn retry_write_conflicts<T>(&self, op: &str, mut f: impl FnMut() -> Result<T>) -> Result<T> {
-        const DELAY: std::time::Duration = std::time::Duration::from_millis(5);
-        const DELAY_MAX: std::time::Duration = std::time::Duration::from_millis(20);
         const LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
-        let mut delay = DELAY;
+        // An insert has no plan to yield: mongod retries it with
+        // `writeConflictRetry`, which counts no yield.
+        let counted = !op.starts_with("insert");
+        let mut attempt = 0u64;
         let mut started: Option<std::time::Instant> = None;
         let mut last_log = std::time::Instant::now();
         loop {
@@ -10161,10 +10166,16 @@ impl Storage {
                             }
                         }
                     }
-                    std::thread::sleep(delay);
-                    delay = (delay * 2).min(DELAY_MAX);
+                    attempt += 1;
+                    deadline::conflict_backoff(attempt, counted)
+                        .map_err(|_| StorageError::MaxTimeExpired)?;
                 }
-                r => return r,
+                r => {
+                    if matches!(r, Err(StorageError::WriteConflict)) {
+                        deadline::conflict_in_transaction();
+                    }
+                    return r;
+                }
             }
         }
     }
@@ -25130,13 +25141,14 @@ impl Storage {
                 // written and let go while the next are read, where the scan
                 // tests documents and yields: as mongod's write stage gives
                 // up its locks at a yield and takes them again, reading on at
-                // a new snapshot (RM-843).
-                let _c = lock.lock_ix();
-                self.check_not_dropped(db, coll, &began.borrow())?;
+                // a new snapshot (RM-843). Each chunk takes it, so that a write
+                // conflict's wait does not hold it.
                 let mut idx = 0usize;
                 while idx < rids.len() {
                     let (consumed, m, w, stopped) =
                         self.retry_write_conflicts("update_matching_chunk", || {
+                            let _c = lock.lock_ix();
+                            self.check_not_dropped(db, coll, &began.borrow())?;
                             let session = self.op_session()?;
                             self.with_statement_txn(&session, || {
                                 self.update_chunk_txn(
@@ -26090,8 +26102,6 @@ impl Storage {
         // before a later yield is tested again (RM-501).
         let began = self.collection_uuid_now(db, coll)?;
         let mut delete_batch = |staged: Vec<(RecordId, Vec<u8>, i64)>| -> Result<()> {
-            let _c = lock.lock_ix();
-            self.check_not_dropped(db, coll, &began)?;
             let now = deadline::yields();
             if batched {
                 // Each staged document counts as the working set member
@@ -26121,6 +26131,8 @@ impl Storage {
                 let chunk_began = std::time::Instant::now();
                 let (consumed, d, stopped) =
                     self.retry_write_conflicts("delete_matching_chunk", || {
+                        let _c = lock.lock_ix();
+                        self.check_not_dropped(db, coll, &began)?;
                         let session = self.op_session()?;
                         self.with_statement_txn(&session, || {
                             self.delete_chunk_txn(

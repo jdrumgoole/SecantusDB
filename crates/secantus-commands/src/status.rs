@@ -114,6 +114,8 @@ pub struct StatusCounters {
     document: [AtomicI64; 4],
     asserts_user: AtomicI64,
     max_time_expired: AtomicI64,
+    /// The write conflicts of the operations that ended.
+    write_conflicts: AtomicI64,
     /// deleteManyCount, updateDeleteManyDocumentsMaxCount,
     /// updateDeleteManyDocumentsTotalCount, updateDeleteManyDurationMaxMs,
     /// updateDeleteManyDurationTotalMs, updateManyCount.
@@ -143,6 +145,7 @@ impl Default for StatusCounters {
             document: Default::default(),
             asserts_user: AtomicI64::new(0),
             max_time_expired: AtomicI64::new(0),
+            write_conflicts: AtomicI64::new(0),
             many: Default::default(),
             active: Default::default(),
             retried: Default::default(),
@@ -231,6 +234,8 @@ impl StatusCounters {
             OpKind::Command => 2,
         };
         self.latency[kind].record(micros);
+        self.write_conflicts
+            .fetch_add(secantus_core::deadline::conflicts(), Relaxed);
 
         if !ok && code == 59 {
             self.unknown.fetch_add(1, Relaxed);
@@ -503,9 +508,13 @@ impl StatusCounters {
         }
     }
 
-    /// `metrics.operation`: the operations a `maxTimeMS` ended.
+    /// `metrics.operation`: the operations a `maxTimeMS` ended, and the
+    /// write conflicts met.
     pub fn operation(&self) -> Document {
-        doc! { "killedDueToMaxTimeMSExpired": Bson::Int64(self.max_time_expired.load(Relaxed)) }
+        doc! {
+            "killedDueToMaxTimeMSExpired": Bson::Int64(self.max_time_expired.load(Relaxed)),
+            "writeConflicts": Bson::Int64(self.write_conflicts.load(Relaxed)),
+        }
     }
 
     /// `metrics.query`: the multi-document updates and deletes, the spills

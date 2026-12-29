@@ -31,7 +31,7 @@
 //! * a retryable write at the number of a transaction -> 217
 //!   `IncompleteTransactionHistory`
 //!
-//! Transactions idle past `lifetime_seconds` (default 60) are reaped
+//! Transactions open past `lifetime_seconds` (default 60) are reaped
 //! opportunistically on every registry access — same no-background-sweeper
 //! pattern as cursors. Connection close does NOT abort a transaction: pymongo may
 //! legally send a transaction's statements and its (retryable) commit on
@@ -71,8 +71,14 @@ pub struct Transaction {
     /// The storage `UserTransactionHandle`, boxed opaque. `None` until the first
     /// statement creates it.
     pub handle: Option<Box<dyn Any + Send>>,
-    pub last_use: f64,
     pub started_at: f64,
+    /// When it is aborted if nobody ends it: mongod sets the date as the
+    /// transaction begins, `transactionLifetimeLimitSeconds` from then,
+    /// however busy the transaction is.
+    pub expires_at: f64,
+    /// Whether it is still in progress, for the reaper to read without the
+    /// transaction's lock.
+    open: Arc<std::sync::atomic::AtomicBool>,
     /// The collections this transaction created, as `db.coll`, and whether
     /// it has since put a document in each.
     pub created: HashMap<String, bool>,
@@ -110,14 +116,15 @@ impl std::fmt::Debug for Transaction {
 }
 
 impl Transaction {
-    fn new(lsid_bytes: Vec<u8>, txn_number: i64, now: f64) -> Self {
+    fn new(lsid_bytes: Vec<u8>, txn_number: i64, now: f64, lifetime: f64) -> Self {
         Transaction {
             lsid_bytes,
             txn_number,
             state: TxnState::InProgress,
             handle: None,
-            last_use: now,
             started_at: now,
+            expires_at: now + lifetime,
+            open: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             created: HashMap::new(),
             lock_owner: None,
             lock_stats: None,
@@ -200,7 +207,7 @@ pub fn no_such_transaction_reply(lsid: &[u8], txn_number: i64, active: i64) -> D
     )
 }
 
-fn transaction_aborted(txn_number: i64) -> Document {
+pub(crate) fn transaction_aborted(txn_number: i64) -> Document {
     labelled(
         251,
         "NoSuchTransaction",
@@ -412,6 +419,15 @@ struct Session {
     active: i64,
     kind: Kind,
     last_use: f64,
+    /// Its transaction's `expires_at` and `open`, readable while a statement
+    /// holds the transaction; `None` for a retryable write's session.
+    expiry: Option<(f64, Arc<std::sync::atomic::AtomicBool>)>,
+}
+
+/// Who has a session checked out: the thread, and the operation it runs.
+struct Holder {
+    thread: std::thread::ThreadId,
+    op: Option<Arc<crate::ops::RunningOp>>,
 }
 
 struct Inner {
@@ -455,7 +471,7 @@ pub struct TransactionRegistry {
     /// The sessions a command has checked out, and the thread running it:
     /// mongod runs one command with a `txnNumber` on a session at a time, and
     /// the next waits for it to check the session back in.
-    checked_out: Mutex<HashMap<Vec<u8>, std::thread::ThreadId>>,
+    checked_out: Mutex<HashMap<Vec<u8>, Holder>>,
     checked_in: std::sync::Condvar,
 }
 
@@ -534,13 +550,19 @@ impl TransactionRegistry {
         loop {
             match held.get(lsid) {
                 None => {
-                    held.insert(lsid.to_vec(), me);
+                    held.insert(
+                        lsid.to_vec(),
+                        Holder {
+                            thread: me,
+                            op: crate::ops::current_op(),
+                        },
+                    );
                     return Some(SessionCheckout {
                         registry: Arc::clone(self),
                         lsid: Some(lsid.to_vec()),
                     });
                 }
-                Some(holder) if *holder == me => {
+                Some(holder) if holder.thread == me => {
                     return Some(SessionCheckout {
                         registry: Arc::clone(self),
                         lsid: None,
@@ -579,6 +601,7 @@ impl TransactionRegistry {
     /// A transaction left `InProgress`: count how it ended and how long it ran.
     fn ended(&self, t: &Transaction, committed: bool) {
         use std::sync::atomic::Ordering::Relaxed;
+        t.open.store(false, std::sync::atomic::Ordering::Release);
         self.release_locks(t);
         self.counts[if committed { 1 } else { 2 }].fetch_add(1, Relaxed);
         let micros = (((self.clock)() - t.started_at) * 1e6).max(0.0) as i64;
@@ -613,7 +636,7 @@ impl TransactionRegistry {
         }
     }
 
-    /// How long a transaction may sit idle before it is aborted, in seconds.
+    /// How long a transaction may stay open before it is aborted, in seconds.
     pub fn lifetime_seconds(&self) -> f64 {
         f64::from_bits(self.lifetime.load(std::sync::atomic::Ordering::Relaxed))
     }
@@ -665,11 +688,14 @@ impl TransactionRegistry {
                 }) => Some(old.clone()),
                 _ => None,
             };
-            let txn = Arc::new(Mutex::new(Transaction::new(
+            let begun = Transaction::new(
                 lsid_bytes.to_vec(),
                 txn_number,
                 now,
-            )));
+                self.lifetime_seconds(),
+            );
+            let expiry = Some((begun.expires_at, begun.open.clone()));
+            let txn = Arc::new(Mutex::new(begun));
             if let Some(lm) = self.locks.get() {
                 txn.lock().unwrap_or_else(|e| e.into_inner()).lock_owner =
                     Some(lm.transaction_owner());
@@ -681,6 +707,7 @@ impl TransactionRegistry {
                     active: txn_number,
                     kind: Kind::Txn(txn.clone()),
                     last_use: now,
+                    expiry,
                 },
             );
             drop(inner);
@@ -703,12 +730,11 @@ impl TransactionRegistry {
             _ => return Err(no_such_transaction_reply(lsid_bytes, txn_number, active)),
         };
         drop(inner);
-        let mut t = c.lock().unwrap_or_else(|e| e.into_inner());
+        let t = c.lock().unwrap_or_else(|e| e.into_inner());
         match t.state {
             TxnState::Committed => Err(transaction_committed(txn_number)),
             TxnState::Aborted => Err(transaction_aborted(txn_number)),
             TxnState::InProgress => {
-                t.last_use = now;
                 drop(t);
                 Ok(c)
             }
@@ -795,7 +821,6 @@ impl TransactionRegistry {
             TxnState::Committed => (None, false),
             TxnState::Aborted => (Some(transaction_aborted(txn_number)), false),
             TxnState::InProgress => {
-                t.last_use = (self.clock)();
                 match (self.commit)(&mut t) {
                     Ok(()) => {
                         t.state = TxnState::Committed;
@@ -833,7 +858,6 @@ impl TransactionRegistry {
             TxnState::InProgress => {
                 (self.rollback)(&mut t);
                 t.state = TxnState::Aborted;
-                t.last_use = (self.clock)();
                 self.ended(&t, false);
                 None
             }
@@ -855,6 +879,7 @@ impl TransactionRegistry {
             if t.state == TxnState::InProgress {
                 (self.rollback)(&mut t);
                 t.state = TxnState::Aborted;
+                t.open.store(false, std::sync::atomic::Ordering::Release);
                 self.release_locks(&t);
                 // Never started, so never ended either.
                 self.counts[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -903,6 +928,7 @@ impl TransactionRegistry {
                 active: txn_number,
                 kind: Kind::Retryable(Applied::default()),
                 last_use: now,
+                expiry: None,
             },
         );
         // A transaction is locked only once the registry is released.
@@ -960,6 +986,7 @@ impl TransactionRegistry {
                 active: txn_number,
                 kind: Kind::Retryable(applied),
                 last_use: now,
+                expiry: None,
             });
     }
 
@@ -1099,7 +1126,6 @@ impl TransactionRegistry {
             .collect();
         let now = (self.clock)();
         let wall = bson::DateTime::now().timestamp_millis();
-        let lifetime = self.lifetime_seconds();
         let mut rows = Vec::new();
         for ((id, owner), txn) in sessions {
             if let Some(wanted) = &owned_by {
@@ -1178,7 +1204,7 @@ impl TransactionRegistry {
             transaction.insert("timeInactiveMicros", open_micros - active);
             transaction.insert(
                 "expiryTime",
-                crate::ops::op_time(started + (lifetime * 1000.0) as i64),
+                crate::ops::op_time(started + ((t.expires_at - t.started_at) * 1000.0) as i64),
             );
             row.insert("transaction", transaction);
             row.insert("waitingForLock", pending.is_some());
@@ -1217,7 +1243,7 @@ impl TransactionRegistry {
         }
     }
 
-    /// Abort the transactions that have sat idle past their lifetime. The
+    /// Abort the transactions open past their lifetime. The
     /// server calls this about once a second: a transaction nobody ends still
     /// holds its documents, and a writer waiting on one of them is waiting on
     /// this (mongod's periodic `abortExpiredTransactions`).
@@ -1225,20 +1251,39 @@ impl TransactionRegistry {
         let _ = self.locked();
     }
 
-    /// Abort transactions idle past their lifetime, and, once a minute, forget
+    /// Abort transactions open past their lifetime, and, once a minute, forget
     /// sessions idle past theirs. Runs on every access and from `reap`.
+    ///
+    /// A transaction whose session another command has checked out is that
+    /// command's to abort: as on mongod the command is killed (290), and
+    /// aborts the transaction as it fails. Rolled back from here, it would
+    /// end under a statement still waiting for its ticket or a lock.
     fn prune_locked(&self, inner: &mut Inner, now: f64) {
-        let cutoff = now - self.lifetime_seconds();
-        for session in inner.sessions.values() {
-            if let Kind::Txn(c) = &session.kind {
-                // A transaction running a statement is locked, and is not
-                // idle: leave it, and do not wait for it holding the registry.
-                let Ok(mut t) = c.try_lock() else { continue };
-                if t.state == TxnState::InProgress && t.last_use < cutoff {
-                    (self.rollback)(&mut t);
-                    t.state = TxnState::Aborted;
-                    self.ended(&t, false);
+        for (lsid, session) in &inner.sessions {
+            let (Kind::Txn(c), Some((expires_at, open))) = (&session.kind, &session.expiry) else {
+                continue;
+            };
+            if *expires_at >= now || !open.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            {
+                let held = self.checked_out.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(holder) = held.get(lsid) {
+                    if holder.thread != std::thread::current().id() {
+                        if let Some(op) = &holder.op {
+                            op.kill_expired();
+                        }
+                        continue;
+                    }
                 }
+            }
+            // A transaction running a statement is locked: leave it, and do
+            // not wait for it holding the registry.
+            let Ok(mut t) = c.try_lock() else { continue };
+            if t.state == TxnState::InProgress {
+                (self.rollback)(&mut t);
+                t.state = TxnState::Aborted;
+                self.ended(&t, false);
             }
         }
         if now - inner.last_sweep >= 60.0 {
@@ -1479,6 +1524,61 @@ mod tests {
         r.reap();
         assert_eq!(rollbacks.load(Ordering::SeqCst), 1);
         assert_eq!(r.in_progress_count(), 0);
+    }
+
+    /// A registry whose clock the test sets, and its count of rollbacks.
+    fn timed() -> (Arc<TransactionRegistry>, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let now = Arc::new(AtomicU64::new(1000));
+        let rollbacks = Arc::new(AtomicU64::new(0));
+        let (n2, r2) = (now.clone(), rollbacks.clone());
+        let r = TransactionRegistry::new(
+            Box::new(|_t| Ok(())),
+            Box::new(move |_t| {
+                r2.fetch_add(1, Ordering::SeqCst);
+            }),
+            60.0,
+            Box::new(move || n2.load(Ordering::SeqCst) as f64),
+        );
+        (Arc::new(r), now, rollbacks)
+    }
+
+    /// The lifetime runs from the transaction's start, not its last
+    /// statement, and is the one set when it began.
+    #[test]
+    fn a_busy_transaction_expires_too() {
+        let (r, now, rollbacks) = timed();
+        r.for_statement(LS, 1, true).unwrap();
+        r.set_lifetime_seconds(600.0);
+        now.fetch_add(40, Ordering::SeqCst);
+        r.for_statement(LS, 1, false).unwrap();
+        now.fetch_add(21, Ordering::SeqCst);
+        r.reap();
+        assert_eq!(rollbacks.load(Ordering::SeqCst), 1);
+    }
+
+    /// A transaction another command has checked out is not rolled back
+    /// under it, even while its own lock is free: the statement may be
+    /// waiting for its ticket.
+    #[test]
+    fn an_expired_transaction_is_left_to_the_command_running_in_it() {
+        let (r, now, rollbacks) = timed();
+        let r2 = r.clone();
+        let (ready, is_ready) = std::sync::mpsc::channel();
+        let (done, is_done) = std::sync::mpsc::channel::<()>();
+        let running = std::thread::spawn(move || {
+            let _out = r2.check_out(LS, || false).unwrap();
+            r2.for_statement(LS, 1, true).unwrap();
+            ready.send(()).unwrap();
+            is_done.recv().unwrap();
+        });
+        is_ready.recv().unwrap();
+        now.fetch_add(61, Ordering::SeqCst);
+        r.reap();
+        assert_eq!(rollbacks.load(Ordering::SeqCst), 0);
+        done.send(()).unwrap();
+        running.join().unwrap();
+        r.reap();
+        assert_eq!(rollbacks.load(Ordering::SeqCst), 1);
     }
 
     #[test]

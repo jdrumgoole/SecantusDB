@@ -385,6 +385,7 @@ pub(crate) fn finish(
             }
         }
         who.append(&mut entry);
+        crate::opdebug::write_conflicts(&mut entry);
         let entry = crate::opdebug::reorder(entry, crate::opdebug::PROFILE_ORDER);
         logged |= decide(&pending.db, settings, &entry, millis, ctx);
     }
@@ -742,7 +743,7 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
             entry.insert("queryFramework", framework);
         }
     }
-    if let Some(c) = &ctx.op_counts {
+    if let Some(c) = ctx.op_counts.as_ref().filter(|_| ok) {
         if let Some(n) = c.keys_inserted {
             entry.insert("keysInserted", n);
         }
@@ -1216,6 +1217,7 @@ impl Statement {
                 out.insert("keysDeleted", n);
             }
         }
+        crate::opdebug::write_conflicts(out);
     }
 
     fn entry(&self, who: &Who) -> Document {

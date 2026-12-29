@@ -1552,6 +1552,10 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // The statement runs under a CurOp of its own, as mongod's
         // `performSingleDeleteOp` pushes one: listed as op `remove`, the
         // statement as its command (RM-216).
+        secantus_core::deadline::begin_write_statement(
+            spec.get("limit").and_then(crate::util::as_i64) == Some(1)
+                && express_write(spec.get_document("q").ok()),
+        );
         let _listed = crate::ops::list_statement_of(
             "remove",
             "remove",
@@ -1892,7 +1896,17 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             // A write conflict fails the whole statement command-level (mongod
             // semantics), so the dispatch txn envelope attaches the transient
             // label and drivers retry the transaction.
-            Err(e @ StorageError::WriteConflict) => return Ok(command_error(e).into_reply()),
+            Err(e @ StorageError::WriteConflict) => {
+                let reply = command_error(e).into_reply();
+                // The statement's own line says how it failed too.
+                write_errors.push(Bson::Document(doc! {
+                    "index": index as i32,
+                    "code": reply.get_i32("code").unwrap_or(0),
+                    "errmsg": reply.get_str("errmsg").unwrap_or_default(),
+                }));
+                statements.close(n, 0, 0, &write_errors);
+                return Ok(reply);
+            }
             Err(e) => {
                 // An interrupt ends the batch, ordered or not (RM-313).
                 let stop = ordered || is_interruption(&e);
@@ -2658,6 +2672,9 @@ pub(crate) fn update_in(
         // The statement runs under a CurOp of its own, as mongod's
         // `performSingleUpdateOp` pushes one: listed as op `update`, the
         // statement as its command (RM-216).
+        secantus_core::deadline::begin_write_statement(
+            !spec.get_bool("multi").unwrap_or(false) && express_write(spec.get_document("q").ok()),
+        );
         let _listed = crate::ops::list_statement_of(
             "update",
             "update",
@@ -3447,7 +3464,17 @@ pub(crate) fn update_in(
             // A write conflict fails the whole statement command-level (mongod
             // semantics), so the dispatch txn envelope attaches the transient
             // label and drivers retry the transaction.
-            Err(e @ StorageError::WriteConflict) => return Ok(command_error(e).into_reply()),
+            Err(e @ StorageError::WriteConflict) => {
+                let reply = command_error(e).into_reply();
+                // The statement's own line says how it failed too.
+                write_errors.push(Bson::Document(doc! {
+                    "index": index as i32,
+                    "code": reply.get_i32("code").unwrap_or(0),
+                    "errmsg": reply.get_str("errmsg").unwrap_or_default(),
+                }));
+                statements.close(n, n_modified, upserted.len(), &write_errors);
+                return Ok(reply);
+            }
             Err(e) => {
                 let failing = match &e {
                     StorageError::ValidationFailure(d) => Some(d.clone()),
@@ -3489,12 +3516,31 @@ fn is_interruption(e: &StorageError) -> bool {
         if *code == secantus_core::deadline::MaxTimeMsExpired::CODE)
 }
 
+/// Whether mongod gives a write of one document by `query` an express plan:
+/// an equality on `_id` and nothing more.
+pub(crate) fn express_write(query: Option<&Document>) -> bool {
+    query.is_some_and(|q| {
+        q.len() == 1
+            && match q.get("_id") {
+                None | Some(Bson::RegularExpression(_)) => false,
+                Some(Bson::Document(d)) => !d.keys().any(|k| k.starts_with('$')),
+                Some(_) => true,
+            }
+    })
+}
+
 /// A statement interrupted while its plan ran -- in its scan or a filter's
 /// expression -- under mongod's executor wrapper; one interrupted between
 /// statements is bare (measured 8.2.11: the same kill of a 50-statement
 /// batch answers either, by where it lands).
 fn interrupted_in_plan(mut we: Document, command: &str) -> Document {
     use secantus_core::deadline::MaxTimeMsExpired as E;
+    // Met waiting out another's write, it is bare (measured 8.2.11,
+    // 2026-12-29: `maxTimeMS` and `killOp` of an update waiting on a
+    // transaction's document).
+    if secantus_core::deadline::take_backoff_interrupted() {
+        return we;
+    }
     if we.get_i32("code") == Ok(E::CODE) && we.get_str("errmsg") == Ok(E::MESSAGE) {
         we.insert(
             "errmsg",

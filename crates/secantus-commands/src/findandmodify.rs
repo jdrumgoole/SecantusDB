@@ -527,6 +527,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     let mut repick_last_log = repick_started;
     let mut repick_count: u64 = 0;
     let mut duplicate_retried = false;
+    secantus_core::deadline::begin_write_statement(crate::crud::express_write(Some(&query)));
     loop {
         // An interrupt point: each pick, so a kill also ends a re-pick storm
         // (RM-313).

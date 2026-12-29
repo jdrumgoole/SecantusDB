@@ -78,11 +78,7 @@ fn read_point(
     crate::lock_manager::without_ticket(|| {
         while storage.snapshot_clock().is_some_and(|(c, _)| c < at) {
             if crate::ops::current_killed() {
-                return Err(CommandError::new(
-                    11601,
-                    "Interrupted",
-                    "operation was interrupted",
-                ));
+                return Err(crate::ops::kill_error());
             }
             secantus_core::deadline::check_now().map_err(|_| {
                 CommandError::new(50, "MaxTimeMSExpired", "operation exceeded time limit")

@@ -443,10 +443,7 @@ fn run_checked(
         {
             match registry.check_out(lsid, crate::ops::current_killed) {
                 Some(out) => Some(out),
-                None => {
-                    return CommandError::new(11601, "Interrupted", "operation was interrupted")
-                        .into_reply()
-                }
+                None => return crate::ops::kill_error().into_reply(),
             }
         }
         _ => None,
@@ -1349,6 +1346,11 @@ fn statement(
     // document missed an index committed since.
     let changed = {
         let t = txn.lock().unwrap_or_else(|e| e.into_inner());
+        if t.state != crate::transactions::TxnState::InProgress {
+            let number = t.txn_number;
+            drop(t);
+            return ended_under_statement(registry, txn, number);
+        }
         let handle = t.handle.as_ref().expect("handle created above").as_ref();
         txn_write_targets(name, doc, &ctx.db_name)
             .into_iter()
@@ -1377,6 +1379,11 @@ fn statement(
         }
     } else {
         let mut t = txn.lock().unwrap_or_else(|e| e.into_inner());
+        if t.state != crate::transactions::TxnState::InProgress {
+            let number = t.txn_number;
+            drop(t);
+            return ended_under_statement(registry, txn, number);
+        }
         let locked = t.locked.clone();
         let handle = t.handle.as_mut().expect("handle created above").as_mut();
         // A cause left by an earlier statement is not this one's.
@@ -1463,6 +1470,24 @@ fn statement(
         }
     }
     result
+}
+
+/// What a statement answers whose transaction ended while it waited for its
+/// ticket or a lock: another command killed the session. The interrupt, when
+/// that reached the statement too, and otherwise that there is no such
+/// transaction any more.
+fn ended_under_statement(
+    registry: &crate::transactions::TransactionRegistry,
+    txn: &std::sync::Arc<std::sync::Mutex<crate::transactions::Transaction>>,
+    txn_number: i64,
+) -> Document {
+    let mut reply = if crate::ops::current_killed() {
+        crate::ops::kill_error().into_reply()
+    } else {
+        crate::transactions::transaction_aborted(txn_number)
+    };
+    crate::finish_txn_statement(registry, txn, &mut reply);
+    reply
 }
 
 /// The collections a write command in a transaction writes, `(db,

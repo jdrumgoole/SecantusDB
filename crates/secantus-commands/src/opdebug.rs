@@ -45,6 +45,7 @@ pub(crate) const LINE_ORDER: &[&str] = &[
     "cursorExhausted",
     "keysInserted",
     "keysDeleted",
+    "writeConflicts",
     "numYields",
     "nreturned",
     "sortSpills",
@@ -104,6 +105,7 @@ pub(crate) const PROFILE_ORDER: &[&str] = &[
     "cursorExhausted",
     "keysInserted",
     "keysDeleted",
+    "writeConflicts",
     "numYield",
     "nreturned",
     "sortSpills",
@@ -496,6 +498,15 @@ pub(crate) fn append_number(n: i64) -> Bson {
         Bson::Int32(n as i32)
     } else {
         Bson::Int64(n)
+    }
+}
+
+/// The write conflicts the running operation met, which mongod reports when
+/// there were any.
+pub(crate) fn write_conflicts(out: &mut Document) {
+    let n = secantus_core::deadline::conflicts();
+    if n > 0 {
+        out.insert("writeConflicts", append_number(n));
     }
 }
 
