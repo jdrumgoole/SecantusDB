@@ -485,6 +485,113 @@ impl ObjectStore for Forgetful {
     }
 }
 
+/// A store that is slow to say that an index was written.
+struct SlowIndex(FileStore);
+impl SlowIndex {
+    fn after<T>(key: &str, done: Result<T>) -> Result<T> {
+        if key.contains("/idx/") {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        done
+    }
+}
+impl ObjectStore for SlowIndex {
+    fn create(&self, key: &str, data: &[u8]) -> Result<Created> {
+        Self::after(key, self.0.create(key, data))
+    }
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        Self::after(key, self.0.put(key, data))
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.0.get(key)
+    }
+    fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.0.get_range(key, offset, len)
+    }
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        self.0.list(prefix, after, limit)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.0.delete(key)
+    }
+}
+
+/// The index taken every 512 segments is saved after the sync that made it
+/// due has returned, so a close can come while it is on its way. Saved a
+/// second time, it named leaves only the first had.
+#[test]
+fn a_close_waits_for_an_index_on_its_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SlowIndex(FileStore::new(dir.path().join("s")).unwrap()));
+    create(&*store, "v").unwrap();
+    let v = Volume::open(store.clone(), "v", &options(&dir.path().join("a"), None)).unwrap();
+    let f = v.create_file("x").unwrap();
+    let mut model = vec![0; 511 * 100 + 1];
+    for i in 0..512usize {
+        model[i * 100] = i as u8;
+        v.write_at(f, i as u64 * 100, &[i as u8; 1]).unwrap();
+        v.sync().unwrap();
+    }
+    assert_eq!(v.durable(), 512, "a segment for each sync");
+    v.close().unwrap();
+    let again = Volume::open(store.clone(), "v", &options(&dir.path().join("b"), None)).unwrap();
+    let mut out = vec![1; model.len()];
+    again
+        .read_at(again.find("x").unwrap(), 0, &mut out)
+        .unwrap();
+    assert!(out == model);
+}
+
+/// An index already there is never replaced: whoever read its root is about
+/// to read its leaves.
+#[test]
+fn an_index_is_written_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = FileStore::new(dir.path().join("s")).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(FileStore::new(dir.path().join("s")).unwrap());
+    let index = |seq: u64| format!("v/idx/{:016x}", u64::MAX - seq);
+    let cache = |name: &str| options(&dir.path().join(name), None);
+    let write = |v: &Volume, name: &str, byte: u8| {
+        let f = v
+            .find(name)
+            .map_or_else(|| v.create_file(name), Ok)
+            .unwrap();
+        v.write_at(f, 0, &[byte; 5000]).unwrap();
+        v.sync().unwrap();
+    };
+    create(&*store, "v").unwrap();
+    let v = Volume::open(store.clone(), "v", &cache("a")).unwrap();
+    write(&v, "x", 1);
+    assert_eq!(v.close().unwrap(), 1);
+    let v = Volume::open(store.clone(), "v", &cache("b")).unwrap();
+    write(&v, "y", 2);
+    drop(v);
+
+    // Read from the first segment on, the index at 2 has every leaf in it;
+    // read from the index at 1, only the new one.
+    let first = files.get(&index(1)).unwrap().unwrap();
+    files.delete(&index(1)).unwrap();
+    let v = Volume::open(store.clone(), "v", &cache("c")).unwrap();
+    assert_eq!(v.close().unwrap(), 2);
+    let whole = files.get(&index(2)).unwrap().unwrap();
+    files.delete(&index(2)).unwrap();
+    files.put(&index(1), &first).unwrap();
+
+    let v = Volume::open(store.clone(), "v", &cache("d")).unwrap();
+    files.put(&index(2), &whole).unwrap();
+    assert_eq!(v.close().unwrap(), 2);
+    assert!(files.get(&index(2)).unwrap().unwrap() == whole);
+    // On the same host, from what the close left, and on another.
+    for (name, head) in [("d", Some(2)), ("e", None)] {
+        let v = Volume::open(store.clone(), "v", &options(&dir.path().join(name), head)).unwrap();
+        for (file, byte) in [("x", 1), ("y", 2)] {
+            let mut out = [0; 5000];
+            v.read_at(v.find(file).unwrap(), 0, &mut out).unwrap();
+            assert_eq!(out, [byte; 5000], "{name} {file}");
+        }
+    }
+}
+
 #[test]
 fn a_put_whose_answer_was_lost_is_not_another_writer() {
     let dir = tempfile::tempdir().unwrap();

@@ -2,10 +2,10 @@
 //!
 //! The process that runs a tenant's database holds no credentials and needs no
 //! network: its host keeps the store, and [`serve`]s it that one volume. It
-//! may write under the volume's own name and read what the volume is made of,
-//! which is itself and, up to the segment each was branched at, its ancestors.
-//! A process taken over by its tenant can therefore reach nothing its tenant
-//! could not read already.
+//! may add objects under the volume's own name, replace none, and read what the
+//! volume is made of, which is itself and, up to the segment each was branched
+//! at, its ancestors. A process taken over by its tenant can therefore reach
+//! nothing its tenant could not read already.
 
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -17,7 +17,6 @@ use crate::error::{Error, Result};
 use crate::store::{Created, ObjectStore};
 
 const CREATE: u8 = 1;
-const PUT: u8 = 2;
 const GET: u8 = 3;
 const RANGE: u8 = 4;
 const LIST: u8 = 5;
@@ -181,14 +180,9 @@ impl Scope {
         let mut r = Reader::new(body, "a request");
         let key = r.str()?;
         Ok(match kind {
-            CREATE | PUT => {
+            CREATE => {
                 self.writable(&key)?;
-                let data = r.rest();
-                if kind == PUT {
-                    self.store.put(&key, data)?;
-                    return Ok((OK, Vec::new()));
-                }
-                match self.store.create(&key, data)? {
+                match self.store.create(&key, r.rest())? {
                     Created::Yes => (OK, Vec::new()),
                     Created::Exists => (OTHER, Vec::new()),
                 }
@@ -386,8 +380,11 @@ impl ObjectStore for SocketStore {
             _ => Created::Exists,
         })
     }
-    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
-        self.ask(PUT, key, data).map(|_| ())
+    /// What a volume has written it never replaces, and its process may not.
+    fn put(&self, key: &str, _: &[u8]) -> Result<()> {
+        Err(Error::Store(format!(
+            "{key}: not replaced through a socket"
+        )))
     }
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let (status, body) = self.ask(GET, key, &[])?;
