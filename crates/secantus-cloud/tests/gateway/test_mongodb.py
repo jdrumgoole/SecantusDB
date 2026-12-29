@@ -146,9 +146,11 @@ def test_a_wrong_login_says_the_same_whatever_is_wrong(gateway):
         "no database": database["connection_string"].replace("." + database["id"], ""),
     }
     for what, url in urls.items():
-        with pymongo.MongoClient(url, serverSelectionTimeoutMS=5000) as client:
-            with pytest.raises(OperationFailure) as error:
-                client.t.c.find_one()
+        with (
+            pymongo.MongoClient(url, serverSelectionTimeoutMS=5000) as client,
+            pytest.raises(OperationFailure) as error,
+        ):
+            client.t.c.find_one()
         assert error.value.details["errmsg"] == "Authentication failed.", what
         assert (error.value.code, error.value.details["codeName"]) == (18, "AuthenticationFailed")
 
@@ -186,7 +188,7 @@ def test_a_wrong_login_says_the_same_whatever_is_wrong(gateway):
         return time.perf_counter() - begun
 
     pairs = [(timed(owner(database)), timed(owner(nobody))) for _ in range(200)]
-    real, fake = (statistics.median(times) for times in zip(*pairs))
+    real, fake = (statistics.median(times) for times in zip(*pairs, strict=True))
     assert abs(real - fake) < 0.3 * max(real, fake), (real, fake)
 
 
@@ -247,7 +249,7 @@ def test_an_idle_client_lets_its_database_sleep_and_notices_nothing(start):
         for n in range(3):
             gateway.wait_until(database, "asleep")
             heartbeats = events.heartbeats
-            wait_for(lambda: events.heartbeats > heartbeats + 1)
+            wait_for(lambda after=heartbeats + 1: events.heartbeats > after)
             client.admin.command("ping")
             assert gateway.state(database) == "asleep"
             client.t.c.insert_one({"_id": n + 2})
@@ -410,14 +412,18 @@ def test_the_least_recently_used_makes_room(start):
             clients[n].t.c.insert_one({})
         assert [gateway.state(d) for d in databases] == ["awake", "asleep", "awake"]
         assert gateway.stats()["evictions"] == 1
-        with clients[0].start_session() as a, clients[2].start_session() as b:
-            with a.start_transaction(), b.start_transaction():
-                clients[0].t.c.insert_one({}, session=a)
-                clients[2].t.c.insert_one({}, session=b)
-                with pytest.raises(OperationFailure) as error:
-                    clients[1].t.c.find_one()
-                assert error.value.code == 365
-                assert "has room for is in use" in str(error.value)
+        with (
+            clients[0].start_session() as a,
+            clients[2].start_session() as b,
+            a.start_transaction(),
+            b.start_transaction(),
+        ):
+            clients[0].t.c.insert_one({}, session=a)
+            clients[2].t.c.insert_one({}, session=b)
+            with pytest.raises(OperationFailure) as error:
+                clients[1].t.c.find_one()
+            assert error.value.code == 365
+            assert "has room for is in use" in str(error.value)
         assert clients[1].t.c.count_documents({}) == 1
         assert gateway.stats()["refused_wakes"] == 1
     finally:
