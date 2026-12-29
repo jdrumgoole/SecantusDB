@@ -22,6 +22,9 @@ use secantus_storage::first_rows::IndexRows;
 
 use crate::{decode_doc, PgHandler};
 
+/// A side that reads one table: its plan, the table, and the columns it gives.
+type Leaf<'a> = (&'a Select, &'a TableDef, &'a [(String, String)]);
+
 /// A table of no more rows than this is read whole.
 const SMALL: usize = 1000;
 
@@ -151,11 +154,7 @@ impl Table<'_> {
 /// of `from`'s cannot reach the join's output.
 type Edge<'a> = (&'a str, &'a str);
 
-fn walk<'a>(
-    node: &'a JoinNode,
-    leaves: &mut Vec<(&'a Select, &'a TableDef, &'a [(String, String)])>,
-    edges: &mut Vec<Edge<'a>>,
-) {
+fn walk<'a>(node: &'a JoinNode, leaves: &mut Vec<Leaf<'a>>, edges: &mut Vec<Edge<'a>>) {
     match node {
         JoinNode::Leaf { plan, def, columns } => {
             if let Statement::Select(sel) = plan.as_ref() {
@@ -185,10 +184,7 @@ fn walk<'a>(
 }
 
 impl PgHandler {
-    fn join_table<'a>(
-        &self,
-        (sel, leaf, columns): (&'a Select, &'a TableDef, &'a [(String, String)]),
-    ) -> Option<Table<'a>> {
+    fn join_table<'a>(&self, (sel, leaf, columns): Leaf<'a>) -> Option<Table<'a>> {
         let plain = sel.sub.is_none()
             && sel.join.is_none()
             && sel.series.is_none()
