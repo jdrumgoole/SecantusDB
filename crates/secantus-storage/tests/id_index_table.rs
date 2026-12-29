@@ -373,3 +373,39 @@ fn an_id_range_reads_between_its_bounds_in_key_order() {
         assert_eq!(got, [5, 6, 7, 8]);
     });
 }
+
+/// A client that makes and drops tables faster than checkpoints come (one a
+/// minute) must not hold every one of their files open until the next: past
+/// a few hundred, a checkpoint is taken for them.
+#[test]
+fn many_dropped_tables_do_not_wait_for_the_next_checkpoint() {
+    let home = temp_home();
+    let st = Storage::open(home.to_str().unwrap()).unwrap();
+    let files = || {
+        std::fs::read_dir(&home)
+            .unwrap()
+            .filter(|f| {
+                let name = f.as_ref().unwrap().file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("collection-") || name.starts_with("index-")
+            })
+            .count()
+    };
+    let before = files();
+    for i in 0..200 {
+        let name = format!("c{i}");
+        insert(&st, &name, &[doc! {"_id": 1}]);
+        assert!(st.drop_collection("app", &name).unwrap());
+    }
+    let started = std::time::Instant::now();
+    while files() > before + 20 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{} files still there",
+            files() - before
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}
