@@ -98,6 +98,7 @@ mod ident;
 mod index_build_debug;
 mod info_columns;
 mod join_analyze;
+mod join_keys;
 mod join_order;
 mod join_search;
 mod largeobjects;
@@ -11194,12 +11195,6 @@ impl PgHandler {
         fields_of(&clauses, &mut fields);
         // A column any index holds, which an index path could read.
         let indexed = |f: &str| indexes.iter().any(|ix| ix.columns.iter().any(|c| c == f));
-        // Read only for `get_actual_variable_range`, which needs an index.
-        let docs = if indexes.is_empty() {
-            Vec::new()
-        } else {
-            self.table_docs(table).ok()?
-        };
         // A parameter coerced by a call costs an index scan its evaluation
         // (`genericcostestimate`'s `qual_arg_cost`), which is not modelled;
         // two of a coerced column's clauses could pair as a range.
@@ -11244,14 +11239,7 @@ impl PgHandler {
             // B-tree index that leads with the column.
             let actual = ((numeric || (string && ordered))
                 && indexes.iter().any(|ix| ix.field == *f))
-            .then(|| {
-                let mut keys: Vec<Vec<u8>> = docs
-                    .iter()
-                    .filter_map(|d| Self::stats_key(base, d.get(*f)?))
-                    .collect();
-                keys.sort();
-                Some((keys.first()?.clone(), keys.last()?.clone()))
-            })
+            .then(|| self.actual_range(table, c))
             .flatten();
             columns.push(colstats::Column {
                 stats: measured,
@@ -12650,7 +12638,10 @@ impl PgHandler {
         skip: Option<&[bool]>,
     ) -> PgWireResult<Vec<Document>> {
         if let Statement::JoinRows(join) = stmt {
-            return join_search::with_join_where(join, || self.join_rows(&join.tree));
+            let keys = self.join_keys(join)?;
+            return join_search::with_join_where(join, || {
+                join_keys::with_keys(keys, || self.join_rows(&join.tree))
+            });
         }
         let (_, rows) = self.rows_with_schema(stmt)?;
         let fields = sub_fields(def, skip);
@@ -12685,10 +12676,20 @@ impl PgHandler {
                 "a LATERAL item with no left side".into(),
             ))),
             JoinNode::Leaf { plan, def, columns } => {
+                // Only the rows the tables joined to it have a key for.
+                let narrowed: Statement;
+                let plan: &Statement = match (plan.as_ref(), join_keys::keys_of(columns)) {
+                    (_, Some(join_keys::Keys::Nothing)) => return Ok(Vec::new()),
+                    (Statement::Select(sel), Some(join_keys::Keys::Only(extra))) => {
+                        narrowed = Statement::Select(join_keys::narrowed(sel, &extra));
+                        &narrowed
+                    }
+                    (plan, _) => plan,
+                };
                 // A locking select's plain table leaf: each joined row also
                 // carries the stored id of its base row (see
                 // `secantus_pgplan::join_leaf_carries_row_id`).
-                let row_id_key = match plan.as_ref() {
+                let row_id_key = match plan {
                     Statement::Select(sel)
                         if LOCK_ROW_IDS.with(|c| c.get())
                             && secantus_pgplan::join_leaf_carries_row_id(plan) =>
@@ -37139,7 +37140,7 @@ impl SimpleQueryHandler for PgHandler {
             },
         };
         let live = live_notices::LiveNotices::install(self, _c);
-        let out = if stmts.len() <= 1 && !self.runs_user_code(query) {
+        let out = if stmts.len() <= 1 && !self.runs_user_code(query) && !self.reads_several(query) {
             // A lone SELECT outside any transaction streams its rows as
             // pgwire sends them (`portal_stream`), as an extended portal does.
             self.allow_simple_stream();
@@ -37157,7 +37158,8 @@ impl SimpleQueryHandler for PgHandler {
         } else if stmts.len() <= 1 {
             // A statement that can run user code is ONE transaction, as every
             // statement is in PostgreSQL: a trigger or a DO block that raises
-            // after writing must take those writes with it.
+            // after writing must take those writes with it. So is one that
+            // reads several relations, which all answer from its snapshot.
             self.run_batch(&[query.to_string()], query).await
         } else {
             self.run_batch(&stmts, query).await
@@ -42277,6 +42279,62 @@ impl PgHandler {
         }
     }
 
+    /// May `query`, outside a block, read several relations -- as written, or
+    /// as a view, a partitioned table or an inheritance parent does? They
+    /// answer from ONE snapshot, taken as the statement starts, so it runs in
+    /// a transaction: read one after another, a row another session committed
+    /// between them was in one and missing from the next (`NOT EXISTS` found
+    /// orphans that never were).
+    fn reads_several(&self, query: &str) -> bool {
+        if self.txn.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return false;
+        }
+        let word = query.trim_start().as_bytes();
+        let starts = |w: &[u8]| {
+            word.get(..w.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(w))
+        };
+        if ![
+            &b"select"[..],
+            b"with",
+            b"values",
+            b"table",
+            b"insert",
+            b"update",
+            b"delete",
+            b"merge",
+            b"(",
+        ]
+        .iter()
+        .any(|w| starts(w))
+        {
+            return false;
+        }
+        secantus_pgplan::read_apart::reads_several(query) || self.names_a_view(query)
+    }
+
+    /// Does `query`'s text hold the name of a view, a partitioned table or an
+    /// inheritance parent, each of which stands for other relations?
+    fn names_a_view(&self, query: &str) -> bool {
+        let views = self
+            .type_catalog_docs(Self::VIEW_COLLECTION)
+            .unwrap_or_default();
+        let parents = self.inheritance().1;
+        if views.is_empty() && parents.is_empty() {
+            return false;
+        }
+        let text = query.to_ascii_lowercase();
+        let named = |key: &str| {
+            let (_, name) = secantus_pgplan::schemas::split_key(key);
+            text.contains(&name.to_ascii_lowercase())
+        };
+        views.iter().any(|d| {
+            d.get_str("view")
+                .or_else(|_| d.get_str("_id"))
+                .is_ok_and(named)
+        }) || parents.iter().any(|(p, _)| named(p))
+    }
+
     /// A top-level statement of a multi-statement query's implicit block
     /// (`implicit_block`). A PL/pgSQL statement is never one.
     fn in_implicit_block(&self) -> bool {
@@ -42987,6 +43045,7 @@ impl PgHandler {
         // Table privileges, read off the SQL before planning -- which runs
         // uncorrelated subqueries and data-modifying CTEs, so it must not
         // start before the check. An aborted block answers 25P02 instead.
+        let mut planned_in_snapshot = false;
         if !self.txn_failed.load(std::sync::atomic::Ordering::Relaxed) {
             self.within_block(|| self.check_sql_privileges(sql))?;
             // Each of these walks the whole statement: cancellation points
@@ -42995,7 +43054,7 @@ impl PgHandler {
             self.with_cancel_hook(|| self.wait_for_table_locks(sql))?;
             // The lock pass swallows a parse a cancel cut short: take it.
             self.check_cancel()?;
-            self.isolate_for_planning(sql)?;
+            planned_in_snapshot = self.isolate_for_planning(sql, max_rows)?;
         }
         // Whatever path the statement takes, a planning transaction it left
         // untaken is rolled back when it ends.
@@ -43158,6 +43217,13 @@ impl PgHandler {
         if matches!(stmt, Statement::Select(_)) {
             self.stream_portal
                 .store(stream, std::sync::atomic::Ordering::Relaxed);
+            // Its subqueries were read while planning, in the transaction's
+            // snapshot: it streams through that transaction, as in a block,
+            // not on a reader thread with a snapshot of its own.
+            if planned_in_snapshot {
+                self.stream_in_block
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
 
         // An inline code block runs its statements back through this same
@@ -43747,7 +43813,7 @@ impl PgHandler {
                     let handle = if cursor_op {
                         handle
                     } else {
-                        self.with_isolation_for(handle, Some((&stmt, sql)))?
+                        self.with_isolation_planned(handle, &stmt, sql, planned_in_snapshot)?
                     };
                     // A SELECT, CALL or DO writes through the functions it
                     // runs, and waits for a row as their INSERT would.
@@ -43773,7 +43839,7 @@ impl PgHandler {
                         let handle = if cursor_op {
                             &mut *handle
                         } else {
-                            self.with_isolation_for(handle, Some((&stmt, sql)))?
+                            self.with_isolation_planned(handle, &stmt, sql, planned_in_snapshot)?
                         };
                         let apart = self
                             .rc_apart
@@ -45248,6 +45314,31 @@ impl PgHandler {
         self.with_isolation_judged(handle, stmt, sql)
     }
 
+    /// [`Self::with_isolation_for`], for a statement that `planned` in the
+    /// snapshot it reads in ([`Self::isolate_for_planning`]): at READ
+    /// COMMITTED it keeps that one. A subquery is run, or its rows hashed,
+    /// while planning: given another snapshot to run in, `NOT EXISTS` found
+    /// rows committed between the two whose match it had not read.
+    fn with_isolation_planned<'h>(
+        &self,
+        handle: &'h mut UserTransactionHandle,
+        stmt: &Statement,
+        sql: &str,
+        planned: bool,
+    ) -> PgWireResult<&'h mut UserTransactionHandle> {
+        if planned && self.read_committed_now() {
+            let apart = self
+                .plan_apart
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            self.rc_apart
+                .store(apart, std::sync::atomic::Ordering::Relaxed);
+            return Ok(handle);
+        }
+        self.with_isolation_for(handle, Some((stmt, sql)))
+    }
+
     /// [`Self::with_isolation_for`] judged from `sql` alone when `stmt` is
     /// `None` and `sql` is not: the statement has not been planned yet
     /// ([`Self::isolate_for_planning`]), and only its text -- a lone plain
@@ -45785,33 +45876,46 @@ impl PgHandler {
     /// read that may run apart opens its fresh transaction now (laid over
     /// with the block's own rows where it wrote the table) and `read_apart`
     /// takes it, so the subquery and the statement share one snapshot; any
-    /// other statement moves the block now.
-    fn isolate_for_planning(&self, sql: &str) -> PgWireResult<()> {
+    /// other statement moves the block now. Whether it took one: the
+    /// statement then runs in it ([`Self::with_isolation_planned`]).
+    fn isolate_for_planning(&self, sql: &str, max_rows: usize) -> PgWireResult<bool> {
         self.drop_plan_apart();
         // A user function over constants is RUN while planning too (folded,
         // as PostgreSQL folds an IMMUTABLE call -- and this planner folds
         // STABLE ones as well): `select f()` read the block's old snapshot.
-        if !secantus_pgplan::read_apart::has_subquery(sql) && !self.may_call_user_function(sql) {
-            return Ok(());
+        if !secantus_pgplan::read_apart::has_subquery(sql)
+            && !self.may_call_user_function(sql)
+            && !self.names_a_view(sql)
+        {
+            return Ok(false);
         }
         let Ok(mut guard) = self.txn.try_lock() else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(handle) = guard.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         self.with_isolation_judged(handle, None, Some(sql))?;
         if self
             .rc_apart
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
+            // A portal is read through the block, never apart: move it.
+            if max_rows > 0 {
+                *self.rc_overlay.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.storage.rebase_user_transaction(handle).map_err(|e| {
+                    eprintln!("secantusd-pg: could not move a transaction to a new snapshot: {e}");
+                    Self::serialization_failure()
+                })?;
+                return Ok(true);
+            }
             let tmp = self
                 .storage
                 .begin_user_transaction()
                 .map_err(|e| Self::storage_err("could not begin a transaction", e))?;
             *self.plan_apart.lock().unwrap_or_else(|e| e.into_inner()) = Some(tmp);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Might `sql` call a user function? Textually: some user function's

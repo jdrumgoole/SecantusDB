@@ -210,6 +210,12 @@ enum Prepared<'a> {
     /// A left side read ahead to a spool (or nothing, where it is held in
     /// `GraceSide::LeftBuilt`).
     Spooled(Option<crate::grace_join::Spool>),
+    /// A join whose tables are read for the keys of those joined to them
+    /// (`join_keys`), which those still to be read are read for too.
+    Keyed {
+        keys: std::sync::Arc<crate::join_keys::JoinKeys>,
+        join: Box<Prepared<'a>>,
+    },
     /// A LATERAL right side, run for each left batch's rows.
     Lateral {
         node: &'a secantus_pgplan::joins::JoinNode,
@@ -544,7 +550,9 @@ impl PgHandler {
         use secantus_pgplan::joins::JoinNode;
         match node {
             JoinNode::Leaf { plan, def, columns } => match plan.as_ref() {
-                Statement::Select(sel) if self.batched_leaf(sel) => {
+                Statement::Select(sel)
+                    if crate::join_keys::keys_of(columns).is_none() && self.batched_leaf(sel) =>
+                {
                     Ok(Some(Prepared::Leaf { sel, def, columns }))
                 }
                 _ => Ok(Some(Prepared::Rows(node))),
@@ -574,7 +582,7 @@ impl PgHandler {
                 // disk if it passes the bound.
                 if let JoinNode::Leaf { plan, def, columns } = right.as_ref() {
                     if let Statement::Select(rsel) = plan.as_ref() {
-                        if self.batched_leaf(rsel) {
+                        if crate::join_keys::keys_of(columns).is_none() && self.batched_leaf(rsel) {
                             let rk: Vec<&String> = equi.iter().map(|(_, r)| r).collect();
                             let mut held: Vec<Document> = Vec::new();
                             let mut held_bytes = 0usize;
@@ -725,6 +733,9 @@ impl PgHandler {
                     let docs = self.leaf_docs(sel, def, columns, &blobs)?;
                     sink(docs)
                 })
+            }
+            Prepared::Keyed { keys, join } => {
+                crate::join_keys::with_keys(keys, || self.feed_join_inner(*join, sink))
             }
             Prepared::Spooled(spool) => {
                 let Some(spool) = spool else {
@@ -1031,18 +1042,27 @@ impl PgHandler {
         // the materialised path puts them in that plan's order. One whose
         // join order is searched runs that plan here, its last join
         // streamed, where it is planned for every row.
-        match self.plan_orders(join, &join.tree) {
-            PlanOrder::Searched => {
-                return Ok(every_row.then_some(Prepared::Planned {
-                    join,
-                    node: &join.tree,
-                }));
-            }
-            PlanOrder::Reordered => return Ok(None),
-            PlanOrder::AsWritten => {}
-        }
-        let mut budget = join_inner_bytes();
-        self.prepare_join(&join.tree, every_row.then_some(join), &mut budget)
+        let searched = match self.plan_orders(join, &join.tree) {
+            PlanOrder::Searched if every_row => true,
+            PlanOrder::Searched | PlanOrder::Reordered => return Ok(None),
+            PlanOrder::AsWritten => false,
+        };
+        let keys = self.join_keys(join)?;
+        let prepared = if searched {
+            Some(Prepared::Planned {
+                join,
+                node: &join.tree,
+            })
+        } else {
+            let mut budget = join_inner_bytes();
+            crate::join_keys::with_keys(keys.clone(), || {
+                self.prepare_join(&join.tree, every_row.then_some(join), &mut budget)
+            })?
+        };
+        Ok(prepared.map(|p| Prepared::Keyed {
+            keys,
+            join: Box::new(p),
+        }))
     }
 
     /// Whether the plan of `node`, `join`'s tree or a join within it, for
