@@ -11637,6 +11637,11 @@ impl Storage {
                 first_ts: ts[0],
                 wall_millis,
                 term,
+                limit: if self.sql_rows {
+                    SQL_APPLY_OPS_ENTRY_LIMIT
+                } else {
+                    APPLY_OPS_ENTRY_LIMIT
+                },
             };
             entry.write(ops, &mut put)?;
         } else if entries
@@ -21619,7 +21624,10 @@ impl Storage {
         let mut more = cur.first()?;
         while more {
             // Data-sized loop: honour a `maxTimeMS` budget (see `scan_docs`).
-            if deadline::check().is_err() {
+            // An SQL statement has no operation for `check` to end when the
+            // process is out of memory, and what it keeps grows here.
+            let refused = self.sql_rows && secantus_core::process_memory::exhausted_often();
+            if refused || deadline::check().is_err() {
                 return Err(StorageError::MaxTimeExpired);
             }
             let (d, c, _recordid) = cur.get_key_ssq()?;
@@ -24124,21 +24132,24 @@ impl Storage {
     /// What `f` makes of each document of `db.coll`, as
     /// [`Self::find_matching`] without a filter reads them, and in its order:
     /// for a reader that needs little of each, since the documents may be
-    /// more than there is memory for. `f` can see them more than once.
+    /// more than there is memory for. `f` is given each one's number with it,
+    /// from 0, as it can see them more than once.
     pub fn map_documents<T>(
         &self,
         db: &str,
         coll: &str,
-        mut f: impl FnMut(Vec<u8>) -> Option<T>,
+        mut f: impl FnMut(usize, Vec<u8>) -> Option<T>,
     ) -> Result<Vec<T>> {
         if self.is_oplog_rs(db, coll) || overlay_for(db, coll).is_some() {
             let docs = self.find_matching(db, coll, &Document::new())?;
-            return Ok(docs.into_iter().filter_map(f).collect());
+            let numbered = docs.into_iter().enumerate();
+            return Ok(numbered.filter_map(|(i, d)| f(i, d)).collect());
         }
         read_fault(db, coll)?;
         self.with_ddl_generation_check(|| {
             let session = self.op_session()?;
-            self.map_blobs_natural(&session, db, coll, &mut f)
+            let mut numbers = 0..;
+            self.map_blobs_natural(&session, db, coll, |d| f(numbers.next()?, d))
         })
     }
 
@@ -30878,6 +30889,12 @@ static RW_STAMPED: AtomicBool = AtomicBool::new(false);
 /// header.
 const APPLY_OPS_ENTRY_LIMIT: usize = 16 * 1024 * 1024 - 16 * 1024;
 
+/// The same in the PostgreSQL server's store, whose clients see no oplog.
+/// WiredTiger evicts and prunes a page several times its value in memory, on
+/// as many threads as it has: with entries of 16 MB, that took a server held
+/// to 1 GB past it after a `COPY`, while nobody asked it for anything.
+const SQL_APPLY_OPS_ENTRY_LIMIT: usize = 1024 * 1024;
+
 /// The size of `op` as an element of an array.
 fn element_size(op: &Bson) -> Result<usize> {
     Ok(encode_doc(&bson::doc! {"": op.clone()})?.len() - 5)
@@ -31466,6 +31483,8 @@ struct TransactionEntry<'a> {
     first_ts: bson::Timestamp,
     wall_millis: i64,
     term: i64,
+    /// The size an entry is held to.
+    limit: usize,
 }
 
 impl TransactionEntry<'_> {
@@ -31485,7 +31504,7 @@ impl TransactionEntry<'_> {
             + ops_size
             + (0..ops.len()).map(digits).sum::<usize>();
         let overhead = whole.saturating_sub(ops_size) + 256;
-        let single = whole <= APPLY_OPS_ENTRY_LIMIT;
+        let single = whole <= self.limit;
         let (count, mut next, mut k) = (ops.len(), 0, 0);
         let mut prev = None;
         while next < count {
@@ -31493,7 +31512,7 @@ impl TransactionEntry<'_> {
             let mut size = overhead;
             while next < count {
                 let n = ops[next].len() + 2;
-                if !single && size + n > APPLY_OPS_ENTRY_LIMIT && next > first {
+                if !single && size + n > self.limit && next > first {
                     break;
                 }
                 size += n;
@@ -35612,6 +35631,7 @@ mod oplog_entry_bytes_tests {
                     first_ts: ts,
                     wall_millis: -5,
                     term: 4,
+                    limit: APPLY_OPS_ENTRY_LIMIT,
                 }
                 .write(ops.collect(), &mut |seq, b| {
                     assert_eq!(seq, ts_u64(ts) as i64 + made.len() as i64);

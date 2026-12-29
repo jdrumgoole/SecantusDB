@@ -488,10 +488,14 @@ fn a_graph_larger_than_its_memory_is_finished_on_disk() {
     for threads in [1, 3] {
         let outgrown = std::rc::Rc::new(std::cell::Cell::new(0));
         let seen = outgrown.clone();
+        let asked = std::cell::Cell::new(false);
         let how = VectorBuild {
             memory: 300_000,
             threads,
-            outgrown: Box::new(move |n| seen.set(n)),
+            outgrown: Box::new(move |n| {
+                assert!(!asked.replace(true), "asked twice");
+                seen.set(n)
+            }),
             go_on: Box::new(|_| true),
         };
         with_vector_build(how, || create(&st, doc! {}));

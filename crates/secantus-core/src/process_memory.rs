@@ -43,14 +43,19 @@ pub fn watch(limit: u64, give_back: fn()) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Its second number.
+/// Its second number less its third, the pages of files, which the host takes
+/// back when it needs them.
 #[cfg(target_os = "linux")]
 fn resident(statm: &File) -> std::io::Result<u64> {
     let mut text = [0; 128];
     let n = std::os::unix::fs::FileExt::read_at(statm, &mut text, 0)?;
     std::str::from_utf8(&text[..n])
         .ok()
-        .and_then(|t| t.split_ascii_whitespace().nth(1)?.parse().ok())
+        .and_then(|t| {
+            let mut numbers = t.split_ascii_whitespace().skip(1).map(str::parse::<u64>);
+            let (all, files) = (numbers.next()?.ok()?, numbers.next()?.ok()?);
+            Some(all.saturating_sub(files))
+        })
         .ok_or_else(|| std::io::Error::other("/proc/self/statm says no size"))
 }
 

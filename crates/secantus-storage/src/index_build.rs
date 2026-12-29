@@ -1170,7 +1170,7 @@ impl Storage {
     }
 
     /// Where the sorters spill: `<dbpath>/_tmp`, as mongod's do.
-    fn build_tmp_dir(&self) -> std::path::PathBuf {
+    pub(crate) fn build_tmp_dir(&self) -> std::path::PathBuf {
         if self.in_memory || self.home.is_empty() {
             std::env::temp_dir().join(format!("secantus-index-build-{}", std::process::id()))
         } else {

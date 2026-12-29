@@ -11955,7 +11955,7 @@ impl PgHandler {
             Some(rows) => rows.len(),
             None => {
                 self.prune_pages(table, None)?;
-                self.map_rows(table, |_, _| Some(()))?.len()
+                self.map_rows(table, |_, _, _| Some(()))?.len()
             }
         };
         let previous = self.relstats(table);
@@ -24036,11 +24036,6 @@ impl PgHandler {
         let Some(def) = self.lookup(table) else {
             return Ok(());
         };
-        // A partition's rows are read from its tree's root.
-        let docs = match self.partition_rows(&def)? {
-            Some((_, rows)) => rows,
-            None => self.table_docs(table)?,
-        };
         let target = self
             .settings
             .lock()
@@ -24048,9 +24043,13 @@ impl PgHandler {
             .get("default_statistics_target")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(100);
-        // The extended statistics on the table (RP-099), over ANALYZE's
-        // sample of it, whatever its columns' types.
-        self.build_extended_statistics(table, &def, &docs, columns, target as usize)?;
+        // ANALYZE's sample of the table, and the rows it estimates the table
+        // holds: the whole table while it fits the sample.
+        let sample = self.acquire_sample_rows(table, 300 * target as usize)?;
+        // The extended statistics on the table (RP-099), whatever its
+        // columns' types.
+        self.build_extended_statistics(table, &def, &sample, columns, target as usize)?;
+        let (docs, totalrows) = sample;
         // `update_attstats` writes a `pg_statistic` row for each column of
         // a table with rows; `pg_class` is updated in place, which takes no
         // xid.
@@ -24068,11 +24067,6 @@ impl PgHandler {
         let Some(pages) = self.measured_pages(table, &def) else {
             return self.record_relstats(table, true);
         };
-        // ANALYZE's sample of the table (`acquire_sample_rows`), and the
-        // rows it estimates the table holds: the whole table while it
-        // fits the sample.
-        let (sample, totalrows) = self.acquire_sample_rows(table, &docs, 300 * target as usize);
-        let docs = sample;
         let previous = self.relstats(table);
         let mut stats = previous
             .as_ref()
@@ -34960,6 +34954,10 @@ impl PgHandler {
         // A row's vector and its index's.
         if text.starts_with("different vector dimensions") {
             return Self::user_error("22000", text);
+        }
+        // A read that stopped because the process has no memory left for it.
+        if secantus_core::process_memory::take_refused() {
+            return Self::user_error("53200", "out of memory".into());
         }
         // A storage failure is never dressed up as a SQL-level error: this is a
         // database, and an internal error must read as one.
@@ -71899,6 +71897,8 @@ impl PgHandler {
     fn copy_flush(&self, state: &mut CopyInState, last: bool) -> PgWireResult<()> {
         let rows = std::mem::take(&mut state.pending);
         state.pending_bytes = 0;
+        // `CopyFrom` can be cancelled at each row.
+        self.check_cancel()?;
         if rows.is_empty() && !last {
             return Ok(());
         }

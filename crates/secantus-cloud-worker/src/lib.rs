@@ -147,6 +147,7 @@ pub fn run(
             return ExitCode::FAILURE;
         }
     }
+    allocator::give_back_soon();
     // Everything still works without it, only not as fast.
     //
     // On a thread that ends: what it leaves in its thread-locals, a random
@@ -340,23 +341,25 @@ fn limit_files(bytes: u64) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 const MEMORY_LEFT: u32 = 96;
 
-/// What is kept of vector indexes, and by the allocators for later, goes
-/// back to the host.
+/// What the allocators keep for later goes back to the host, and if that is
+/// little, so does what is kept of vector indexes.
 #[cfg(target_os = "linux")]
 fn give_memory_back() {
+    give_freed_memory_back();
+    if !secantus_core::process_memory::spare(8) {
+        secantus_storage::vector_index::give_back();
+        give_freed_memory_back();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn give_freed_memory_back() {
     extern "C" {
         /// mimalloc's, which both workers' programs allocate with.
         fn mi_collect(force: bool);
     }
-    use mimalloc as _;
-    secantus_storage::vector_index::give_back();
-    // SAFETY: either may be called on any thread at any time.
-    unsafe {
-        mi_collect(true);
-        // WiredTiger's.
-        #[cfg(target_env = "gnu")]
-        libc::malloc_trim(0);
-    }
+    // SAFETY: it may be called on any thread at any time.
+    unsafe { mi_collect(true) };
 }
 
 /// Set to 1, a worker serves without giving up what it does not need.

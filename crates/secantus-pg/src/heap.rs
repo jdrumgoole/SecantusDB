@@ -1623,13 +1623,23 @@ impl PgHandler {
         } else {
             (table.to_string(), def)
         };
-        let rows: Vec<Document> = self
-            .storage
-            .find_matching(self.db(), &source, &Document::new())
-            .map_err(|e| Self::storage_err("could not read", e))?
-            .iter()
-            .filter_map(|raw| crate::decode_doc(raw).ok())
-            .collect();
+        // Which heap each row is in, where, and how long it is.
+        let failed = std::cell::RefCell::new(None);
+        let rows = self.map_rows(&source, |_, def, row| {
+            let ctid = ctid_of(row)?;
+            let heap = self.heap_of(&source, def, row);
+            let heap = match heap {
+                Ok(heap) => heaps.iter().position(|h| *h == heap)?,
+                Err(e) => {
+                    failed.borrow_mut().get_or_insert(e);
+                    return None;
+                }
+            };
+            Some((heap, ctid, tuple_len(def, row) as u32))
+        })?;
+        if let Some(e) = failed.into_inner() {
+            return Err(e);
+        }
         // A table without a primary key has no index the row id's `_id_`
         // stands for.
         let has_indexes = def.columns.iter().any(|c| c.pk)
@@ -1644,17 +1654,11 @@ impl PgHandler {
             )
         });
         let (running, horizon) = visibility();
-        for heap_table in heaps {
-            let mut live: std::collections::HashMap<i64, u32> = Default::default();
-            for row in &rows {
-                if self.heap_of(&source, &def, row)? != heap_table {
-                    continue;
-                }
-                if let Some(ctid) = ctid_of(row) {
-                    live.insert(ctid, tuple_len(&def, row) as u32);
-                }
-            }
-            let index_pass = self.with_heap(&heap_table, |heap| {
+        for (n, heap_table) in heaps.iter().enumerate() {
+            let here = rows.iter().filter(|(heap, ..)| *heap == n);
+            let live: std::collections::HashMap<i64, u32> =
+                here.map(|(_, ctid, len)| (*ctid, *len)).collect();
+            let index_pass = self.with_heap(heap_table, |heap| {
                 heap.settle_all(&|c| live.contains_key(&c), &|x| running.contains(&x));
                 heap.vacuum(
                     horizon,
@@ -1669,12 +1673,12 @@ impl PgHandler {
             let visited = match index_pass {
                 Some(dead) => {
                     let dead: std::collections::HashSet<i64> = dead.into_iter().collect();
-                    self.btree_bulk_delete(&heap_table, &dead)?
+                    self.btree_bulk_delete(heap_table, &dead)?
                 }
-                None => self.btree_cleanup(&heap_table)?,
+                None => self.btree_cleanup(heap_table)?,
             };
             for (index, pages, tuples) in visited {
-                self.record_index_size(&heap_table, &index, pages, tuples as f64)?;
+                self.record_index_size(heap_table, &index, pages, tuples as f64)?;
             }
         }
         Ok(())
@@ -1874,18 +1878,19 @@ impl PgHandler {
     /// Each stored row of `table`'s place and length, `(block, offset,
     /// length)`, in the stored order.
     fn heap_row_places(&self, table: &str) -> PgWireResult<Vec<(u32, u16, u32)>> {
-        self.map_rows(table, |def, row| {
+        self.map_rows(table, |_, def, row| {
             let (b, o) = ctid_of(row).and_then(untid)?;
             Some((b, o, tuple_len(def, row) as u32))
         })
     }
 
-    /// What `f` makes of each stored row of `table`, in the stored order. The
-    /// rows themselves may be more than there is memory for.
+    /// What `f` makes of each stored row of `table`, in the stored order,
+    /// given a number that says where in it the row is. The rows themselves
+    /// may be more than there is memory for.
     pub(crate) fn map_rows<T>(
         &self,
         table: &str,
-        f: impl Fn(&TableDef, &Document) -> Option<T>,
+        f: impl Fn(usize, &TableDef, &Document) -> Option<T>,
     ) -> PgWireResult<Vec<T>> {
         let Some(def) = self.lookup(table) else {
             return Ok(Vec::new());
@@ -1899,7 +1904,7 @@ impl PgHandler {
             None => (def, None),
         };
         let stored = within.as_ref().map_or(table, |_| &def.name);
-        let make = |b: Vec<u8>| {
+        let make = |i: usize, b: Vec<u8>| {
             let row = crate::decode_doc(&b)
                 .map_err(|e| Self::storage_err("could not decode a row", e))?;
             if let Some(cond) = &within {
@@ -1907,13 +1912,13 @@ impl PgHandler {
                     return Ok(None);
                 }
             }
-            Ok(f(&def, &row))
+            Ok(f(i, &def, &row))
         };
         let mut failed = None;
         let made = self
             .storage
-            .map_documents(self.db(), stored, |b| {
-                make(b).unwrap_or_else(|e| {
+            .map_documents(self.db(), stored, |i, b| {
+                make(i, b).unwrap_or_else(|e| {
                     failed.get_or_insert(e);
                     None
                 })

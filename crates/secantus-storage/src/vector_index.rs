@@ -320,7 +320,7 @@ pub(crate) fn is_vector_entry(entry: &EntryKey) -> bool {
 /// How `CREATE INDEX` builds a vector index on this thread
 /// ([`with_vector_build`]).
 pub struct VectorBuild {
-    /// The memory the graph may take before it is written out
+    /// The memory the graph may take before it goes on in a file
     /// (`maintenance_work_mem`).
     pub memory: usize,
     /// Threads that build it.
@@ -674,11 +674,26 @@ struct Walk<'a> {
     nodes: &'a Nodes,
     /// [`Kept::since`], from before the table's snapshot.
     since: Option<u64>,
+    /// It is for an insert, which links to no node that stands for no row.
+    live: bool,
     found: Vec<(usize, &'a [u8])>,
     missing: Vec<usize>,
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(table: &'a Table, m: usize, (kept, nodes): (&'a Kept, &'a Nodes)) -> Walk<'a> {
+        Walk {
+            table,
+            m,
+            kept,
+            nodes,
+            since: None,
+            live: false,
+            found: Vec::new(),
+            missing: Vec::new(),
+        }
+    }
+
     /// The rows a node stands for, none for one there is not.
     fn rows(&self, id: NodeId, out: &mut Vec<i64>) -> Result<()> {
         out.clear();
@@ -721,17 +736,23 @@ impl Graph for Walk<'_> {
             Some(node) => found.push((i, node)),
             None => missing.push(i),
         });
-        for (i, node) in found {
+        let found = std::mem::take(found);
+        let mut rows = Vec::new();
+        for (i, node) in &found {
             let [level, vector @ ..] = node else { continue };
-            // Whether it stands for a row still is asked of the table, for
-            // the nodes a search ends with.
+            // A search asks whether it stands for a row still of those it
+            // ends with.
+            if self.live {
+                self.rows(nodes[*i], &mut rows)?;
+            }
             let node = Neighbour {
                 level: usize::from(*level),
-                live: true,
+                live: !self.live || !rows.is_empty(),
                 vector,
             };
             visit(*i, node);
         }
+        self.found = found;
         if self.missing.is_empty() {
             return Ok(());
         }
@@ -741,7 +762,7 @@ impl Graph for Walk<'_> {
                 i,
                 Neighbour {
                     level: n.level,
-                    live: true,
+                    live: !self.live || !n.rows.is_empty(),
                     vector: n.vector,
                 },
             );
@@ -1142,8 +1163,12 @@ impl Target<'_> {
         // No node has this id, which only stands for the new one.
         const NEW: NodeId = NodeId::MAX;
         let to = (NEW, vector, level);
+        let since = self.state.kept.since();
         let placed = reading(session, || {
-            place(table, &self.params, entry, to, false, scratch)
+            let nodes = self.state.kept.nodes();
+            let mut walked = Walk::new(table, self.params.m, (&self.state.kept, &nodes));
+            (walked.since, walked.live) = (since, true);
+            place(&mut walked, &self.params, entry, to, false, scratch)
         })?;
         let mut ids = hold(&self.state.link);
         let change = self.state.kept.change();
@@ -1594,15 +1619,8 @@ impl Storage {
                 return Ok(());
             };
             let nodes = state.kept.nodes();
-            let mut walked = Walk {
-                table: &table,
-                m: index.m,
-                kept: &state.kept,
-                nodes: &nodes,
-                since,
-                found: Vec::new(),
-                missing: Vec::new(),
-            };
+            let mut walked = Walk::new(&table, index.m, (&state.kept, &nodes));
+            walked.since = since;
             let nearest = SCRATCH.with(|s| {
                 let s = &mut s.borrow_mut();
                 search(&mut walked, &params, entry, &query, ef_search, s)
@@ -1665,50 +1683,46 @@ impl Storage {
             Err(e) if e.is_missing_table() => {}
             Err(e) => return Err(e.into()),
         }
-        let builder = Builder::new(params, memory);
-        let rest = build_in_threads(threads, &mut scan, |batch, scratch| {
-            batch.take_while(|row, v| builder.insert(row, v, level_of(unit(), params.m), scratch));
-            Ok(())
-        })?;
-        let outgrown = !rest.is_empty();
-        if let (true, Some(h)) = (outgrown, how) {
-            (h.outgrown)(builder.rows() as u64);
+        let mut builder = Builder::new(params, memory);
+        loop {
+            let rest = build_in_threads(threads, &mut scan, |batch, scratch| {
+                batch.take_while(|row, v| {
+                    builder
+                        .insert(row, v, level_of(unit(), params.m), scratch)
+                        .map_err(build_file)
+                })
+            })?;
+            if rest.is_empty() {
+                break;
+            }
+            if let Some(h) = how {
+                (h.outgrown)(builder.rows() as u64);
+            }
+            builder.go_on_in(self.build_file().map_err(build_file)?);
+            scan.first = rest;
         }
-        self.write_built(&builder, ident)?;
-        drop(builder);
-        if !outgrown {
-            return Ok(());
-        }
-        // The rest goes in as any insert does, by as many threads.
-        let state = self.vector_state(ident);
-        let target = Target {
-            index,
-            params,
-            ident,
-            state: &state,
-        };
-        scan.first = rest;
-        let left = build_in_threads(threads, &mut scan, |batch, scratch| {
-            let own = self.pooled_session()?;
-            let mut table = target.open(&own)?;
-            let mut failed = None;
-            batch.take_while(
-                |row, v| match target.insert(&own, &mut table, row, v, scratch) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        failed = Some(e);
-                        false
-                    }
-                },
-            );
-            failed.map_or(Ok(()), Err)
-        })?;
-        debug_assert!(left.is_empty());
-        Ok(())
+        self.write_built(&builder, ident, &|| scan.stopped())
     }
 
-    /// Write a graph built in memory into its empty table, in key order.
-    fn write_built(&self, builder: &Builder, ident: &str) -> Result<()> {
+    /// Where a graph larger than its memory goes on, beside the store: gone
+    /// with its last handle.
+    fn build_file(&self) -> std::io::Result<std::fs::File> {
+        let dir = self.build_tmp_dir();
+        std::fs::create_dir_all(&dir)?;
+        tempfile::tempfile_in(dir)
+    }
+
+    /// Write a graph built into its empty table, in key order.
+    fn write_built(
+        &self,
+        builder: &Builder,
+        ident: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let check = |i: usize| match i % 1024 == 0 && stopped() {
+            true => Err(StorageError::MaxTimeExpired),
+            false => Ok(()),
+        };
         let mut next = [0, BASE];
         let mut ids = vec![0; builder.len()];
         let mut order: [Vec<NodeId>; 2] = Default::default();
@@ -1738,12 +1752,14 @@ impl Storage {
             level: e.level,
         });
         add(&[META], &Meta { entry, gaps: 0 }.bytes())?;
-        for n in order.iter().flatten() {
+        for (i, n) in order.iter().flatten().enumerate() {
+            check(i)?;
             let b = node(*n)?;
             let value = node_value(b.level, &b.rows, b.vector);
             add(&node_key(ids[*n as usize]), &value)?;
         }
-        for n in order.iter().flatten() {
+        for (i, n) in order.iter().flatten().enumerate() {
+            check(i)?;
             for (layer, list) in node(*n)?.neighbors.iter().enumerate() {
                 let list: Vec<NodeId> = list.iter().map(|o| ids[*o as usize]).collect();
                 add(&list_key(ids[*n as usize], layer), &list_value(&list))?;
@@ -1927,14 +1943,15 @@ struct Batch {
 impl Batch {
     /// Hand each row not taken yet to `f`, until it answers `false` for one,
     /// which stays.
-    fn take_while(&mut self, mut f: impl FnMut(i64, &[u8]) -> bool) {
+    fn take_while(&mut self, mut f: impl FnMut(i64, &[u8]) -> Result<bool>) -> Result<()> {
         while self.taken < self.rows.len() {
             let at = self.taken * self.width;
-            if !f(self.rows[self.taken], &self.vectors[at..at + self.width]) {
-                return;
+            if !f(self.rows[self.taken], &self.vectors[at..at + self.width])? {
+                return Ok(());
             }
             self.taken += 1;
         }
+        Ok(())
     }
 
     fn is_done(&self) -> bool {
@@ -1943,6 +1960,12 @@ impl Batch {
 }
 
 const BUILD_BATCH: usize = 64;
+
+fn build_file(e: std::io::Error) -> StorageError {
+    StorageError::Internal(format!(
+        "could not write an index build's temporary file: {e}"
+    ))
+}
 
 /// The rows an index is built over, read in batches through the building
 /// transaction.
@@ -1960,9 +1983,12 @@ struct BuildScan<'a> {
 }
 
 impl BuildScan<'_> {
+    fn stopped(&self) -> bool {
+        self.how.is_some_and(|h| !(h.go_on)(self.read)) || deadline::check().is_err()
+    }
+
     fn next(&mut self) -> Result<Option<Batch>> {
-        let stopped = self.how.is_some_and(|h| !(h.go_on)(self.read));
-        if stopped || deadline::check().is_err() {
+        if self.stopped() {
             return Err(StorageError::MaxTimeExpired);
         }
         if let Some(b) = self.first.pop() {
