@@ -143,6 +143,11 @@ impl Builder {
         self.nodes.get(id / CHUNK)?.get()?.get(id % CHUNK)?.get()
     }
 
+    /// The highest layer of a node.
+    pub fn level(&self, id: NodeId) -> usize {
+        self.node(id).map_or(0, |n| n.upper.len())
+    }
+
     /// A node of the finished graph.
     pub fn built(&self, id: NodeId) -> Option<Built<'_>> {
         let node = self.node(id)?;
@@ -156,6 +161,50 @@ impl Builder {
                 .map(list)
                 .collect(),
         })
+    }
+
+    /// The finished graph's nodes so that those near each other come
+    /// together, in groups of `group`: what a search visits then lies on few
+    /// pages of a store that keeps them in this order.
+    pub fn near_order(&self, group: usize) -> Vec<NodeId> {
+        let len = self.len();
+        let mut placed = vec![false; len];
+        let mut order: Vec<NodeId> = Vec::with_capacity(len);
+        let mut seeds: Vec<NodeId> = Vec::new();
+        let mut unplaced = 0..len as NodeId;
+        loop {
+            let seed = match seeds.pop() {
+                Some(seed) => seed,
+                None => match unplaced.next() {
+                    Some(first) => first,
+                    None => return order,
+                },
+            };
+            if std::mem::replace(&mut placed[seed as usize], true) {
+                continue;
+            }
+            // The group grows from its seed by neighbours, nearest first;
+            // what it did not reach seeds the next ones.
+            let (start, end) = (order.len(), order.len() + group.max(1));
+            order.push(seed);
+            let mut at = start;
+            while at < order.len() {
+                let neighbors = self.node(order[at]).map(|n| read(&n.base));
+                at += 1;
+                for n in neighbors.iter().flat_map(|l| l.neighbors.iter()) {
+                    let node = n.node();
+                    if placed.get(node as usize) != Some(&false) {
+                        continue;
+                    }
+                    if order.len() == end {
+                        seeds.push(node);
+                        break;
+                    }
+                    placed[node as usize] = true;
+                    order.push(node);
+                }
+            }
+        }
     }
 
     /// Add `row`, whose vector (as [`crate::hnsw::Metric::stored`] gives it)

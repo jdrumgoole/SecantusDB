@@ -5493,6 +5493,13 @@ pub struct PgHandler {
     /// portal) is planned once rather than twice. Valid while the catalog
     /// version, the session's settings and its role are what they were.
     describe_cache: Mutex<HashMap<DescribeKey, DescribeEntry>>,
+    /// The vector index scan chosen for the query about to run.
+    nearest_choice: Mutex<Option<(secantus_pgplan::Select, vector_index::NearestScan)>>,
+    /// The vector index scan priced last.
+    nearest_priced: Mutex<Option<vector_index::Priced>>,
+    /// The last statistics read, by their stored bytes: a table's histograms
+    /// take longer to decode than a small query takes to run.
+    relstats_read: Mutex<Option<(Vec<u8>, Arc<Document>)>>,
     /// The `describe_cache` entry last answered from, compared in place:
     /// a pipeline describes one statement again and again, and building
     /// and hashing its key copied the whole text each time (RP-014).
@@ -6365,6 +6372,9 @@ impl PgHandler {
             session_seqs: Mutex::new(HashMap::new()),
             last_used_seq: Mutex::new(None),
             describe_cache: Mutex::new(HashMap::new()),
+            nearest_choice: Mutex::new(None),
+            nearest_priced: Mutex::new(None),
+            relstats_read: Mutex::new(None),
             describe_last: Mutex::new(None),
             plan_cache: Mutex::new(HashMap::new()),
             plan_last: Mutex::new(None),
@@ -10359,7 +10369,7 @@ impl PgHandler {
         // A table VACUUM measured, or ANALYZE over a sample that is not the
         // whole table, has statistics (the visibility map, histograms of a
         // random sample) this model does not keep.
-        let relstats = self.relstats(table);
+        let relstats = self.relstats_shared(table);
         if !by_heap
             && relstats
                 .as_ref()
@@ -10438,7 +10448,7 @@ impl PgHandler {
         // standing in for statistics it has none of.
         let mut analyzed = analyzed.or_else(|| (allvisfrac > 0.0).then(HashMap::new));
         let mut def = def;
-        self.index_expression_fields(&mut def, relstats.as_ref(), analyzed.as_mut());
+        self.index_expression_fields(&mut def, relstats.as_deref(), analyzed.as_mut());
         Some(PlannerTable {
             def,
             unique,
@@ -23694,6 +23704,27 @@ impl PgHandler {
             .ok()?
             .first()
             .and_then(|b| decode_doc(b).ok())
+    }
+
+    /// [`Self::relstats`], decoded again only where they changed.
+    fn relstats_shared(&self, table: &str) -> Option<Arc<Document>> {
+        let stored = self
+            .storage
+            .find_matching(
+                self.db(),
+                Self::RELSTATS_COLLECTION,
+                &bson::doc! {"_id": table},
+            )
+            .ok()?
+            .into_iter()
+            .next()?;
+        let mut read = self.relstats_read.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, doc)) = read.as_ref().filter(|(bytes, _)| *bytes == stored) {
+            return Some(doc.clone());
+        }
+        let doc = Arc::new(decode_doc(&stored).ok()?);
+        *read = Some((stored, doc.clone()));
+        Some(doc)
     }
 
     /// Record `table`'s size now, as CREATE INDEX (`statistics` false) or
@@ -48460,6 +48491,10 @@ impl PgHandler {
         sel: &secantus_pgplan::Select,
         max_rows: usize,
     ) -> PgWireResult<(Vec<Document>, TableDef)> {
+        // A join in the order of a distance reads one table by its vector
+        // index.
+        let near = self.nearest_join(sel)?;
+        let sel = near.as_ref().unwrap_or(sel);
         let _hint = am_ssi::hint_select(sel);
         // `FOR UPDATE` over the stored table: the rows returned are locked.
         let mut row_lock: Option<secantus_pgplan::RowLock> = None;
@@ -48667,7 +48702,7 @@ impl PgHandler {
                 (vec![d], Self::sequence_table_def(&sel.table))
             }
             (None, _) => {
-                let nearest = self.nearest_scan(sel);
+                let nearest = self.chosen_nearest(sel);
                 let raw = if let Some(scan) = &nearest {
                     self.ssi_scan(&sel.table, &sel.filter)?;
                     by_distance = true;
@@ -56934,9 +56969,18 @@ impl PgHandler {
                 } else {
                     &tree
                 };
-                let nearest = match inner.as_ref() {
-                    Statement::Select(sel) if sort_node.name == "Sort" => self.nearest_scan(sel),
+                let sorted = match inner.as_ref() {
+                    Statement::Select(sel) if sort_node.name == "Sort" => Some(sel),
                     _ => None,
+                };
+                let nearest = sorted.and_then(|sel| self.nearest_scan(sel));
+                if let Some(leaf) = sorted.and_then(|sel| self.nearest_leaf(sel)) {
+                    vector_index::draw_leaf(&mut tree, &leaf);
+                }
+                let sort_node = if sort_limited {
+                    &tree.children[0]
+                } else {
+                    &tree
                 };
                 if let (Some(scan), Statement::Select(sel)) = (&nearest, inner.as_ref()) {
                     // The vector index's scan in the Sort's place, in the
@@ -58118,10 +58162,14 @@ impl PgHandler {
                         }
                     }
                 }
+                let tested = nearest.as_ref().map(|n| n.tested(&options.scan_quals));
                 explain::attach_scan_quals(
                     &mut tree,
-                    &options.scan_quals,
-                    &options.scan_qual_ranks,
+                    tested.as_deref().unwrap_or(&options.scan_quals),
+                    match &tested {
+                        Some(some) if some.len() < options.scan_quals.len() => &[],
+                        _ => &options.scan_qual_ranks,
+                    },
                     &options.scan_or_arms,
                     &index_columns,
                 );
@@ -61937,17 +61985,20 @@ impl PgHandler {
                         heap::without_dead_tuples(|| self.delete_partition_rows(&def))?;
                         continue;
                     }
-                    heap::without_dead_tuples(|| {
-                        self.storage.delete_matching(
-                            self.db(),
-                            table,
-                            &Document::new(),
-                            0,
-                            &secantus_core::vars::Vars::new(),
-                            None,
-                        )
-                    })
-                    .map_err(|e| Self::storage_err("could not truncate", e))?;
+                    self.emptying_vectors(table, || {
+                        heap::without_dead_tuples(|| {
+                            self.storage.delete_matching(
+                                self.db(),
+                                table,
+                                &Document::new(),
+                                0,
+                                &secantus_core::vars::Vars::new(),
+                                None,
+                            )
+                        })
+                        .map(|_| ())
+                        .map_err(|e| Self::storage_err("could not truncate", e))
+                    })?;
                 }
                 for (table, in_place) in tables.iter().zip(&in_place) {
                     let Some(def) = self.lookup(table) else {

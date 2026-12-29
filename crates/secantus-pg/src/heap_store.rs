@@ -8,6 +8,12 @@
 //! and reconciles it with the rows, whose stored ctids are the truth: a
 //! crash can lose the last second's dead tuples and free space, never a
 //! live row's place.
+//!
+//! Reconciling reads every row. A heap the process before this one kept up to
+//! its clean end needs none of it, as a table's pages need none in PostgreSQL:
+//! each saved heap names the run it was saved in ([`RUN`]), an open after an
+//! unclean stop ends the run, and a heap of the run still going on is the
+//! table's.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -19,6 +25,66 @@ use crate::heap_page::{Heap, Lp, Page, Tuple, Xmax, LINE_POINTER, PAGE_SPACE};
 
 /// Each database's saved heaps: a document per table, by its oid.
 pub(crate) const COLLECTION: &str = "__sql_heap_pages__";
+
+/// The document of [`COLLECTION`] that names a database's run: a new name for
+/// the first save after an unclean stop.
+pub(crate) const RUN: &str = "run";
+
+/// The name of the run `database`'s heaps are saved in now, if it has one.
+pub(crate) fn run(
+    storage: &secantus_storage::Storage,
+    database: &str,
+) -> secantus_storage::Result<Option<i64>> {
+    let found = storage.find_matching(database, COLLECTION, &doc! { "_id": RUN })?;
+    let Some(bytes) = found.first() else {
+        return Ok(None);
+    };
+    let name = crate::decode_doc(bytes)
+        .ok()
+        .and_then(|d| d.get_i64("name").ok());
+    Ok(name)
+}
+
+/// [`run`], one begun if there is none.
+pub(crate) fn begin_run(
+    storage: &secantus_storage::Storage,
+    database: &str,
+) -> secantus_storage::Result<i64> {
+    if let Some(name) = run(storage, database)? {
+        return Ok(name);
+    }
+    // One no saved heap has: the time, which a copied store's clock may
+    // repeat only for the same heaps.
+    let name = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64);
+    let d = crate::encode_doc(&doc! { "_id": RUN, "name": name })
+        .map_err(|e| secantus_storage::StorageError::Bson(e.to_string()))?;
+    storage.insert(database, COLLECTION, vec![d], true)?;
+    Ok(name)
+}
+
+/// The run of `database`'s saved heaps is over: a process that did not end
+/// cleanly, or another program, may have written its tables since.
+pub(crate) fn end_run(
+    storage: &secantus_storage::Storage,
+    database: &str,
+) -> secantus_storage::Result<()> {
+    if !storage.collection_exists(database, COLLECTION)? {
+        return Ok(());
+    }
+    secantus_storage::without_commit_count(|| {
+        storage.delete_matching(
+            database,
+            COLLECTION,
+            &doc! { "_id": RUN },
+            0,
+            &secantus_core::vars::Vars::new(),
+            None,
+        )
+    })
+    .map(|_| ())
+}
 
 /// How often the end of a message cycle writes the heaps that changed.
 const INTERVAL: Duration = Duration::from_secs(1);
@@ -156,9 +222,9 @@ pub(crate) fn heap_from(d: &Document) -> Heap {
 ///   after the save: a dead line pointer.
 /// - A row past the saved pages was written after the save: its page grows.
 pub(crate) fn reconcile(mut heap: Heap, rows: &[(u32, u16, u32)]) -> Heap {
-    let mut live: HashMap<(u32, u16), u32> = HashMap::new();
+    let mut live: HashMap<u32, HashMap<u16, u32>> = HashMap::new();
     for (b, o, len) in rows {
-        live.insert((*b, *o), *len);
+        live.entry(*b).or_default().insert(*o, *len);
         if heap.pages.len() <= *b as usize {
             heap.pages.resize(*b as usize + 1, Page::default());
             let page = &mut heap.pages[*b as usize];
@@ -166,10 +232,10 @@ pub(crate) fn reconcile(mut heap: Heap, rows: &[(u32, u16, u32)]) -> Heap {
         }
     }
     for (b, page) in heap.pages.iter_mut().enumerate() {
-        let b = b as u32;
+        let live = live.remove(&(b as u32)).unwrap_or_default();
         let saved_nlp = page.nlp;
         for off in 1..=saved_nlp {
-            let here = live.contains_key(&(b, off));
+            let here = live.contains_key(&off);
             match page.lps.get_mut(&off) {
                 Some(Lp::Normal(t)) => match (&mut t.xmax, here) {
                     (Some(_), true) => t.xmax = None,
@@ -197,8 +263,8 @@ pub(crate) fn reconcile(mut heap: Heap, rows: &[(u32, u16, u32)]) -> Heap {
         // a line pointer for every slot up to the highest.
         let mut grown = 0;
         let mut top = saved_nlp;
-        for ((rb, ro), len) in &live {
-            if *rb == b && *ro > saved_nlp {
+        for (ro, len) in &live {
+            if *ro > saved_nlp {
                 grown += len;
                 top = top.max(*ro);
             }
@@ -208,7 +274,7 @@ pub(crate) fn reconcile(mut heap: Heap, rows: &[(u32, u16, u32)]) -> Heap {
             .saturating_sub(grown + LINE_POINTER * u32::from(top - saved_nlp));
         page.nlp = top;
         for off in saved_nlp + 1..=page.nlp {
-            if !live.contains_key(&(b, off)) {
+            if !live.contains_key(&off) {
                 page.lps.insert(off, Lp::Dead);
             }
         }

@@ -584,11 +584,14 @@ fn from_array(v: &Bson, element: &str, typmod: i32) -> Result<Bson> {
             Bson::Int32(n) => Ok(*n as f32),
             Bson::Int64(n) => Ok(*n as f32),
             Bson::Double(d) => Ok(*d as f32),
-            // `numeric_float4`, which refuses what a `real` cannot hold.
-            n if element == "numeric" || is_numeric(n) => match cast_value(n.clone(), "float4")? {
-                Bson::Double(d) => Ok(d as f32),
-                _ => Err(data_exception("unsupported array type".into())),
-            },
+            // `numeric_float4`, which refuses what a `real` cannot hold. A
+            // `real` beside an array may still be its text.
+            n if matches!(element, "numeric" | "float4") || is_numeric(n) => {
+                match cast_value(n.clone(), "float4")? {
+                    Bson::Double(d) => Ok(d as f32),
+                    _ => Err(data_exception("unsupported array type".into())),
+                }
+            }
             _ => Err(data_exception("unsupported array type".into())),
         })
         .collect::<Result<Vec<f32>>>()?;
@@ -879,13 +882,29 @@ pub struct NearestOrder {
     pub query: Option<Vec<u8>>,
     /// The field the vector is stored in, when it is a column.
     pub field: Option<String>,
-    /// The vector as an expression over the table's columns.
+    /// The vector as an expression over the table's columns, when it is not
+    /// one of them.
     pub expression: String,
     /// The constant is a subquery's value, known only as the plan runs.
     pub from_subquery: bool,
 }
 
 impl NearestOrder {
+    /// The distance over `column` as EXPLAIN prints it.
+    pub fn over(&self, column: &str) -> String {
+        let op = match self.distance {
+            Distance::L2 => "<->",
+            Distance::NegativeInnerProduct => "<#>",
+            Distance::Cosine => "<=>",
+        };
+        let query = self
+            .query
+            .as_deref()
+            .map_or("NULL".into(), |q| format!("'{}'", text(q)));
+        let column = crate::scalar::quote_identifier(column);
+        format!("({column} {op} {query}::vector)")
+    }
+
     pub fn of(expr: &ColumnExpr) -> Option<NearestOrder> {
         let ColumnExpr::Row {
             expr,
@@ -932,7 +951,10 @@ impl NearestOrder {
             distance,
             query,
             field: column.map(|(_, f, _)| f.clone()),
-            expression: with_names(vector, fields, params)?,
+            expression: match column {
+                Some(_) => String::new(),
+                None => with_names(vector, fields, params)?,
+            },
             from_subquery,
         })
     }
@@ -998,6 +1020,108 @@ pub fn row_expression_sql(expr: &ColumnExpr) -> Option<String> {
         } => with_names(expr, fields, params),
         _ => None,
     }
+}
+
+/// The conjuncts of a planned WHERE residual over `def`'s columns, as the
+/// planner estimates them (`ExplainOptions::scan_expr_quals`). A parameter
+/// stands for some constant: of an expression without statistics, no estimate
+/// depends on which.
+pub fn residual_quals(residual: &ColumnExpr, def: &TableDef) -> Option<Vec<crate::ExprQual>> {
+    let mut whole = parse_expression(&row_expression_sql(residual)?)?;
+    walk_expr(&mut whole, &mut |n| {
+        if matches!(n.node, Some(N::ParamRef(_))) {
+            n.node = parse_expression("'0'").and_then(|c| c.node);
+        }
+        Ok(())
+    })
+    .ok()?;
+    let (mut quals, mut left) = (Vec::new(), vec![&whole]);
+    while let Some(n) = left.pop() {
+        match n.node.as_ref() {
+            Some(N::BoolExpr(b))
+                if b.boolop == pg_query::protobuf::BoolExprType::AndExpr as i32 =>
+            {
+                left.extend(b.args.iter().rev());
+            }
+            _ => quals.extend(crate::expr_quals(n, def)?),
+        }
+    }
+    Some(quals)
+}
+
+/// A distance between vectors, or a call of the extension's that measures
+/// them, over `def`'s columns: its SQL, its type, the operators
+/// `cost_qual_eval` charges it and the stored fields it reads. `None` for
+/// anything else, and for one that reads no column.
+pub(crate) fn measure(
+    n: &pg_query::protobuf::Node,
+    def: &TableDef,
+) -> Option<(String, &'static str, u32, Vec<String>)> {
+    if !in_use() {
+        return None;
+    }
+    let (mut fields, mut operators) = (Vec::new(), 1);
+    let ty = match n.node.as_ref()? {
+        N::AExpr(e) if is_distance(e) => {
+            vector_reads(e.lexpr.as_deref()?, def, &mut fields, &mut operators)?;
+            vector_reads(e.rexpr.as_deref()?, def, &mut fields, &mut operators)?;
+            "float8"
+        }
+        N::FuncCall(f) => {
+            let Some(N::String(name)) = f.funcname.last()?.node.as_ref() else {
+                return None;
+            };
+            let ty = signatures(&name.sval)?.1;
+            if !matches!(ty, "float8" | "int4") {
+                return None;
+            }
+            for a in &f.args {
+                vector_reads(a, def, &mut fields, &mut operators)?;
+            }
+            ty
+        }
+        _ => return None,
+    };
+    (!fields.is_empty()).then_some(())?;
+    Some((deparse_expr(n).ok()?, ty, operators, fields))
+}
+
+/// [`measure`] of an operand, which is a vector.
+fn vector_reads(
+    n: &pg_query::protobuf::Node,
+    def: &TableDef,
+    fields: &mut Vec<String>,
+    operators: &mut u32,
+) -> Option<()> {
+    match n.node.as_ref()? {
+        N::AConst(_) => {}
+        N::ColumnRef(c) => {
+            let Some(N::String(name)) = c.fields.last()?.node.as_ref() else {
+                return None;
+            };
+            let column = def.column(&name.sval)?;
+            is_vector_type(&column.pg_type).then_some(())?;
+            if !fields.contains(&column.field()) {
+                fields.push(column.field());
+            }
+        }
+        N::TypeCast(tc) => {
+            let (arg, before) = (tc.arg.as_deref()?, fields.len());
+            vector_reads(arg, def, fields, operators)?;
+            *operators += u32::from(fields.len() > before);
+        }
+        N::AExpr(e) => {
+            let Some(N::String(op)) = e.name.last()?.node.as_ref() else {
+                return None;
+            };
+            matches!(op.sval.as_str(), "+" | "-" | "*").then_some(())?;
+            vector_reads(e.lexpr.as_deref()?, def, fields, operators)?;
+            vector_reads(e.rexpr.as_deref()?, def, fields, operators)?;
+            *operators += 1;
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 /// An index's key as `pg_get_indexdef` prints it: the extension's type and
@@ -1203,6 +1327,15 @@ fn fixed_value(node: &pg_query::protobuf::Node, params: &[Bson]) -> Option<Bson>
 /// `vector_out` of an expression that is one vector for every row.
 pub(crate) fn fixed_text(node: &pg_query::protobuf::Node) -> Option<String> {
     fixed_value(node, &[]).as_ref().and_then(data).map(text)
+}
+
+/// Is `e` a distance between vectors, by its operator?
+pub(crate) fn is_distance(e: &pg_query::protobuf::AExpr) -> bool {
+    in_use()
+        && e.name.last().is_some_and(|n| {
+            matches!(n.node.as_ref(), Some(N::String(s))
+                if Distance::of_operator(&s.sval).is_some())
+        })
 }
 
 /// Whether the extension has a binary operator `op`.

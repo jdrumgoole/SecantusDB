@@ -1,7 +1,7 @@
 //! `CREATE EXTENSION vector`: pgvector's type, operators and exact search.
 //!
-//! `vector/type.sql` holds one statement a line and `vector/type.out` what
-//! PostgreSQL 16 with pgvector 0.6.0 answers each, rows, SQLSTATE, message,
+//! `vector/type.sql`, `hnsw.sql` and `plans.sql` hold one statement a line and the
+//! `.out` beside each what PostgreSQL 16 with pgvector 0.6.0 answers each, rows, SQLSTATE, message,
 //! detail, hint and position. To record it again, name that server:
 //! `VECTOR_REFERENCE="host=127.0.0.1 port=5416 user=postgres dbname=empty"
 //! cargo test --test vector`.
@@ -12,9 +12,6 @@ use tokio::runtime::Runtime;
 use tokio_postgres::binary_copy::{BinaryCopyInWriter, BinaryCopyOutStream};
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type};
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
-
-const SQL: &str = include_str!("vector/type.sql");
-const OUT: &str = include_str!("vector/type.out");
 
 async fn connect(dsn: &str) -> Client {
     let (client, connection) = tokio_postgres::connect(dsn, NoTls).await.expect("connect");
@@ -64,34 +61,60 @@ async fn transcript(client: &Client, sql: &str) -> String {
 
 #[test]
 fn it_answers_as_pgvector_does() {
+    compare(
+        "type",
+        include_str!("vector/type.sql"),
+        include_str!("vector/type.out"),
+    );
+}
+
+#[test]
+fn an_hnsw_index_answers_as_pgvectors_does() {
+    compare(
+        "hnsw",
+        include_str!("vector/hnsw.sql"),
+        include_str!("vector/hnsw.out"),
+    );
+}
+
+#[test]
+fn searches_are_planned_as_postgresql_plans_them() {
+    compare(
+        "plans",
+        include_str!("vector/plans.sql"),
+        include_str!("vector/plans.out"),
+    );
+}
+
+fn compare(name: &str, sql: &str, out: &str) {
     let rt = Runtime::new().expect("runtime");
     if let Ok(reference) = std::env::var("VECTOR_REFERENCE") {
-        let got = rt.block_on(async { transcript(&connect(&reference).await, SQL).await });
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vector/type.out");
-        std::fs::write(path, got).expect("write the recording");
+        let got = rt.block_on(async { transcript(&connect(&reference).await, sql).await });
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vector");
+        std::fs::write(format!("{dir}/{name}.out"), got).expect("write the recording");
         return;
     }
     let server = PgServer::builder().start().expect("start");
-    let got = rt.block_on(async { transcript(&connect(&server.dsn()).await, SQL).await });
+    let got = rt.block_on(async { transcript(&connect(&server.dsn()).await, sql).await });
     // The first statement that differs, with its answers.
     let blocks = |text: &str| -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut all: Vec<String> = Vec::new();
         for l in text.lines() {
-            match (l.starts_with("  "), out.last_mut()) {
+            match (l.starts_with("  "), all.last_mut()) {
                 (true, Some(last)) => last.push_str(&format!("\n{l}")),
-                _ => out.push(l.to_string()),
+                _ => all.push(l.to_string()),
             }
         }
-        out
+        all
     };
     let differing: Vec<String> = blocks(&got)
         .iter()
-        .zip(blocks(OUT))
+        .zip(blocks(out))
         .filter(|(got, want)| **got != *want)
         .map(|(got, want)| format!("{got}\n-- where pgvector answers\n{want}"))
         .collect();
     assert!(differing.is_empty(), "{}", differing.join("\n\n"));
-    assert_eq!(got, OUT);
+    assert_eq!(got, out);
 }
 
 /// `vector` as the wire carries it in the binary format: int16 dimensions,
@@ -356,5 +379,237 @@ fn the_extension_and_its_vectors_survive_a_restart() {
             .await
             .expect_err("a duplicate");
         assert_eq!(e.code().map(|c| c.code()), Some("23505"));
+    });
+}
+
+/// One prepared search, its plan kept between runs (`plan_cache`), run for
+/// other vectors and limits, by its index and after the index has gone.
+#[test]
+fn a_prepared_search_answers_for_each_vector() {
+    let server = PgServer::builder().start().expect("start");
+    Runtime::new().expect("runtime").block_on(async {
+        let c = connect(&server.dsn()).await;
+        c.batch_execute(
+            "create extension vector; create table t (id int primary key, cat int, v vector(3)); \
+             insert into t select i, i % 3, \
+                 array[i * 7919 % 1013, i * 104729 % 1031, i * 1299 % 1069]::vector \
+             from generate_series(1, 2000) i; \
+             create index tv on t using hnsw (v vector_l2_ops); analyze t; \
+             set hnsw.ef_search = 200",
+        )
+        .await
+        .expect("create");
+        let near = "select id, v <-> $1 as d from t where cat = $2 order by v <-> $1 limit $3";
+        let texts = "select id from t where cat = $2 order by v <-> $1::text::vector limit $3";
+        let near = c.prepare(near).await.expect("prepare");
+        let texts = c.prepare(texts).await.expect("prepare");
+        // The same without the index.
+        let exact = c
+            .prepare("select id from t where cat = $2 order by (v <-> $1) + 0 limit $3")
+            .await
+            .expect("prepare");
+        let ids = |rows: Vec<tokio_postgres::Row>| -> Vec<i32> {
+            rows.iter().map(|r| r.get(0)).collect()
+        };
+        for round in 0..24 {
+            if round == 12 {
+                c.batch_execute("begin; drop index tv").await.expect("drop");
+            }
+            if round == 18 {
+                c.batch_execute("rollback").await.expect("rollback");
+            }
+            let q = v(&[
+                (round * 37 % 1000) as f32,
+                (round * 211 % 1000) as f32,
+                500.0,
+            ]);
+            let text = format!("[{},{},{}]", q.0[0], q.0[1], q.0[2]);
+            let (cat, limit) = (round % 3, 1 + i64::from(round % 4));
+            let want = ids(c.query(&exact, &[&q, &cat, &limit]).await.expect("exact"));
+            assert_eq!(want.len() as i64, limit);
+            let found = c.query(&near, &[&q, &cat, &limit]).await.expect("search");
+            assert!(found
+                .windows(2)
+                .all(|w| w[0].get::<_, f64>(1) <= w[1].get(1)));
+            assert_eq!(ids(found), want, "round {round}");
+            let found = c.query(&texts, &[&text, &cat, &limit]).await.expect("text");
+            assert_eq!(ids(found), want, "round {round}, as text");
+        }
+        // A plan kept refuses what a first one does.
+        for (params, state) in [
+            ((v(&[1.0, 2.0]), 1, 5i64), "22000"),
+            ((v(&[1.0, 2.0, 3.0]), 1, -5), "2201W"),
+        ] {
+            let (q, cat, limit) = params;
+            let e = c
+                .query(&near, &[&q, &cat, &limit])
+                .await
+                .expect_err("refused");
+            assert_eq!(e.code().map(|c| c.code()), Some(state));
+        }
+    });
+}
+
+/// The distances of `t`'s rows nearest `q`, by the index and without it.
+async fn nearest(c: &Client, q: &str) -> [Vec<String>; 2] {
+    let column = async |sql: &str| -> Vec<String> {
+        let messages = c.simple_query(sql).await.expect(sql);
+        let rows = messages.iter().filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(r.get(0).expect("a value").to_string()),
+            _ => None,
+        });
+        rows.collect()
+    };
+    let mut found = [Vec::new(), Vec::new()];
+    for (i, order) in ["", " + 0"].iter().enumerate() {
+        let sql = format!("select v <-> '{q}' from t order by (v <-> '{q}'){order} limit 20");
+        let plan = column(&format!("explain {sql}")).await.join("\n");
+        assert_eq!(plan.contains("Index Scan using tv"), i == 0, "{plan}");
+        found[i] = column(&sql).await;
+    }
+    found
+}
+
+/// A process killed with SIGKILL while rows come and go: the index opened
+/// again finds what the table holds. The entries of a transaction the kill
+/// cut off stay until VACUUM and take `hnsw.ef_search` places, as after a
+/// rollback in pgvector, so the searches here have places to spare.
+#[test]
+fn an_index_agrees_with_its_table_after_a_kill() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "SECANTUS_PG_VECTOR_KILL_CHILD";
+    let start = |store: &std::path::Path| {
+        PgServer::builder()
+            .storage_path(store)
+            .preallocate_log(false)
+            .start()
+            .expect("start")
+    };
+    if let Ok(store) = std::env::var(CHILD) {
+        let server = start(store.as_ref());
+        println!("\nserving {}", server.dsn());
+        loop {
+            std::thread::park();
+        }
+    }
+    let rt = Runtime::new().expect("runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    for round in 0..3 {
+        let mut child = Command::new(std::env::current_exe().expect("this test"))
+            .args([
+                "--exact",
+                "an_index_agrees_with_its_table_after_a_kill",
+                "--nocapture",
+            ])
+            .env(CHILD, dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("a child");
+        let dsn = std::io::BufReader::new(child.stdout.take().expect("its output"))
+            .lines()
+            .find_map(|l| {
+                l.expect("a line")
+                    .strip_prefix("serving ")
+                    .map(str::to_string)
+            })
+            .expect("the child serves");
+        rt.block_on(async {
+            let c = connect(&dsn).await;
+            if round == 0 {
+                c.batch_execute(
+                    "create extension vector; create table t (id int primary key, v vector(2)); \
+                     create index tv on t using hnsw (v vector_l2_ops)",
+                )
+                .await
+                .expect("create");
+            }
+            c.batch_execute("set enable_seqscan = off; set hnsw.ef_search = 1000")
+                .await
+                .expect("set");
+            for q in ["[7,9]", "[500,500]"] {
+                let [found, exact] = nearest(&c, q).await;
+                assert_eq!(found, exact, "round {round}");
+                assert_eq!(found.len(), if round == 0 { 0 } else { 20 });
+            }
+            c.batch_execute(&format!(
+                "insert into t select {round}000 + i, \
+                     array[i * 7919 % 1013 + {round} * 0.25, i * 104729 % 1031]::vector \
+                 from generate_series(1, 400) i; \
+                 delete from t where id % 7 = {round}; \
+                 update t set v = v + '[0.125,3]' where id % 5 = {round}"
+            ))
+            .await
+            .expect("changes");
+            c.batch_execute(
+                "begin; \
+                 insert into t values (-1, '[7,9]'); \
+                 update t set v = v + '[0.5,0.5]' where id % 3 = 0; \
+                 delete from t where id % 3 = 1",
+            )
+            .await
+            .expect("changes left open");
+            // SIGKILL: no destructor, no close, no flush.
+            child.kill().expect("kill");
+            child.wait().expect("wait");
+        });
+    }
+    let server = start(dir.path());
+    rt.block_on(async {
+        let c = connect(&server.dsn()).await;
+        c.batch_execute("set enable_seqscan = off; set hnsw.ef_search = 1000")
+            .await
+            .expect("set");
+        for state in ["as opened", "vacuumed"] {
+            for i in 0..40 {
+                let q = format!("[{},{}]", i * 211 % 1013, i * 37 % 1031);
+                let [found, exact] = nearest(&c, &q).await;
+                assert_eq!(exact.len(), 20);
+                assert_eq!(found, exact, "{q} {state}");
+            }
+            c.batch_execute("vacuum t").await.expect("vacuum");
+        }
+    });
+}
+
+/// `CREATE DATABASE ... TEMPLATE` gives the copy indexes of its own.
+#[test]
+fn a_database_made_from_a_template_has_its_indexes() {
+    let server = PgServer::builder().start().expect("start");
+    Runtime::new().expect("runtime").block_on(async {
+        let dsn = |db: &str| format!("{} dbname={db}", server.dsn());
+        connect(&server.dsn())
+            .await
+            .batch_execute("create database a")
+            .await
+            .expect("create a");
+        connect(&dsn("a"))
+            .await
+            .batch_execute(
+                "create extension vector; create table t (id int primary key, v vector(2)); \
+                 insert into t select i, array[i, i]::vector from generate_series(1, 200) i; \
+                 create index tv on t using hnsw (v vector_l2_ops)",
+            )
+            .await
+            .expect("fill a");
+        connect(&server.dsn())
+            .await
+            .batch_execute("create database b template a")
+            .await
+            .expect("create b");
+        let (a, b) = (connect(&dsn("a")).await, connect(&dsn("b")).await);
+        for c in [&a, &b] {
+            c.batch_execute("set enable_seqscan = off")
+                .await
+                .expect("set");
+        }
+        b.batch_execute("insert into t values (1000, '[3.1,3.1]')")
+            .await
+            .expect("insert");
+        for (c, is_there) in [(&a, false), (&b, true)] {
+            let [found, exact] = nearest(c, "[3.1,3.1]").await;
+            assert_eq!(found[0] == "0", is_there);
+            assert_eq!(found, exact);
+        }
     });
 }

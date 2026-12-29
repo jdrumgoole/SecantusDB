@@ -1,0 +1,130 @@
+create extension vector;
+create table t (i int4, v vector(3), c int4, t text);
+insert into t select i, array[i % 101, i % 103, i % 107]::vector, i % 50, 'test ' || i from generate_series(1, 10000) i;
+create index tv on t using hnsw (v vector_l2_ops);
+analyze t;
+-- What the WHERE leaves decides between the index and a sort.
+explain select i from t order by v <-> '[1,1,1]' limit 20;
+  Limit  (cost=16.60..17.52 rows=20 width=12)
+    ->  Index Scan using tv on t  (cost=16.60..477.60 rows=10000 width=12)
+          Order By: (v <-> '[1,1,1]'::vector)
+explain select i from t order by v <-> '[1,1,1]';
+  Index Scan using tv on t  (cost=16.60..477.60 rows=10000 width=12)
+    Order By: (v <-> '[1,1,1]'::vector)
+explain select i from t where c = 3 order by v <-> '[1,1,1]' limit 20;
+  Limit  (cost=16.60..62.75 rows=20 width=12)
+    ->  Index Scan using tv on t  (cost=16.60..478.10 rows=200 width=12)
+          Order By: (v <-> '[1,1,1]'::vector)
+          Filter: (c = 3)
+explain select i from t where t like '%other%' order by v <-> '[1,1,1]' limit 20;
+  Limit  (cost=209.01..209.02 rows=1 width=12)
+    ->  Sort  (cost=209.01..209.02 rows=1 width=12)
+          Sort Key: ((v <-> '[1,1,1]'::vector))
+          ->  Seq Scan on t  (cost=0.00..209.00 rows=1 width=12)
+                Filter: (t ~~ '%other%'::text)
+explain select i from t where v <-> '[1,1,1]' < 1 order by v <-> '[1,1,1]' limit 20;
+  Limit  (cost=16.60..19.57 rows=20 width=12)
+    ->  Index Scan using tv on t  (cost=16.60..510.93 rows=3333 width=12)
+          Order By: (v <-> '[1,1,1]'::vector)
+          Filter: ((v <-> '[1,1,1]'::vector) < '1'::double precision)
+explain select i from t where v <-> '[1,1,1]' < 1 order by v <-> '[1,1,1]';
+  Sort  (cost=437.36..445.69 rows=3333 width=12)
+    Sort Key: ((v <-> '[1,1,1]'::vector))
+    ->  Seq Scan on t  (cost=0.00..242.33 rows=3333 width=12)
+          Filter: ((v <-> '[1,1,1]'::vector) < '1'::double precision)
+explain select i from t where 1 > v <-> '[1,1,1]' order by v <-> '[1,1,1]';
+  Sort  (cost=437.36..445.69 rows=3333 width=12)
+    Sort Key: ((v <-> '[1,1,1]'::vector))
+    ->  Seq Scan on t  (cost=0.00..242.33 rows=3333 width=12)
+          Filter: ('1'::double precision > (v <-> '[1,1,1]'::vector))
+explain select i from t where v <-> '[1,1,1]' between 0.1 and 0.2 order by v <-> '[1,1,1]';
+  Sort  (cost=285.54..285.66 rows=50 width=12)
+    Sort Key: ((v <-> '[1,1,1]'::vector))
+    ->  Seq Scan on t  (cost=0.00..284.12 rows=50 width=12)
+          Filter: (((v <-> '[1,1,1]'::vector) >= '0.1'::double precision) AND ((v <-> '[1,1,1]'::vector) <= '0.2'::double precision))
+explain select i from t where 1 - (v <=> '[1,1,1]') > 0.7 order by v <-> '[1,1,1]' limit 5;
+  Limit  (cost=16.60..17.38 rows=5 width=12)
+    ->  Index Scan using tv on t  (cost=16.60..535.93 rows=3333 width=12)
+          Order By: (v <-> '[1,1,1]'::vector)
+          Filter: (('1'::double precision - (v <=> '[1,1,1]'::vector)) > '0.7'::double precision)
+explain select i from t where l2_distance(v, '[1,1,1]') < 0.5 and c = 3 order by v <-> '[1,1,1]' limit 5;
+  Limit  (cost=16.60..54.75 rows=5 width=12)
+    ->  Index Scan using tv on t  (cost=16.60..527.77 rows=67 width=12)
+          Order By: (v <-> '[1,1,1]'::vector)
+          Filter: ((c = 3) AND (l2_distance(v, '[1,1,1]'::vector) < '0.5'::double precision))
+explain select i from t where v <-> '[1,1,1]' < 1;
+  Seq Scan on t  (cost=0.00..234.00 rows=3333 width=4)
+    Filter: ((v <-> '[1,1,1]'::vector) < '1'::double precision)
+explain select i from t where v <-> '[1,1,1]' = 1;
+  Seq Scan on t  (cost=0.00..234.00 rows=50 width=4)
+    Filter: ((v <-> '[1,1,1]'::vector) = '1'::double precision)
+explain select i from t where vector_norm(v) > 1 and c = 3;
+  Seq Scan on t  (cost=0.00..259.00 rows=67 width=4)
+    Filter: ((c = 3) AND (vector_norm(v) > '1'::double precision))
+create index tc on t (c);
+create index tp on t using hnsw (v vector_l2_ops) where c = 3;
+explain (costs off) select i from t where c = 3 order by v <-> '[1,1,1]' limit 20;
+  Limit
+    ->  Index Scan using tp on t
+          Order By: (v <-> '[1,1,1]'::vector)
+drop index tc, tp;
+-- An index whose build failed is not used until it is built again.
+set enable_seqscan = off;
+create table u (id int primary key, v vector(3));
+insert into u select i, array[i, i, i]::vector from generate_series(1, 300) i;
+create index concurrently ue on u using hnsw (((array[100 / (id - 7), 1, 2])::vector(3)) vector_l2_ops);
+  22012: division by zero
+select indisvalid, indisready from pg_index where indexrelid = 'ue'::regclass;
+  f | f
+reindex index ue;
+  22012: division by zero
+delete from u where id = 7;
+reindex index ue;
+select indisvalid, indisready from pg_index where indexrelid = 'ue'::regclass;
+  t | t
+explain (costs off) select id from u order by ((array[100 / (id - 7), 1, 2])::vector(3)) <-> '[100,1,2]' limit 1;
+  Limit
+    ->  Index Scan using ue on u
+          Order By: ((ARRAY[(100 / (id - 7)), 1, 2])::vector(3) <-> '[100,1,2]'::vector)
+select id from u order by ((array[100 / (id - 7), 1, 2])::vector(3)) <-> '[100,1,2]' limit 1;
+  8
+drop index ue;
+create index concurrently uv on u using hnsw (v vector_l2_ops);
+reindex table concurrently u;
+select id from u order by v <-> '[50.2,50.2,50.2]' limit 3;
+  50
+  51
+  49
+-- Under other nodes.
+create table q (k int primary key, v vector(3));
+insert into q values (1, '[1,1,1]'), (2, '[5.1,5.1,5.1]'), (3, null);
+select q.k, n.id from q cross join lateral (select id from u order by u.v <-> q.v limit 2) n order by 1, 2;
+  1 | 1
+  1 | 2
+  2 | 5
+  2 | 6
+  3 | 1
+  3 | 2
+with near as (select id from u order by v <-> '[20,20,20]' limit 3) select sum(id) from near;
+  60
+(select id from u order by v <-> '[20,20,20]' limit 1) union all (select -id from u order by v <-> '[30,30,30]' limit 1);
+  20
+  -30
+begin;
+declare cu cursor for select id from u order by v <-> '[60.1,60.1,60.1]';
+fetch 2 from cu;
+  60
+  61
+fetch 2 from cu;
+  59
+  62
+rollback;
+begin;
+savepoint s;
+insert into u values (1000, '[9.5,9.5,9.5]');
+select id from u order by v <-> '[9.5,9.5,9.5]' limit 1;
+  1000
+rollback to s;
+select id = 1000 from u order by v <-> '[9.5,9.5,9.5]' limit 1;
+  f
+rollback;

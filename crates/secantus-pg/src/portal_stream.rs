@@ -358,7 +358,7 @@ impl PgHandler {
             return None;
         }
         self.stream_order(sel, &def)?;
-        if self.nearest_scan(sel).is_some() {
+        if self.choose_nearest(sel) {
             return None;
         }
         Some(def)

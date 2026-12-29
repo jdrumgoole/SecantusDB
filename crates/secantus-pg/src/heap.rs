@@ -765,6 +765,27 @@ fn heaps() -> &'static std::sync::Mutex<Heaps> {
     HEAPS.get_or_init(Default::default)
 }
 
+/// The heaps this process has had: what is saved of one is not the table's
+/// from then on, but what it was at the last checkpoint.
+fn touched() -> std::sync::MutexGuard<'static, std::collections::HashSet<(usize, String)>> {
+    static TOUCHED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(usize, String)>>,
+    > = std::sync::OnceLock::new();
+    TOUCHED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// A store is opened: one closed before at the same address left its heaps.
+pub(crate) fn forget_store(store: usize) {
+    touched().retain(|(s, _)| *s != store);
+    heaps()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(s, _), _| *s != store);
+}
+
 /// The xids still running, and the removal horizon (`GlobalVisState`): no
 /// tuple a transaction from it on deleted may be removed yet.
 fn visibility() -> (std::collections::HashSet<u64>, u64) {
@@ -805,11 +826,17 @@ impl PgHandler {
     /// that no row holds being dead -- and whether the places follow the
     /// stored order. (After a restart, then, a dead tuple's space is free,
     /// its line pointer not, and the free space map is empty.)
-    fn derive_heap(&self, table: &str) -> Heap {
+    /// On the first touch, a saved heap may be the table's as it is.
+    fn derive_heap(&self, table: &str, first_touch: bool) -> Heap {
         // A heap a checkpoint wrote, made true to the rows (RP-193).
-        if let Some(saved) = self.saved_heap(table) {
+        if let Some((saved, current)) = self.saved_heap(table) {
+            if current && first_touch {
+                return saved;
+            }
             let rows = self.heap_row_places(table);
-            return crate::heap_store::reconcile(saved, &rows);
+            let mut heap = crate::heap_store::reconcile(saved, &rows);
+            heap.dirty = true;
+            return heap;
         }
         let mut heap = Heap::default();
         let Some(def) = self.lookup(table) else {
@@ -918,7 +945,12 @@ impl PgHandler {
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&key);
         // Read before the lock is taken: deriving reads the store.
-        let derived = (!known).then(|| self.derive_heap(table));
+        let derived = (!known).then(|| {
+            let first = !touched().contains(&key);
+            let derived = self.derive_heap(table, first);
+            touched().insert(key.clone());
+            derived
+        });
         // The running xids alone: the removal horizon `visibility` also
         // takes is not needed to forget ended inserts. Few run at once, so a
         // list serves as well as a set.
@@ -1840,7 +1872,8 @@ pub(crate) fn fresh_blocks(def: &TableDef, rows: &[Document]) -> u32 {
 
 impl PgHandler {
     /// The heap the last checkpoint wrote for `table`, if any (RP-193).
-    fn saved_heap(&self, table: &str) -> Option<Heap> {
+    /// The saved heap of `table`, and whether nothing was written since.
+    fn saved_heap(&self, table: &str) -> Option<(Heap, bool)> {
         let oid = self.relation_oid(table)?;
         let docs = self
             .storage
@@ -1851,7 +1884,9 @@ impl PgHandler {
             )
             .ok()?;
         let d = crate::decode_doc(docs.first()?).ok()?;
-        Some(crate::heap_store::heap_from(&d))
+        let of = d.get_i64("run").ok();
+        let run = crate::heap_store::run(&self.storage, self.db()).ok()?;
+        Some((crate::heap_store::heap_from(&d), of.is_some() && of == run))
     }
 
     /// Each stored row of `table`'s place and length, `(block, offset,
@@ -1964,8 +1999,11 @@ pub(crate) fn forget_database(storage: &std::sync::Arc<secantus_storage::Storage
 
 /// Write `storage`'s changed heaps, each in its database's saved-heap
 /// collection, outside any user transaction. A write that fails is reported
-/// and the heap left marked, for the next checkpoint.
-pub(crate) fn flush_store(storage: &std::sync::Arc<secantus_storage::Storage>, force: bool) {
+/// and the heap left marked, for the next checkpoint; false then.
+pub(crate) fn flush_store(
+    storage: &std::sync::Arc<secantus_storage::Storage>,
+    force: bool,
+) -> bool {
     // A clean shutdown's: after every background checkpoint has ended and
     // let go of the store, which then closes.
     if force {
@@ -1977,9 +2015,9 @@ pub(crate) fn flush_store(storage: &std::sync::Arc<secantus_storage::Storage>, f
     let _running = CHECKPOINTER.lock().unwrap_or_else(|e| e.into_inner());
     let store = std::sync::Arc::as_ptr(storage) as usize;
     if !crate::heap_store::due(store, force) {
-        return;
+        return true;
     }
-    flush_changed(storage, force);
+    flush_changed(storage, force)
 }
 
 /// One checkpoint at a time: a background one, or the clean shutdown's.
@@ -1988,10 +2026,13 @@ static CHECKPOINTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CHECKPOINTS_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `flush_store`'s writes, once due.
-fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: bool) {
+fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: bool) -> bool {
+    let mut all_written = true;
     let store = std::sync::Arc::as_ptr(storage) as usize;
-    // `(key, database, oid, document)` of every changed heap.
-    let changed: Vec<((usize, String), String, i64, Document)> = {
+    // Every changed heap, and whether its document is the whole of it.
+    type Changed = ((usize, String), String, i64, Document, bool);
+    let running: Vec<u64> = crate::xids::running().into_iter().map(|(_, x)| x).collect();
+    let changed: Vec<Changed> = {
         let mut all = heaps().lock().unwrap_or_else(|e| e.into_inner());
         all.iter_mut()
             .filter(|((s, _), h)| *s == store && h.dirty)
@@ -1999,27 +2040,24 @@ fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: boo
                 let rest = key.1.strip_prefix("heap:")?;
                 let (db, oid) = rest.rsplit_once(':')?;
                 let oid: i64 = oid.parse().ok()?;
-                h.dirty = false;
+                // One a running transaction inserts into changes as it
+                // ends, unseen: it is saved again then.
+                h.forget_ended(&|x| running.contains(&x));
+                h.dirty = !h.inserting.is_empty();
                 Some((
                     key.clone(),
                     db.to_string(),
                     oid,
                     crate::heap_store::heap_doc(oid, h),
+                    !h.dirty,
                 ))
             })
             .collect()
     };
-    for (key, db, oid, d) in changed {
+    for (key, db, oid, mut d, whole) in changed {
         if oid == 0 {
             continue;
         }
-        let bytes = match crate::encode_doc(&d) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("secantusd-pg: could not encode the heap of table {oid} in {db}: {e}");
-                continue;
-            }
-        };
         // The checkpointer's write, which no snapshot reads: not a commit
         // a REPEATABLE READ transaction must see (`without_commit_count`).
         let written = secantus_storage::without_commit_count(|| {
@@ -2027,6 +2065,12 @@ fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: boo
                 if !storage.collection_exists(&db, crate::heap_store::COLLECTION)? {
                     storage.create_collection(&db, crate::heap_store::COLLECTION)?;
                 }
+                let run = crate::heap_store::begin_run(storage, &db)?;
+                if whole {
+                    d.insert("run", run);
+                }
+                let bytes = crate::encode_doc(&d)
+                    .map_err(|e| secantus_storage::StorageError::Bson(e.to_string()))?;
                 storage.delete_matching(
                     &db,
                     crate::heap_store::COLLECTION,
@@ -2035,16 +2079,12 @@ fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: boo
                     &secantus_core::vars::Vars::new(),
                     None,
                 )?;
-                storage.insert(
-                    &db,
-                    crate::heap_store::COLLECTION,
-                    vec![bytes.clone()],
-                    true,
-                )?;
+                storage.insert(&db, crate::heap_store::COLLECTION, vec![bytes], true)?;
                 Ok(())
             })
         });
         if let Err(e) = written {
+            all_written = false;
             eprintln!("secantusd-pg: could not write the heap of table {oid} in {db}: {e}");
             if let Some(h) = heaps()
                 .lock()
@@ -2057,6 +2097,7 @@ fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: boo
     }
     // The indexes' pages, on a checkpoint of their own (RP-196).
     crate::btree::flush_store(storage, force);
+    all_written
 }
 
 #[cfg(test)]

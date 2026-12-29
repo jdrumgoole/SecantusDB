@@ -349,6 +349,10 @@ impl PgHandler {
             if !rows.is_empty() {
                 self.storage.insert(to, &coll, rows, true).map_err(err)?;
             }
+            if coll == crate::heap_store::COLLECTION {
+                // Saved before the template's last writes, perhaps.
+                crate::heap_store::end_run(&self.storage, to).map_err(err)?;
+            }
             for ix in self.storage.list_indexes(from, &coll).unwrap_or_default() {
                 let (Ok(ix_name), Ok(key)) = (ix.get_str("name"), ix.get_document("key")) else {
                     continue;

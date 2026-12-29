@@ -4,14 +4,16 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use bson::Document;
 use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use secantus_pgcatalog::TableDef;
 use secantus_pgplan::costsize::index_pages_fetched;
+use secantus_pgplan::joins::{JoinKind, JoinNode, SEP};
 use secantus_pgplan::vector::{
-    normalised, row_expression_sql, Distance, IndexParameters, NearestOrder,
+    normalised, residual_quals, row_expression_sql, Distance, IndexParameters, NearestOrder,
 };
 use secantus_pgplan::{Distinct, Nulls, OrderKey, Select, Statement};
 use secantus_storage::vector_index::{
@@ -54,17 +56,30 @@ pub(crate) struct TakenIndex {
 
 /// An index scan that answers a SELECT's ORDER BY: the rows of the vectors
 /// nearest to a constant one.
+#[derive(Clone)]
 pub(crate) struct NearestScan {
     pub index: String,
     oid: i64,
     query: Vec<u8>,
     dimensions: usize,
-    ef_search: usize,
+    /// The index's predicate implies the WHERE, which no row is tested by.
+    implied: bool,
+    predicate: Option<String>,
     /// The scan's estimate, and its width where the table's is modelled.
     pub estimate: Option<Estimate>,
 }
 
 impl NearestScan {
+    /// The conditions of the WHERE its rows are tested by: not those the
+    /// index's predicate implies.
+    pub(crate) fn tested<Q: Clone>(&self, quals: &[(String, Q)]) -> Vec<(String, Q)> {
+        let holds = |(qual, _): &&(String, Q)| {
+            let implied = |p: &String| secantus_pgplan::predicate_implied(p, qual);
+            !self.implied && !self.predicate.as_ref().is_some_and(implied)
+        };
+        quals.iter().filter(holds).cloned().collect()
+    }
+
     /// Its node, for `scan`, the scan of the table a Sort would read.
     pub(crate) fn node(&self, sel: &Select, scan: &PlanNode, key: Option<String>) -> PlanNode {
         let table = scan
@@ -78,10 +93,128 @@ impl NearestScan {
             .insert(0, ("Index Name".into(), self.index.clone()));
         let key = key.unwrap_or_else(|| sel.order[0].field.clone());
         node.details.push(("Order By".into(), key));
-        node.details
-            .extend(scan.details.iter().filter(|(k, _)| k == "Filter").cloned());
+        if !self.implied {
+            let filter = scan.details.iter().filter(|(k, _)| k == "Filter");
+            node.details.extend(filter.cloned());
+        }
         node.estimate = self.estimate;
         node
+    }
+}
+
+/// The scan chosen for a query, and what it was chosen under.
+pub(crate) struct Priced {
+    state: (u64, u64, u32),
+    indexes: Arc<Vec<Document>>,
+    database: String,
+    /// Without its order and its select list's expressions.
+    sel: Select,
+    /// Without its vector.
+    order: NearestOrder,
+    scan: NearestScan,
+}
+
+impl Priced {
+    fn is_for(&self, sel: &Select, order: &NearestOrder, database: &str) -> bool {
+        let NearestOrder {
+            distance,
+            query: _,
+            field,
+            expression,
+            from_subquery,
+        } = order;
+        self.database == database
+            && self.sel.table == sel.table
+            && self.sel.columns == sel.columns
+            && self.sel.filter == sel.filter
+            && self.sel.residual == sel.residual
+            && (self.sel.limit, self.sel.offset) == (sel.limit, sel.offset)
+            && (self.order.distance, self.order.from_subquery) == (*distance, *from_subquery)
+            && (&self.order.field, &self.order.expression) == (field, expression)
+    }
+}
+
+/// `GetScanValue`: NULL is searched for as the zero vector.
+fn query_of(order: &NearestOrder, dimensions: usize) -> Vec<u8> {
+    let given = order.query.clone();
+    given.unwrap_or_else(|| vec![0; dimensions * 4])
+}
+
+/// A table of a join, read by the index that has its rows in the order of
+/// the ORDER BY's distance.
+pub(crate) struct NearestLeaf {
+    pub alias: String,
+    /// The scan of the table alone.
+    pub sel: Select,
+    pub nearest: NearestScan,
+    /// The distance as EXPLAIN prints it.
+    key: String,
+}
+
+/// Draw `leaf`'s scan in the place of the one `node`'s join has.
+pub(crate) fn draw_leaf(node: &mut PlanNode, leaf: &NearestLeaf) {
+    let own = |n: &PlanNode| {
+        let name = n.name.rsplit(' ').next();
+        n.name.contains(" on ") && name == Some(leaf.alias.as_str())
+    };
+    if own(node) {
+        *node = leaf.nearest.node(&leaf.sel, node, Some(leaf.key.clone()));
+        return;
+    }
+    for child in &mut node.children {
+        draw_leaf(child, leaf);
+    }
+}
+
+/// The scan of the table `key` is a column of, and the field it is stored
+/// in, where every row of the join has one of its rows.
+fn leaf_of<'a>(node: &'a JoinNode, key: &str) -> Option<(&'a Select, String)> {
+    match node {
+        JoinNode::Join {
+            kind, left, right, ..
+        } => {
+            let of = |n: &'a JoinNode, whole: bool| leaf_of(n, key).filter(|_| whole);
+            of(left, matches!(kind, JoinKind::Inner | JoinKind::Left))
+                .or_else(|| of(right, matches!(kind, JoinKind::Inner | JoinKind::Right)))
+        }
+        JoinNode::Leaf { plan, columns, .. } => {
+            let (_, field) = columns.iter().find(|(k, _)| k == key)?;
+            match plan.as_ref() {
+                Statement::Select(s) if plain_scan(s) => Some((s, field.clone())),
+                _ => None,
+            }
+        }
+        JoinNode::Lateral { .. } => None,
+    }
+}
+
+/// Does `sel` return every row its WHERE keeps of one stored table?
+fn plain_scan(sel: &Select) -> bool {
+    sel.sub.is_none()
+        && sel.join.is_none()
+        && sel.series.is_none()
+        && sel.order.is_empty()
+        && sel.windows.is_empty()
+        && sel.distinct == Distinct::None
+        && sel.limit.is_none()
+        && sel.offset == 0
+        && sel.lock.is_none()
+}
+
+fn leaf_plan<'a>(node: &'a mut JoinNode, alias: &str) -> Option<&'a mut Select> {
+    match node {
+        JoinNode::Join { left, right, .. } => match leaf_plan(left, alias) {
+            Some(of) => Some(of),
+            None => leaf_plan(right, alias),
+        },
+        JoinNode::Leaf { plan, columns, .. } => {
+            let own = columns.first()?.0.split(SEP).next() == Some(alias);
+            match plan.as_mut() {
+                Statement::Select(s) if own => Some(s),
+                _ => None,
+            }
+        }
+        JoinNode::Lateral { .. } => None,
     }
 }
 
@@ -160,12 +293,50 @@ impl PgHandler {
     /// ordered by the distance to a constant vector alone, where that is
     /// cheaper than sorting the rows of the cheapest other scan.
     pub(crate) fn nearest_scan(&self, sel: &Select) -> Option<NearestScan> {
+        if sel.sub.is_some() {
+            return None;
+        }
+        self.nearest_scan_for(sel, &Self::nearest_order(sel)?)
+    }
+
+    /// Does an index answer `sel`? The scan is kept for
+    /// [`Self::chosen_nearest`], which reads it next.
+    pub(crate) fn choose_nearest(&self, sel: &Select) -> bool {
+        let chosen = self.nearest_scan(sel);
+        let answers = chosen.is_some();
+        *self
+            .nearest_choice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = chosen.map(|scan| (sel.clone(), scan));
+        answers
+    }
+
+    /// [`Self::nearest_scan`], or the one just chosen for the same query.
+    pub(crate) fn chosen_nearest(&self, sel: &Select) -> Option<NearestScan> {
+        let kept = self
+            .nearest_choice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let kept = kept.filter(|(of, scan)| {
+            of == sel
+                && self
+                    .storage
+                    .list_indexes_shared(self.db(), &sel.table)
+                    .is_ok_and(|all| all.iter().any(|ix| ix.get_i64("sqlOid") == Ok(scan.oid)))
+        });
+        kept.map(|(_, scan)| scan)
+            .or_else(|| self.nearest_scan(sel))
+    }
+
+    /// The distance `sel` orders its rows by, and nothing else, where an
+    /// index could answer it.
+    fn nearest_order(sel: &Select) -> Option<NearestOrder> {
         let [key] = sel.order.as_slice() else {
             return None;
         };
         if !key.ascending
             || key.nulls != Nulls::Last
-            || sel.sub.is_some()
             || sel.join.is_some()
             || sel.series.is_some()
             || !sel.windows.is_empty()
@@ -175,19 +346,78 @@ impl PgHandler {
         {
             return None;
         }
-        let order = NearestOrder::of(key.expr.as_ref()?)?;
         // A distance to a NULL written out is folded to one, which orders
         // nothing.
-        if order.query.is_none() && !order.from_subquery {
-            return None;
-        }
+        NearestOrder::of(key.expr.as_ref()?).filter(|o| o.query.is_some() || o.from_subquery)
+    }
+
+    /// The scan priced last serves the same query for another vector, as a
+    /// prepared statement's generic plan does, until the catalog, the
+    /// settings or the table's size change.
+    fn nearest_scan_for(&self, sel: &Select, order: &NearestOrder) -> Option<NearestScan> {
+        // The table first: it is found with no lock held.
+        let blocks = self.heap_blocks(&sel.table).ok()?;
+        let generation = {
+            let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            settings.generation()
+        };
+        let catalog = &crate::catalog_cache().version;
+        let catalog = catalog.load(std::sync::atomic::Ordering::SeqCst);
+        let state = (catalog, generation, blocks);
         let stored = self
             .storage
             .list_indexes_shared(self.db(), &sel.table)
             .ok()?;
+        let last = |priced: &Mutex<Option<Priced>>| {
+            let priced = priced.lock().unwrap_or_else(|e| e.into_inner());
+            let same = priced
+                .as_ref()
+                .filter(|p| p.state == state && Arc::ptr_eq(&p.indexes, &stored))
+                .filter(|p| p.is_for(sel, order, self.db()))?;
+            Some(NearestScan {
+                query: query_of(order, same.scan.dimensions),
+                ..same.scan.clone()
+            })
+        };
+        // Its own uncommitted changes to the catalog have no version.
+        let shared = self.pending.tables_ref().is_empty() && self.pending.types().is_empty();
+        if let Some(scan) = shared.then(|| last(&self.nearest_priced)).flatten() {
+            return Some(scan);
+        }
+        let scan = self.price_nearest(sel, order, &stored)?;
+        if shared {
+            let mut priced = self
+                .nearest_priced
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *priced = Some(Priced {
+                state,
+                indexes: stored,
+                database: self.db().to_string(),
+                sel: Select {
+                    order: Vec::new(),
+                    casts: Vec::new(),
+                    ..sel.clone()
+                },
+                order: NearestOrder {
+                    query: None,
+                    ..order.clone()
+                },
+                scan: scan.clone(),
+            });
+        }
+        Some(scan)
+    }
+
+    fn price_nearest(
+        &self,
+        sel: &Select,
+        order: &NearestOrder,
+        stored: &[Document],
+    ) -> Option<NearestScan> {
         let mut candidates = stored
             .iter()
-            .filter_map(|ix| self.answering(sel, &order, ix))
+            .filter_map(|ix| self.answering(sel, order, ix))
             .peekable();
         candidates.peek()?;
         let def = self.lookup(&sel.table)?;
@@ -199,15 +429,17 @@ impl PgHandler {
         let (rel, other) = self.sorted_scan(sel, order.field.as_deref())?;
         let (pages, tuples) = rel;
         let rows = other.2;
+        let residual = sel.residual.as_ref().map_or(0, |r| {
+            residual_quals(r, &def).map_or(1, |q| q.iter().map(|q| q.operators).sum())
+        });
+        let quals = sel.filter.len() as f64 + f64::from(residual);
         let scan = |name: &str, ix: &VectorIndex| -> Estimate {
             let of_index = self
                 .vector_pages(&sel.table, name, ix)
                 .unwrap_or_else(|_| index_pages(tuples, ix.dimensions, ix.m));
             let search = search_cost(ix.m, tuples, of_index);
-            let quals = sel.filter.len() + usize::from(sel.residual.is_some());
             let mut startup = search;
-            let run =
-                index_pages_fetched(tuples, pages) * 4.0 + (0.01 + 0.0025 * quals as f64) * tuples;
+            let run = index_pages_fetched(tuples, pages) * 4.0 + (0.01 + 0.0025 * quals) * tuples;
             if self.setting_is("enable_indexscan", "off") {
                 startup += DISABLE_COST;
             }
@@ -217,12 +449,12 @@ impl PgHandler {
             None if sel.offset == 0 => e,
             limit => limit_estimate(e, sel.offset, limit.map_or(0, |n| n.max(1))),
         };
-        let (name, oid, ix, estimate) = candidates
-            .map(|(name, oid, ix)| {
-                let e = scan(&name, &ix);
-                (name, oid, ix, e)
+        let ((name, oid, ix, implied), estimate) = candidates
+            .map(|c| {
+                let e = scan(&c.0, &c.2);
+                (c, e)
             })
-            .min_by(|a, b| a.3 .1.total_cmp(&b.3 .1))?;
+            .min_by(|a, b| a.1 .1.total_cmp(&b.1 .1))?;
         let (startup, total, ..) = limited(estimate);
         let bound = sel.limit.map_or(-1.0, |n| (sel.offset + n.max(1)) as f64);
         let sort = bounded_sort_estimate(other, self.sort_gucs(), bound);
@@ -232,25 +464,122 @@ impl PgHandler {
         Some(NearestScan {
             index: name,
             oid,
-            // `GetScanValue`: NULL is searched for as the zero vector.
+            implied,
+            predicate: stored
+                .iter()
+                .find(|d| d.get_i64("sqlOid") == Ok(oid))
+                .and_then(|d| d.get_str("sqlPredicate").ok())
+                .map(str::to_string),
             dimensions: ix.dimensions,
-            query: order.query.unwrap_or_else(|| vec![0; ix.dimensions * 4]),
-            ef_search: self
-                .setting_value("hnsw.ef_search")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(DEFAULT_EF_SEARCH),
+            query: query_of(order, ix.dimensions),
             estimate: Some(estimate),
         })
     }
 
+    /// Where a LIMIT is over a join ordered by a distance in one of its
+    /// tables, which no outer join may leave without a row: that table's
+    /// index scan, as the outer side of a nested loop would have it.
+    pub(crate) fn nearest_leaf(&self, sel: &Select) -> Option<NearestLeaf> {
+        let Statement::JoinRows(join) = sel.sub.as_ref()?.plan.as_ref() else {
+            return None;
+        };
+        if sel.limit.is_none() || !sel.lock_clauses.is_empty() {
+            return None;
+        }
+        let mut order = Self::nearest_order(sel)?;
+        let key = order.field.take()?;
+        let (leaf, field) = leaf_of(&join.tree, &key)?;
+        order.expression = String::new();
+        order.field = Some(field);
+        let mut scan = leaf.clone();
+        // As many of its rows as the LIMIT's take, where the other tables'
+        // conditions keep a like share of each.
+        let kept = self.share_kept(&join.tree, &key);
+        let wanted = (sel.limit? + sel.offset).max(1) as f64 / kept;
+        scan.limit = Some(wanted.min(1e15).ceil() as i64);
+        let nearest = self.nearest_scan_for(&scan, &order)?;
+        scan.limit = None;
+        let def = self.lookup(&scan.table)?;
+        let column = def
+            .columns
+            .iter()
+            .find(|c| Some(c.field()) == order.field)?;
+        Some(NearestLeaf {
+            alias: key.split(SEP).next()?.to_string(),
+            key: order.over(&column.name),
+            sel: scan,
+            nearest,
+        })
+    }
+
+    /// The share of the rows of `key`'s table that the inner-joined tables'
+    /// own conditions keep.
+    fn share_kept(&self, node: &JoinNode, key: &str) -> f64 {
+        match node {
+            JoinNode::Join {
+                kind, left, right, ..
+            } => {
+                let side = |n: &JoinNode, inner: bool| {
+                    if inner || leaf_of(n, key).is_some() {
+                        self.share_kept(n, key)
+                    } else {
+                        1.0
+                    }
+                };
+                side(left, matches!(kind, JoinKind::Inner | JoinKind::Left))
+                    * side(right, matches!(kind, JoinKind::Inner | JoinKind::Right))
+            }
+            JoinNode::Leaf { plan, columns, .. } => {
+                let Statement::Select(sel) = plan.as_ref() else {
+                    return 1.0;
+                };
+                if columns.iter().any(|(k, _)| k == key) || sel.filter.is_empty() {
+                    return 1.0;
+                }
+                self.sorted_scan(sel, None).map_or(1.0, |((_, all), scan)| {
+                    (scan.2 / all.max(1.0)).clamp(1e-9, 1.0)
+                })
+            }
+            JoinNode::Lateral { .. } => 1.0,
+        }
+    }
+
+    /// `sel` with the table [`Self::nearest_leaf`] is of read by its index:
+    /// only the rows the index scan returns.
+    pub(crate) fn nearest_join(&self, sel: &Select) -> PgWireResult<Option<Select>> {
+        let Some(leaf) = self.nearest_leaf(sel) else {
+            return Ok(None);
+        };
+        self.ssi_scan(&leaf.sel.table, &leaf.sel.filter)?;
+        let mut ids = Vec::new();
+        for row in self.nearest_rows(&leaf.sel, &leaf.nearest)? {
+            let row = crate::decode_doc(&row)
+                .map_err(|e| Self::storage_err("could not decode a row", e))?;
+            ids.extend(crate::stored_row_id(&row));
+        }
+        let mut out = sel.clone();
+        if let Some(Statement::JoinRows(join)) = out.sub.as_mut().map(|s| s.plan.as_mut()) {
+            if let Some(of) = leaf_plan(&mut join.tree, &leaf.alias) {
+                let near = crate::ids_filter(ids);
+                of.filter = if of.filter.is_empty() {
+                    near
+                } else {
+                    bson::doc! { "$and": [std::mem::take(&mut of.filter), near] }
+                };
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// The stored index `ix`, its name and oid, when it is a ready index of
-    /// `order`'s distance over its vectors and holds every row `sel` keeps.
+    /// `order`'s distance over its vectors and holds every row `sel` keeps,
+    /// and whether it holds no other.
     fn answering(
         &self,
         sel: &Select,
         order: &NearestOrder,
         ix: &Document,
-    ) -> Option<(String, i64, VectorIndex)> {
+    ) -> Option<(String, i64, VectorIndex, bool)> {
         if !ix.contains_key(VECTOR_OPT) || !secantus_storage::index_ready(ix) {
             return None;
         }
@@ -262,20 +591,30 @@ impl PgHandler {
             Ok(exprs) => normalised(exprs.first()?.as_str()?)? == order.expression,
             Err(_) => order.field.as_deref() == Some(index.field.as_str()),
         };
-        let holds = match ix.get_str("sqlPredicate") {
+        use secantus_pgplan::predicate_implied;
+        use secantus_storage::query_implies_partial;
+        let residual = sel.residual.as_ref().map(row_expression_sql);
+        let (holds, only) = match ix.get_str("sqlPredicate") {
             Err(_) => {
-                ix.get_document("partialFilterExpression")
-                    .is_err_and(|_| true)
-                    || ix.contains_key("sqlExpressions")
+                let all = ix.get_document("partialFilterExpression").is_err()
+                    || ix.contains_key("sqlExpressions");
+                (all, false)
             }
             Ok(sql) => {
-                ix.get_document("partialFilterExpression")
-                    .is_ok_and(|f| secantus_storage::query_implies_partial(&sel.filter, f))
-                    || sel
-                        .residual
-                        .as_ref()
-                        .and_then(row_expression_sql)
-                        .is_some_and(|w| secantus_pgplan::predicate_implied(&w, sql))
+                let filter = ix.get_document("partialFilterExpression").ok();
+                let stored = |f: &&Document| {
+                    residual.is_none() && !ix.contains_key("sqlExpressions") && !f.is_empty()
+                };
+                let wanted = residual.as_ref().and_then(|r| r.as_deref());
+                (
+                    filter.is_some_and(|f| query_implies_partial(&sel.filter, f))
+                        || wanted.is_some_and(|w| predicate_implied(w, sql)),
+                    filter
+                        .filter(stored)
+                        .is_some_and(|f| query_implies_partial(f, &sel.filter))
+                        || (sel.filter.is_empty()
+                            && wanted.is_some_and(|w| predicate_implied(sql, w))),
+                )
             }
         };
         (of_key && holds).then(|| {
@@ -283,6 +622,7 @@ impl PgHandler {
                 ix.get_str("name").unwrap_or_default().to_string(),
                 ix.get_i64("sqlOid").unwrap_or(0),
                 index,
+                only,
             )
         })
     }
@@ -309,11 +649,12 @@ impl PgHandler {
             order: Vec::new(),
             floor: false,
         };
-        let priced = sel
-            .residual
-            .is_none()
-            .then(|| self.upper_scan_beside(&sel.table, &sel.filter, &[], &read, &want))
-            .flatten();
+        let exprs = match &sel.residual {
+            None => Some(Vec::new()),
+            Some(r) => residual_quals(r, &pt.def),
+        };
+        let priced =
+            exprs.and_then(|e| self.upper_scan_beside(&sel.table, &sel.filter, &e, &read, &want));
         let off = if self.setting_is("enable_seqscan", "off") {
             DISABLE_COST
         } else {
@@ -343,6 +684,10 @@ impl PgHandler {
         scan: &NearestScan,
         mut each: impl FnMut(&[u8]) -> PgWireResult<bool>,
     ) -> PgWireResult<()> {
+        let ef_search = self
+            .setting_value("hnsw.ef_search")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_EF_SEARCH);
         let given = scan.query.len() / 4;
         if given != scan.dimensions {
             // The first distance refuses it; an empty index takes none.
@@ -369,7 +714,7 @@ impl PgHandler {
                 &sel.table,
                 &scan.index,
                 &scan.query,
-                scan.ef_search,
+                ef_search,
                 &mut |row| {
                     each(row).unwrap_or_else(|e| {
                         failed = Some(e);
@@ -746,6 +1091,34 @@ impl PgHandler {
         .map_err(|e| Self::err(&e))
     }
 
+    /// [`Self::check_shape`] of an index to be built again: its column may
+    /// have lost its dimensions since.
+    fn check_rebuild(def: &TableDef, index: &VectorIndex) -> PgWireResult<()> {
+        let column = def.columns.iter().find(|c| c.field() == index.field);
+        column.map_or(Ok(()), |c| Self::check_shape(index, c.typmod))
+    }
+
+    /// Empty `table` with `delete`, its vector indexes made anew: they would
+    /// keep an entry for every row until a VACUUM.
+    pub(crate) fn emptying_vectors(
+        &self,
+        table: &str,
+        delete: impl FnOnce() -> PgWireResult<()>,
+    ) -> PgWireResult<()> {
+        let vectors = self.vector_indexes(table);
+        let Some(def) = self.lookup(table).filter(|_| !vectors.is_empty()) else {
+            return delete();
+        };
+        for (_, index) in &vectors {
+            Self::check_rebuild(&def, index)?;
+        }
+        self.atomically(|| {
+            let taken = self.take_vector_indexes(table, None)?;
+            delete()?;
+            self.put_back_vector_indexes(&def, taken, None)
+        })
+    }
+
     /// REINDEX of `table`'s vector indexes, or of `index` alone.
     pub(crate) fn reindex_vectors(&self, table: &str, index: Option<&str>) -> PgWireResult<()> {
         let Some(def) = self.lookup(table) else {
@@ -762,13 +1135,8 @@ impl PgHandler {
             .collect::<Vec<_>>();
         for ix in vectors {
             let (name, key_spec, options) = Self::creation_parts(&ix);
-            // The column may have lost its dimensions since.
-            let column = def
-                .columns
-                .iter()
-                .find(|c| key_spec.contains_key(c.field()));
-            if let Some((index, column)) = VectorIndex::parse(&key_spec, &options).zip(column) {
-                Self::check_shape(&index, column.typmod)?;
+            if let Some(index) = VectorIndex::parse(&key_spec, &options) {
+                Self::check_rebuild(&def, &index)?;
             }
             self.atomically(|| {
                 self.storage

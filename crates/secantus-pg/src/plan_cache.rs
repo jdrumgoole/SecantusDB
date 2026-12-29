@@ -34,6 +34,10 @@
 //!   - an expression the executor evaluates per row (an UPDATE's
 //!     `SET v = v + $1`, a residual WHERE), which carries the statement's
 //!     values and is checked against its column when it runs;
+//!   - the vector of a distance (`column <-> $1`) in a SELECT's list, WHERE
+//!     or ORDER BY, by itself or cast: the stand-ins are vectors of as many
+//!     dimensions, and only such a vector is substituted;
+//!   - a SELECT's LIMIT, where it is a number over 0;
 //!   - a value bound for STORAGE (an INSERT's row, an UPDATE's `SET v = $1`),
 //!     but only into a column whose conversion keeps the value as it is
 //!     (`store_check`). The planner checks a stored value against its
@@ -51,7 +55,7 @@
 //!     number in 64 bits (`widened`), which every int32 fits and nothing
 //!     checks. It is what a driver sends for a small integer.
 //!
-//!   A value anywhere else (a LIMIT, a computed column) makes the two plans
+//!   A value anywhere else (a computed column) makes the two plans
 //!   differ after substitution, and the statement is not templated.
 //!
 //! A template is valid while the catalog version, the session's settings
@@ -153,6 +157,34 @@ fn where_params(n: Option<&Node>) -> usize {
                 _ => 0,
             }
         }
+        n => n.map_or(0, distance_params),
+    }
+}
+
+/// The parameters of an expression that are the vector a column's distance is
+/// measured to: `column <-> $n`, or `$n::vector`, under any arithmetic.
+fn distance_params(n: &pg_query::NodeEnum) -> usize {
+    let inner = |n: Option<&Node>| n.and_then(|n| n.node.as_ref()).map_or(0, distance_params);
+    let vector = |n: Option<&Node>| match n.and_then(|n| n.node.as_ref()) {
+        Some(pg_query::NodeEnum::TypeCast(c)) => is_param(c.arg.as_deref()),
+        _ => is_param(n),
+    };
+    match n {
+        pg_query::NodeEnum::AExpr(a) if a.kind == pg_query::protobuf::AExprKind::AexprOp as i32 => {
+            let (l, r) = (a.lexpr.as_deref(), a.rexpr.as_deref());
+            let distance = a.name.last().is_some_and(|n| {
+                matches!(n.node.as_ref(), Some(pg_query::NodeEnum::String(s))
+                    if ["<->", "<#>", "<=>"].contains(&s.sval.as_str()))
+            });
+            if distance && ((is_column(l) && vector(r)) || (vector(l) && is_column(r))) {
+                1
+            } else {
+                inner(l) + inner(r)
+            }
+        }
+        pg_query::NodeEnum::TypeCast(c) => inner(c.arg.as_deref()),
+        pg_query::NodeEnum::ResTarget(t) => inner(t.val.as_deref()),
+        pg_query::NodeEnum::SortBy(s) => inner(s.node.as_deref()),
         _ => 0,
     }
 }
@@ -177,7 +209,15 @@ fn params_stand_alone(sql: &str, stmt: &pg_query::NodeEnum) -> bool {
         .filter(|t| t.token == pg_query::protobuf::Token::Param as i32)
         .count();
     let alone = match stmt {
-        pg_query::NodeEnum::SelectStmt(s) => where_params(s.where_clause.as_deref()),
+        pg_query::NodeEnum::SelectStmt(s) => {
+            let distances = s.target_list.iter().chain(&s.sort_clause);
+            where_params(s.where_clause.as_deref())
+                + usize::from(is_param(s.limit_count.as_deref()))
+                + distances
+                    .filter_map(|n| n.node.as_ref())
+                    .map(distance_params)
+                    .sum::<usize>()
+        }
         pg_query::NodeEnum::DeleteStmt(d) => where_params(d.where_clause.as_deref()),
         pg_query::NodeEnum::InsertStmt(i) => {
             match i.select_stmt.as_deref().and_then(|s| s.node.as_ref()) {
@@ -468,10 +508,17 @@ pub(crate) fn sentinels(
                 Bson::String(format!("5a1e0000-0000-4000-8000-{:012x}", 2 * i + 1)),
                 Bson::String(format!("5a1e0000-0000-4000-8000-{:012x}", 2 * i + 2)),
             ),
+            // What a client that does not know the type sends for a vector.
+            Bson::String(s) if vector_written(s).is_some() => {
+                let (x, y) = stand_in_vectors(vector_written(s)?);
+                let text = |v: &Bson| Bson::String(secantus_pgplan::vector::value_text(v));
+                (text(&x), text(&y))
+            }
             Bson::String(_) => (
                 Bson::String(format!(" Sx{i}a ")),
                 Bson::String(format!(" Sx{i}b ")),
             ),
+            Bson::Binary(_) => stand_in_vectors(secantus_pgplan::vector::data(p)?.len()),
             _ => return None,
         };
         a.push(x);
@@ -480,14 +527,35 @@ pub(crate) fn sentinels(
     Some((a, b))
 }
 
+/// Two vectors of `size` bytes of elements.
+fn stand_in_vectors(size: usize) -> (Bson, Bson) {
+    let of = |x: f32| secantus_pgplan::vector::identity(&x.to_le_bytes().repeat(size / 4));
+    (of(23_011.25), of(23_511.75))
+}
+
+/// The size of the elements of the vector `s` writes, if it writes one.
+fn vector_written(s: &str) -> Option<usize> {
+    if !s.starts_with('[') {
+        return None;
+    }
+    let v = secantus_pgplan::vector::parse(s, -1).ok()?;
+    Some(secantus_pgplan::vector::data(&v)?.len())
+}
+
 /// Do `params` fit a template learned with stand-ins `like`: same BSON type
-/// each, none NULL?
+/// each, none NULL, a vector where one stood in, of as many dimensions?
 pub(crate) fn fits(params: &[Bson], like: &[Bson]) -> bool {
     params.len() == like.len()
-        && params
-            .iter()
-            .zip(like)
-            .all(|(p, l)| std::mem::discriminant(p) == std::mem::discriminant(l))
+        && params.iter().zip(like).all(|(p, l)| match (p, l) {
+            (Bson::Binary(_), Bson::Binary(_)) => {
+                let size = |v| secantus_pgplan::vector::data(v).map(<[u8]>::len);
+                size(p).is_some() && size(p) == size(l)
+            }
+            (Bson::String(p), Bson::String(l)) if l.starts_with('[') => {
+                vector_written(p).is_some() && vector_written(p) == vector_written(l)
+            }
+            _ => std::mem::discriminant(p) == std::mem::discriminant(l),
+        })
 }
 
 fn sub_bson(v: &mut Bson, from: &[Bson], to: &[Bson], hits: &mut [bool]) {
@@ -690,6 +758,23 @@ fn substitute_counting(
                 return None;
             }
             sub_doc(&mut sel.filter, from, to, h);
+            let keys = sel.order.iter_mut().filter_map(|k| k.expr.as_mut());
+            for e in sel
+                .casts
+                .iter_mut()
+                .flatten()
+                .chain(&mut sel.residual)
+                .chain(keys)
+            {
+                sub_expr(e, from, to, h);
+            }
+            if let Some(i) = sel
+                .limit
+                .and_then(|n| from.iter().position(|f| crate::bson_i64(f) == Some(n)))
+            {
+                sel.limit = Some(crate::bson_i64(&to[i]).filter(|n| *n > 0)?);
+                h[i] = true;
+            }
         }
         Statement::Insert(i) => {
             if i.source.is_some() {
@@ -907,6 +992,7 @@ mod tests {
             "select v from t where k = $1",
             "select v from t where $1 = k and (v > $2 or not v <= $3)",
             "select v from t where k in ($1, $2)",
+            "select v from t where k = $1 limit $2",
             "delete from t where k <> $1",
             "insert into t values ($1, $2), ($3, 4)",
             "insert into t (k, v) values ($1, $2) returning k",
@@ -927,7 +1013,8 @@ mod tests {
             "select v from t where k between $1 and $2",
             "select v from t where v like $1",
             "select v from t where k in ($1 % 10, 2)",
-            "select v from t where k = $1 limit $2",
+            "select v from t where k = $1 limit $2 + 1",
+            "select v from t where k = $1 offset $2",
             "select $1 from t",
             "insert into t values ($1 % 1000, $2)",
             "insert into t values ($1::int2, 1)",
@@ -967,6 +1054,25 @@ mod tests {
         let mut hit = [false];
         sub_doc(&mut filter, &from[..1], &to[..1], &mut hit);
         assert_eq!((filter, hit), (bson::doc! { "k": 23_011_i64 }, [false]));
+    }
+
+    #[test]
+    fn a_vector_stands_in_for_one_of_as_many_dimensions() {
+        let v = |s: &str| secantus_pgplan::vector::parse(s, -1).unwrap();
+        let text = |s: &str| Bson::String(s.into());
+        for given in [v("[1,2,3]"), text("[1, 2, 3]")] {
+            let (a, b) = sentinels(std::slice::from_ref(&given), &[]).expect("ok");
+            assert_ne!(a, b);
+            assert!(fits(&[given], &a) && fits(&b, &a));
+        }
+        let (a, _) = sentinels(&[v("[1,2,3]")], &[]).expect("ok");
+        assert!(!fits(&[v("[1,2]")], &a) && !fits(&[text("[1,2,3]")], &a));
+        let (a, _) = sentinels(&[text("[1,2,3]")], &[]).expect("ok");
+        assert!(!fits(&[text("[1,2]")], &a) && !fits(&[text("[1,2,x]")], &a));
+        let near = "select id, 1 - (v <=> $1::vector) as s from t where v <=> $1 < 0.5 \
+                    order by v <=> $1 limit $2";
+        assert!(eligible_sql(near).is_some());
+        assert!(eligible_sql("select $1 from t order by v <-> $1 limit $2").is_none());
     }
 
     #[test]
