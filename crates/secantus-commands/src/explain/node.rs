@@ -845,7 +845,10 @@ impl Node {
                     out.insert("docsExamined", num(s.docs));
                 }
                 extra(&mut out);
-                inputs_of(&mut out, inputs);
+                match inputs.as_slice() {
+                    [one] => input_of(&mut out, one),
+                    _ => inputs_of(&mut out, inputs),
+                }
             }
             Node::ExpressWrite { index, delete, .. } => {
                 out.insert(

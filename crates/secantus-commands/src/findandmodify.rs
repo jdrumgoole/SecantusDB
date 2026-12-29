@@ -196,6 +196,8 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         .and_then(Bson::as_document)
         .filter(|_| natural_hint.is_none());
     let fields = doc.get("fields").and_then(Bson::as_document);
+    // The document is projected, or found by its `_id` with no plan.
+    let sort = sort.filter(|s| fields.is_some() || !crate::text::sort_unread(s, &query));
     let return_new = truthy(doc.get("new"));
     let upsert = truthy(doc.get("upsert"));
     // `as_bool` is None for a NUMBER, so `remove: 1` / `remove: 1.5` read as
@@ -340,7 +342,9 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         &coll,
         &query,
         argtypes::given_hint(doc),
-        doc.get_document("sort").ok(),
+        doc.get_document("sort")
+            .ok()
+            .filter(|s| fields.is_some() || !crate::text::sort_unread(s, &query)),
     ) {
         return Ok(
             CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
@@ -703,7 +707,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         let matched_doc = decode(&matched_bytes)?;
         // The score it was found with, which a projection of the document as
         // updated reads too (measured 8.2.11, 2026-12-29).
-        let score = crate::text::score(&query, &matched_doc);
+        let score = crate::text::score(&query, &matched_doc, &let_vars, collation.as_ref());
         let matched_id = matched_doc.get("_id").cloned().unwrap_or(Bson::Null);
         // The write filter: the matched `_id` plus the original query re-asserted,
         // so the write only lands if the doc still satisfies the predicate.

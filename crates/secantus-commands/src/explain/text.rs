@@ -300,7 +300,11 @@ fn ran(storage: &dyn Storage, ask: &Ask, first_only: bool) -> Result<Option<Ran>
                     continue;
                 }
                 if let Some((rid, blob)) = slots[at].take() {
-                    read.push((rid, blob, crate::text::score(ask.filter, &docs[at])));
+                    read.push((
+                        rid,
+                        blob,
+                        crate::text::score(ask.filter, &docs[at], ask.vars, ask.collation),
+                    ));
                 }
             }
             found = Some(read);

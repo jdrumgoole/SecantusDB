@@ -760,6 +760,13 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     if let (None, Some(Bson::Document(sort))) = (&natural_hint, doc.get("sort")) {
         argtypes::require_sort_spec(sort)?;
+        if let Some((code, errmsg)) = crate::text::sort_problem(sort, &doc_field(doc, "filter")) {
+            return Err(CommandError::new(
+                code,
+                crate::util::error_code_name(code),
+                errmsg,
+            ));
+        }
     }
     // A view: translate the find into the equivalent aggregate over the base
     // collection (the find options become pipeline stages after the view's own
@@ -1097,7 +1104,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             let (spec, scored) = crate::text::sort_by_score(spec);
             if text && scored {
                 for d in decoded.iter_mut() {
-                    crate::text::attach_score(&filter, d);
+                    crate::text::attach_score(&filter, d, &let_vars, collation.as_ref());
                 }
             }
             let sizing = secantus_core::sorter::Sizing {
@@ -1373,7 +1380,12 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     .map(|d| match crate::text::sort_by_score(s) {
                         (by, true) if text => {
                             let mut d = d.clone();
-                            crate::text::attach_score(&filter, &mut d);
+                            crate::text::attach_score(
+                                &filter,
+                                &mut d,
+                                &let_vars,
+                                collation.as_ref(),
+                            );
                             sort_key_array(&d, &by, &ns)
                         }
                         _ => sort_key_array(d, s, &ns),
@@ -1385,7 +1397,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let scores: Option<Vec<Option<f64>>> = uses("textScore", crate::text::SCORE).then(|| {
             originals
                 .iter()
-                .map(|d| crate::text::score(&filter, d))
+                .map(|d| crate::text::score(&filter, d, &let_vars, collation.as_ref()))
                 .collect()
         });
         let mut projected = match &nested_spec {
@@ -2829,6 +2841,15 @@ fn projection_meta_error(spec: &Document, filter: &Document) -> Option<CommandEr
         let Some(arg) = secantus_core::projection::meta_spec(v) else {
             continue;
         };
+        if arg == "stream" {
+            // A field of a stream processor's documents, which mongod knows
+            // by name (measured 8.2.11, 2026-12-29).
+            return Some(CommandError::new(
+                9692105,
+                "Location9692105",
+                "Unsupported $meta field: stream",
+            ));
+        }
         if !secantus_core::projection::META_KEYWORDS.contains(&arg) {
             return Some(CommandError::new(
                 17308,
@@ -2836,13 +2857,17 @@ fn projection_meta_error(spec: &Document, filter: &Document) -> Option<CommandEr
                 format!("Unsupported $meta field: {arg}"),
             ));
         }
-        if arg == "textScore" && !query_has_text(filter) {
-            return Some(CommandError::new(
-                40218,
-                "Location40218",
-                "query requires text score metadata, but it is not available",
-            ));
-        }
+        let missing = match arg {
+            "textScore" if !query_has_text(filter) => "text score",
+            "score" if !query_has_text(filter) => "score",
+            "scoreDetails" => "scoreDetails",
+            _ => continue,
+        };
+        return Some(CommandError::new(
+            40218,
+            "Location40218",
+            format!("query requires {missing} metadata, but it is not available"),
+        ));
     }
     None
 }

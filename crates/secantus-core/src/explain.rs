@@ -44,18 +44,22 @@ fn match_type_rank(op: &str) -> i32 {
         "$bitsAnyClear" => 18,
         "$not" => 19,
         "$type" => 20,
-        "$expr" => 21,
+        "$geoWithin" | "$within" | "$geoIntersects" => 21,
+        // `$where` after a geo predicate and before `$expr`, `$text` after
+        // every predicate but the twins `$expr` derives and what
+        // `$jsonSchema` parses into (8.2.11, 2026-12-29).
+        "$where" => 22,
+        "$expr" => 23,
         // GEO_NEAR follows `$expr` and precedes the twins it derives
         // (8.2.11, 2026-11-24: `$expr`, GEONEAR, `$_internalExprEq`).
-        "$geoWithin" | "$within" | "$geoIntersects" => 21,
-        "$near" | "$nearSphere" | "$geoNear" => 22,
+        "$near" | "$nearSphere" | "$geoNear" | "$text" => 24,
         // mongod's enum order for the twins `$expr` derives (8.2.11): only
         // `$_internalExprEq` beside `$_internalExprLt` was measured.
-        "$_internalExprEq" => 23,
-        "$_internalExprGt" => 24,
-        "$_internalExprGte" => 25,
-        "$_internalExprLt" => 26,
-        "$_internalExprLte" => 27,
+        "$_internalExprEq" => 25,
+        "$_internalExprGt" => 26,
+        "$_internalExprGte" => 27,
+        "$_internalExprLt" => 28,
+        "$_internalExprLte" => 29,
         // What `$jsonSchema` parses into, after every other match type, in
         // mongod's enum order (the order its tree sort uses).
         "$_internalSchemaAllElemMatchFromIndex" => 30,

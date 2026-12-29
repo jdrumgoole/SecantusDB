@@ -1004,16 +1004,8 @@ pub(crate) fn text_write_problem(
     hint: Option<&Bson>,
     sort: Option<&Document>,
 ) -> Option<(i32, String)> {
-    if let Some(sort) = sort.filter(|s| s.values().any(|v| matches!(v, Bson::Document(_)))) {
-        if let Err(e) = argtypes::require_sort_spec(sort) {
-            return Some((e.code, e.errmsg));
-        }
-        if !crate::text::holds(filter) && crate::text::sort_by_score(sort).1 {
-            return Some((
-                40218,
-                "query requires text score metadata, but it is not available".into(),
-            ));
-        }
+    if let Some(problem) = sort.and_then(|s| crate::text::sort_problem(s, filter)) {
+        return Some(problem);
     }
     text_query_problem(storage, db, coll, filter)
         .or_else(|| crate::text::read_problem(filter, hint, sort, false))
@@ -2722,7 +2714,8 @@ pub(crate) fn update_in(
         // An update with a sort reads one document (mongod 8.2.11 prints
         // `limit=1` and the sort).
         let q_spec = doc_field(spec, "q");
-        let sort_given = spec.get_document("sort").ok().filter(|s| !s.is_empty());
+        let sort_given = (spec.get_document("sort").ok())
+            .filter(|s| !s.is_empty() && !crate::text::sort_unread(s, &q_spec));
         let mut query = crate::explain::CanonicalQuery::plain(db_name, &coll, &q_spec);
         query.sort = sort_given;
         query.limit = sort_given.map(|_| 1);
@@ -2842,6 +2835,7 @@ pub(crate) fn update_in(
         // with the advertised version. Mirrors `_update` in
         // `src/secantus/commands.py`.
         let sort_spec = match spec.get("sort") {
+            Some(Bson::Document(d)) if crate::text::sort_unread(d, &q_spec) => None,
             Some(Bson::Document(d)) => Some(d.clone()),
             None => None,
             Some(_) => {

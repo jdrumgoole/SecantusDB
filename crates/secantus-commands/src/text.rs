@@ -10,6 +10,8 @@ use bson::{doc, Bson, Document};
 use secantus_core::fts::{Clause, Language, INDEX_FIELD, SCORE_FIELD, TERM_FIELD};
 
 use crate::storage::{Storage, StorageError};
+use secantus_core::collation::Collation;
+use secantus_core::vars::Vars;
 
 /// The field a document's text score is handed on under.
 pub(crate) const SCORE: &str = "__secantus_meta_textScore";
@@ -444,9 +446,65 @@ pub(crate) fn access(
     }))
 }
 
-/// A document's score for the `$text` of `filter`, `None` when it has none.
-pub(crate) fn score(filter: &Document, doc: &Document) -> Option<f64> {
+/// A document's score for the `$text` of `filter`, `None` when it has none:
+/// one that another branch of an `$or` found has none, whatever its words
+/// (measured 8.2.11, 2026-12-29).
+pub(crate) fn score(
+    filter: &Document,
+    doc: &Document,
+    vars: &Vars,
+    collation: Option<&Collation>,
+) -> Option<f64> {
+    if argument_in_or(filter) && !found_by_text(filter, doc, vars, collation) {
+        return None;
+    }
     Clause::read(argument(filter)?)?.score(doc)
+}
+
+/// Whether the `$text` stands inside an `$or`.
+fn argument_in_or(filter: &Document) -> bool {
+    filter
+        .iter()
+        .any(|(key, value)| match (key.as_str(), value) {
+            ("$or", Bson::Array(entries)) => entries.iter().any(holds_text),
+            ("$and", Bson::Array(entries)) => entries
+                .iter()
+                .filter_map(Bson::as_document)
+                .any(argument_in_or),
+            _ => false,
+        })
+}
+
+/// Whether `doc` matches what stands beside the `$text` of `filter`, in the
+/// branch of each `$or` around it.
+fn found_by_text(
+    filter: &Document,
+    doc: &Document,
+    vars: &Vars,
+    collation: Option<&Collation>,
+) -> bool {
+    filter
+        .iter()
+        .all(|(key, value)| match (key.as_str(), value) {
+            ("$text", _) => true,
+            ("$and" | "$or", Bson::Array(entries)) if entries.iter().any(holds_text) => {
+                let mut entries = entries.iter().filter_map(Bson::as_document);
+                if key == "$and" {
+                    entries.all(|d| found_by_text(d, doc, vars, collation))
+                } else {
+                    entries.any(|d| holds(d) && found_by_text(d, doc, vars, collation))
+                }
+            }
+            _ => {
+                let one = doc! { key.clone(): value.clone() };
+                // A clause that fails on the document has failed the read.
+                secantus_core::query::matches(doc, &one, vars, collation).unwrap_or(false)
+            }
+        })
+}
+
+fn holds_text(entry: &Bson) -> bool {
+    matches!(entry, Bson::Document(d) if holds(d))
 }
 
 /// Whether `v` asks for the text score, which a `$text` also gives as
@@ -495,9 +553,45 @@ pub(crate) fn sort_by_score(sort: &Document) -> (Document, bool) {
     (sort, any)
 }
 
+/// Whether a write that finds its document by `_id` leaves its sort unread:
+/// mongod's express path parses none (measured 8.2.11, 2026-12-29).
+pub(crate) fn sort_unread(sort: &Document, filter: &Document) -> bool {
+    sort.values().any(|by| matches!(by, Bson::Document(_))) && crate::explain::is_id_point(filter)
+}
+
+/// What mongod refuses of a sort by metadata: one it does not sort by, and
+/// one the query does not make (measured 8.2.11, 2026-12-29).
+pub(crate) fn sort_problem(sort: &Document, filter: &Document) -> Option<(i32, String)> {
+    if !sort.values().any(|by| matches!(by, Bson::Document(_))) {
+        return None;
+    }
+    if let Err(e) = crate::argtypes::require_sort_spec(sort) {
+        return Some((e.code, e.errmsg));
+    }
+    let missing =
+        sort.values()
+            .find_map(|by| match by.as_document()?.get_str("$meta").ok()? {
+                "textScore" if !holds(filter) => Some("text score"),
+                "score" if !holds(filter) => Some("score"),
+                "geoNearDistance" if !matches!(crate::near::find_near(filter), Ok(Some(_))) => {
+                    Some("$geoNear distance")
+                }
+                _ => None,
+            })?;
+    Some((
+        40218,
+        format!("query requires {missing} metadata, but it is not available"),
+    ))
+}
+
 /// Put a document's score into it, under [`SCORE`].
-pub(crate) fn attach_score(filter: &Document, doc: &mut Document) {
-    if let Some(score) = score(filter, doc) {
+pub(crate) fn attach_score(
+    filter: &Document,
+    doc: &mut Document,
+    vars: &Vars,
+    collation: Option<&Collation>,
+) {
+    if let Some(score) = score(filter, doc, vars, collation) {
         doc.insert(SCORE, score);
     }
 }

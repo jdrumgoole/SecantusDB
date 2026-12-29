@@ -137,12 +137,11 @@ fn unsupported(value: &Bson) -> bool {
 
 /// Whether `d` is a leaf this server does not read as a bit.
 fn opaque(d: &Document) -> bool {
-    d.iter().any(|(k, v)| {
-        k == "$text"
-            || v.as_document().is_some_and(|p| {
-                p.keys()
-                    .any(|op| matches!(op.as_str(), "$near" | "$nearSphere" | "$geoNear"))
-            })
+    d.values().any(|v| {
+        v.as_document().is_some_and(|p| {
+            p.keys()
+                .any(|op| matches!(op.as_str(), "$near" | "$nearSphere" | "$geoNear"))
+        })
     }) || unsupported(&Bson::Document(d.clone()))
 }
 

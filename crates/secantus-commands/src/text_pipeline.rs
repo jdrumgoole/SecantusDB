@@ -312,7 +312,7 @@ pub(crate) fn read(
     let mut docs = crate::util::decode_docs(rows)?;
     let rest = if scored {
         for d in &mut docs {
-            crate::text::attach_score(&filter, d);
+            crate::text::attach_score(&filter, d, vars, collation);
         }
         carry(&hoisted[1..], ns)?
     } else {
