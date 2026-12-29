@@ -358,6 +358,9 @@ impl PgHandler {
             return None;
         }
         self.stream_order(sel, &def)?;
+        if self.nearest_scan(sel).is_some() {
+            return None;
+        }
         Some(def)
     }
 

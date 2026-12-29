@@ -338,7 +338,7 @@ impl ColSel {
 
 /// `index_pages_fetched` (Mackert and Lohman) for one table that fits
 /// `effective_cache_size`: `2TN / (2T + N)`, at most `T`, rounded up.
-fn index_pages_fetched(tuples_fetched: f64, pages: f64) -> f64 {
+pub fn index_pages_fetched(tuples_fetched: f64, pages: f64) -> f64 {
     let t = if pages > 1.0 { pages } else { 1.0 };
     let fetched = 2.0 * t * tuples_fetched / (2.0 * t + tuples_fetched);
     if fetched >= t {

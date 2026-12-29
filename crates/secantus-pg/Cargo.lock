@@ -2370,6 +2370,7 @@ dependencies = [
  "flate2",
  "libc",
  "secantus-core",
+ "secantus-vector",
  "secantus-wt",
  "serde_json",
  "tar",

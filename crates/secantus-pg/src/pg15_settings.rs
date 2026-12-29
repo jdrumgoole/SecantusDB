@@ -132,6 +132,91 @@ const fn file_location(name: &'static str, short_desc: &'static str) -> Pg15Sett
     }
 }
 
+/// The parameters extensions define, each with its extension.
+const EXTENSION_SETTINGS: [(&str, Pg15Setting); 5] = [
+    (
+        "pg_trgm",
+        custom(
+            "pg_trgm.similarity_threshold",
+            "Sets the threshold used by the % operator.",
+            "real",
+            ["0.3", "0", "1"],
+        ),
+    ),
+    (
+        "pg_trgm",
+        custom(
+            "pg_trgm.word_similarity_threshold",
+            "Sets the threshold used by the <% operator.",
+            "real",
+            ["0.6", "0", "1"],
+        ),
+    ),
+    (
+        "pg_trgm",
+        custom(
+            "pg_trgm.strict_word_similarity_threshold",
+            "Sets the threshold used by the <<% operator.",
+            "real",
+            ["0.5", "0", "1"],
+        ),
+    ),
+    (
+        "vector",
+        custom(
+            "hnsw.ef_search",
+            "Sets the size of the dynamic candidate list for search",
+            "integer",
+            ["40", "1", "1000"],
+        ),
+    ),
+    (
+        "vector",
+        custom(
+            "ivfflat.probes",
+            "Sets the number of probes",
+            "integer",
+            ["1", "1", "32768"],
+        ),
+    ),
+];
+
+/// A `PGC_USERSET` parameter of an extension: its default and its bounds.
+const fn custom(
+    name: &'static str,
+    short_desc: &'static str,
+    vartype: &'static str,
+    [boot, min_val, max_val]: [&'static str; 3],
+) -> Pg15Setting {
+    Pg15Setting {
+        name,
+        show: boot,
+        setting: boot,
+        unit: "",
+        category: "Customized Options",
+        short_desc,
+        context: "user",
+        vartype,
+        min_val,
+        max_val,
+        boot_val: boot,
+        enumvals: "",
+    }
+}
+
+/// The names of the parameters extensions define.
+pub(crate) fn extension_settings() -> impl Iterator<Item = &'static str> {
+    EXTENSION_SETTINGS.iter().map(|(_, s)| s.name)
+}
+
+/// The parameter `name` an extension defines, with the extension's name.
+pub(crate) fn extension_setting(name: &str) -> Option<(&'static str, &'static Pg15Setting)> {
+    EXTENSION_SETTINGS
+        .iter()
+        .find(|(_, s)| s.name.eq_ignore_ascii_case(name))
+        .map(|(e, s)| (*e, s))
+}
+
 /// The PostgreSQL 15 row for `name` (settings are keyed as `canonical_setting`
 /// spells them; the dump's names compare case-insensitively).
 pub(crate) fn pg15_setting(name: &str) -> Option<&'static Pg15Setting> {

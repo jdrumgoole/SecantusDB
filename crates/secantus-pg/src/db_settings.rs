@@ -315,7 +315,9 @@ impl PgHandler {
         }
         self.server_defaults()
             .get(key)
-            .map(|v| (v.clone(), GucSource::Default))
+            .cloned()
+            .or_else(|| self.extension_setting(key).map(|s| s.show.to_string()))
+            .map(|v| (v, GucSource::Default))
     }
 
     /// The value `RESET name` returns to.
@@ -341,28 +343,37 @@ impl PgHandler {
         // pg_read_all_settings.
         let me = self.current_role_name();
         let sees_files = self.is_superuser(&me) || self.role_is_member(&me, "pg_read_all_settings");
-        let mut names: Vec<&String> = defaults.keys().chain(settings.keys()).collect();
+        let of_extensions: Vec<String> = pg15_settings::extension_settings()
+            .filter(|n| self.extension_setting(n).is_some())
+            .map(str::to_string)
+            .collect();
+        let mut names: Vec<&String> = defaults
+            .keys()
+            .chain(settings.keys())
+            .chain(&of_extensions)
+            .collect();
         names.sort_by_key(|n| n.to_ascii_lowercase());
         names.dedup();
         names
             .into_iter()
             .filter(|n| {
-                !n.contains('.')
+                (!n.contains('.') || of_extensions.contains(n))
                     && !HIDDEN_SETTINGS.contains(&n.as_str())
                     && self.may_read_setting(n)
             })
             .map(|name| {
+                let pg = pg15_settings::pg15_setting(name)
+                    .or_else(|| pg15_settings::extension_setting(name).map(|(_, s)| s));
                 let setting = settings
                     .get(name)
                     .or_else(|| defaults.get(name))
                     .cloned()
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| pg.map_or_else(String::new, |p| p.show.to_string()));
                 let boot = defaults.get(name).cloned();
                 let source = settings.source_of(name);
                 // PostgreSQL 15's row, where it has one: a value still at
                 // its default reads in the row's own unit (`work_mem` is
                 // `4096` kB, where SHOW says `4MB`).
-                let pg = pg15_settings::pg15_setting(name);
                 let raw = |v: &str| -> String {
                     match pg {
                         Some(p) if p.show == v => p.setting.to_string(),

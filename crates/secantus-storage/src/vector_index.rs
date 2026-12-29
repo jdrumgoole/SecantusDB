@@ -41,9 +41,10 @@ use secantus_core::vars::Vars;
 use secantus_vector::build::Builder;
 use secantus_vector::distance::kernels;
 use secantus_vector::hnsw::{
-    layer_m, level_of, link, needs_repair, place, search, Element, Entry, Graph, Metric, NodeId,
-    Params, Scratch, ELEMENT_ROWS,
+    layer_m, level_of, link, needs_repair, place, search, Element, Entry, Graph, NodeId, Params,
+    Scratch, ELEMENT_ROWS,
 };
+pub use secantus_vector::hnsw::{Metric, DEFAULT_EF_SEARCH};
 use secantus_wt::{Cursor, Session};
 
 use super::*;
@@ -89,7 +90,9 @@ impl VectorIndex {
         }
     }
 
-    pub(crate) fn parse(key_spec: &Document, opts: &Document) -> Option<VectorIndex> {
+    /// The definition an index's key and options hold, if it is one of
+    /// these.
+    pub fn parse(key_spec: &Document, opts: &Document) -> Option<VectorIndex> {
         let opt = opts.get_document(VECTOR_OPT).ok()?;
         let int = |k: &str| usize::try_from(opt.get_i32(k).ok()?).ok();
         Some(VectorIndex {

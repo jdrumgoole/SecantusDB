@@ -474,7 +474,7 @@ fn a_kill_leaves_the_index_and_its_rows_in_step() {
             for w in 0..3i64 {
                 let st = &st;
                 s.spawn(move || {
-                    for n in 0i64.. {
+                    for n in 0..i64::MAX {
                         let i = (n * 17 % 160) * 3 + w;
                         let mut txn = st.begin_user_transaction().unwrap();
                         st.with_user_transaction(&mut txn, || {

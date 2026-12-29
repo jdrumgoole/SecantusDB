@@ -1,0 +1,650 @@
+//! pgvector's access methods (0.6.0): building an `hnsw` index, keeping it
+//! through the statements that rebuild one, and choosing it for the ORDER BY
+//! it answers. The graph is the storage's (`secantus_storage::vector_index`).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use bson::Document;
+use pgwire::api::results::{Response, Tag};
+use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use secantus_pgcatalog::TableDef;
+use secantus_pgplan::costsize::index_pages_fetched;
+use secantus_pgplan::vector::{
+    normalised, row_expression_sql, Distance, IndexParameters, NearestOrder,
+};
+use secantus_pgplan::{Distinct, Nulls, Select};
+use secantus_storage::vector_index::{
+    with_vector_build, Metric, VectorBuild, VectorIndex, DEFAULT_EF_SEARCH, VECTOR_OPT,
+};
+use secantus_storage::StorageError;
+
+use crate::scan_estimate::{
+    bounded_sort_estimate, limit_estimate, presorted_wins, sort_key_cost, target_cost, Estimate,
+    PathWant, DISABLE_COST,
+};
+use crate::PgHandler;
+
+/// `MIN_PARALLEL_TABLE_SCAN_SIZE`'s memory rule: a parallel build has 32 MB
+/// for each process (`plan_create_index_workers`).
+const MEMORY_PER_PROCESS: usize = 32 << 20;
+
+fn metric(distance: Distance) -> Metric {
+    match distance {
+        Distance::L2 => Metric::L2,
+        Distance::NegativeInnerProduct => Metric::InnerProduct,
+        Distance::Cosine => Metric::Cosine,
+    }
+}
+
+fn stored_ctid(row: &[u8]) -> Option<i64> {
+    bson::RawDocument::from_bytes(row)
+        .ok()?
+        .get_i64("__sys_ctid")
+        .ok()
+}
+
+/// A vector index taken from its table while the rows are rewritten.
+pub(crate) struct TakenIndex {
+    name: String,
+    key_spec: Document,
+    options: Document,
+}
+
+/// An index scan that answers a SELECT's ORDER BY: the rows of the vectors
+/// nearest to a constant one.
+pub(crate) struct NearestScan {
+    pub index: String,
+    oid: i64,
+    query: Vec<u8>,
+    ef_search: usize,
+    /// The scan's estimate, and its width where the table's is modelled.
+    pub estimate: Option<Estimate>,
+}
+
+/// `hnswcostestimate`: the cost of a search in an index of `pages` pages and
+/// `tuples` entries, all of it paid before the first row.
+fn search_cost(m: usize, tuples: f64, pages: f64) -> f64 {
+    const RANDOM_PAGE_COST: f64 = 4.0;
+    const CPU_INDEX_TUPLE_COST: f64 = 0.005;
+    const CPU_OPERATOR_COST: f64 = 0.0025;
+    let ml = 1.0 / (m as f64).ln();
+    let entry_level = ((-(1.0 / tuples).ln()).trunc() * ml).trunc();
+    // `genericcostestimate`, of one ORDER BY operator and no qual.
+    let read = ((entry_level + 2.0) * m as f64).min(tuples).max(1.0);
+    let read_pages = if pages > 1.0 && tuples > 1.0 {
+        (read * pages / tuples).ceil()
+    } else {
+        1.0
+    };
+    read_pages * RANDOM_PAGE_COST + read * (CPU_INDEX_TUPLE_COST + CPU_OPERATOR_COST)
+}
+
+/// The pages pgvector's own layout takes for `tuples` vectors: each an
+/// element tuple and a neighbour tuple, on one page where both fit.
+fn index_pages(tuples: f64, dimensions: usize, m: usize) -> f64 {
+    let maxalign = |n: usize| n.div_ceil(8) * 8;
+    // `HNSW_MAX_SIZE`, and a line pointer for each tuple.
+    const USABLE: usize = 8192 - 24 - 8;
+    let element = maxalign(72 + 8 + 4 * dimensions) + 4;
+    // The mean over the levels, each `1 / m` as likely as the one below.
+    let links = 2.0 + 1.0 / (m as f64 - 1.0);
+    let neighbours = maxalign(4 + (links * m as f64 * 6.0) as usize) + 4;
+    let per_page = USABLE / (element + neighbours);
+    1.0 + if per_page > 0 {
+        (tuples / per_page as f64).ceil()
+    } else {
+        tuples + (tuples / (USABLE / neighbours).max(1) as f64).ceil()
+    }
+}
+
+impl PgHandler {
+    /// The index scan PostgreSQL's planner takes for `sel`: over one table,
+    /// ordered by the distance to a constant vector alone, where that is
+    /// cheaper than sorting the rows of the cheapest other scan.
+    pub(crate) fn nearest_scan(&self, sel: &Select) -> Option<NearestScan> {
+        let [key] = sel.order.as_slice() else {
+            return None;
+        };
+        if !key.ascending
+            || key.nulls != Nulls::Last
+            || sel.sub.is_some()
+            || sel.join.is_some()
+            || sel.series.is_some()
+            || !sel.windows.is_empty()
+            || sel.distinct != Distinct::None
+            || sel.with_ties
+            || sel.offset < 0
+        {
+            return None;
+        }
+        let order = NearestOrder::of(key.expr.as_ref()?)?;
+        let stored = self
+            .storage
+            .list_indexes_shared(self.db(), &sel.table)
+            .ok()?;
+        let mut candidates = stored
+            .iter()
+            .filter_map(|ix| self.answering(sel, &order, ix))
+            .peekable();
+        candidates.peek()?;
+        let def = self.lookup(&sel.table)?;
+        // A partitioned table's rows are its root's, whose index would be
+        // searched for every partition at once.
+        if crate::partition::is_partitioned(&def) || crate::partition::parent_of(&def).is_some() {
+            return None;
+        }
+        let (rel, other) = self.sorted_scan(sel, order.field.as_deref())?;
+        let (pages, tuples) = rel;
+        let rows = other.2;
+        let scan = |ix: &VectorIndex| -> Estimate {
+            let of_index = index_pages(tuples, ix.dimensions, ix.m);
+            let search = search_cost(ix.m, tuples, of_index);
+            let quals = sel.filter.len() + usize::from(sel.residual.is_some());
+            let mut startup = search;
+            let run =
+                index_pages_fetched(tuples, pages) * 4.0 + (0.01 + 0.0025 * quals as f64) * tuples;
+            if self.setting_is("enable_indexscan", "off") {
+                startup += DISABLE_COST;
+            }
+            (startup, startup + run + 0.0025 * rows, rows, other.3)
+        };
+        let limited = |e: Estimate| match sel.limit {
+            None if sel.offset == 0 => e,
+            limit => limit_estimate(e, sel.offset, limit.map_or(0, |n| n.max(1))),
+        };
+        let (name, oid, ix, estimate) = candidates
+            .map(|(name, oid, ix)| {
+                let e = scan(&ix);
+                (name, oid, ix, e)
+            })
+            .min_by(|a, b| a.3 .1.total_cmp(&b.3 .1))?;
+        let (startup, total, ..) = limited(estimate);
+        let bound = sel.limit.map_or(-1.0, |n| (sel.offset + n.max(1)) as f64);
+        let sort = bounded_sort_estimate(other, self.sort_gucs(), bound);
+        if !presorted_wins((startup, total), limited(sort)) {
+            return None;
+        }
+        Some(NearestScan {
+            index: name,
+            oid,
+            // `GetScanValue`: NULL is searched for as the zero vector.
+            query: order.query.unwrap_or_else(|| vec![0; ix.dimensions * 4]),
+            ef_search: self
+                .setting_value("hnsw.ef_search")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_EF_SEARCH),
+            estimate: Some(estimate),
+        })
+    }
+
+    /// The stored index `ix`, its name and oid, when it is a ready index of
+    /// `order`'s distance over its vectors and holds every row `sel` keeps.
+    fn answering(
+        &self,
+        sel: &Select,
+        order: &NearestOrder,
+        ix: &Document,
+    ) -> Option<(String, i64, VectorIndex)> {
+        if !ix.contains_key(VECTOR_OPT) || !secantus_storage::index_ready(ix) {
+            return None;
+        }
+        let index = VectorIndex::parse(ix.get_document("key").ok()?, ix)?;
+        // A query of other dimensions is the error a comparison raises.
+        if index.metric != metric(order.distance)
+            || order
+                .query
+                .as_ref()
+                .is_some_and(|q| q.len() != index.dimensions * 4)
+        {
+            return None;
+        }
+        let of_key = match ix.get_array("sqlExpressions") {
+            Ok(exprs) => normalised(exprs.first()?.as_str()?)? == order.expression,
+            Err(_) => order.field.as_deref() == Some(index.field.as_str()),
+        };
+        let holds = match ix.get_str("sqlPredicate") {
+            Err(_) => {
+                ix.get_document("partialFilterExpression")
+                    .is_err_and(|_| true)
+                    || ix.contains_key("sqlExpressions")
+            }
+            Ok(sql) => {
+                ix.get_document("partialFilterExpression")
+                    .is_ok_and(|f| secantus_storage::query_implies_partial(&sel.filter, f))
+                    || sel
+                        .residual
+                        .as_ref()
+                        .and_then(row_expression_sql)
+                        .is_some_and(|w| secantus_pgplan::predicate_implied(&w, sql))
+            }
+        };
+        (of_key && holds).then(|| {
+            (
+                ix.get_str("name").unwrap_or_default().to_string(),
+                ix.get_i64("sqlOid").unwrap_or(0),
+                index,
+            )
+        })
+    }
+
+    /// `sel`'s table as `(pages, tuples)`, and the cheapest scan of it that
+    /// is not in the ORDER BY's order, which a Sort would read.
+    fn sorted_scan(&self, sel: &Select, vector: Option<&str>) -> Option<((f64, f64), Estimate)> {
+        let count = || {
+            self.storage
+                .count_matching(self.db(), &sel.table, &Document::new(), None)
+                .ok()
+        };
+        let pt = self.scan_planner_table(&sel.table, &count)?;
+        let rel = pt.size();
+        let (pages, tuples) = rel;
+        let (target, target_width, mut fields) = target_cost(sel).unwrap_or_default();
+        fields.extend(vector.map(str::to_string));
+        let priced = (!sel.filter.is_empty() && sel.residual.is_none())
+            .then(|| {
+                let want = PathWant {
+                    limit: None,
+                    order: Vec::new(),
+                    floor: false,
+                };
+                self.upper_scan_beside(&sel.table, &sel.filter, &[], &fields, &want)
+            })
+            .flatten();
+        let (startup, total, rows, width) = match priced {
+            Some((estimate, ..)) => estimate,
+            None => {
+                let quals = sel.filter.len() + usize::from(sel.residual.is_some());
+                let off = if self.setting_is("enable_seqscan", "off") {
+                    DISABLE_COST
+                } else {
+                    0.0
+                };
+                let cpu = (0.01 + 0.0025 * quals as f64) * tuples;
+                (off, off + pages + cpu, tuples, 8)
+            }
+        };
+        // The distance itself is computed below the Sort.
+        let per_row = target + sort_key_cost(sel).map_or(0.0025, |(cost, _)| cost);
+        Some((
+            rel,
+            (startup, total + per_row * rows, rows, width + target_width),
+        ))
+    }
+
+    /// The rows of `scan` that `sel`'s WHERE may keep, nearest first.
+    pub(crate) fn nearest_rows(
+        &self,
+        sel: &Select,
+        scan: &NearestScan,
+    ) -> PgWireResult<Vec<Vec<u8>>> {
+        let failed = |e| Self::storage_err("could not read an index", e);
+        let found = self
+            .storage
+            .vector_search(
+                self.db(),
+                &sel.table,
+                &scan.index,
+                &scan.query,
+                scan.ef_search,
+            )
+            .map_err(failed)?;
+        let ctids: Vec<i64> = found.iter().filter_map(|r| stored_ctid(r)).collect();
+        self.stat_index_scan(&sel.table, scan.oid, &ctids);
+        if sel.filter.is_empty() {
+            return Ok(found);
+        }
+        let none = secantus_core::vars::Vars::new();
+        let mut kept = Vec::with_capacity(found.len());
+        for row in found {
+            let raw = bson::RawDocument::from_bytes(&row)
+                .map_err(|e| Self::storage_err("could not decode a row", e))?;
+            if secantus_core::query::matches_raw(raw, &sel.filter, &none, None)
+                .map_err(|e| Self::storage_err("could not filter a row", format!("{e:?}")))?
+            {
+                kept.push(row);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// `CREATE INDEX ... USING hnsw`. An index of an expression, or of the
+    /// rows a predicate kept as SQL selects, is over the hidden field that
+    /// holds its key, as every such index is (`expr_index`).
+    pub(crate) fn create_vector_index(
+        &self,
+        def: &TableDef,
+        name: &str,
+        ci: &secantus_pgplan::CreateIndex,
+        parameters: &IndexParameters,
+    ) -> PgWireResult<Vec<Response>> {
+        // A partitioned table has no index of its own to build: its
+        // partitions do.
+        if !crate::partition::is_partitioned(def) || !self.partitions_of(&def.name)?.is_empty() {
+            parameters.check().map_err(|e| Self::err(&e))?;
+        }
+        let column = ci.columns.first().map(|(c, _)| c.as_str());
+        let expressions = if !ci.expressions.is_empty() {
+            Some(ci.expressions.clone())
+        } else {
+            column
+                .filter(|c| {
+                    c.contains('.')
+                        || c.starts_with('$')
+                        || (ci.predicate.is_none() && ci.predicate_sql.is_some())
+                })
+                .map(|c| vec![crate::quote_ident(c)])
+        };
+        let mut options = bson::doc! {
+            "sqlMethod": ci.method.as_str(),
+            "sqlKeys": ci.key_sql.clone(),
+            "sqlOpclasses": ci.opclasses.clone(),
+        };
+        if !ci.options.is_empty() {
+            options.insert("sqlReloptions", ci.options.clone());
+        }
+        if let Some(sql) = &ci.predicate_sql {
+            options.insert("sqlPredicate", sql.as_str());
+        }
+        options.insert("sqlOid", self.mint_index_oid()?);
+        let field = match &expressions {
+            Some(exprs) => {
+                let field = Self::expression_index_field(name);
+                options.insert("sqlExpressions", exprs.clone());
+                options.insert(
+                    "partialFilterExpression",
+                    bson::doc! { field.clone(): { "$exists": true } },
+                );
+                field
+            }
+            None => {
+                if let Some(p) = &ci.predicate {
+                    options.insert("partialFilterExpression", p.clone());
+                }
+                column.and_then(|c| def.field_of(c)).ok_or_else(|| {
+                    Self::err(&secantus_pgplan::Error::UndefinedColumn(
+                        column.unwrap_or_default().to_string(),
+                    ))
+                })?
+            }
+        };
+        let key_spec = bson::doc! { field.clone(): ci.method.as_str() };
+        options.insert(
+            VECTOR_OPT,
+            VectorIndex {
+                field: field.clone(),
+                metric: metric(parameters.distance),
+                dimensions: parameters.dimensions.max(0) as usize,
+                m: parameters.m,
+                ef_construction: parameters.ef_construction,
+            }
+            .option(),
+        );
+        let index = Self::expression_index_doc(name, &options);
+        let built = self.check_expr_keys(def, &index).and_then(|()| {
+            if expressions.is_some() {
+                // The rows take their keys before the index is built from
+                // them, and those written meanwhile after.
+                self.refresh_fields_of(def, &index)?;
+            }
+            self.storage_create_index(def, name, &key_spec, &options)?;
+            if expressions.is_some() {
+                self.refresh_expr_fields(&def.name, &Document::new())?;
+            }
+            Ok(())
+        });
+        if let Err(e) = built {
+            if !self.storage.in_user_txn() {
+                if expressions.is_some() {
+                    self.undo_expression_build(&def.name, name, &key_spec, &options, ci.concurrent);
+                } else if ci.concurrent {
+                    self.leave_unready_index(&def.name, name, &key_spec, &options)?;
+                }
+            }
+            return Err(e);
+        }
+        self.index_catalog_written();
+        Ok(vec![Response::Execution(Tag::new("CREATE INDEX"))])
+    }
+
+    /// Run `make`, which builds the index `options` describes on `table`. A
+    /// vector index is built in `maintenance_work_mem`, by the processes
+    /// `ComputeParallelWorkers` gives it, and stops where the statement
+    /// does.
+    pub(crate) fn build_index(
+        &self,
+        context: &str,
+        table: &str,
+        options: &Document,
+        make: impl FnOnce() -> Result<bool, StorageError>,
+    ) -> PgWireResult<()> {
+        if !options.contains_key(VECTOR_OPT) {
+            return make()
+                .map(|_| ())
+                .map_err(|e| Self::storage_err(context, e));
+        }
+        let Some(this) = self.this.get().and_then(std::sync::Weak::upgrade) else {
+            return Err(Self::storage_err(context, "the session has ended"));
+        };
+        let memory = self.kb_setting("maintenance_work_mem", 65536) << 10;
+        let stopped: Rc<RefCell<Option<PgWireError>>> = Rc::default();
+        let build = VectorBuild {
+            memory,
+            threads: 1 + self.vector_build_workers(table, memory),
+            outgrown: {
+                let this = this.clone();
+                Box::new(move |rows| this.graph_outgrown(rows))
+            },
+            go_on: {
+                let stopped = stopped.clone();
+                Box::new(move |_| {
+                    this.send_live_notices();
+                    match this.check_cancel() {
+                        Ok(()) => true,
+                        Err(e) => {
+                            *stopped.borrow_mut() = Some(e);
+                            false
+                        }
+                    }
+                })
+            },
+        };
+        with_vector_build(build, make)
+            .map(|_| ())
+            .map_err(|e| match (e, stopped.take()) {
+                (StorageError::MaxTimeExpired, Some(stopped)) => stopped,
+                (e, _) => Self::storage_err(context, e),
+            })
+    }
+
+    fn graph_outgrown(&self, rows: u64) {
+        let mut info = ErrorInfo::new(
+            "NOTICE".into(),
+            "00000".into(),
+            format!("hnsw graph no longer fits into maintenance_work_mem after {rows} tuples"),
+        );
+        info.detail = Some("Building will take significantly more time.".into());
+        info.hint = Some("Increase maintenance_work_mem to speed up builds.".into());
+        self.queue_notice(info);
+        self.send_live_notices();
+    }
+
+    /// `ComputeParallelWorkers`: none where `plan_create_index_workers`
+    /// plans none, else the table's `parallel_workers` or as many as
+    /// `max_parallel_maintenance_workers` allows.
+    fn vector_build_workers(&self, table: &str, memory: usize) -> usize {
+        let max = self
+            .setting_value("max_parallel_maintenance_workers")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2);
+        let set = self
+            .reloption(table, "parallel_workers")
+            .and_then(|v| v.parse::<usize>().ok());
+        let small = || {
+            f64::from(self.heap_blocks(table).unwrap_or(0))
+                < self.min_parallel_table_scan_pages().unwrap_or(1024.0)
+        };
+        if max == 0
+            || set == Some(0)
+            || self.lookup(table).is_none_or(|d| d.temp)
+            || (set.is_none() && (small() || memory < 2 * MEMORY_PER_PROCESS))
+        {
+            return 0;
+        }
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        set.map_or(max, |n| n.min(max)).min(cores - 1)
+    }
+
+    /// Take `table`'s vector indexes, or those of the column at `field`,
+    /// away, to be built again by [`Self::put_back_vector_indexes`] once its
+    /// rows are rewritten: a graph is built much faster than it is changed
+    /// row by row, and holds no dead node then.
+    pub(crate) fn take_vector_indexes(
+        &self,
+        table: &str,
+        field: Option<&str>,
+    ) -> PgWireResult<Vec<TakenIndex>> {
+        let failed = |e| Self::storage_err("could not read the indexes", e);
+        let mut out = Vec::new();
+        for ix in self
+            .storage
+            .list_indexes(self.db(), table)
+            .map_err(failed)?
+        {
+            let key_spec = ix.get_document("key").cloned().unwrap_or_default();
+            if !ix.contains_key(VECTOR_OPT)
+                || !secantus_storage::index_ready(&ix)
+                || field.is_some_and(|f| !key_spec.contains_key(f))
+            {
+                continue;
+            }
+            let name = ix.get_str("name").unwrap_or_default().to_string();
+            let mut options = ix;
+            for k in ["name", "key", "v", "ns"] {
+                options.remove(k);
+            }
+            out.push(TakenIndex {
+                name,
+                key_spec,
+                options,
+            });
+        }
+        for ix in &out {
+            self.storage
+                .drop_index(self.db(), table, &ix.name)
+                .map_err(|e| Self::storage_err("could not rebuild an index", e))?;
+        }
+        Ok(out)
+    }
+
+    /// Build the indexes [`Self::take_vector_indexes`] took from `def`'s
+    /// table, over its rows as they are now. `retyped` is a column whose
+    /// type, and so its indexes' dimensions, may have changed.
+    pub(crate) fn put_back_vector_indexes(
+        &self,
+        def: &TableDef,
+        taken: Vec<TakenIndex>,
+        retyped: Option<&str>,
+    ) -> PgWireResult<()> {
+        for mut ix in taken {
+            if let Some(column) = retyped.and_then(|c| def.column(c)) {
+                if !secantus_pgplan::vector::is_vector_type(&column.pg_type) {
+                    let class = ix
+                        .options
+                        .get_array("sqlOpclasses")
+                        .ok()
+                        .and_then(|a| a.first()?.as_i64())
+                        .and_then(|oid| {
+                            let all = secantus_pgplan::misc_alter::all_opclasses();
+                            all.into_iter().find(|c| c.oid == oid)
+                        })
+                        .map(|c| c.name)
+                        .unwrap_or_default();
+                    return Err(Self::user_error(
+                        "42804",
+                        format!(
+                            "operator class \"{class}\" does not accept data type {}",
+                            secantus_pgplan::display_type(&column.pg_type)
+                        ),
+                    ));
+                }
+                let stored = VectorIndex::parse(&ix.key_spec, &ix.options);
+                let Some(mut index) = stored else {
+                    return Err(Self::storage_err("could not rebuild an index", &ix.name));
+                };
+                IndexParameters {
+                    distance: Distance::L2,
+                    dimensions: column.typmod,
+                    m: index.m,
+                    ef_construction: index.ef_construction,
+                }
+                .check()
+                .map_err(|e| Self::err(&e))?;
+                index.dimensions = column.typmod as usize;
+                ix.key_spec = bson::doc! { column.field(): "hnsw" };
+                ix.options.insert(VECTOR_OPT, index.option());
+            }
+            self.build_index("could not rebuild an index", &def.name, &ix.options, || {
+                self.storage
+                    .create_index(self.db(), &def.name, &ix.name, &ix.key_spec, &ix.options)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// REINDEX of `table`'s vector indexes, or of `index` alone.
+    pub(crate) fn reindex_vectors(&self, table: &str, index: Option<&str>) -> PgWireResult<()> {
+        let Some(def) = self.lookup(table) else {
+            return Ok(());
+        };
+        let vectors = self
+            .storage
+            .list_indexes_shared(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read the indexes", e))?
+            .iter()
+            .filter(|ix| ix.contains_key(VECTOR_OPT) && secantus_storage::index_ready(ix))
+            .filter(|ix| index.is_none_or(|i| ix.get_str("name") == Ok(i)))
+            .cloned()
+            .collect::<Vec<_>>();
+        for ix in vectors {
+            let (name, key_spec, options) = Self::creation_parts(&ix);
+            self.atomically(|| {
+                self.storage
+                    .drop_index(self.db(), table, &name)
+                    .map_err(|e| Self::storage_err("could not drop the index", e))?;
+                self.storage_create_index(&def, &name, &key_spec, &options)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// VACUUM of `table`'s vector indexes (`hnswbulkdelete`).
+    pub(crate) fn vacuum_vectors(&self, table: &str) -> PgWireResult<()> {
+        let names: Vec<String> = self
+            .storage
+            .list_indexes_shared(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read the indexes", e))?
+            .iter()
+            .filter(|ix| ix.contains_key(VECTOR_OPT) && secantus_storage::index_ready(ix))
+            .filter_map(|ix| ix.get_str("name").ok().map(str::to_string))
+            .collect();
+        for name in names {
+            let stopped = RefCell::new(None);
+            let go_on = || match self.check_cancel() {
+                Ok(()) => true,
+                Err(e) => {
+                    *stopped.borrow_mut() = Some(e);
+                    false
+                }
+            };
+            let done = self
+                .storage
+                .vacuum_vector_index(self.db(), table, &name, &go_on);
+            done.map_err(|e| match (e, stopped.take()) {
+                (StorageError::MaxTimeExpired, Some(stopped)) => stopped,
+                (e, _) => Self::storage_err("could not vacuum an index", e),
+            })?;
+        }
+        Ok(())
+    }
+}
