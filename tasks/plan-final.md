@@ -333,7 +333,7 @@ family 6's 36 items, started on `pg-batch` on 2026-12-20.
 | group | items | approach |
 | --- | --- | --- |
 | failing gap tests | RM-305, RM-827, RM-10084, RM-10085, RM-170, RM-10048 | first; ordinary fixes |
-| structural | RM-071 (SBE stages), RM-355 (admission ticket points), RM-216 (`currentOp`), RM-1101, RM-1104, RM-363 (interrupt-check lines), RM-899, RM-094, RM-003 | one project each, mongod's mechanism from the r8.2.11 source |
+| structural | RM-071 (SBE stages), RM-355 (admission ticket points), RM-216 (`currentOp`), RM-1101, RM-1104, RM-363 (interrupt-check lines), RM-899, RM-094, RM-003 | one project each, from public documentation and probes; mongod's source is not read (Joe, 2026-12-29) |
 | mongod's own answer varies | RM-556, RM-700, RM-721, RM-087, RM-532, RM-10035, RM-1082 | decision D3 |
 | needs an outside binary | RM-008 (mongocryptd), RM-358 (mongot) | decision D4 |
 | measurements | section 4, Phase 3 | |
