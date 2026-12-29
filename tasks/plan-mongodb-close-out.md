@@ -5,7 +5,15 @@ Written 2026-12-28 at `7592f5158`. This is the MongoDB half of
 the open GitHub issues. `plan-final.md`'s rules, platform split and decisions
 D1-D8 still hold; where the two differ about MongoDB, this file is newer.
 
-## 1. What is open (measured 2026-12-28)
+**Status, 2026-12-29.** Phase 1 is done: #4007, released as
+`secantus-mdb` 0.5.3-beta.201, and its 53 issues are closed, each with its
+own measurement on the released binary. Phase 2: #3849, #3850, #3813, #2078,
+#1227 and #1786 are fixed (#4009); RM-843 is built and in test; RM-004,
+RM-765 and RM-099 are open. The seven Python-server issues are closed: two
+(#1226, #1747) affected the Rust server and were fixed in #4009. Phases 3
+to 6 have not started.
+
+## 1. What was open (measured 2026-12-28, before Phase 1)
 
 | pile | open | note |
 | --- | --- | --- |
@@ -19,7 +27,7 @@ last on 2026-11-06. Some look fixed already, from the source (`bulkWrite` and
 `replSetStepDown` have their privilege checks: #1160, #1661; the
 `$queryStats` store has its size cap: #2681).
 
-### The server can be killed by one message, before authentication
+### The server could be killed by one message, before authentication (fixed in 0.5.3-beta.201)
 
 Probed with the released `0.5.3-beta.200` binary against mongod 8.2.11,
 macOS arm64:
@@ -49,7 +57,7 @@ new issue. Porting the limits is the fix; a cap per function is not.
 Security and durability first, then CI, then fidelity, then measurements.
 Each phase ends on its exit line.
 
-### Phase 1 -- mongod's input limits (53 issues) -- start here
+### Phase 1 -- mongod's input limits (53 issues) -- done
 
 One branch, one PR, then a release (decided, section 4).
 
