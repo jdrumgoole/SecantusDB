@@ -132,7 +132,7 @@ fn coarse_ms() -> i64 {
 
 /// A filter's failure on a document, as the store reports one
 /// (`secantus_storage::query_fault` through the adapter).
-fn fault(f: secantus_core::fallback::Fallback) -> StorageError {
+pub(super) fn fault(f: secantus_core::fallback::Fallback) -> StorageError {
     match f.as_mongo() {
         Some((code, errmsg)) => StorageError::WriteError {
             code,

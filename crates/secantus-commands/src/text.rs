@@ -3,13 +3,13 @@
 //! The matcher tests a `$text` with the collection's text index beside it
 //! (`secantus_core::fts::Clause`), so a command that takes a filter first
 //! puts the index into it ([`bind`]). What reads the index is
-//! [`find_rows`], for a `$text` that every document found must match.
+//! `explain::text`, along the access [`access`] makes of it.
 
 use bson::{doc, Bson, Document};
 use secantus_core::fallback::Fallback;
 use secantus_core::fts::{Clause, Language, INDEX_FIELD, SCORE_FIELD, TERM_FIELD};
 
-use crate::storage::{RecordId, Storage, StorageError, TextAsk};
+use crate::storage::{Storage, StorageError};
 
 /// The field a document's text score is handed on under.
 pub(crate) const SCORE: &str = "__secantus_meta_textScore";
@@ -313,72 +313,6 @@ pub(crate) fn access(
         key: key.clone(),
         argument: argument.clone(),
         scored: index.get_bool("scored").unwrap_or(false),
-    }))
-}
-
-/// The documents a query's `$text` finds, in the order mongod reads them:
-/// term by term when nothing asks for the score, else as they come out of
-/// the hash map `TEXT_OR` adds the scores up in.
-pub(crate) fn find_rows(
-    storage: &dyn Storage,
-    ask: &crate::explain::order::Ask,
-    access: &Access,
-) -> Result<Option<Vec<(RecordId, Vec<u8>)>>, StorageError> {
-    let Some(clause) = Clause::read(&access.argument) else {
-        return Ok(None);
-    };
-    let terms: Vec<String> = clause.query.index_terms.iter().cloned().collect();
-    let prefix: Vec<Bson> = access.prefix.iter().map(|(_, v)| v.clone()).collect();
-    let mut filter: Vec<Bson> = access
-        .on_keys
-        .iter()
-        .chain(&access.rest)
-        .cloned()
-        .map(Bson::Document)
-        .collect();
-    if !clause.query.found_is_match() {
-        filter.push(Bson::Document(doc! { "$text": access.argument.clone() }));
-    }
-    let filter = if filter.is_empty() {
-        Document::new()
-    } else {
-        doc! { "$and": filter }
-    };
-    let filter = crate::explain::stream::expr_last(&filter);
-    let max = (ask.limit > 0 && ask.sort.is_none() && !access.scored).then_some(ask.limit as usize);
-    let Some(rows) = storage.text_rows(
-        ask.db,
-        ask.coll,
-        &TextAsk {
-            index: &access.name,
-            prefix: &prefix,
-            terms: &terms,
-            filter: &filter,
-            vars: ask.vars,
-            collation: ask.collation,
-            max,
-        },
-    )?
-    else {
-        return Ok(None);
-    };
-    let mut rows: Vec<Option<(RecordId, Vec<u8>)>> =
-        rows.into_iter().map(|r| Some((r.rid, r.blob))).collect();
-    if !access.scored {
-        return Ok(Some(rows.into_iter().flatten().collect()));
-    }
-    // A clustered collection's records have no number to hash: they stay in
-    // the order they were met.
-    let ids: Option<Vec<i64>> = rows
-        .iter()
-        .map(|r| r.as_ref().and_then(|(rid, _)| rid.as_long()))
-        .collect();
-    Ok(Some(match ids {
-        Some(ids) => secantus_core::absl_hash::record_id_map_order(&ids)
-            .into_iter()
-            .filter_map(|at| rows[at].take())
-            .collect(),
-        None => rows.into_iter().flatten().collect(),
     }))
 }
 

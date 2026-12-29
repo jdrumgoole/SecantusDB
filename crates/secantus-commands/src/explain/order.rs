@@ -65,7 +65,7 @@ pub(crate) struct Ask<'a> {
 /// ([`Lazy::reached`]).
 const TRIAL_COLLECTION: usize = 2000;
 
-type Rows = Vec<(RecordId, Vec<u8>)>;
+pub(super) type Rows = Vec<(RecordId, Vec<u8>)>;
 
 /// The stage under the ones that only pass documents along.
 fn access(node: &Node) -> &Node {
@@ -289,7 +289,7 @@ fn decode_fields(blob: &[u8], fields: &BTreeSet<String>) -> Option<Document> {
 
 /// The rows `node` returns, in the order they reach a sort or the client:
 /// a sort is passed through, since the store does the sorting.
-fn reached(node: &Node, env: &Env, count: usize) -> Vec<usize> {
+pub(super) fn reached(node: &Node, env: &Env, count: usize) -> Vec<usize> {
     let union = |inputs: &[Node]| {
         let mut seen = vec![false; count];
         let mut out = Vec::new();
@@ -312,12 +312,27 @@ fn reached(node: &Node, env: &Env, count: usize) -> Vec<usize> {
             }
             rows
         }
-        Node::Sort { input, .. } | Node::TextMatch { input, .. } => reached(input, env, count),
+        Node::Sort { input, .. } => reached(input, env, count),
         Node::Or(inputs) => union(inputs),
+        Node::TextOr(inputs) => env.text_or_order(union(inputs)),
+        Node::TextMatch { search, input } => {
+            let mut rows = reached(input, env, count);
+            rows.retain(|&r| env.text_matches(r, &search.argument));
+            rows
+        }
+        Node::Eof(_) => Vec::new(),
         and @ Node::AndSorted(_) => exec::rows(and, env),
         merge @ Node::SortMerge { .. } => exec::rows(merge, env),
         _ => (0..count).collect(),
     }
+}
+
+/// Whether a stored document matches `filter`.
+pub(super) fn row_matches(blob: &[u8], filter: &Document, ask: &Ask) -> Result<bool, StorageError> {
+    let doc = secantus_core::bsondoc::from_bytes(blob)
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+    secantus_core::query::matches(&doc, filter, ask.vars, ask.collation)
+        .map_err(super::stream::fault)
 }
 
 /// Whether the plan merges sorted scans. Which of two equal documents a
@@ -1358,7 +1373,11 @@ fn placed(rows: Rows, order: Vec<usize>) -> Rows {
 /// sorted by `ask.sort` when there is one. Documents that compare equal are
 /// where `std::sort` puts them when the sort has no limit, and where the
 /// top-k heap does under one (RM-860).
-fn sorted_over(storage: &dyn Storage, rows: Rows, ask: &Ask) -> Result<Rows, StorageError> {
+pub(super) fn sorted_over(
+    storage: &dyn Storage,
+    rows: Rows,
+    ask: &Ask,
+) -> Result<Rows, StorageError> {
     let Some(sort) = ask.sort else {
         return Ok(rows);
     };
@@ -1740,6 +1759,9 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
     // answered the oldest entry, where mongod answers the newest).
     if ask.db == "local" && ask.coll == "oplog.rs" {
         return Ok(None);
+    }
+    if crate::text::holds(ask.filter) {
+        return super::text::ordered(storage, ask);
     }
     if let Some(sort) = ask.sort {
         if !plain_sort(sort) {

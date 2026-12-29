@@ -1177,6 +1177,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         // the yield policy as its stages do (RM-355).
                         asked: crate::near::Asked {
                             sbe: sbe_read,
+                            pipeline: true,
                             ..Default::default()
                         },
                     };
@@ -1218,6 +1219,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 cached: true,
                                 distinct: None,
                                 sbe: sbe_read,
+                                pipeline: true,
                             },
                         },
                         front.projection.as_ref(),
@@ -1291,6 +1293,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 cached: true,
                                 distinct: None,
                                 sbe: sbe_read,
+                                pipeline: true,
                             },
                         },
                     )

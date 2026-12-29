@@ -143,6 +143,18 @@ fn node(d: &Document, level: usize, out: &mut String) {
                 node(child, level + 1, out);
             }
         }
+        "$text" => {
+            let arg = val.as_document().cloned().unwrap_or_default();
+            let flag = |name: &str| i32::from(arg.get_bool(name).unwrap_or(false));
+            indent(level, out);
+            out.push_str(&format!(
+                "TEXT : query={}, language={}, caseSensitive={}, diacriticSensitive={}\n",
+                arg.get_str("$search").unwrap_or_default(),
+                arg.get_str("$language").unwrap_or_default(),
+                flag("$caseSensitive"),
+                flag("$diacriticSensitive"),
+            ));
+        }
         "$alwaysFalse" | "$alwaysTrue" => {
             indent(level, out);
             out.push_str(&format!("{key}: 1\n"));

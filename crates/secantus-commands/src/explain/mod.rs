@@ -42,6 +42,7 @@ mod simplify;
 pub(crate) mod stream;
 mod sub_stages;
 pub(crate) mod summary;
+pub(crate) mod text;
 mod trial;
 pub(crate) mod ts_engine;
 mod union;
