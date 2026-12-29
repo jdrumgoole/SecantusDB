@@ -5900,6 +5900,10 @@ impl AggStream {
             }
             _ => (from, pipeline),
         };
+        if let Some(from) = from {
+            let ns = Some(self.ns.as_str());
+            crate::aggregate::nested_meta_sort_problem(storage, &self.db, from, &pipeline, ns)?;
+        }
         // A default collation or a time-series collection is read as the
         // whole pipeline reads it.
         // Under `notablescan` too, whose check of the read is the whole

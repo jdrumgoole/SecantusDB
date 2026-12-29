@@ -6388,6 +6388,20 @@ fn listed_aggregate(
             geo_near,
         }
     };
+    let whole: Vec<Bson> = (request.pipeline.iter().cloned())
+        .map(Bson::Document)
+        .collect();
+    let storage = ctx.storage()?;
+    crate::aggregate::nested_meta_sort_problem(storage, &db, &request.shape.coll, &whole, None)?;
+    if let Err(e) = crate::aggregate::union_meta_sort_problem(storage, &db, &whole) {
+        if verbosity == Verbosity::QueryPlanner {
+            return Err(e);
+        }
+        // Run, a `$unionWith` a `$limit` never reaches is not opened.
+        let mut run = checked.clone();
+        run.insert("aggregate", coll.clone());
+        run_for_its_error(run, ctx)?;
+    }
     reply_for(&request, verbosity, ctx)
 }
 

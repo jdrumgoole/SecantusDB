@@ -3180,14 +3180,17 @@ fn pushed_project_sort_key_problem(ns: &str, pipeline: &[Bson]) -> Option<Comman
 /// `$unwind` or a `$replaceRoot` behind it). A `$limit` taken with the
 /// sort, a projection that itself reads metadata, stages needing the whole
 /// document or none of its fields, and a missing collection all answer.
-fn pushed_meta_sort_projection_problem(coll: &str, pipeline: &[Bson]) -> Option<CommandError> {
+pub(crate) fn pushed_meta_sort_projection_problem(
+    coll: &str,
+    pipeline: &[Bson],
+) -> Option<CommandError> {
     let q = crate::explain::pipeline_canonical(coll, pipeline);
     let sort = q.sort.as_ref()?;
     // The field is named for the key's place in the sort: `$computed0` when
     // the `$meta` key leads it.
-    let at = sort
-        .values()
-        .position(|v| v.as_document().is_some_and(|d| d.contains_key("$meta")))?;
+    let at = sort.iter().position(|(k, v)| {
+        k == crate::agg_meta::UNSET || v.as_document().is_some_and(|d| d.contains_key("$meta"))
+    })?;
     if q.limit > 0 {
         return None;
     }
@@ -3204,6 +3207,80 @@ fn pushed_meta_sort_projection_problem(coll: &str, pipeline: &[Bson]) -> Option<
             ),
         )
     })
+}
+
+/// [`pushed_meta_sort_projection_problem`] of a sub-pipeline over `coll`,
+/// which is found as its stage opens it: under the executor's prefix, where
+/// `ns` is the command's namespace, and bare in an explain (measured 8.2.11,
+/// 2026-12-29).
+pub(crate) fn nested_meta_sort_problem(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    stages: &[Bson],
+    ns: Option<&str>,
+) -> Result<(), CommandError> {
+    // The checks of an explained pipeline open nothing.
+    if ns.is_some() && crate::explain::checking() {
+        return Ok(());
+    }
+    let (base, whole) = resolve_view(storage, db, coll, stages.to_vec())?;
+    if !crate::stats_admin::has_stats(storage, db, &base) {
+        return Ok(());
+    }
+    match pushed_meta_sort_projection_problem(&base, &whole) {
+        Some(mut e) => {
+            e.errmsg = wrap_pipeline_error(e.errmsg, false, ns);
+            Err(e)
+        }
+        None => Ok(()),
+    }
+}
+
+/// [`nested_meta_sort_problem`] of the `$unionWith`s of a pipeline, those of
+/// its facets among them, as `explain` meets it.
+pub(crate) fn union_meta_sort_problem(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    pipeline: &[Bson],
+) -> Result<(), CommandError> {
+    for stage in pipeline.iter().filter_map(Bson::as_document) {
+        if let Ok(facets) = stage.get_document("$facet") {
+            for inner in facets.values().filter_map(Bson::as_array) {
+                union_meta_sort_problem(storage, db, inner)?;
+            }
+        }
+        let (coll, sub): (&str, &[Bson]) = match stage.get("$unionWith") {
+            Some(Bson::String(coll)) => (coll, &[]),
+            Some(Bson::Document(spec)) => (
+                spec.get_str("coll").unwrap_or_default(),
+                spec.get_array("pipeline").map_or(&[], Vec::as_slice),
+            ),
+            _ => continue,
+        };
+        if !coll.is_empty() {
+            nested_meta_sort_problem(storage, db, coll, sub, None)?;
+        }
+        union_meta_sort_problem(storage, db, sub)?;
+    }
+    Ok(())
+}
+
+/// Whether a `$limit` in `later` takes no more than the `ready` documents
+/// ahead of a `$unionWith`, which mongod then never opens: the stages up to
+/// it pass one document on for each (measured 8.2.11, 2026-12-29).
+fn union_never_reached(ready: usize, later: &[Bson]) -> bool {
+    let mut ready = ready as i64;
+    for stage in later {
+        let count = |name: &str| stage.as_document()?.get(name).and_then(crate::util::as_i64);
+        match stage_name(stage) {
+            "$limit" => return count("$limit").is_some_and(|n| n > 0 && n <= ready),
+            "$skip" => ready -= count("$skip").unwrap_or(i64::MAX).min(ready),
+            "$project" | "$addFields" | "$set" | "$unset" | "$replaceRoot" | "$replaceWith" => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether a stage reads any `$meta` value.
@@ -4567,6 +4644,12 @@ pub(crate) fn run_segmented(
                 docs = core_run(docs, &buffer, vars, collation, Some(&ns))?;
                 carried = secantus_core::aggregate::take_left_stores();
                 buffer.clear();
+            }
+            if name == "$unionWith"
+                && !crate::explain::checking()
+                && union_never_reached(docs.len(), &pipeline[at + 1..])
+            {
+                continue;
             }
             let spec = stage.as_document().and_then(|d| d.get(name)).cloned();
             let bypass = bool_field(cmd_doc, "bypassDocumentValidation", false);
@@ -7372,8 +7455,14 @@ pub(crate) fn check_geo_near_plan(
         None => match infer_geo_near_key(db, Some(coll), storage) {
             Ok(key) => key,
             // No index to read (measured 8.2.11, 2026-12-29: at every
-            // verbosity of `explain`).
-            Err(e) if e.code == 27 => return Err(e),
+            // verbosity of `explain`). A collection that is not there is
+            // said so where the stage runs (26, RM-1047).
+            Err(e) if e.code == 27 => {
+                return match storage.collection_exists(db, coll).map_err(command_error)? {
+                    true => Err(e),
+                    false => Ok(()),
+                }
+            }
             Err(_) => return Ok(()),
         },
     };

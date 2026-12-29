@@ -347,7 +347,7 @@ const UNSET_ORDERS: [&str; 4] = [
 ];
 
 /// A field no document has.
-const UNSET: &str = "__secantus_meta_unset";
+pub(crate) const UNSET: &str = "__secantus_meta_unset";
 
 /// `sort` with its `{$meta: kind}` keys the field `field`'s, in `direction`.
 pub(crate) fn sort_by_field(sort: &mut Document, kind: &str, field: &str, direction: i32) {

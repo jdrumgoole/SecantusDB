@@ -400,6 +400,8 @@ pub(crate) fn read_nested(
         if whole.iter().any(faceted) {
             return Err(unavailable(ns));
         }
+        // The query layer plans the sub-pipeline as it does the command's.
+        crate::aggregate::nested_meta_sort_problem(storage, db, &base, &whole, Some(ns))?;
         return Ok(None);
     }
     if let Some((code, message)) = crate::aggregate::text_match_problem(storage, db, &base, &whole)?

@@ -62,3 +62,7 @@ with a running `mongot`.
   expression.
 - `$listSearchIndexes` asks for its privilege on the whole database, and no
   longer for `find`.
+- A `$sort` by metadata in front of stages that read only some fields is
+  refused (16410) in the sub-pipeline of a `$lookup` or `$unionWith`, and in
+  `explain`, as in the command's own pipeline.
+- A `$unionWith` that a later `$limit` never reaches is not run.
