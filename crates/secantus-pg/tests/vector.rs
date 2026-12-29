@@ -471,7 +471,9 @@ async fn nearest(c: &Client, q: &str) -> [Vec<String>; 2] {
 }
 
 /// A process killed with SIGKILL while rows come and go: the index opened
-/// again finds what the table holds, unbuilt and unread.
+/// again finds what the table holds. The entries of a transaction the kill
+/// cut off stay until VACUUM and take `hnsw.ef_search` places, as after a
+/// rollback in pgvector, so the searches here have places to spare.
 #[test]
 fn an_index_agrees_with_its_table_after_a_kill() {
     use std::io::BufRead;
@@ -522,7 +524,7 @@ fn an_index_agrees_with_its_table_after_a_kill() {
                 .await
                 .expect("create");
             }
-            c.batch_execute("set enable_seqscan = off; set hnsw.ef_search = 200")
+            c.batch_execute("set enable_seqscan = off; set hnsw.ef_search = 1000")
                 .await
                 .expect("set");
             for q in ["[7,9]", "[500,500]"] {
@@ -542,7 +544,7 @@ fn an_index_agrees_with_its_table_after_a_kill() {
             c.batch_execute(
                 "begin; \
                  insert into t values (-1, '[7,9]'); \
-                 update t set v = '[500,500]' where id % 3 = 0; \
+                 update t set v = v + '[0.5,0.5]' where id % 3 = 0; \
                  delete from t where id % 3 = 1",
             )
             .await
@@ -555,14 +557,17 @@ fn an_index_agrees_with_its_table_after_a_kill() {
     let server = start(dir.path());
     rt.block_on(async {
         let c = connect(&server.dsn()).await;
-        c.batch_execute("set enable_seqscan = off; set hnsw.ef_search = 200")
+        c.batch_execute("set enable_seqscan = off; set hnsw.ef_search = 1000")
             .await
             .expect("set");
-        for i in 0..40 {
-            let q = format!("[{},{}]", i * 211 % 1013, i * 37 % 1031);
-            let [found, exact] = nearest(&c, &q).await;
-            assert_eq!(found.len(), 20);
-            assert_eq!(found, exact, "{q}");
+        for state in ["as opened", "vacuumed"] {
+            for i in 0..40 {
+                let q = format!("[{},{}]", i * 211 % 1013, i * 37 % 1031);
+                let [found, exact] = nearest(&c, &q).await;
+                assert_eq!(exact.len(), 20);
+                assert_eq!(found, exact, "{q} {state}");
+            }
+            c.batch_execute("vacuum t").await.expect("vacuum");
         }
     });
 }
