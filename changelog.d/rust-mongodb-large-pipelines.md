@@ -21,6 +21,10 @@ sub-pipelines of `$lookup` and `$unionWith`, and across `getMore`s. Inputs under
 - A `$sort` that leads a `$lookup`'s or `$unionWith`'s sub-pipeline sorts whole
   documents, as its query's plan does: without `allowDiskUse` it is refused
   (292) where `mongod` refuses it, whatever a `$project` behind it drops.
+- That refusal carries the planner's prefix while the sub-pipeline's plan is on
+  trial, as on `mongod` 8.2.11.
+- The pipeline of a `$unionWith` keeps to the memory limits set with
+  `setParameter`, and in a `getMore` to `allowDiskUse: false`.
 - A limited sort that spills returns documents with equal keys in `mongod`'s
   order.
 - `$bucket` and `$switch` with no matching branch answer 7158303 from the

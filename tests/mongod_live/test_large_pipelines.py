@@ -338,3 +338,72 @@ def test_a_value_in_no_bucket_is_refused_by_the_engine_that_ran(
     ours, theirs = (mongo_answer(lambda db=db: list(db.ties.aggregate(pipeline))) for db in ties)
     assert theirs[0] != "ok"
     assert str(ours) == str(theirs)
+
+
+JOINED = {
+    "from": "c",
+    "let": {"n": "$n"},
+    "pipeline": [{"$match": {"$expr": {"$lt": ["$g", "$$n"]}}}, SORT],
+    "as": "m",
+}
+JOIN = [{"$lookup": JOINED}, {"$project": {"_id": 1}}]
+ONCE = [{"$lookup": {"from": "c", "pipeline": [SORT], "as": "m"}}, {"$project": {"_id": 1}}]
+
+#: Runs of a `$lookup` with too little memory for its pipeline's sort. Its
+#: plan is on trial until its second run made the plan cache's entry active.
+REFUSED: dict[str, list[tuple[str, list[dict[str, Any]], bool]]] = {
+    "never cached": [("three", ONCE, False)] * 4,
+    "cached": [("three", ONCE, True)] * 2 + [("three", ONCE, False)] * 2,
+    "half cached": [("three", ONCE, True)] + [("three", ONCE, False)] * 3,
+    "in one command": [("outer", [{"$sort": {"_id": 1}}, *JOIN], False)] * 3,
+    "a set below": [
+        (
+            "three",
+            [{"$lookup": {"from": "c", "pipeline": [{"$set": {"z": "$k"}}, *BY_Z], "as": "m"}}],
+            False,
+        )
+    ],
+    "in a union": [("three", [{"$unionWith": {"coll": "three", "pipeline": ONCE}}], False)] * 3,
+    "in a facet": [("three", [{"$facet": {"a": ONCE}}], False)] * 3,
+    "a union in it": [
+        (
+            "three",
+            [
+                {
+                    "$lookup": {
+                        "from": "three",
+                        "pipeline": [{"$unionWith": {"coll": "c", "pipeline": [SORT]}}],
+                        "as": "m",
+                    }
+                }
+            ],
+            False,
+        )
+    ],
+}
+
+
+@pytest.mark.parametrize("batch", [0, 1])
+@pytest.mark.parametrize("runs", REFUSED.values(), ids=REFUSED)
+def test_a_refused_sort_of_a_lookup_says_whether_its_plan_was_on_trial(
+    loaded: tuple[Any, Any], runs: list[tuple[str, list, bool]], batch: int
+) -> None:
+    """A sort's budget is read by the pipelines of a `$unionWith` as well."""
+    for db in loaded:
+        db.outer.drop()
+        db.outer.insert_many([{"_id": i, "n": n} for i, n in enumerate([1, 1, 1, 9, 1])])
+        db.command({"planCacheClear": "c"})
+    for coll, pipeline, disk in runs:
+        more = {"batchSize": batch} if batch else {}
+        answers = []
+        for db in loaded:
+            with budget(db.client, 5_000_000):
+                answers.append(
+                    mongo_answer(
+                        lambda db=db: list(
+                            db[coll].aggregate(pipeline, allowDiskUse=disk, **more)
+                        )
+                    )
+                )
+        ours, theirs = answers
+        assert (ours[0], str(ours)[:600]) == (theirs[0], str(theirs)[:600])

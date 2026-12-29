@@ -209,6 +209,36 @@ fn refused(budget: usize, limited: bool) -> Fallback {
     )
 }
 
+thread_local! {
+    static ON_TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, the pipeline that runs is a `$lookup`'s (`true`), whose
+/// query's plan is a candidate on trial, or another's.
+pub struct Trial(bool);
+
+pub fn on_trial(trial: bool) -> Trial {
+    Trial(ON_TRIAL.with(|t| t.replace(trial)))
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        ON_TRIAL.with(|t| t.set(self.0));
+    }
+}
+
+/// mongod's prefix on an error met while it tries candidate plans.
+pub const MULTIPLANNER: &str = "error while multiplanner was selecting best plan :: caused by :: ";
+
+/// What the sort of a query's plan is refused with: under the planner's
+/// prefix where the plan is [`on_trial`] (measured 8.2.11, 2026-12-29).
+pub fn plan_refused(mut f: Fallback) -> Fallback {
+    if let (Fallback::Mongo { message, .. }, true) = (&mut f, ON_TRIAL.with(|t| t.get())) {
+        message.insert_str(0, MULTIPLANNER);
+    }
+    f
+}
+
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
 /// What a sorter holds of one document.

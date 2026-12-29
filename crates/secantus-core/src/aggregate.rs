@@ -421,6 +421,11 @@ pub fn apply_pipeline(
             };
             let order;
             let before = memlimit::report();
+            // Of the query's plan, or a stage of the pipeline's own.
+            let refused = |f| match plan.first && leading.is_some() {
+                true => crate::sorter::plan_refused(f),
+                false => f,
+            };
             // The query layer's sort: counted over what its plan gave it, in
             // that order -- which documents a top-k sorter keeps (RM-399),
             // which a spilled run holds (RM-395), and every key a sorter of
@@ -449,7 +454,8 @@ pub fn apply_pipeline(
                         None,
                         limit,
                         plan.beside.as_ref(),
-                    )?;
+                    )
+                    .map_err(refused)?;
                     // Merged from runs, documents that compare equal come in
                     // the runs' order, not in the one the read left them.
                     let spilled = memlimit::report().less(&before).sort_spills > 0;
@@ -470,7 +476,8 @@ pub fn apply_pipeline(
                         sizes.as_deref(),
                         limit,
                         plan.beside.as_ref(),
-                    )?;
+                    )
+                    .map_err(refused)?;
                     order = stores.is_some().then_some(placed);
                     sorted
                 }

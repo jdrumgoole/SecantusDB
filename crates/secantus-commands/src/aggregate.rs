@@ -5750,6 +5750,39 @@ fn run_sub(
     run(docs, rest, &[])
 }
 
+/// The runs of a `$lookup`'s sub-pipeline, for what the refusal of its plan's
+/// sort says: mongod tries the plan until the second run has made its cache
+/// entry active (measured 8.2.11, 2026-12-29). Where the runs are modelled
+/// (`AggStream::run_sub_pipeline`) that has the exact state, and refuses
+/// first.
+struct Tried {
+    /// There is no active entry for the plan, which has a sort to refuse.
+    fresh: bool,
+    runs: usize,
+}
+
+impl Tried {
+    fn of(
+        storage: &dyn crate::storage::Storage,
+        db: &str,
+        spec: &Document,
+        sub: Option<&[Bson]>,
+    ) -> Self {
+        let fresh = !secantus_core::memlimit::disk_allowed()
+            && sub.is_some_and(|sub| crate::pipe::plan_sort_at(sub).is_some())
+            && {
+                let stage = Bson::Document(bson::doc! { "$lookup": spec.clone() });
+                !crate::agg_stream::lookup_is_cached(storage, db, &stage)
+            };
+        Tried { fresh, runs: 0 }
+    }
+
+    /// Whether the next run is a trial.
+    fn trial(&self) -> bool {
+        self.fresh && self.runs < 2
+    }
+}
+
 /// The documents a `$lookup` joins to one outer document, and their size.
 type Joined = (std::rc::Rc<Vec<Document>>, usize);
 
@@ -6151,9 +6184,10 @@ fn apply_lookup(
     let query_each = !docs.is_empty() && too_large_to_pool(storage, db, from)?;
     // What `sub` makes of the documents of `from` that match `filter`, read
     // as it pulls them, and what they come to.
-    let read_each = |filter: &Document, sub: &[Bson], sub_vars: &Vars| {
+    let read_each = |filter: &Document, sub: &[Bson], sub_vars: &Vars, trial: bool| {
         let mut nested =
             crate::pipe::Nested::open(storage, (db, from), filter, sub, sub_vars, collation)?;
+        nested.trial = trial;
         let _sub = InSubPipeline::enter(SubPipeline::Lookup);
         let (mut joined, mut bytes) = (Vec::new(), 0);
         while let Some(docs) = nested.next(storage)? {
@@ -6175,7 +6209,7 @@ fn apply_lookup(
                 for doc in docs {
                     let filter = lookup_filter(&doc, lf, ff);
                     let (joined, bytes) = if query_each {
-                        read_each(&filter, &[], vars)?
+                        read_each(&filter, &[], vars, false)?
                     } else {
                         let joined = collection_documents(storage, db, from, &filter, collation)?;
                         let bytes = lookup_budget(&joined, from)?;
@@ -6264,6 +6298,7 @@ fn apply_lookup(
             .is_some_and(|sub| !sub.iter().any(|s| uses_variable(s, let_spec) || varies(s)));
     let mut same = once.then(|| Same::of(spec));
     let mut sorts: Option<Option<SubSort>> = None;
+    let mut tried = Tried::of(storage, db, spec, sub_pipeline.map(|v| &**v));
     let mut out = Joins::new(onward);
     for doc in docs {
         if let Some((joined, bytes)) = same.as_ref().and_then(Same::kept) {
@@ -6276,7 +6311,8 @@ fn apply_lookup(
                 (Some(lf), Some(ff)) => lookup_filter(&doc, lf, ff),
                 _ => Document::new(),
             };
-            let (joined, bytes) = read_each(&filter, sub, &bind(&doc)?)?;
+            let (joined, bytes) = read_each(&filter, sub, &bind(&doc)?, tried.trial())?;
+            tried.runs += 1;
             if let Some(same) = same.as_mut() {
                 same.keep(&joined, bytes)?;
             }
@@ -6298,6 +6334,8 @@ fn apply_lookup(
             let _sub = InSubPipeline::enter(SubPipeline::Lookup);
             let sort = sorts.get_or_insert_with(|| SubSort::of(storage, db, from, sub, collation));
             let names = (db, from);
+            let _trial = secantus_core::sorter::on_trial(tried.trial());
+            tried.runs += 1;
             run_sub(
                 candidates,
                 sub,
@@ -6708,6 +6746,7 @@ pub(crate) fn open_union(
             return Ok(Union::Nested(Box::new(nested)));
         }
         let sort = SubSort::of(storage, db, from, &sub, collation);
+        let _planned = secantus_core::sorter::on_trial(false);
         foreign = run_sub(
             foreign,
             &sub,

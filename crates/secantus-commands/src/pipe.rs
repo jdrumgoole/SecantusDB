@@ -453,9 +453,14 @@ impl Cx<'_, '_> {
                 sorted,
             } => {
                 if sorted.is_none() {
-                    let fault = |f| self.fault(f);
-                    let Some(sort) =
-                        Sort::of_stage(self.stages, at.start, *leading, op.sbe).map_err(fault)?
+                    // Of the query's plan, or a stage of the pipeline's own.
+                    let planned = leading.is_some();
+                    let of_plan = |f| match planned {
+                        true => secantus_core::sorter::plan_refused(f),
+                        false => f,
+                    };
+                    let Some(sort) = Sort::of_stage(self.stages, at.start, *leading, op.sbe)
+                        .map_err(|f| self.fault(of_plan(f)))?
                     else {
                         // An index gave the order.
                         return self.pull(ahead);
@@ -476,20 +481,22 @@ impl Cx<'_, '_> {
                                     .and_then(|held| {
                                         sorting.add_projected(&doc, blob, &held, whole)
                                     });
-                                    held.map_err(|f| self.fault(f))?;
+                                    held.map_err(|f| self.fault(of_plan(f)))?;
                                 }
                             }
                             (Chunk::Raw(blobs), _) if sort.takes_raw() => blobs
                                 .into_iter()
                                 .try_for_each(|b| sorting.add_raw(b))
-                                .map_err(|f| self.fault(f))?,
+                                .map_err(|f| self.fault(of_plan(f)))?,
                             (chunk, _) => {
                                 let (docs, stores) = self.decoded(chunk, op.reads.as_ref())?;
-                                sorting.add(docs, stores).map_err(|f| self.fault(f))?;
+                                sorting
+                                    .add(docs, stores)
+                                    .map_err(|f| self.fault(of_plan(f)))?;
                             }
                         }
                     }
-                    let done = sorting.finish().map_err(|f| self.fault(f))?;
+                    let done = sorting.finish().map_err(|f| self.fault(of_plan(f)))?;
                     *sorted = Some(Box::new((sort, done)));
                 }
                 let Some(sorted) = sorted else {
@@ -738,6 +745,8 @@ pub(crate) fn plan_sort_at(stages: &[Bson]) -> Option<usize> {
 pub(crate) struct Nested {
     pipe: Pipe,
     read: Reading,
+    /// Its query's plan is a candidate on trial.
+    pub(crate) trial: bool,
 }
 
 impl Nested {
@@ -796,6 +805,7 @@ impl Nested {
             return Ok(Nested {
                 pipe: Pipe::new(env, &all, Some((blocking, false)), counted.project),
                 read: reading(docs, counted.rest),
+                trial: false,
             });
         }
         let counted = crate::explain::order::find_counted(
@@ -828,6 +838,7 @@ impl Nested {
         Ok(Nested {
             pipe: Pipe::new(env(base), &all, None, None),
             read: reading(docs, stream),
+            trial: false,
         })
     }
 
@@ -885,6 +896,7 @@ impl Nested {
     }
 
     fn chunk(&mut self, storage: &dyn Storage) -> R<Option<Chunk>> {
+        let _trial = secantus_core::sorter::on_trial(self.trial);
         let read = &mut self.read;
         self.pipe
             .next_nested(storage, &mut |storage| read.next(storage, None))

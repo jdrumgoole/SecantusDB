@@ -240,6 +240,31 @@ pub(crate) fn forced_shape(query: &super::PipelineQuery) -> Option<String> {
     ))
 }
 
+/// The entry of `shape`: whether it is active, and its works.
+pub(crate) fn forced_entry(
+    storage: &dyn crate::storage::Storage,
+    (db, coll): (&str, &str),
+    shape: &str,
+) -> Option<(bool, i64)> {
+    let place = place_of(storage, db, coll).ok()??;
+    with(&place, |c| c.forced.get(shape).copied())
+}
+
+/// Puts back the entry a trial that failed found: it writes none.
+pub(crate) fn forced_restore(
+    storage: &dyn crate::storage::Storage,
+    (db, coll): (&str, &str),
+    shape: &str,
+    entry: Option<(bool, i64)>,
+) {
+    if let Ok(Some(place)) = place_of(storage, db, coll) {
+        with(&place, |c| match entry {
+            Some(entry) => drop(c.forced.insert(shape.to_string(), entry)),
+            None => drop(c.forced.remove(shape)),
+        });
+    }
+}
+
 /// How a `$lookup` sub-pipeline's query is run, as [`forced_run`] says.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Forced {

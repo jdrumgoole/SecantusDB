@@ -621,6 +621,55 @@ fn resolve_from(storage: &dyn Storage, db: &str, from: &str) -> Option<(String, 
     Some((base, view))
 }
 
+impl PipelineLookup<'_> {
+    /// What the plan cache keeps the entry of its query under: the query's
+    /// shape, its constants out, so two sub-pipelines that differ in one
+    /// share an entry.
+    fn plan_key(&self, spec: &Document) -> String {
+        let unbound: Vec<Bson> = self
+            .view
+            .iter()
+            .chain(spec.get_array("pipeline").into_iter().flatten())
+            .cloned()
+            .collect();
+        let queried = crate::explain::pipeline_canonical(
+            &self.from,
+            &crate::explain::hoist::hoist_runnable(&unbound),
+        );
+        let shape = crate::explain::plan_cache::forced_shape(&queried)
+            .unwrap_or_else(|| queried.filter.to_string());
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            self.joins
+                .map_or(String::new(), |(_, foreign)| format!("joins:{foreign}")),
+            shape,
+            queried.sort.map_or(String::new(), |s| s.to_string()),
+            queried.projection.map_or(String::new(), |p| p.to_string()),
+            queried.skip,
+            queried.limit,
+            spec.get_document("let").map_or(String::new(), |l| l
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(","))
+        )
+    }
+}
+
+/// Whether the plan cache has an active entry for the query of the `$lookup`
+/// in `stage`.
+pub(crate) fn lookup_is_cached(storage: &dyn Storage, db: &str, stage: &Bson) -> bool {
+    use crate::explain::plan_cache::{forced_run, Forced};
+    let spec = stage
+        .as_document()
+        .and_then(|d| d.get_document("$lookup").ok());
+    let sub = pipeline_lookup(true, storage, db, stage);
+    sub.zip(spec).is_some_and(|(sub, spec)| {
+        let entry = forced_run(storage, db, &sub.from, &sub.plan_key(spec));
+        matches!(entry, Forced::Cached(_))
+    })
+}
+
 fn pipeline_lookup<'a>(
     simple: bool,
     storage: &dyn Storage,
@@ -4969,7 +5018,7 @@ impl AggStream {
             whole: false,
             collation: ask.collation.cloned(),
             gone: None,
-            budgets: Default::default(),
+            budgets: secantus_core::memlimit::budgets(),
             notablescan: None,
             metas: (false, false),
             geo_near: None,
@@ -5219,35 +5268,7 @@ impl AggStream {
         // view, or the pipeline's own, behind its `$match`): a `$lookup` of
         // a collection and one of a view of it share the query's entry
         // (measured 8.2.11, 2026-12-12).
-        let unbound: Vec<Bson> = sub
-            .view
-            .iter()
-            .chain(spec.get_array("pipeline").into_iter().flatten())
-            .cloned()
-            .collect();
-        let queried = crate::explain::pipeline_canonical(
-            &sub.from,
-            &crate::explain::hoist::hoist_runnable(&unbound),
-        );
-        // The query's shape, its constants out: two sub-pipelines that
-        // differ in one share an entry.
-        let shape = crate::explain::plan_cache::forced_shape(&queried)
-            .unwrap_or_else(|| queried.filter.to_string());
-        let spec_key = format!(
-            "{}|{}|{}|{}|{}|{}|{}",
-            sub.joins
-                .map_or(String::new(), |(_, foreign)| format!("joins:{foreign}")),
-            shape,
-            queried.sort.map_or(String::new(), |s| s.to_string()),
-            queried.projection.map_or(String::new(), |p| p.to_string()),
-            queried.skip,
-            queried.limit,
-            let_spec.map_or(String::new(), |l| l
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(","))
-        );
+        let spec_key = sub.plan_key(&spec);
         if self.command.contains_key("autocommit")
             && !std::mem::replace(&mut self.foreign_locked, true)
         {
@@ -5273,6 +5294,20 @@ impl AggStream {
         // them (RM-966), not again for this model of its checks.
         let built = crate::explain::order::uncounted_but_cached(|| build(storage, &ask, true));
         crate::explain::plans_nothing();
+        // The sort of a plan on trial is refused under the planner's prefix,
+        // and the trial leaves no entry (measured 8.2.11, 2026-12-29).
+        let (db, from) = (self.db.clone(), sub.from.clone());
+        let entry = crate::explain::plan_cache::forced_entry(storage, (&db, &from), &spec_key);
+        let refused = |mut e: CommandError| {
+            const SORT: &str = "Sort exceeded memory limit";
+            if let (true, 292, Some(at)) = (trial, e.code, e.errmsg.find(SORT)) {
+                e.errmsg.insert_str(at, crate::near::MULTIPLANNER);
+                let of = (db.as_str(), from.as_str());
+                crate::explain::plan_cache::forced_restore(storage, of, &spec_key, entry);
+            }
+            e
+        };
+        let built = built.map_err(&refused);
         let Some((mut inner, _)) = built? else {
             self.counted = false;
             return Ok(());
@@ -5304,7 +5339,8 @@ impl AggStream {
             if let Feed::Plan(source) = &mut inner.feed {
                 source
                     .read_ahead_trial(storage)
-                    .map_err(|e| crate::util::read_error_on_namespace(e, "aggregate", &self.ns))?;
+                    .map_err(|e| crate::util::read_error_on_namespace(e, "aggregate", &self.ns))
+                    .map_err(&refused)?;
             }
             self.live.push((at, inner));
             return self.step_sub_pipeline(storage, at);
@@ -5366,6 +5402,7 @@ impl AggStream {
                 }
             }
         };
+        let drained = drained.map_err(&refused);
         self.sub_ticks[at] = inner.ticks;
         // A document that finds the cache in the other state than the first
         // one did is not modelled.
@@ -5810,6 +5847,11 @@ impl AggStream {
     /// has reached it: read through a cursor stage of its own when it
     /// streams over a collection (measured 8.2.11, 2026-10-25), else whole.
     fn open_union(&self, storage: &dyn Storage, at: usize) -> Result<Feed, CommandError> {
+        // Held to the command's limits, in a `getMore` as in its first batch.
+        let _budgets = secantus_core::memlimit::with_budgets(self.budgets);
+        let _disk_use = secantus_core::memlimit::allow_disk_use(
+            self.command.get_bool("allowDiskUse").unwrap_or(true),
+        );
         let spec = self.stages[at]
             .as_document()
             .and_then(|d| d.get("$unionWith"))
@@ -6004,7 +6046,6 @@ impl AggStream {
         }
         let _command = crate::aggregate::InCommand::enter(&self.ns);
         let _engine = secantus_core::sbe::enter(false);
-        let _budgets = secantus_core::memlimit::with_budgets(self.budgets);
         let _spill = secantus_core::spill_table::with_tables(storage.spill_tables());
         let union = crate::aggregate::open_union(
             Some(&spec),
