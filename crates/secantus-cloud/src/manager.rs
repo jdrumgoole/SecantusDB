@@ -715,43 +715,51 @@ impl Manager {
             .ok_or(WakeError::NoSuchDatabase)?;
         let slot = self.slot().await?;
         let failed = |e: WorkerError| WakeError::Failed(e.to_string());
-        let mut worker = self.pool(instance.engine).take().await.map_err(failed)?;
-        let handoff = started.elapsed();
         let cache_dir = self.config.cache_dir.join(&record.volume);
-        let socket = worker.socket();
-        let head = self
-            .catalogue
-            .take_head(id)
-            .await
-            .map_err(|e| WakeError::Failed(e.to_string()))?;
-        let store = worker
-            .serve(&self.volumes, &record.volume)
-            .map_err(|e| WakeError::Failed(format!("serving its volume: {e}")))?;
-        let reply = worker
-            .call(
-                &Request::Open {
-                    database: id.as_str(),
-                    store: &store,
-                    volume: &record.volume,
-                    cache_dir: &cache_dir,
-                    listen: &socket,
-                    cache_mb: self.config.cache_mb,
-                    memory_mb: self.config.worker_memory_mb,
-                    disk_mb: self.config.worker_disk_mb,
-                    head,
-                },
-                self.config.open_timeout,
-            )
-            .await;
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(e) => {
-                // Not left to finish by itself: it may hold the volume.
-                if let Err(e) = worker.kill().await {
-                    self.trouble(id, format!("its worker could not be killed: {e}"));
-                }
+        let mut again = true;
+        let (worker, socket, handoff, reply) = loop {
+            let mut worker = self.pool(instance.engine).take().await.map_err(failed)?;
+            let handoff = started.elapsed();
+            let socket = worker.socket();
+            let head = self
+                .catalogue
+                .take_head(id)
+                .await
+                .map_err(|e| WakeError::Failed(e.to_string()))?;
+            let store = worker
+                .serve(&self.volumes, &record.volume)
+                .map_err(|e| WakeError::Failed(format!("serving its volume: {e}")))?;
+            let reply = worker
+                .call(
+                    &Request::Open {
+                        database: id.as_str(),
+                        store: &store,
+                        volume: &record.volume,
+                        cache_dir: &cache_dir,
+                        listen: &socket,
+                        cache_mb: self.config.cache_mb,
+                        memory_mb: self.config.worker_memory_mb,
+                        disk_mb: self.config.worker_disk_mb,
+                        head,
+                    },
+                    self.config.open_timeout,
+                )
+                .await;
+            let e = match reply {
+                Ok(reply) => break (worker, socket, handoff, reply),
+                Err(e) => e,
+            };
+            // Not left to finish by itself: it may hold the volume.
+            if let Err(e) = worker.kill().await {
+                self.trouble(id, format!("its worker could not be killed: {e}"));
+                return Err(WakeError::Failed(e.to_string()));
+            }
+            // One that died without a word says nothing about the database;
+            // another may open it.
+            if !(matches!(e, WorkerError::Died) && std::mem::take(&mut again)) {
                 return Err(failed(e));
             }
+            log::warn!("database {id}: {e} while opening it; opening it with another");
         };
         let total = started.elapsed();
         let times = WakeTimes {
