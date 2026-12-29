@@ -181,6 +181,7 @@ pub const MAX_GETMORE_BATCH_BYTES: usize = 16 * 1024 * 1024;
 /// Where what this thread runs from here on spills to; `None`: the system's
 /// temporary directory.
 pub fn spill_into(dir: Option<std::path::PathBuf>) {
+    secantus_core::memlimit::measure_disk(procstats::fs_available);
     secantus_core::memlimit::set_spill_dir(dir);
 }
 

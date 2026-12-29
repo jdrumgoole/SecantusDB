@@ -659,7 +659,8 @@ impl Manager {
         let pid = worker.pid()?;
         let dirs = [worker.dir().to_owned(), instance.cache_dir.get()?.clone()];
         let most = self.config.worker_disk_mb;
-        let used = tokio::task::spawn_blocking(move || crate::disk::used_by(pid, &dirs)).await;
+        let used =
+            tokio::task::spawn_blocking(move || secantus_volume::disk::used_by(pid, &dirs)).await;
         match used {
             Ok(Ok(used)) if used >> 20 > u64::from(most) => Some(format!(
                 "it had {} MB on this host's disk, and --worker-disk-mb is {most}",

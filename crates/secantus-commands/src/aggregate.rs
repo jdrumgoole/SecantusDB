@@ -5604,7 +5604,7 @@ impl<'a, 'b> Joins<'a, 'b> {
         // A document held takes more than its bytes.
         let held = bytes + joined_docs * 256;
         JOINED.with(|j| j.set(j.get() + held));
-        secantus_core::memlimit::made(bytes).map_err(budget_error)?;
+        secantus_core::memlimit::made(held).map_err(budget_error)?;
         if self.bytes > HANDED_ON {
             if let Some(run) = self.onward.run.as_mut() {
                 self.onward.went = true;
@@ -6391,6 +6391,9 @@ fn apply_lookup(
         let (mut joined, mut bytes) = (Vec::new(), 0);
         while let Some(docs) = nested.next(storage)? {
             for doc in docs {
+                // Before mongod's own limit, which one an `$unwind` takes
+                // apart has not.
+                secantus_core::memlimit::made_fits(bytes).map_err(budget_error)?;
                 secantus_core::memlimit::lookup_add(&mut bytes, joined.len(), &doc, from)
                     .map_err(budget_error)?;
                 joined.push(doc);

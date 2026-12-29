@@ -615,6 +615,11 @@ pub fn top_k_order(n: usize, k: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -
 /// Write what `next` gives, sorted, as a run, counted as one spill.
 fn write_run(mut next: impl FnMut() -> R<Option<Held>>, sizing: &Sizing, pack: bool) -> R<Run> {
     let bucket_auto = sizing.source == SortSource::BucketAuto;
+    // mongod's slot-based sort does not ask.
+    if sizing.source != SortSource::Sbe || memlimit::disk_is_shared() {
+        memlimit::room_to_spill()?;
+    }
+    let mut spilling = memlimit::Spilling::default();
     let dir = memlimit::spill_dir();
     std::fs::create_dir_all(&dir).map_err(|e| {
         io_error(
@@ -661,6 +666,7 @@ fn write_run(mut next: impl FnMut() -> R<Option<Held>>, sizing: &Sizing, pack: b
         write_record(&item, sizing, run.slots.as_deref(), out.buffer())
             .map_err(|e| io_error(&path, e))?;
         out.added().map_err(|e| io_error(&path, e))?;
+        spilling.at(out.stored())?;
         run.records += 1;
     }
     let written = out.done().map_err(|e| io_error(&path, e))?;

@@ -1965,6 +1965,7 @@ impl CacheSpill {
                 format!("$setWindowFields could not {what} its spill table: {e}"),
             )
         };
+        crate::memlimit::room_to_spill()?;
         if self.to.is_none() {
             self.to = Some(match crate::spill_table::create() {
                 Some(table) => SpillTo::Table(table.map_err(|e| io("create", &e))?),

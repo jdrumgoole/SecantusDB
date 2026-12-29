@@ -326,6 +326,9 @@ pub struct Budgets {
     pub sort: usize,
     /// `internalDocumentSourceBucketAutoMaxMemoryBytes`: `$bucketAuto`'s sort.
     pub bucket_auto: usize,
+    /// `internalQuerySpillingMinAvailableDiskSpaceBytes`: what a stage must
+    /// find free on the disk to spill to it ([`room_to_spill`]).
+    pub spill_room: usize,
 }
 
 impl Default for Budgets {
@@ -342,13 +345,15 @@ impl Default for Budgets {
             facet: MAX_BYTES,
             sort: MAX_BYTES,
             bucket_auto: MAX_BYTES,
+            spill_room: SPILL_ROOM,
         }
     }
 }
 
 impl Budgets {
     /// The parameter names, each with the field it sets.
-    pub const PARAMETERS: [&'static str; 11] = [
+    pub const PARAMETERS: [&'static str; 12] = [
+        "internalQuerySpillingMinAvailableDiskSpaceBytes",
         "internalQueryMaxBlockingSortMemoryUsageBytes",
         "internalDocumentSourceBucketAutoMaxMemoryBytes",
         "internalDocumentSourceGroupMaxMemoryBytes",
@@ -378,6 +383,7 @@ impl Budgets {
             "internalQueryFacetMaxOutputDocSizeBytes" => &mut self.facet,
             "internalQueryMaxBlockingSortMemoryUsageBytes" => &mut self.sort,
             "internalDocumentSourceBucketAutoMaxMemoryBytes" => &mut self.bucket_auto,
+            "internalQuerySpillingMinAvailableDiskSpaceBytes" => &mut self.spill_room,
             _ => return false,
         };
         *slot = bytes;
@@ -417,6 +423,7 @@ thread_local! {
         facet: MAX_BYTES,
         sort: MAX_BYTES,
         bucket_auto: MAX_BYTES,
+        spill_room: SPILL_ROOM,
     }) };
     static ALLOW_DISK_USE: Cell<bool> = const { Cell::new(true) };
     static REPORT: RefCell<SpillReport> = RefCell::new(SpillReport::default());
@@ -869,6 +876,96 @@ pub(crate) fn spill_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// `internalQuerySpillingMinAvailableDiskSpaceBytes`'s default.
+const SPILL_ROOM: usize = 500 << 20;
+
+/// The bytes free for this process at a path, where they can be told.
+type Free = fn(&std::path::Path) -> Option<u64>;
+
+static FREE: std::sync::OnceLock<Free> = std::sync::OnceLock::new();
+
+/// What this process may have on its host's disk, and what it has.
+struct Share {
+    most: u64,
+    used: Box<dyn Fn() -> std::io::Result<u64> + Send + Sync>,
+}
+
+static SHARE: std::sync::OnceLock<Share> = std::sync::OnceLock::new();
+
+/// How the space free on a disk is found, for [`room_to_spill`].
+pub fn measure_disk(free: Free) {
+    let _ = FREE.set(free);
+}
+
+/// Of this host's disk, this process may have `most` bytes, of which it has
+/// what `used` says: that is all the disk there is to spill to. Once for a
+/// process.
+pub fn share_disk(most: u64, used: impl Fn() -> std::io::Result<u64> + Send + Sync + 'static) {
+    let _ = SHARE.set(Share {
+        most,
+        used: Box::new(used),
+    });
+}
+
+/// Whether [`share_disk`] was called.
+pub(crate) fn disk_is_shared() -> bool {
+    SHARE.get().is_some()
+}
+
+/// Whether a stage may spill, as mongod asks before each spill: 14031 when
+/// the disk has less than [`Budgets::spill_room`] free (measured 8.2.11,
+/// 2026-12-29: `find` sorts, and the `$sort`s, `$group`s,
+/// `$setWindowFields`s and `$bucketAuto`s of the classic engine and the
+/// `$group`s of the slot-based one, but not the latter's sort).
+pub(crate) fn room_to_spill() -> Result<(), crate::fallback::Fallback> {
+    let mut least = budgets().spill_room as u64;
+    if least == 0 {
+        return Ok(());
+    }
+    let dir = spill_dir();
+    // It may not have been made yet.
+    let at = dir.ancestors().find(|d| d.exists()).unwrap_or(&dir);
+    let mut free = FREE.get().and_then(|free| free(at));
+    if let Some(share) = SHARE.get() {
+        // A share smaller than what is to stay free of a whole disk would
+        // have room for no spill at all.
+        least = least.min(share.most / 8);
+        let used = (share.used)().map_err(|e| {
+            crate::fallback::Fallback::mongo(1, format!("what is on the disk to spill to: {e}"))
+        })?;
+        let left = share.most.saturating_sub(used);
+        free = Some(free.map_or(left, |free| free.min(left)));
+    }
+    match free {
+        Some(free) if free < least => Err(crate::fallback::Fallback::mongo(
+            14031,
+            format!(
+                "Available space of {free} bytes is less than the required minimum of {least} bytes"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Between looks at what a spill leaves of this process's share of the disk.
+const SPILLED_BETWEEN: i64 = 32 << 20;
+
+/// What a spill has written, looked at as it grows: only where the disk is
+/// shared ([`share_disk`]), since past its share the process is ended.
+#[derive(Default)]
+pub(crate) struct Spilling(i64);
+
+impl Spilling {
+    /// It has come to `written` bytes.
+    pub(crate) fn at(&mut self, written: i64) -> Result<(), crate::fallback::Fallback> {
+        if written - self.0 < SPILLED_BETWEEN || SHARE.get().is_none() {
+            return Ok(());
+        }
+        self.0 = written;
+        room_to_spill()
+    }
+}
+
 /// The BSON size of an index key holding `values`: an object whose fields
 /// have empty names, as mongod's index key data is.
 pub fn index_key_len(values: &[Bson]) -> usize {
@@ -1099,6 +1196,15 @@ impl Drop for MadeLimit {
 /// Whether what a run makes is held to a limit ([`limit_made`]).
 pub fn made_is_limited() -> bool {
     MADE.with(|m| m.get().is_some())
+}
+
+/// Whether a stage may go on to make more than `bytes`, which it has not
+/// told [`made`] of.
+pub fn made_fits(bytes: usize) -> Result<(), crate::fallback::Fallback> {
+    match MADE.with(|m| m.get()) {
+        Some((left, _)) if bytes > left => made(bytes),
+        _ => Ok(()),
+    }
 }
 
 /// A stage makes `bytes` more.

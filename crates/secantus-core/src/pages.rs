@@ -98,6 +98,9 @@ pub(crate) struct Pages {
     len: usize,
     /// The bytes of the pages not in the file.
     held: usize,
+    /// How many are held before the disk is looked at again, once it had no
+    /// room for them.
+    look_at: usize,
     file: RefCell<Option<File>>,
     decoded: RefCell<VecDeque<(usize, Arc<Vec<Document>>)>>,
 }
@@ -144,7 +147,7 @@ impl Pages {
         let added = bytes.len() - before;
         self.held += added;
         self.len += 1;
-        if (self.held > HELD && crate::memlimit::disk_allowed())
+        if (self.held > HELD.max(self.look_at) && crate::memlimit::disk_allowed())
             || crate::memlimit::spill_for_memory(self.held, added)
         {
             self.write_out()?;
@@ -153,6 +156,15 @@ impl Pages {
     }
 
     fn write_out(&mut self) -> R<()> {
+        if let Err(full) = crate::memlimit::room_to_spill() {
+            // Until mongod would spill, it can be held.
+            if self.held <= crate::memlimit::budgets().window_fields {
+                self.look_at = self.held + (HELD >> 2);
+                return Ok(());
+            }
+            return Err(full);
+        }
+        self.look_at = 0;
         let mut file = self.file.borrow_mut();
         let file = match &mut *file {
             Some(file) => file,

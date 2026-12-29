@@ -84,6 +84,9 @@ const JOINED_AT_ONCE: usize = 4 * 1024 * 1024;
 /// where counting runs its stages again over copies of them.
 const MOST_COUNTED: i64 = 8 << 20;
 
+/// What a document in memory takes beside its bytes, at the least.
+const PER_DOCUMENT: i64 = 256;
+
 /// Whether a stage reads metadata this cursor rewrites into stages of its
 /// own (`agg_meta`), which mongod's pipeline does not have.
 fn metas_or_sort_keys(stages: &[Bson]) -> bool {
@@ -2215,6 +2218,7 @@ fn build_read(
                 // A find layer in front: the rows it hands over are the
                 // plan's local rows.
                 local: lookup_at.filter(|at| *at > 0).map(|_| Vec::new()),
+                local_bytes: 0,
                 spec,
                 allow_disk_use: !matches!(
                     ask.command.get("allowDiskUse"),
@@ -4942,6 +4946,8 @@ struct Joined {
     /// The rows the find layer handed over so far, when one is in front of
     /// the `$lookup`; else the plan reads the whole collection.
     local: Option<Vec<Document>>,
+    /// What those rows come to.
+    local_bytes: i64,
     allow_disk_use: bool,
     returned: usize,
     /// The rows the plan has handed the cursor stage, which pulls them in
@@ -5677,7 +5683,7 @@ impl AggStream {
             let sizes = storage
                 .collection_sizes(&self.db, coll)
                 .map_err(crate::util::command_error)?;
-            if sizes.data_size > MOST_COUNTED {
+            if sizes.data_size + sizes.records * PER_DOCUMENT > MOST_COUNTED {
                 secantus_core::deadline::yields_unmodelled();
                 return Ok(());
             }
@@ -6071,7 +6077,17 @@ impl AggStream {
         let read = self.read_feed_from(storage, left, max_bytes)?;
         if let Some(joined) = self.joined.as_mut() {
             joined.pulled += read.docs.len();
-            if let Some(local) = joined.local.as_mut() {
+            // Kept for the counts [`check_joined`](Self::check_joined) makes,
+            // which are of no more than `MOST_COUNTED`.
+            joined.local_bytes += read
+                .docs
+                .iter()
+                .map(|d| d.len() as i64 + PER_DOCUMENT)
+                .sum::<i64>();
+            if joined.local.is_some() && joined.local_bytes > MOST_COUNTED {
+                self.joined = None;
+                self.declined = true;
+            } else if let Some(local) = joined.local.as_mut() {
                 local.extend(crate::util::decode_docs(read.docs.clone())?);
             }
         }
@@ -6643,7 +6659,7 @@ impl AggStream {
         // log line prints no count.
         let mut bytes = 0i64;
         if docs.iter().any(|d| {
-            bytes += crate::doc_size::object(d).unwrap_or(0) as i64;
+            bytes += crate::doc_size::object(d).unwrap_or(0) as i64 + PER_DOCUMENT;
             bytes > MOST_COUNTED
         }) {
             self.counted = false;
@@ -6982,7 +6998,8 @@ impl StreamCursor for AggStream {
                 // The cursor stage's call for each bucket is made as the
                 // blocking stage pulls the measurements out.
                 self.chunk_extra = std::mem::take(&mut self.read_extra).into();
-                let kept = (self.expands() && self.unions.is_empty()).then(|| self.read.clone());
+                let kept = (self.expands() && self.unions.is_empty())
+                    .then(|| (self.read.clone(), self.counts.clone()));
                 let all = crate::util::decode_docs(self.read.drain(..).collect())?;
                 // Its stages are given what they make a part at a time once
                 // that is too much to hold.
@@ -7018,8 +7035,8 @@ impl StreamCursor for AggStream {
                 let hit = limit.as_ref().is_some_and(|limit| limit.hit());
                 drop(limit);
                 match (ran, kept) {
-                    (Err(_), Some(kept)) if hit => {
-                        self.read = kept;
+                    (Err(_), Some((read, counts))) if hit => {
+                        (self.read, self.counts) = (read, counts);
                         self.pull();
                         (self.large_read.0, self.large_read.1) = (keys, examined);
                         return self.next_large(storage, want, max_bytes);
