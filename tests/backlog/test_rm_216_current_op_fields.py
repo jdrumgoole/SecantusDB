@@ -13,8 +13,8 @@ Since 2026-12-06 both rows carry them, and since 2026-12-07 a session whose
 transaction is open but idle is listed as an `idleSession` row. Since
 2026-12-07 too that row has its connection's fields and the whole of its
 `transaction` block, and since 2026-12-09 a running command's row has
-`numInterruptChecks` and `queryShapeHash`. Still open: a running getMore's
-`cursor` block lacks the cursor's own fields.
+`numInterruptChecks` and `queryShapeHash`. A running getMore's `cursor`
+block has the cursor's own fields, to the end of the operation.
 """
 
 from __future__ import annotations
@@ -172,7 +172,9 @@ def _get_more_cursor(client: Any) -> tuple[list, list]:
         # Looked for as long as the operation runs, and the last row seen
         # kept: one look 0.4 s in found none on a slow runner (CI,
         # 2026-12-25), and an early one can be of an operation whose plan is
-        # not made yet.
+        # not made yet. The last look can be of a `getMore` that has closed
+        # its cursor: the row keeps the whole of it (this server's kept only
+        # the id, 1 run in 30 on CI, 2026-12-29).
         while not over.is_set():
             seen = slow.run(
                 {

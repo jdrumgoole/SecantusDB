@@ -1849,7 +1849,7 @@ def _parked_flusher_op(
         raise failed[0]
 
 
-def _both(measure: Any, rust: Any, mongod: Any) -> dict:
+def _both_parked(measure: Any, rust: Any, mongod: Any) -> dict:
     """`measure(client, is_mongod)` of a write parked by `_parked_flusher_op`
     on both servers. Before the flusher's wait the write waits for the
     oplog's holes, and nothing can hold mongod's thread that makes an entry
@@ -1890,7 +1890,7 @@ def test_a_find_and_modify_counts_its_interrupt_checks(
             )
         return _line(lines, "findAndModify").get("numInterruptChecks")
 
-    answers = _both(measure, rust_mongo_test_commands, mongod_rs_test_commands)
+    answers = _both_parked(measure, rust_mongo_test_commands, mongod_rs_test_commands)
     assert answers["mongod"] == 26
     assert answers["rust"] == answers["mongod"]
 
@@ -2244,7 +2244,7 @@ def _history_answers(rust_mongo: Any, mongod_rs: Any, command: str, op: Any) -> 
         }
         return answer
 
-    return _both(measure, rust_mongo, mongod_rs)
+    return _both_parked(measure, rust_mongo, mongod_rs)
 
 
 @pytest.mark.backlog_fixed("RM-355")
@@ -2306,7 +2306,7 @@ def test_a_session_the_catalog_has_seen_reads_no_history(
         assert not [a for _, a in lines if a.get("ns") == "config.transactions"]
         return (line.get("locks"), line.get("queues"), line.get("numInterruptChecks"))
 
-    answers = _both(measure, rust_mongo_test_commands, mongod_rs_test_commands)
+    answers = _both_parked(measure, rust_mongo_test_commands, mongod_rs_test_commands)
     assert answers["rust"] == answers["mongod"]
 
 
@@ -2814,7 +2814,7 @@ def test_a_transactions_commit_counts_its_interrupt_checks(
             )
         return _line(lines, "commitTransaction").get("numInterruptChecks")
 
-    answers = _both(measure, rust_mongo_test_commands, mongod_rs_test_commands)
+    answers = _both_parked(measure, rust_mongo_test_commands, mongod_rs_test_commands)
     assert answers["mongod"] == (17 if read_only else 16)
     assert answers["rust"] == answers["mongod"]
 

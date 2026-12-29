@@ -2,10 +2,16 @@
 
 Eight runs of `main` in a week failed on a count one or two away from
 mongod's, a different test each time. The counts that moved were mongod's
-own, for reasons the tests can control. Nothing in the server changed.
+own, for reasons the tests can control. Repeating the repaired tests found
+one fault of the server's, in what `currentOp` lists, fixed here too.
 
 #### Fixed
 
+- A running `getMore`'s `currentOp` row keeps the whole of its `cursor` block
+  to the end of the operation. Once the last batch had closed the cursor, the
+  row listed only its id, without the dates, the counts and the
+  `originatingCommand`. The operation now keeps the cursor as the `getMore`
+  took it, as mongod's does (`a_get_mores_row_keeps_the_cursor_it_drained`).
 - `tests/backlog/conftest.py`: the reference mongods keep dropped tables for
   the length of a run (`minSnapshotHistoryWindowInSeconds`). By default
   mongod removes them after five minutes, from a background thread, and a
