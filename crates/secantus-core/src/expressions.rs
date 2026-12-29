@@ -527,6 +527,23 @@ fn eval_field(expr: &Bson, ctx: &Ctx) -> Result<Field, Fallback> {
     })
 }
 
+/// Whether there is memory to make an array of `len` values, asked before it
+/// is made: one expression can double what it holds at every step.
+fn room_for_values(len: usize) -> Result<(), Fallback> {
+    Ok(crate::deadline::check_memory_for(
+        len.saturating_mul(std::mem::size_of::<Bson>()),
+    )?)
+}
+
+/// [`room_for_values`], for a copy of `v`.
+fn room_to_copy(v: &Bson) -> Result<(), Fallback> {
+    match v {
+        Bson::Array(a) => room_for_values(a.len()),
+        Bson::String(s) => Ok(crate::deadline::check_memory_for(s.len())?),
+        _ => Ok(()),
+    }
+}
+
 fn resolve_var(name: &str, ctx: &Ctx) -> R {
     let (base, rest) = match name.split_once('.') {
         Some((b, r)) => (b, Some(r)),
@@ -535,6 +552,9 @@ fn resolve_var(name: &str, ctx: &Ctx) -> R {
     let value = if let Some(f) = ctx.vars.get(base) {
         // Bound to MISSING: no value, as an absent path is none (null for a
         // path into it, as for any other missing input).
+        if let Field::Value(v) = f {
+            room_to_copy(v)?;
+        }
         f.clone().operand()
     } else if base == "ROOT" || base == "CURRENT" {
         // The metadata this server keeps as hidden `__secantus_meta_*` fields
@@ -2925,7 +2945,10 @@ fn op_concat_arrays(arg: &Bson, ctx: &Ctx) -> R {
     let mut out: Vec<Bson> = Vec::new();
     for p in parts {
         match eval(p, ctx)? {
-            Bson::Array(a) => out.extend(a),
+            Bson::Array(a) => {
+                room_for_values(out.len() + a.len())?;
+                out.extend(a)
+            }
             Bson::Null => return Ok(Bson::Null), // null operand -> null result
             other => {
                 return Err(wrong_type(
@@ -3458,7 +3481,10 @@ fn op_concat(arg: &Bson, ctx: &Ctx) -> R {
             // A null / missing operand short-circuits to a null result (mongod),
             // left-to-right.
             Bson::Null => return Ok(Bson::Null),
-            Bson::String(s) => out.extend_from_slice(s.as_bytes()),
+            Bson::String(s) => {
+                crate::deadline::check_memory_for(out.len() + s.len())?;
+                out.extend_from_slice(s.as_bytes())
+            }
             other if invalid_utf8(&other).is_some() => {
                 out.extend_from_slice(invalid_utf8(&other).unwrap_or_default())
             }
@@ -4526,6 +4552,7 @@ fn op_map(arg: &Bson, ctx: &Ctx) -> R {
     for (i, elem) in arr.into_iter().enumerate() {
         out.push(eval_with_vars(in_expr, ctx, &[(&var, elem)])?);
         crate::deadline::check_expression(i + 1)?;
+        crate::deadline::check_memory()?;
     }
     Ok(Bson::Array(out))
 }
@@ -4564,6 +4591,7 @@ fn op_filter(arg: &Bson, ctx: &Ctx) -> R {
     for (i, elem) in arr.into_iter().enumerate() {
         let keep = truthy(&eval_with_vars(cond, ctx, &[(&var, elem.clone())])?);
         crate::deadline::check_expression(i + 1)?;
+        crate::deadline::check_memory()?;
         if keep {
             out.push(elem);
             if let Some(lim) = limit {
@@ -4623,6 +4651,7 @@ fn op_reduce(arg: &Bson, ctx: &Ctx) -> R {
     for (i, elem) in arr.into_iter().enumerate() {
         acc = eval_with_vars(in_expr, ctx, &[("value", acc), ("this", elem)])?;
         crate::deadline::check_expression(i + 1)?;
+        crate::deadline::check_memory()?;
     }
     Ok(acc)
 }
@@ -10417,6 +10446,7 @@ fn op_range(arg: &Bson, ctx: &Ctx) -> R {
                 ),
             ));
         }
+        room_for_values((delta / step).unsigned_abs() as usize)?;
     }
     let mut out = Vec::new();
     let mut i = start;
