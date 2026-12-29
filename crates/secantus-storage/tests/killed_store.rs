@@ -398,16 +398,18 @@ fn log(home: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         .collect()
 }
 
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
         let (from, to) = (e.path(), to.join(e.file_name()));
         if from.is_dir() {
-            copy(&from, &to);
+            copy(&from, &to)?;
         } else if !from.to_string_lossy().contains("WiredTigerLog.") {
-            std::fs::copy(&from, &to).unwrap();
+            std::fs::copy(&from, &to)?;
         }
     }
+    Ok(())
 }
 
 /// The store at `files` with its log cut wherever a record can end from
@@ -419,7 +421,7 @@ fn every_cut_opens(files: &Path, log: &(PathBuf, Vec<u8>), from: usize, mode: Mo
         let cut = (cut * 128).min(bytes.len());
         let what = format!("{mode:?}, {cut} of {} bytes of log", bytes.len());
         let left = files.with_extension(format!("cut-{cut}"));
-        copy(files, &left);
+        copy(files, &left).unwrap();
         std::fs::write(left.join(name), &bytes[..cut]).unwrap();
         let st = reopen(&left, mode, &what);
         if st.collection_exists("app", "c").unwrap() {
@@ -477,7 +479,7 @@ fn a_store_whose_log_ends_within_a_table_made_or_dropped_opens() {
             .unwrap();
         let made = log_now();
         let files = root.join("made");
-        copy(&home, &files);
+        copy(&home, &files).unwrap();
         let table = st.collection_table_name("app", "c").unwrap().unwrap();
         every_cut_opens(&files, &made, from, mode, &table);
         // A checkpoint begun after the drop releases the table, which goes a
@@ -489,10 +491,15 @@ fn a_store_whose_log_ends_within_a_table_made_or_dropped_opens() {
             st.drop_collection("app", "c").unwrap();
             st.checkpoint_now().unwrap();
             let from = log_now().1.len();
-            copy(&home, &files);
             let name = table.trim_start_matches("table:");
-            if files.join(format!("{name}.wt")).exists() {
-                break (files, from, table);
+            match copy(&home, &files) {
+                Ok(()) if files.join(format!("{name}.wt")).exists() => {
+                    break (files, from, table);
+                }
+                Ok(()) => {}
+                // It went while the files were being copied.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{mode:?}: {e}"),
             }
             tries += 1;
             assert!(tries < 50, "{mode:?}: {table} was always gone at once");
