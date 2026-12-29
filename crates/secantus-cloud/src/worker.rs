@@ -33,6 +33,7 @@ pub enum Request<'a> {
         cache_dir: &'a Path,
         listen: &'a Path,
         cache_mb: u32,
+        memory_mb: u32,
         /// Where the volume ends, if this host knows.
         #[serde(skip_serializing_if = "Option::is_none")]
         head: Option<u64>,
@@ -174,7 +175,9 @@ impl Worker {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             // A Ctrl-C at the gateway's terminal is the gateway's to act on.
-            .process_group(0);
+            .process_group(0)
+            // It hears that the gateway has gone only once it is prepared.
+            .kill_on_drop(true);
         // SAFETY: `dup2`, `fcntl` and what `enter` calls are async-signal-safe, and `fd` is open
         // until after the spawn.
         unsafe {

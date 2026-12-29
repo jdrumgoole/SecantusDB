@@ -214,6 +214,7 @@ pub struct PgBuilder {
     port: u16,
     databases: Vec<String>,
     cache_size: String,
+    transaction_memory: Option<u64>,
     tls: Option<TlsConfig>,
     trust_unknown_users: bool,
     hba_file: Option<PathBuf>,
@@ -232,6 +233,7 @@ impl Default for PgBuilder {
             port: 0,
             databases: Vec::new(),
             cache_size: DEFAULT_CACHE_SIZE.to_string(),
+            transaction_memory: None,
             tls: None,
             trust_unknown_users: false,
             hba_file: None,
@@ -279,6 +281,15 @@ impl PgBuilder {
     /// The WiredTiger cache cap, in WiredTiger's syntax (`"256M"`, `"1G"`).
     pub fn cache_size(mut self, size: impl Into<String>) -> Self {
         self.cache_size = size.into();
+        self
+    }
+
+    /// The memory one transaction may take, in bytes: about 2 KB a row and
+    /// four times its data. The cache grows for one that needs it to and is
+    /// given back when it ends. Without this, a transaction is refused when it
+    /// has filled 3/8 of `cache_size`.
+    pub fn transaction_memory(mut self, bytes: u64) -> Self {
+        self.transaction_memory = Some(bytes);
         self
     }
 
@@ -396,6 +407,7 @@ impl PgBuilder {
             .ok_or_else(|| Error::Config(format!("{} is not UTF-8", storage_path.display())))?;
         let mut options = StoreOptions::default()
             .cache_size(&self.cache_size)
+            .transaction_memory(self.transaction_memory)
             .preallocate_log(self.preallocate_log);
         options.files.clone_from(&self.files);
         let storage =

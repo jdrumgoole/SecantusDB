@@ -274,6 +274,7 @@ pub struct Builder {
     tls: Option<TlsOptions>,
     cache_size: String,
     test_commands: bool,
+    diagnostic_data: bool,
     ttl_sweep: Option<Duration>,
     noop_heartbeat: Option<Duration>,
     sync_on_commit: bool,
@@ -294,6 +295,7 @@ impl Default for Builder {
             tls: None,
             cache_size: DEFAULT_CACHE_SIZE.to_string(),
             test_commands: true,
+            diagnostic_data: true,
             ttl_sweep: Some(DEFAULT_TTL_SWEEP),
             noop_heartbeat: None,
             sync_on_commit: false,
@@ -354,6 +356,15 @@ impl Builder {
     /// Accept test-only commands such as `configureFailPoint`. Default on.
     pub fn test_commands(mut self, on: bool) -> Self {
         self.test_commands = on;
+        self
+    }
+
+    /// Take a sample of the server's state each second, for
+    /// `getDiagnosticData` and the store's `diagnostic.data`, as mongod does
+    /// (its `diagnosticDataCollectionEnabled`). Default on. It is most of the
+    /// processor time of a server nobody uses.
+    pub fn diagnostic_data(mut self, on: bool) -> Self {
+        self.diagnostic_data = on;
         self
     }
 
@@ -491,6 +502,10 @@ impl Builder {
             tls: self.tls.clone(),
             enable_test_commands: self.test_commands,
             db_path: self.storage_path.as_ref().map(|p| p.display().to_string()),
+            startup_parameters: vec![(
+                secantus_commands::ftdc::ENABLED_PARAMETER.to_string(),
+                self.diagnostic_data.into(),
+            )],
             #[cfg(unix)]
             unix_listener: self.unix_listener.clone(),
             ..ServerConfig::default()

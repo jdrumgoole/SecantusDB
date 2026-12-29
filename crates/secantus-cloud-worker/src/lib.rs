@@ -41,6 +41,8 @@ pub struct Start {
     pub listener: UnixListener,
     /// In WiredTiger's syntax.
     pub cache_size: String,
+    /// In bytes: what one transaction may take, its share of the cache included.
+    pub transaction_memory: u64,
 }
 
 /// A server that is running. Dropping it stops it and closes its store.
@@ -60,6 +62,8 @@ enum Request {
         cache_dir: PathBuf,
         listen: PathBuf,
         cache_mb: u32,
+        /// The most this process may use, which the gateway sees to.
+        memory_mb: u32,
         /// The volume's last segment, if the gateway knows it.
         #[serde(default)]
         head: Option<u64>,
@@ -168,6 +172,7 @@ pub fn run(
                 cache_dir,
                 listen,
                 cache_mb,
+                memory_mb,
                 head,
                 ..
             }) => {
@@ -177,7 +182,8 @@ pub fn run(
                     cache_bytes: DISK_CACHE,
                     head,
                 };
-                match open(&address, &volume, &options, listen, cache_mb, &start) {
+                let memory = (cache_mb, memory_mb);
+                match open(&address, &volume, &options, listen, memory, &start) {
                     Ok(a) => {
                         awake = Some(a);
                         json!({"ok": true, "ms": started.elapsed().as_secs_f64() * 1000.0})
@@ -298,7 +304,7 @@ fn open(
     name: &str,
     options: &Options,
     listen: PathBuf,
-    cache_mb: u32,
+    (cache_mb, memory_mb): (u32, u32),
     start: impl Fn(Start) -> Result<Box<dyn Server>, String>,
 ) -> Result<Awake, Value> {
     let own = listen.parent().unwrap_or(Path::new("."));
@@ -323,6 +329,8 @@ fn open(
         files: Files(Arc::new(VolumeFiles::new(volume.clone()))),
         listener,
         cache_size: format!("{cache_mb}M"),
+        // Of what this process may use, less what it uses without one.
+        transaction_memory: u64::from(memory_mb.saturating_sub(192)) << 20,
     })
     .map_err(|e| refusal(e, false))?;
     volume.set_lazy(false);

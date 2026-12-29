@@ -380,6 +380,10 @@ fn a_served_volume_is_all_its_process_can_reach() {
         let v = Volume::open(store.clone(), name, &options(&cache, None)).unwrap();
         let f = v.find("x").map_or_else(|| v.create_file("x"), Ok).unwrap();
         v.write_at(f, 0, bytes).unwrap();
+        if name == "a" && v.find("kept").is_none() {
+            let kept = v.create_file("kept").unwrap();
+            v.write_at(kept, 0, &[7; 100_000]).unwrap();
+        }
         v.close().unwrap()
     };
     create(&*store, "other").unwrap();
@@ -394,8 +398,9 @@ fn a_served_volume_is_all_its_process_can_reach() {
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let serving = serve(listener, store.clone(), "c");
     let through = Arc::new(SocketStore::new(&path));
-    // Before anything has been read, an ancestor is as unknown as a stranger.
-    assert!(through.get("a/meta").is_err());
+    // An ancestor is one whatever was read before it, and up to the same segment.
+    assert!(through.get(&format!("a/seg/{later:016x}")).is_err());
+    assert!(through.get("a/meta").unwrap().is_some());
     let v = Volume::open(through.clone(), "c", &options(&dir.path().join("c"), None)).unwrap();
     let mut out = [0; 6];
     let f = v.find("x").unwrap();
@@ -426,6 +431,19 @@ fn a_served_volume_is_all_its_process_can_reach() {
         assert!(through.put(key, b"!").is_err(), "wrote {key}");
     }
     drop(serving);
+
+    // Again on a host that has none of it. The volume now has an index of its
+    // own, so nothing asks for a `meta` before it asks for what is `a`'s.
+    let path = dir.path().join("again");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let _serving = serve(listener, store.clone(), "c");
+    let through = Arc::new(SocketStore::new(&path));
+    let v = Volume::open(through, "c", &options(&dir.path().join("d"), None)).unwrap();
+    for (name, bytes) in [("x", b"mine!!".to_vec()), ("kept", vec![7; 100_000])] {
+        let mut out = vec![0; bytes.len()];
+        v.read_at(v.find(name).unwrap(), 0, &mut out).unwrap();
+        assert!(out == bytes, "{name}");
+    }
 }
 
 /// A store that loses answers: the put happens, the caller hears of a failure.

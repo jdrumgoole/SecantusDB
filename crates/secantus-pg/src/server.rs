@@ -177,6 +177,8 @@ pub fn open_storage_with_cache(home: &str, cache_size: &str) -> secantus_storage
 pub struct StoreOptions {
     /// The WiredTiger cache cap, in WiredTiger's syntax (`"256M"`).
     pub cache_size: String,
+    /// See [`secantus_storage::StorageOptions::transaction_memory`].
+    pub transaction_memory: Option<u64>,
     /// Write each 16 MB log file full of zeros before it is used, where
     /// commits sync ([`zero_filled_log`]): a durable commit is cheaper for
     /// it, but every open writes and syncs a whole file and every open
@@ -194,6 +196,7 @@ impl Default for StoreOptions {
     fn default() -> Self {
         StoreOptions {
             cache_size: "4G".into(),
+            transaction_memory: None,
             preallocate_log: true,
             files: None,
         }
@@ -201,6 +204,12 @@ impl Default for StoreOptions {
 }
 
 impl StoreOptions {
+    /// See the field.
+    pub fn transaction_memory(mut self, bytes: Option<u64>) -> Self {
+        self.transaction_memory = bytes;
+        self
+    }
+
     /// See the field.
     pub fn cache_size(mut self, size: impl Into<String>) -> Self {
         self.cache_size = size.into();
@@ -250,6 +259,7 @@ pub fn open_storage_with(home: &str, options: &StoreOptions) -> secantus_storage
                 &StorageOptions {
                     wt_config: Some(config),
                     sql_rows: true,
+                    transaction_memory: options.transaction_memory,
                     files: options.files.clone(),
                     ..StorageOptions::default()
                 },

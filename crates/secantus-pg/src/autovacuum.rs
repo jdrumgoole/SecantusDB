@@ -22,8 +22,8 @@ use secantus_storage::Storage;
 use crate::background::{self, Kind, Process};
 use crate::{DatabaseRegistry, PgHandler};
 
-/// How often a waiting launcher looks for a signal. The server's stop
-/// unparks it, so a close does not wait the nap out.
+/// How often a launcher looks whether its worker has ended, or autovacuum is
+/// on again. A signal and the server's stop unpark it.
 const POLL: Duration = Duration::from_millis(50);
 
 thread_local! {
@@ -131,6 +131,8 @@ fn launcher(
     me: &Process,
     shared: &mut Shared,
 ) {
+    let thread = std::thread::current();
+    me.wake_with(move || thread.unpark());
     loop {
         // The naptime and the database list are read afresh at each wake:
         // a reload reaches the launcher, and a new database is visited.
@@ -179,7 +181,13 @@ fn launcher(
                     sleep = Duration::from_secs_f64(n / ndb);
                 }
             }
-            std::thread::park_timeout(POLL);
+            // Until it is due, or the naptime is to be read again.
+            let due = sleep.saturating_sub(started.elapsed());
+            std::thread::park_timeout(if due.is_zero() {
+                POLL
+            } else {
+                due.min(Duration::from_secs(1).saturating_sub(checked.elapsed()))
+            });
         }
         if names.is_empty() {
             continue;

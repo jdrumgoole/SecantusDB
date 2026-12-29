@@ -89,6 +89,16 @@ impl Kind {
     }
 }
 
+/// What wakes a launcher that sleeps, once it runs.
+#[derive(Default)]
+struct Wake(OnceLock<Box<dyn Fn() + Send + Sync>>);
+
+impl std::fmt::Debug for Wake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wake")
+    }
+}
+
 /// One background process's status entry.
 #[derive(Clone, Debug)]
 pub(crate) struct Process {
@@ -98,6 +108,7 @@ pub(crate) struct Process {
     /// Set to have this process exit: one process's alone, so a signal to a
     /// launcher never reaches the one started after it.
     exit: Arc<AtomicBool>,
+    wake: Arc<Wake>,
 }
 
 impl Process {
@@ -107,12 +118,27 @@ impl Process {
             pid: crate::next_backend_pid(),
             start: bson::DateTime::now(),
             exit: Arc::default(),
+            wake: Arc::default(),
         }
     }
 
     /// Has this process been told to exit?
     pub(crate) fn exiting(&self) -> bool {
         self.exit.load(Ordering::SeqCst)
+    }
+
+    /// Have `wake` called when this process is told to exit, for one that is
+    /// about to sleep: it looks at [`Self::exiting`] after this.
+    pub(crate) fn wake_with(&self, wake: impl Fn() + Send + Sync + 'static) {
+        // Said once: a process is one launcher's.
+        let _ = self.wake.0.set(Box::new(wake));
+    }
+
+    fn tell_to_exit(&self) {
+        self.exit.store(true, Ordering::SeqCst);
+        if let Some(wake) = self.wake.0.get() {
+            wake();
+        }
     }
 }
 
@@ -198,7 +224,7 @@ pub(crate) fn reloaded(storage: &Arc<Storage>) {
             return;
         }
         for p in list.iter().filter(|p| is(p)) {
-            p.exit.store(true, Ordering::SeqCst);
+            p.tell_to_exit();
         }
         list.retain(|p| !is(p));
     });
@@ -245,7 +271,7 @@ pub(crate) fn signal(storage: &Arc<Storage>, pid: i32, terminate: bool) -> bool 
             return false;
         };
         if terminate || p.kind == Kind::LogicalLauncher {
-            p.exit.store(true, Ordering::SeqCst);
+            p.tell_to_exit();
         }
         true
     })
