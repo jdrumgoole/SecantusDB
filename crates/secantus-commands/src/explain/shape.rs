@@ -80,6 +80,16 @@ pub(crate) struct DistinctGroupKey {
 }
 
 impl Shape {
+    /// Whether the sort, the projection or a stage behind the read reads
+    /// the text score.
+    pub(crate) fn reads_text_score(&self) -> bool {
+        [&self.sort, &self.projection]
+            .into_iter()
+            .flatten()
+            .chain(&self.rest)
+            .any(|d| d.values().any(crate::text::reads_score))
+    }
+
     /// The skip a read of the query takes, which does not know a limit of 0:
     /// past every document when the limit is spent.
     pub(crate) fn read_skip(&self) -> i64 {

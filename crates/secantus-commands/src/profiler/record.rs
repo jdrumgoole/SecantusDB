@@ -1478,7 +1478,7 @@ impl<'a> Statements<'a> {
         // The statement's query keys the plan cache as a `find` of it does.
         let hashes = self.storage.and_then(|s| {
             let mut query = doc! { "find": open.coll.clone(), "filter": open.command.get("q").cloned().unwrap_or(Bson::Document(Document::new())) };
-            for key in ["hint", "collation"] {
+            for key in ["hint", "collation", "sort"] {
                 if let Some(v) = open.command.get(key) {
                     query.insert(key, v.clone());
                 }

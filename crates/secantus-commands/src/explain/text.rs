@@ -83,12 +83,14 @@ fn refused(ask: &Ask, why: &str) -> StorageError {
 }
 
 /// The rows of the `$text`'s own clauses, in the order its plan hands them
-/// over, and the keys and documents its scans examined.
+/// over, and the keys and documents its scans examined. `met`: every document
+/// the scans meet, matching or not.
 fn searched(
     storage: &dyn Storage,
     ask: &Ask,
     access: &crate::text::Access,
     max: Option<usize>,
+    met: bool,
 ) -> Result<(Vec<Found>, i64, i64), StorageError> {
     let clause = Clause::read(&access.argument)
         .ok_or_else(|| failed("a $text whose index this server does not read"))?;
@@ -97,7 +99,7 @@ fn searched(
     let all = |parts: Vec<Document>| plan::assemble(parts).unwrap_or_default();
     let on_keys = all(access.on_keys.clone());
     let mut rest = access.rest.clone();
-    if !clause.query.found_is_match() {
+    if !met && !clause.query.found_is_match() {
         rest.push(bson::doc! { "$text": access.argument.clone() });
     }
     // A TEXT_OR adds up what every scan hands it before anything is tested,
@@ -175,7 +177,7 @@ fn reachable(
     if let Some(Ok(mut access)) = crate::text::access(&parts, implied) {
         access.rest.clear();
         access.scored = true;
-        for (rid, blob, _) in searched(storage, ask, &access, None)?.0 {
+        for (rid, blob, _) in searched(storage, ask, &access, None, true)?.0 {
             out.insert(rid, blob);
         }
         return Ok(());
@@ -211,8 +213,8 @@ struct Ran {
 
 /// The documents `ask`'s filter, with a `$text`, matches, in the order
 /// mongod's plan returns them. A write's read under no sort stops at
-/// `ask.limit` documents.
-fn ran(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ran>, StorageError> {
+/// `ask.limit` documents. `first_only`: the plan is worked to its first.
+fn ran(storage: &dyn Storage, ask: &Ask, first_only: bool) -> Result<Option<Ran>, StorageError> {
     let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
     if !crate::text::holds(&canonical) {
         // A filter nothing passes.
@@ -248,7 +250,7 @@ fn ran(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ran>, StorageError> {
     };
     let mut found = None;
     if let Some(access) = &access {
-        let (rows, keys, docs) = searched(storage, ask, access, front)?;
+        let (rows, keys, docs) = searched(storage, ask, access, front, false)?;
         out.keys = keys;
         out.docs = docs * if refetched == Some(true) { 2 } else { 1 };
         found = Some(rows);
@@ -282,6 +284,7 @@ fn ran(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ran>, StorageError> {
         let need = match front {
             // A LIMIT ends by itself.
             Some(front) if ask.asked.limit == 0 => front as i64,
+            _ if first_only => 1,
             _ => i64::MAX,
         };
         if let Some(stats) = super::trial::worked_until(&out.plan, &env, need, 0) {
@@ -334,7 +337,7 @@ fn sorts(plan: &Node) -> bool {
 /// What [`order::ordered_rows`] gives, for a filter with a `$text`; what it
 /// examined is noted for the command.
 pub(super) fn ordered(storage: &dyn Storage, ask: &Ask) -> Result<Option<Rows>, StorageError> {
-    let Some(ran) = ran(storage, ask)? else {
+    let Some(ran) = ran(storage, ask, false)? else {
         return Ok(Some(Vec::new()));
     };
     crate::opdebug::note_whole_read(crate::ExecStats {
@@ -342,8 +345,10 @@ pub(super) fn ordered(storage: &dyn Storage, ask: &Ask) -> Result<Option<Rows>, 
         docs_examined: ran.docs,
         has_sort_stage: sorts(&ran.plan),
         plan_summary: super::summary::summary_of_plan(&ran.plan, storage, ask.db, ask.coll),
+        // An aggregate's profile entry has no `execStats`.
         exec_stages: ran
             .stats
+            .filter(|_| !ask.asked.pipeline)
             .map(|stats| super::stream::exec_stats_doc(&ran.plan, &stats)),
         ..Default::default()
     });
@@ -362,7 +367,7 @@ pub(crate) fn counted(
         limit: if limit > 0 { skip + limit } else { 0 },
         ..copy(ask)
     };
-    let Some(ran) = ran(storage, &ask)? else {
+    let Some(ran) = ran(storage, &ask, false)? else {
         return Ok(0);
     };
     let n = ran.rows.len() as i64;
@@ -415,7 +420,7 @@ pub(super) fn selection(
         },
         ..copy(ask)
     };
-    let ran = ran(storage, &ask)?;
+    let ran = ran(storage, &ask, !multi)?;
     let rows = ran.as_ref().map(|r| r.rows.clone()).unwrap_or_default();
     let summary = ran
         .as_ref()

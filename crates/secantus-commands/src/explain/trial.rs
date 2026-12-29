@@ -203,8 +203,13 @@ impl<'a> Stage<'a> {
         // `FetchStage::doWork` answers IS_EOF without working its input
         // once that input is at its end -- a SORT_MERGE that handed over its
         // last head knows it is (RM-437). `SubplanStage::doWork` does the
-        // same, so a filled LIMIT below it is not worked again (RM-1064).
-        let out = if matches!(self.node, Node::Fetch { .. } | Node::Subplan(_)) && self.is_eof() {
+        // same, so a filled LIMIT below it is not worked again (RM-1064), and
+        // `TextMatchStage`'s.
+        let passes = matches!(
+            self.node,
+            Node::Fetch { .. } | Node::Subplan(_) | Node::TextMatch { .. }
+        );
+        let out = if passes && self.is_eof() {
             Work::Eof
         } else {
             self.step(env)

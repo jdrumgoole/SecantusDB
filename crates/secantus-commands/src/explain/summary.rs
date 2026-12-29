@@ -237,6 +237,14 @@ fn plan_info_with(
         }
         return out;
     };
+    let mut s = s;
+    if crate::text::holds(&s.filter) {
+        match crate::text::bind(storage, db, &s.coll, &s.filter, s.reads_text_score()) {
+            Ok(bound) => s.filter = bound,
+            Err(_) => return out,
+        }
+    }
+    let s = s;
     let stages: Vec<Document> = match name {
         "aggregate" => request
             .get_array("pipeline")

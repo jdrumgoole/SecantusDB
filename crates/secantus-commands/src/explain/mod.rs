@@ -3044,12 +3044,10 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
     };
     if unbound(&r.shape.filter) {
         let s = &r.shape;
-        let scored = [&s.sort, &s.projection]
-            .into_iter()
-            .flatten()
-            .chain(&s.rest)
-            .chain(&r.pipeline)
-            .any(|d| d.values().any(crate::text::reads_score));
+        let scored = s.reads_text_score()
+            || r.pipeline
+                .iter()
+                .any(|d| d.values().any(crate::text::reads_score));
         let filter = crate::text::bind(ctx.storage()?, &ctx.db_name, &s.coll, &s.filter, scored)
             .map_err(command_error)?;
         if !unbound(&filter) {

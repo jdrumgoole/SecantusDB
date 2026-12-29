@@ -481,7 +481,7 @@ pub(crate) fn parse(q: &Document) -> Option<Expr> {
             }
             "$expr" => Expr::Bare("xp"),
             "$where" => Expr::Bare("wh"),
-            "$text" => Expr::Bare("te"),
+            "$text" => Expr::Bare("te_fts"),
             "$alwaysFalse" => Expr::Bare("af"),
             "$alwaysTrue" => Expr::Bare("at"),
             k if k.starts_with('$') => return None,
