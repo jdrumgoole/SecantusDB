@@ -4,17 +4,23 @@
 0.6.0's `vector` type with its operators, functions, aggregates, casts and
 btree operator class, its text, binary and `COPY` formats, and its error
 messages, so applications written with pgvector's client libraries (psycopg,
-SQLAlchemy and the frameworks over them) run unchanged. Searches are exact:
-`ORDER BY embedding <-> $1 LIMIT 10` reads every row, with distances computed
-by AVX2, AVX-512 or NEON code chosen at run time.
+SQLAlchemy and the frameworks over them) run unchanged. `CREATE INDEX ...
+USING hnsw` makes `ORDER BY embedding <-> $1 LIMIT 10` read only the part of a
+graph it walks; without one it reads every row and is exact. Distances are
+computed by AVX2, AVX-512 or NEON code chosen at run time.
 
 #### Added
 
 - `CREATE EXTENSION vector` / `DROP EXTENSION vector`, and the catalog rows a
   client looks up (`secantus-pg/tests/vector.rs`, whose transcript was
   recorded from PostgreSQL 16 with pgvector 0.6.0).
-- `secantus-vector`: a crate of vector distances with no storage in it, for
-  both servers.
+- `USING hnsw` indexes with pgvector's algorithms, operator classes, options
+  (`m`, `ef_construction`, `hnsw.ef_search`), limits, messages and cost
+  estimates; on expressions, with predicates, built by several workers, and
+  `CONCURRENTLY`. An index is in step with its table after a rollback or a
+  crash without a rebuild, and opening a database reads nothing of it.
+- `secantus-vector`: a crate of vector distances and graph algorithms with no
+  storage in it, for both servers.
 - `DROP EXTENSION` finds the objects that depend on the extension's members:
   `RESTRICT` lists them in its detail, `CASCADE` drops them with
   PostgreSQL's notices.
@@ -31,3 +37,5 @@ by AVX2, AVX-512 or NEON code chosen at run time.
   that type's storage in `pg_attribute`.
 - A sorted, unfiltered scan no longer counts its table first for the
   statistics views.
+- A `LIMIT` or `OFFSET` parameter is described as `bigint`, and one compared
+  with a distance as `double precision`, not `text`.

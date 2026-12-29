@@ -154,9 +154,35 @@ with psycopg.connect("postgresql://postgres@127.0.0.1:5432/postgres", autocommit
     print(conn.execute("SELECT id FROM items ORDER BY embedding <-> %s LIMIT 1", (np.array([4, 4, 4]),)).fetchone())  # (2,)
 ```
 
-A search reads every row and is exact. The approximate indexes, `USING hnsw`
-and `USING ivfflat`, are not served yet: `CREATE INDEX` refuses them with
-SQLSTATE `0A000`.
+Without an index a search reads every row and is exact. An `hnsw` index makes
+it approximate and reads only the part of the graph it walks:
+
+```sql
+CREATE INDEX ON items USING hnsw (embedding vector_l2_ops) WITH (m = 16, ef_construction = 64);
+SET hnsw.ef_search = 100;  -- 40 unless set; more finds more, and takes longer
+SELECT id FROM items ORDER BY embedding <-> '[4,4,4]' LIMIT 10;
+```
+
+The operator classes are pgvector's: `vector_l2_ops` for `<->`, `vector_ip_ops`
+for `<#>` and `vector_cosine_ops` for `<=>`, up to 2,000 dimensions. As in
+pgvector:
+
+- the planner uses the index for `ORDER BY column <operator> value` in
+  ascending order, when it costs less than a scan and a sort; `EXPLAIN` shows
+  which it chose;
+- one search returns at most about `hnsw.ef_search` rows, and `WHERE`
+  conditions are applied after it, so a selective one can return fewer rows
+  than `LIMIT`. A partial index (`... WHERE category = 3`) has no such loss;
+- `VACUUM` takes deleted rows out of the graph and mends it;
+- a build holds its graph in `maintenance_work_mem`. A larger one goes on
+  more slowly through the store, with a `NOTICE` that says so.
+
+An index is updated by the statements that write its table, and is right
+after a rollback or a crash without being rebuilt. Opening a database reads
+nothing of it.
+
+`USING ivfflat` is not served yet: `CREATE INDEX` refuses it with SQLSTATE
+`0A000`.
 
 ## When something is not supported
 
