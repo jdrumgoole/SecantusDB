@@ -1000,6 +1000,32 @@ pub fn row_expression_sql(expr: &ColumnExpr) -> Option<String> {
     }
 }
 
+/// An index's key as `pg_get_indexdef` prints it: the extension's type and
+/// operator classes under their schema where the search path has it not, as
+/// pg_dump's has not.
+pub fn index_key(key: &str) -> String {
+    let Some(schema) = crate::extension_schema("vector") else {
+        return key.to_string();
+    };
+    let schema = crate::scalar::quote_identifier(&schema);
+    let bare = key.replace(&format!("{schema}.vector"), "vector");
+    if hidden_schema().is_none() {
+        return bare;
+    }
+    bare.replace("::vector", &format!("::{schema}.vector"))
+        .replace(" vector_", &format!(" {schema}.vector_"))
+}
+
+/// The extension's schema where the search path does not reach it.
+pub(crate) fn hidden_schema() -> Option<String> {
+    crate::extension_schema("vector").filter(|_| !crate::extension_visible("vector"))
+}
+
+/// Is `schema.name` a function of the extension's?
+pub(crate) fn is_own_function(schema: &str, name: &str) -> bool {
+    is_function(name) && crate::extension_schema("vector").as_deref() == Some(schema)
+}
+
 /// A computed ORDER BY key as EXPLAIN prints it: a distance to a vector, or
 /// an expression with no parameter.
 /// `by_index` is an index scan's, whose operand is the left one.

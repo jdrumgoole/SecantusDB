@@ -135,9 +135,9 @@ impl VectorIndex {
             Ok(())
         } else {
             Err(StorageError::Internal(format!(
-                "expected {} dimensions, not {}",
-                self.dimensions,
-                vector.len() / 4
+                "different vector dimensions {} and {}",
+                vector.len() / 4,
+                self.dimensions
             )))
         }
     }
@@ -215,14 +215,26 @@ pub fn with_vector_build<T>(how: VectorBuild, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// How long a vacuum waits in all for the snapshots that may see what it
+/// removes.
+const SNAPSHOT_WAIT: Duration = Duration::from_millis(500);
+
 /// The memory of a build nobody configured (`maintenance_work_mem`'s
 /// default).
 const BUILD_MEMORY: usize = 64 << 20;
 
+/// A node a vacuum has read: its id, level and how many rows it has.
+type Seen = (NodeId, usize, usize);
+
+/// Entries with a dead row.
+type Dead = HashSet<(NodeId, i64)>;
+
 /// An index's shape and entry point: its first row.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct Meta {
     entry: Option<Entry>,
+    /// Ids below the highest that no node had after the last vacuum.
+    gaps: u64,
 }
 
 impl Meta {
@@ -230,6 +242,7 @@ impl Meta {
 
     fn bytes(&self) -> Vec<u8> {
         let mut out = vec![Self::VERSION];
+        out.extend(self.gaps.to_le_bytes());
         if let Some(e) = self.entry {
             out.push(e.level as u8);
             push_id(&mut out, e.node);
@@ -238,16 +251,23 @@ impl Meta {
     }
 
     fn read(bytes: &[u8]) -> Result<Meta> {
-        match bytes {
-            [Self::VERSION] => Ok(Meta { entry: None }),
-            [Self::VERSION, level, id @ ..] if id.len() == ID => Ok(Meta {
-                entry: Some(Entry {
-                    node: read_id(id),
-                    level: usize::from(*level),
-                }),
+        let wrong = || damaged("its first row is not one");
+        let Some((&Self::VERSION, rest)) = bytes.split_first() else {
+            return Err(wrong());
+        };
+        let (gaps, entry) = rest.split_first_chunk().ok_or_else(wrong)?;
+        let entry = match entry {
+            [] => None,
+            [level, id @ ..] if id.len() == ID => Some(Entry {
+                node: read_id(id),
+                level: usize::from(*level),
             }),
-            _ => Err(damaged("its first row is not one")),
-        }
+            _ => return Err(wrong()),
+        };
+        Ok(Meta {
+            entry,
+            gaps: u64::from_le_bytes(*gaps),
+        })
     }
 }
 
@@ -365,7 +385,21 @@ impl Table {
         if self.nodes.next()? {
             return Err(damaged("it has no first row"));
         }
-        Ok(Meta { entry: None })
+        Ok(Meta::default())
+    }
+
+    fn enter(&self, entry: Option<Entry>) -> Result<()> {
+        let meta = Meta {
+            entry,
+            ..self.meta()?
+        };
+        put(&self.nodes, &[META], &meta.bytes())
+    }
+
+    /// How many ids there are up to the highest of each kind.
+    fn ids(&self) -> Result<u64> {
+        let of = |kind| Ok::<u64, StorageError>(self.last_id(kind)?.map_or(0, |id| id - kind + 1));
+        Ok(of(0)? + of(BASE)?)
     }
 
     fn list(&self, id: NodeId, layer: usize) -> Result<Vec<NodeId>> {
@@ -517,8 +551,7 @@ struct Entries {
     /// snapshot). They are dead like any other, and forgotten rather than
     /// kept past [`Entries::KEPT`].
     left: HashMap<i64, u64>,
-    /// While a vacuum decides which entries are dead, the rows entered
-    /// since it began to look.
+    /// While a vacuum removes dead entries, the rows entered since it began.
     watched: Option<HashSet<i64>>,
 }
 
@@ -629,10 +662,18 @@ impl Snapshots {
         }
     }
 
-    /// Whether a snapshot other than `own` was taken before now and is
+    /// Now: a snapshot noted later sees what has been committed.
+    fn now(&self) -> u64 {
+        let _open = hold(&self.open);
+        self.next.load(Ordering::Relaxed)
+    }
+
+    /// Whether a snapshot other than `own` was taken before `then` and is
     /// still open.
-    fn older_open(&self, own: Option<u64>) -> bool {
-        hold(&self.open).keys().any(|at| Some(*at) != own)
+    fn older_open(&self, then: u64, own: Option<u64>) -> bool {
+        hold(&self.open)
+            .range(..then)
+            .any(|(at, _)| Some(*at) != own)
     }
 }
 
@@ -770,7 +811,7 @@ impl Target<'_> {
             self.write_links(table, &placed.links, (id, vector))?;
             if entry.is_none_or(|e| level > e.level) {
                 let entry = Some(Entry { node: id, level });
-                put(&table.nodes, &[META], &Meta { entry }.bytes())?;
+                table.enter(entry)?;
             }
             Ok(())
         });
@@ -1152,7 +1193,7 @@ impl Storage {
             node: ids[e.node as usize],
             level: e.level,
         });
-        add(&[META], &Meta { entry }.bytes())?;
+        add(&[META], &Meta { entry, gaps: 0 }.bytes())?;
         for n in order.iter().flatten() {
             let b = node(*n)?;
             let value = node_value(b.level, &b.rows, b.vector);
@@ -1211,6 +1252,7 @@ impl Storage {
             deleted: HashSet::new(),
             highest: None,
         };
+        hold(&state.entries).watched = Some(HashSet::new());
         let removed = v.remove_rows(&mut table);
         hold(&state.entries).watched = None;
         removed?;
@@ -1223,13 +1265,15 @@ impl Storage {
     }
 
     /// About how many nodes the vector index `name` has, from their highest
-    /// ids alone: those a vacuum removed below them count too.
+    /// ids and what the last vacuum counted.
     pub fn vector_index_nodes(&self, db: &str, coll: &str, name: &str) -> Result<u64> {
         let session = self.op_session()?;
         let (_, index, ident) = self.vector_index_of(&session, db, coll, name)?;
-        let table = Table::open(&session, &ident, index.dimensions * 4)?;
-        let of = |kind| Ok::<u64, StorageError>(table.last_id(kind)?.map_or(0, |id| id - kind + 1));
-        Ok(of(0)? + of(BASE)?)
+        let walk = self.pooled_session()?;
+        let table = Table::open(&walk, &ident, index.dimensions * 4)?;
+        reading(&walk, || {
+            Ok(table.ids()?.saturating_sub(table.meta()?.gaps))
+        })
     }
 
     /// Read the whole of a vector index and the rows it is over, and say
@@ -1527,12 +1571,11 @@ impl Vacuum<'_> {
 
     /// The entries of `nodes` whose rows are dead: gone, or with another
     /// vector. The rows are read after the entries were.
-    fn dead(&self, nodes: &[NodeCopy]) -> Result<HashSet<(NodeId, i64)>> {
+    fn dead(&self, nodes: &[NodeCopy]) -> Result<Dead> {
         let (db, coll) = self.ns;
         let index = self.target.index;
         let pending: HashSet<i64> = {
-            let mut entries = hold(&self.target.state.entries);
-            entries.watched = Some(HashSet::new());
+            let entries = hold(&self.target.state.entries);
             nodes
                 .iter()
                 .flat_map(|n| &n.rows)
@@ -1576,79 +1619,122 @@ impl Vacuum<'_> {
     fn remove_rows(&mut self, table: &mut Table) -> Result<()> {
         let entry = reading(self.session, || table.meta())?.entry;
         let mut at = None;
+        // Nodes with dead rows that an open snapshot may still see, and when
+        // the rows were seen dead.
+        let mut held: Vec<(Vec<Seen>, Dead, u64)> = Vec::new();
         loop {
             self.check()?;
             let nodes = reading(self.session, || read_nodes(table, at, VACUUM_BATCH))?;
-            let Some(last) = nodes.last() else {
-                return Ok(());
-            };
+            let Some(last) = nodes.last() else { break };
             at = Some(last.id);
-            let mut dead = self.dead(&nodes)?;
-            // A snapshot taken before the rows were seen dead may still see
-            // one of them.
-            if !dead.is_empty() && self.store.snapshots.older_open(self.own) {
+            let dead = self.dead(&nodes)?;
+            let seen = self.store.snapshots.now();
+            let mut dying = Vec::new();
+            for n in &nodes {
+                let node = (n.id, n.level, n.rows.len());
+                if n.rows.iter().any(|r| dead.contains(&(n.id, *r))) {
+                    dying.push(node);
+                } else {
+                    self.count(entry, node);
+                }
+            }
+            if dying.is_empty() {
+                continue;
+            }
+            if self.store.snapshots.older_open(seen, self.own) {
+                held.push((dying, dead, seen));
+            } else {
+                self.take_rows(table, entry, &dying, &dead)?;
+            }
+        }
+        // Most snapshots are a statement's, and gone in no time.
+        let until = Instant::now() + SNAPSHOT_WAIT;
+        for (nodes, dead, seen) in held {
+            self.check()?;
+            while self.store.snapshots.older_open(seen, self.own) {
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if self.store.snapshots.older_open(seen, self.own) {
                 self.done.dead_kept += dead.len() as u64;
-                dead.clear();
-            }
-            let state = self.target.state;
-            let _link = hold(&state.link);
-            let mut counts = (0, 0);
-            let left = writing(self.session, || {
-                counts = (0, 0);
-                let mut left: Vec<(NodeId, usize, usize)> = Vec::with_capacity(nodes.len());
-                for n in &nodes {
-                    if !n.rows.iter().any(|r| dead.contains(&(n.id, *r))) {
-                        left.push((n.id, n.level, n.rows.len()));
-                        continue;
-                    }
-                    // As it is now: an insert may have joined it meanwhile,
-                    // or have entered a dead row again.
-                    let Some(NodeCopy {
-                        level,
-                        mut rows,
-                        vector,
-                        ..
-                    }) = table.node(n.id)?
-                    else {
-                        continue;
-                    };
-                    let before = rows.len();
-                    {
-                        let mut entries = hold(&state.entries);
-                        rows.retain(|r| {
-                            if !dead.contains(&(n.id, *r)) || entries.wanted(*r) {
-                                return true;
-                            }
-                            entries.left.remove(r);
-                            false
-                        });
-                    }
-                    counts.0 += (before - rows.len()) as u64;
-                    if rows.len() < before {
-                        put(
-                            &table.nodes,
-                            &node_key(n.id),
-                            &node_value(level, &rows, &vector),
-                        )?;
-                    }
-                    left.push((n.id, level, rows.len()));
+                for n in nodes {
+                    self.count(entry, n);
                 }
-                Ok(left)
-            })?;
-            self.done.removed += counts.0;
-            for (id, level, rows) in left {
-                if rows == 0 {
-                    self.deleted.insert(id);
+            } else {
+                self.take_rows(table, entry, &nodes, &dead)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the rows of `dead` off `nodes`, unless they are wanted again.
+    fn take_rows(
+        &mut self,
+        table: &mut Table,
+        entry: Option<Entry>,
+        nodes: &[Seen],
+        dead: &Dead,
+    ) -> Result<()> {
+        let state = self.target.state;
+        let _link = hold(&state.link);
+        let mut removed = 0;
+        let left = writing(self.session, || {
+            removed = 0;
+            let mut left = Vec::with_capacity(nodes.len());
+            for (id, ..) in nodes {
+                // As it is now: an insert may have joined it meanwhile, or
+                // have entered a dead row again.
+                let Some(NodeCopy {
+                    level,
+                    mut rows,
+                    vector,
+                    ..
+                }) = table.node(*id)?
+                else {
                     continue;
-                }
-                self.done.nodes += 1;
-                self.done.entries += rows as u64;
-                if entry.is_none_or(|e| e.node != id)
-                    && self.highest.is_none_or(|h| level > h.level)
+                };
+                let before = rows.len();
                 {
-                    self.highest = Some(Entry { node: id, level });
+                    let mut entries = hold(&state.entries);
+                    rows.retain(|r| {
+                        if !dead.contains(&(*id, *r)) || entries.wanted(*r) {
+                            return true;
+                        }
+                        entries.left.remove(r);
+                        false
+                    });
                 }
+                removed += (before - rows.len()) as u64;
+                if rows.len() < before {
+                    put(
+                        &table.nodes,
+                        &node_key(*id),
+                        &node_value(level, &rows, &vector),
+                    )?;
+                }
+                left.push((*id, level, rows.len()));
             }
+            Ok(left)
+        })?;
+        self.done.removed += removed;
+        for n in left {
+            self.count(entry, n);
+        }
+        Ok(())
+    }
+
+    /// A node's rows are what they will be.
+    fn count(&mut self, entry: Option<Entry>, (id, level, rows): Seen) {
+        if rows == 0 {
+            self.deleted.insert(id);
+            return;
+        }
+        self.done.nodes += 1;
+        self.done.entries += rows as u64;
+        if entry.is_none_or(|e| e.node != id) && self.highest.is_none_or(|h| level > h.level) {
+            self.highest = Some(Entry { node: id, level });
         }
     }
 
@@ -1692,7 +1778,7 @@ impl Vacuum<'_> {
                 .write_links(table, &placed.links, (node.node, &vector))?;
             if enter {
                 let entry = Some(node);
-                put(&table.nodes, &[META], &Meta { entry }.bytes())?;
+                table.enter(entry)?;
             }
             Ok(())
         })
@@ -1722,7 +1808,7 @@ impl Vacuum<'_> {
             let _link = hold(&self.target.state.link);
             return writing(self.session, || {
                 let entry = self.highest;
-                put(&table.nodes, &[META], &Meta { entry }.bytes())
+                table.enter(entry)
             });
         }
         if self.needs_repair(table, entry)? {
@@ -1795,6 +1881,13 @@ impl Vacuum<'_> {
             })?;
             self.done.nodes_removed += ids.len() as u64;
         }
-        Ok(())
+        let _link = hold(&self.target.state.link);
+        writing(self.session, || {
+            let meta = Meta {
+                gaps: table.ids()?.saturating_sub(self.done.nodes),
+                ..table.meta()?
+            };
+            put(&table.nodes, &[META], &meta.bytes())
+        })
     }
 }

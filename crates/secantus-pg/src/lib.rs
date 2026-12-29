@@ -3441,17 +3441,6 @@ impl plpgsql_fn::Host for PlHost<'_> {
     }
 }
 
-/// The oid of the `i`th extension `extensions()` lists: `plpgsql`'s is
-/// 14031, as `initdb` leaves it in PostgreSQL 15.19; the others follow the
-/// built-in band.
-pub(crate) fn extension_oid(i: usize) -> i64 {
-    if i == 0 {
-        14_031
-    } else {
-        13_826 + i as i64
-    }
-}
-
 fn bson_i64(v: &Bson) -> Option<i64> {
     match v {
         Bson::Int32(n) => Some(i64::from(*n)),
@@ -17284,6 +17273,20 @@ impl PgHandler {
         Ok(out)
     }
 
+    /// The oid of each extension `extensions()` lists: `plpgsql`'s is 14031,
+    /// as `initdb` leaves it in PostgreSQL 15.19, another's was minted for
+    /// it, which is how pg_dump knows it from a built-in one. One installed
+    /// before its oid was kept follows the built-in band.
+    pub(crate) fn extension_oids(&self) -> Vec<i64> {
+        let docs = self.type_catalog_docs(Self::EXTENSION_COLLECTION);
+        let docs = docs.unwrap_or_default();
+        let kept = |d: &Document| d.get("oid").and_then(bson_i64);
+        let others = docs.iter().enumerate();
+        std::iter::once(14_031)
+            .chain(others.map(|(i, d)| kept(d).unwrap_or(13_827 + i as i64)))
+            .collect()
+    }
+
     /// `ALTER EXTENSION name UPDATE [TO version]`: each extension here has
     /// one version, so there is no update to make, and none to another.
     fn update_extension(&self, name: &str, version: Option<&str>) -> PgWireResult<Vec<Response>> {
@@ -17935,7 +17938,7 @@ impl PgHandler {
         let recorded: Option<Vec<String>> = ix.get_array("sqlKeys").ok().map(|a| {
             a.iter()
                 .filter_map(Bson::as_str)
-                .map(String::from)
+                .map(secantus_pgplan::vector::index_key)
                 .collect()
         });
         for (field, dir) in key.iter().filter(|_| recorded.is_none()) {
@@ -21007,7 +21010,19 @@ impl PgHandler {
             .into_iter()
             .find(|ix| ix.get_str("name") == Ok(index));
         if let Some(ix) = stored {
-            // `check_index_is_clusterable`: not one a failed CONCURRENTLY
+            // `check_index_is_clusterable`: `amclusterable` is btree's and
+            // gist's.
+            let method = ix.get_str("sqlMethod").unwrap_or("btree");
+            if !matches!(method, "btree" | "gist") {
+                return Err(Self::user_error(
+                    "0A000",
+                    format!(
+                        "cannot cluster on index \"{index}\" because access method does not \
+                         support clustering"
+                    ),
+                ));
+            }
+            // Not one a failed CONCURRENTLY
             // build left (RP-1454).
             if !secantus_storage::index_ready(&ix) {
                 return Err(Self::user_error(
@@ -27802,9 +27817,9 @@ impl PgHandler {
     fn object_comments_builder(&self) -> PgWireResult<CommentsDerivation> {
         let mut head = Vec::new();
         // An extension's description is its control file's `comment`.
-        for (i, (name, _, _)) in self.extensions()?.into_iter().enumerate() {
+        for ((name, _, _), oid) in self.extensions()?.into_iter().zip(self.extension_oids()) {
             if let Some(c) = catalog_fill::extension_description(&name) {
-                head.push((crate::extension_oid(i), 0, c.to_string()));
+                head.push((oid, 0, c.to_string()));
             }
         }
         let defs = self.shared_table_defs()?;
@@ -31786,14 +31801,14 @@ impl PgHandler {
             }
             "pg_extension" => {
                 let mut rows = Vec::new();
-                for (i, (name, version, relocatable)) in
-                    self.extensions().ok()?.into_iter().enumerate()
+                for ((name, version, relocatable), oid) in self
+                    .extensions()
+                    .ok()?
+                    .into_iter()
+                    .zip(self.extension_oids())
                 {
                     let mut d = Document::new();
-                    d.insert(
-                        def.field_of("oid").expect("column"),
-                        Bson::Int64(crate::extension_oid(i)),
-                    );
+                    d.insert(def.field_of("oid").expect("column"), Bson::Int64(oid));
                     d.insert(def.field_of("extname").expect("column"), name);
                     d.insert(def.field_of("extversion").expect("column"), version);
                     d.insert(
@@ -34639,6 +34654,10 @@ impl PgHandler {
                 "40001".into(), // serialization_failure
                 "could not serialize access due to concurrent update".into(),
             )));
+        }
+        // A row's vector and its index's.
+        if text.starts_with("different vector dimensions") {
+            return Self::user_error("22000", text);
         }
         // A storage failure is never dressed up as a SQL-level error: this is a
         // database, and an internal error must read as one.
@@ -59034,6 +59053,7 @@ impl PgHandler {
                 }
                 self.ensure_collection(Self::EXTENSION_COLLECTION)?;
                 self.ensure_collection(Self::BASE_TYPE_COLLECTION)?;
+                let extension_oid = self.mint_global_oids(1)?;
                 let mut made: Vec<(String, i64)> = Vec::new();
                 for ty in types {
                     let oid = self.mint_base_type_oid()?;
@@ -59081,6 +59101,7 @@ impl PgHandler {
                 self.install_extension_members(&name, &schema, &made)?;
                 let doc = bson::doc! {
                     "_id": &name,
+                    "oid": extension_oid,
                     "version": version,
                     "relocatable": relocatable,
                     "schema": &schema,

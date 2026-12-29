@@ -716,15 +716,12 @@ impl PgHandler {
                 let Some(mut index) = stored else {
                     return Err(Self::storage_err("could not rebuild an index", &ix.name));
                 };
-                IndexParameters {
-                    distance: Distance::L2,
-                    dimensions: column.typmod,
-                    m: index.m,
-                    ef_construction: index.ef_construction,
+                // Without its dimensions the type is the same to an index,
+                // which stays as it is.
+                if column.typmod >= 0 {
+                    Self::check_shape(&index, column.typmod)?;
+                    index.dimensions = column.typmod as usize;
                 }
-                .check()
-                .map_err(|e| Self::err(&e))?;
-                index.dimensions = column.typmod as usize;
                 ix.key_spec = bson::doc! { column.field(): "hnsw" };
                 ix.options.insert(VECTOR_OPT, index.option());
             }
@@ -734,6 +731,18 @@ impl PgHandler {
             })?;
         }
         Ok(())
+    }
+
+    /// `InitBuildState`'s checks, for an index of a column of `dimensions`.
+    fn check_shape(index: &VectorIndex, dimensions: i32) -> PgWireResult<()> {
+        IndexParameters {
+            distance: Distance::L2,
+            dimensions,
+            m: index.m,
+            ef_construction: index.ef_construction,
+        }
+        .check()
+        .map_err(|e| Self::err(&e))
     }
 
     /// REINDEX of `table`'s vector indexes, or of `index` alone.
@@ -752,6 +761,14 @@ impl PgHandler {
             .collect::<Vec<_>>();
         for ix in vectors {
             let (name, key_spec, options) = Self::creation_parts(&ix);
+            // The column may have lost its dimensions since.
+            let column = def
+                .columns
+                .iter()
+                .find(|c| key_spec.contains_key(c.field()));
+            if let Some((index, column)) = VectorIndex::parse(&key_spec, &options).zip(column) {
+                Self::check_shape(&index, column.typmod)?;
+            }
             self.atomically(|| {
                 self.storage
                     .drop_index(self.db(), table, &name)
@@ -828,11 +845,12 @@ impl PgHandler {
             let done = self
                 .storage
                 .vacuum_vector_index(self.db(), table, &name, &go_on);
-            done.map_err(|e| match (e, stopped.take()) {
+            let done = done.map_err(|e| match (e, stopped.take()) {
                 (StorageError::MaxTimeExpired, Some(stopped)) => stopped,
                 (e, _) => Self::storage_err("could not vacuum an index", e),
             })?;
-            self.record_vector_size(table, &name, &index)?;
+            let pages = self.vector_pages(table, &name, &index)?;
+            self.record_index_size(table, &name, pages as u32, done.entries as f64)?;
         }
         Ok(())
     }

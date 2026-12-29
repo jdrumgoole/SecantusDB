@@ -203,6 +203,7 @@ fn writes_and_vacuums_keep_the_index_true() {
     let done = vacuum(&st);
     assert_eq!((done.removed, done.entries), (800, 800));
     assert_eq!(done.dead_kept, 0);
+    assert_eq!(st.vector_index_nodes("d", "c", "v_ix").unwrap(), 800);
     assert_eq!(agrees(&st), 800);
     answers(&st, &rows);
     // Nothing is left of it when every row goes, and it fills again.
@@ -212,6 +213,7 @@ fn writes_and_vacuums_keep_the_index_true() {
     assert_eq!(all, 800);
     rows.clear();
     assert_eq!(vacuum(&st).nodes, 0);
+    assert_eq!(st.vector_index_nodes("d", "c", "v_ix").unwrap(), 0);
     assert_eq!(agrees(&st), 0);
     assert!(found(&st, &vector(5, 5), 40).is_empty());
     insert(&st, &mut rows, 0..300);
@@ -281,6 +283,7 @@ fn a_transaction_sees_its_own_rows_and_a_rollback_leaves_none() {
             assert!(st.delete_by_id("d", "c", &Bson::Int64(i)).unwrap());
         }
         answers(&st, &inside);
+        assert_eq!(st.vector_index_nodes("d", "c", "v_ix").unwrap(), 350);
     })
     .unwrap();
     answers(&st, &rows);
@@ -394,7 +397,8 @@ fn writers_vacuums_and_searches_run_together() {
             all.extend(w.unwrap());
         }
         searches.join().unwrap();
-        vacuums.join().unwrap();
+        // One search or another is always under way.
+        assert!(vacuums.join().unwrap() > 0);
         all
     });
     agrees(&st);

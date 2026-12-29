@@ -412,12 +412,13 @@ impl PgHandler {
 
         // An extension's objects are its members (`e`): here, its types.
         let extensions = self.extensions().unwrap_or_default();
+        let extension_oids = self.extension_oids();
         // Each extension lives in its schema (plpgsql's is pinned).
         for (i, (name, schema)) in self.extension_schemas().into_iter().enumerate() {
             if name != "plpgsql" {
                 push(
                     PG_EXTENSION,
-                    crate::extension_oid(i),
+                    extension_oids[i],
                     0,
                     PG_NAMESPACE,
                     self.namespace_oid(&schema),
@@ -431,15 +432,7 @@ impl PgHandler {
                 continue;
             };
             if let Some(i) = extensions.iter().position(|(n, _, _)| n == ext) {
-                push(
-                    PG_TYPE,
-                    b.oid,
-                    0,
-                    PG_EXTENSION,
-                    crate::extension_oid(i),
-                    0,
-                    "e",
-                );
+                push(PG_TYPE, b.oid, 0, PG_EXTENSION, extension_oids[i], 0, "e");
             }
         }
 
@@ -486,7 +479,7 @@ impl PgHandler {
             if let Some(i) = extensions.iter().position(|(n, _, _)| *n == ext) {
                 // Its types this server makes itself are listed above.
                 for (class, oid) in members {
-                    push(class, oid, 0, PG_EXTENSION, crate::extension_oid(i), 0, "e");
+                    push(class, oid, 0, PG_EXTENSION, extension_oids[i], 0, "e");
                 }
             }
         }
