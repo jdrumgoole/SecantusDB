@@ -20,13 +20,20 @@ from bson.son import SON
 from tests.mongod_live.conftest import same
 
 _WRITES = ("insert", "update", "delete")
+_JOBS = ("sessionsCollectionJobCount", "transactionReaperJobCount")
 
 
 def _moved(client: Any, act: Any) -> dict[str, int]:
-    before = client.admin.command("serverStatus")["opcounters"]
-    act(client["opcounters"]["c"])
-    after = client.admin.command("serverStatus")["opcounters"]
-    return {name: after[name] - before[name] for name in _WRITES}
+    """What `act` moved the counters by. The logical session cache's jobs run
+    every five minutes and their writes are counted too, so a measurement one
+    of them ran in is taken again."""
+    while True:
+        before = client.admin.command("serverStatus")
+        act(client["opcounters"]["c"])
+        after = client.admin.command("serverStatus")
+        cache = [s["logicalSessionRecordCache"] for s in (before, after)]
+        if all(cache[0][job] == cache[1][job] for job in _JOBS):
+            return {n: after["opcounters"][n] - before["opcounters"][n] for n in _WRITES}
 
 
 _CASES = {

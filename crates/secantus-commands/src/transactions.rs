@@ -1226,6 +1226,19 @@ impl TransactionRegistry {
             .len()
     }
 
+    /// The sessions of the catalog no command has used for `seconds`.
+    pub fn sessions_idle_for(&self, seconds: f64) -> Vec<Vec<u8>> {
+        let idle_since = (self.clock)() - seconds;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.last_use <= idle_since)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// Count of in-progress transactions (test/introspection helper).
     pub fn in_progress_count(&self) -> usize {
         self.open_transactions()

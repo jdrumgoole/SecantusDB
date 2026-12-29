@@ -518,3 +518,105 @@ def test_a_retryable_bulk_write_logs_its_session(rust_sessions: Any, mongod_sess
     insert), a batch with a failed insert as single inserts; a retry answers
     `retriedStmtIds` and logs nothing."""
     same(_bulk_writes(rust_sessions), _bulk_writes(mongod_sessions))
+
+
+_CONFIG = ("system.sessions", "transactions", "image_collection")
+
+
+def _counted(client: Any, command: dict) -> dict:
+    """What `command` moves `serverStatus.opcounters` and `top`'s counts of
+    the jobs' collections by. The counters' `command` is left out, which the
+    driver's own monitoring moves too, as are `top`'s locks and `total`,
+    which the servers' other jobs move."""
+
+    def now() -> dict:
+        counters = client.admin.command("serverStatus")["opcounters"]
+        totals = client.admin.command("top")["totals"]
+        out = {k: counters[k] for k in ("insert", "query", "update", "delete", "getmore")}
+        for coll in _CONFIG:
+            for kind in ("queries", "getmore", "update", "remove", "commands"):
+                usage = totals.get(f"config.{coll}", {}).get(kind, {"count": 0})
+                out[f"{coll}.{kind}"] = usage["count"]
+        return out
+
+    before = now()
+    assert _op_msg(client, {**command, "$db": "admin"})["ok"] == 1.0
+    after = now()
+    return {k: after[k] - before[k] for k in after if after[k] != before[k]}
+
+
+def _catalog_size(client: Any) -> int:
+    return client.admin.command("serverStatus")["logicalSessionRecordCache"]["sessionCatalogSize"]
+
+
+@pytest.mark.parametrize(
+    ("expired", "live"), [(0, 0), (0, 2), (1, 0), (3, 1), (100, 0), (101, 0), (1001, 0)]
+)
+@pytest.mark.parametrize("document", [0, 9], ids=["written", "no-op"])
+def test_the_jobs_operations_are_counted(
+    rust_sessions: Any, mongod_sessions: Any, expired: int, live: int, document: int
+) -> None:
+    """The two jobs run commands of their own, which mongod counts with
+    everyone's: the refresh one update for each session used and one delete
+    for each ended; the reaper a lookup for each thousand sessions in memory
+    and another for each thousand with a row, two deletes for each expired
+    row, and a `getMore` past the first batch. A write that changed nothing
+    leaves a session in memory and no row, and it is reaped too."""
+    refresh, reap = {"refreshLogicalSessionCacheNow": 1}, {"reapLogicalSessionCacheNow": 1}
+    got = {}
+    for name, client in (("rust", rust_sessions), ("mongod", mongod_sessions)):
+        s = _Sessions(client)
+        write = {"update": "k", "updates": [{"q": {"_id": document}, "u": {"$inc": {"z": 1}}}]}
+        s.run({"update": "k", "updates": [{"q": {"_id": 0}, "u": {}, "upsert": True}]}, "counted")
+
+        def used(n: int, s: Any = s, write: dict = write) -> list:
+            """`n` new sessions, each with a retryable write."""
+            ids = [s.new(str(i)) for i in range(n)]
+            for lsid in ids:
+                reply = s.run(write, db="counted", lsid=lsid, txnNumber=Int64(1))
+                assert reply["ok"] == 1.0, reply
+            return ids
+
+        # The rows and records of the cases before.
+        s.run(refresh)
+        for coll in ("transactions", "system.sessions"):
+            reply = s.run({"delete": coll, "deletes": [{"q": {}, "limit": 0}]}, db="config")
+            assert reply["ok"] == 1.0, reply
+        kept = used(live + 2)
+        s.run({"endSessions": kept[live:]})
+        out = {"refresh": _counted(client, refresh)}
+        s.run(reap)
+        used(expired)
+        out["in memory"] = _catalog_size(client)
+        out["reap"] = _counted(client, reap)
+        out["left in memory"] = _catalog_size(client)
+        got[name] = out
+    same(got["rust"], got["mongod"])
+
+
+@pytest.mark.parametrize("db", ["config", "local", "counted"])
+@pytest.mark.parametrize(
+    "coll",
+    ["sessions", "indexBuilds", "sharding_ddl_coordinators", "preimages", "healthlog", "other"],
+)
+def test_direct_writes_to_a_system_collection(
+    rust_sessions: Any, mongod_sessions: Any, db: str, coll: str
+) -> None:
+    """mongod lets a client write the collections it keeps its own state in,
+    each in its own database only."""
+    name = f"system.{coll}"
+    of = {"_id": {"id": 1}}
+    commands = [
+        {"insert": name, "documents": [of]},
+        {"update": name, "updates": [{"q": of, "u": {"$set": {"z": 1}}}]},
+        {"findAndModify": name, "query": of, "update": {"$set": {"z": 2}}},
+        {"delete": name, "deletes": [{"q": of, "limit": 1}]},
+    ]
+    got = {}
+    for server, client in (("rust", rust_sessions), ("mongod", mongod_sessions)):
+        replies = [_op_msg(client, {**c, "$db": db}) for c in commands]
+        got[server] = [
+            {k: v for k, v in r.items() if k in ("n", "nModified", "ok", "code", "errmsg", "value")}
+            for r in replies
+        ]
+    same(got["rust"], got["mongod"])

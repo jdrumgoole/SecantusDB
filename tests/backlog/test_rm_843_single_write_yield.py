@@ -30,7 +30,35 @@ from tests.mongod_live.test_interrupts import DB, SLOW_EXPR, Slow
 pytestmark = pytest.mark.backlog_fixed("RM-843")
 
 HIT = {"$set": {"hit": 1}}
-PER_DOC = 0.4
+
+#: How long the first document takes to test, in seconds, and how far into it
+#: the other command is sent. The rest of the scan is short. The documents are
+#: sized from a timing, which a busy machine makes too long and so the
+#: documents too small, by several times on a 4-core CI runner: the command
+#: must still find the first one under test.
+FIRST_DOC = 1.2
+SENT_AT = 0.2
+REST = 0.05
+
+
+def _seed(slow: Slow, first: float) -> None:
+    """Three documents: `_id` 0 slow to test, the others quick."""
+    slow.seed(3, REST)
+    outer = max(1, int(slow.outer * first / 2.0))
+    slow.run({"update": "c", "updates": [{"q": {"_id": 0}, "u": {"$set": {"outer": outer}}}]})
+
+
+def _wait_until_running(slow: Slow, command: dict) -> None:
+    """Until `command` is listed as running, then `SENT_AT` more."""
+    name = next(iter(command))
+    ops = {"update": "update", "delete": "remove", "findAndModify": "command"}
+    match = {"active": True, "op": ops[name], "ns": f"{DB}.c"}
+    listed = {"aggregate": 1, "pipeline": [{"$currentOp": {}}, {"$match": match}], "cursor": {}}
+    deadline = time.monotonic() + 20
+    while not slow.run(listed, db="admin")["cursor"]["firstBatch"]:
+        assert time.monotonic() < deadline, f"{name} was never seen running"
+        time.sleep(0.01)
+    time.sleep(SENT_AT)
 
 
 def _slow_and(test: dict, **fields: Any) -> dict:
@@ -60,9 +88,10 @@ LOW = _slow_and({"$lt": ["$n", 50]})
 MISSED_BY_INDEX = _slow_and({"$eq": [{"$add": ["$n", 0]}, 95]}, n={"$gte": 0})
 LOW_BY_INDEX = _slow_and({"$lt": ["$n", 50]}, n={"$gte": 0})
 
+# No upsert: `$expr`, which makes these slow, is refused in one (224, compared
+# in `tests/mongod_live/test_upsert_refusals.py`); racing upserts are below.
 WRITES = {
     "update": _update(MISSED),
-    "upsert": _update(MISSED, upsert=True),
     "delete": _delete(MISSED, 1),
     "modify": _modify(MISSED, update=HIT),
     "modify-remove": _modify(MISSED, remove=True),
@@ -112,7 +141,7 @@ def _during(client: Any, write: str, meanwhile: str) -> dict:
     document of three."""
     slow = Slow(client)
     client[DB].drop_collection("d")
-    slow.seed(3, PER_DOC)
+    _seed(slow, FIRST_DOC)
     for i in range(3):
         client[DB].c.update_one({"_id": i}, {"$set": {"n": i * 10 + 5}})
     if write.endswith("-index"):
@@ -120,7 +149,7 @@ def _during(client: Any, write: str, meanwhile: str) -> dict:
     out: dict = {}
     thread = threading.Thread(target=lambda: out.update(reply=slow.run(WRITES[write])))
     thread.start()
-    time.sleep(PER_DOC * 0.6)
+    _wait_until_running(slow, WRITES[write])
     command = MEANWHILE[meanwhile]
     other = slow.run(command, db="admin" if meanwhile == "rename" else DB)
     thread.join()
@@ -174,7 +203,7 @@ TXN_WRITES = {
 
 def _beside_a_transaction(client: Any, write: str, meanwhile: str) -> dict:
     slow = Slow(client)
-    slow.seed(3, PER_DOC)
+    _seed(slow, 2 * FIRST_DOC)
 
     def txn() -> dict:
         lsid = {"id": Binary(uuid.uuid4().bytes, 4)}
@@ -188,7 +217,7 @@ def _beside_a_transaction(client: Any, write: str, meanwhile: str) -> dict:
 
     thread = threading.Thread(target=run)
     thread.start()
-    time.sleep(PER_DOC * 0.6)
+    _wait_until_running(slow, TXN_WRITES[write])
     commits = []
     if meanwhile == "insert":
         other = slow.run(_insert(99, 95))
