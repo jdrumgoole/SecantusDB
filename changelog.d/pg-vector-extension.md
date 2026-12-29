@@ -25,3 +25,9 @@ by AVX2, AVX-512 or NEON code chosen at run time.
   sends it, no longer leaves the client waiting after `CopyDone`.
 - A parameter whose type is an extension's or a user's is described with that
   type's oid, not `text`'s.
+- An extension's operators and functions are described with their schemas when
+  the search path does not reach them (`pg_describe_object`, `regprocedure`,
+  `\dx+`), and a view's column over a user's or an extension's base type has
+  that type's storage in `pg_attribute`.
+- A sorted, unfiltered scan no longer counts its table first for the
+  statistics views.

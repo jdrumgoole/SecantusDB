@@ -659,6 +659,12 @@ select count(distinct v) from g;
 select distinct v from g limit 1;
   22000: different vector dimensions 2 and 1
 drop table g;
+-- A vector no row changes is one constant in the plan.
+explain (costs off) select id from t2 order by v <-> (array_fill(1.0, array[3]))::vector limit 2;
+  Limit
+    ->  Sort
+          Sort Key: ((v <-> '[1,1,1]'::vector))
+          ->  Seq Scan on t2
 -- In functions.
 create or replace function pf2(q vector(3)) returns text language plpgsql as $$ begin return pg_typeof(q); end $$;
 select pf2('[3,4,0]');
@@ -808,9 +814,43 @@ select '[1]'::ext.vector <-> '[2]';
 select '[1]'::ext.vector operator(ext.<->) '[2]';
   1
 create table t5 (v ext.vector(3));
+insert into t5 values ('[1,2,3]');
+select ext.avg(v), ext.sum(v), pg_typeof(ext.avg(v)) from t5;
+  [1,2,3] | [1,2,3] | ext.vector
+select avg(v) from t5;
+  42883: function avg(ext.vector) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+  position: 8
+select ext.avg(1);
+  42883: function ext.avg(integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+  position: 8
+select pg_catalog.avg(v) from t5;
+  42883: function pg_catalog.avg(ext.vector) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+  position: 8
+select format_type(atttypid, atttypmod) from pg_attribute where attrelid = 't5'::regclass and attnum = 1;
+  ext.vector(3)
+select pg_describe_object(classid, objid, 0) from pg_depend d join pg_operator o on o.oid = objid where refclassid = 'pg_extension'::regclass and classid = 'pg_operator'::regclass and deptype = 'e' and oprname = '<->';
+  operator ext.<->(ext.vector,ext.vector)
+select 'ext.l2_distance'::regproc::regprocedure;
+  ext.l2_distance(ext.vector,ext.vector)
 set search_path=public,ext;
 select '[1]'::vector <-> '[2]';
   1
+select format_type(atttypid, atttypmod) from pg_attribute where attrelid = 't5'::regclass and attnum = 1;
+  vector(3)
+select 'ext.l2_distance'::regproc::regprocedure;
+  l2_distance(vector,vector)
+create view v5 as select v + v as s, l2_distance(v, v) as d, l2_distance(v, v + v) as e from t5;
+select format_type(atttypid, atttypmod), attstorage from pg_attribute where attrelid = 'v5'::regclass order by attnum;
+  vector | e
+  double precision | p
+  double precision | p
+select * from v5;
+  [2,4,6] | 0 | 3.7416573867739413
+delete from t5;
+drop view v5;
 insert into t5 values ('[1,2,3]');
 select v <-> '[1,1,1]' from t5;
   2.23606797749979
