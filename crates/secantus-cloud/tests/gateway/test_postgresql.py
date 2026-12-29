@@ -9,9 +9,10 @@ import time
 
 import psycopg
 import pytest
-from conftest import wait_for
 from psycopg import errors
 from psycopg.conninfo import make_conninfo
+
+from conftest import wait_for
 
 
 def test_create_connect_sleep_and_wake(gateway):
@@ -26,9 +27,7 @@ def test_create_connect_sleep_and_wake(gateway):
         assert gateway.state(database) == "asleep"
         with pytest.raises(errors.AdminShutdown) as error:
             connection.execute("select 1")
-        assert str(error.value).startswith(
-            "terminating connection due to administrator command"
-        )
+        assert str(error.value).startswith("terminating connection due to administrator command")
     with gateway.pg(database) as connection:
         assert connection.execute("select * from t").fetchall() == [(1, "one")]
     assert gateway.stats()["wakes"] == 2

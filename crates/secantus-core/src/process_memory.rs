@@ -101,6 +101,11 @@ pub fn exhausted() -> bool {
     !room_for(0)
 }
 
+/// Whether this process has a limit of its own.
+pub fn limited() -> bool {
+    WATCH.get().is_some()
+}
+
 /// Whether the operation running on this thread may take `bytes` more, asked
 /// before it makes one value of a size that matters. If not, it must end.
 pub fn room_for(bytes: usize) -> bool {

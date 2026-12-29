@@ -1620,7 +1620,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let input_len = input.len();
     // What a `$facet` is fed, for the stages of its pipelines to be run
     // one at a time (see [`FacetShape::ticks`]).
-    let facet_input = faceted.as_ref().map(|_| input.clone());
+    let facet_input = faceted
+        .as_ref()
+        .map(|_| secantus_core::aggregate::copied(&input))
+        .transpose()?;
     // The stages after a closing `$group` tick by how many groups it
     // passes on, and a `$match`, `$redact` or `$unwind` among them by what
     // it passes on for each (RM-360): the run keeps both.
@@ -4382,6 +4385,8 @@ pub(crate) fn run_segmented(
     // Whether the stage now at is one the slot-based engine runs, as the
     // markers [`secantus_core::sbe::mark`] put in the pipeline say.
     let mut in_sbe = false;
+    // The stages a `$lookup` ran as it went.
+    let mut ran = 0usize;
     for (at, stage) in pipeline.iter().enumerate() {
         let name = stage_name(stage);
         if name == secantus_core::sbe::ENGINE_STAGE {
@@ -4392,7 +4397,9 @@ pub(crate) fn run_segmented(
                 Some(Bson::Boolean(true))
             );
         }
-        if name == "$documents" {
+        if ran > 0 {
+            ran -= 1;
+        } else if name == "$documents" {
             // `$documents: [<expr>, …]` is a source stage: it ignores its input
             // and emits the (evaluated) array as the new document stream. mongod
             // only allows it first in a collectionless aggregate; run any buffered
@@ -4491,6 +4498,43 @@ pub(crate) fn run_segmented(
             let _ahead =
                 (name == "$facet").then(|| secantus_core::aggregate::facet_ahead(&pipeline[..at]));
             let before = docs.len();
+            // A `$sort` or a window behind a `$lookup` the slot-based engine
+            // ran counts each joined document as it was built.
+            let counted_as_built = name == "$lookup"
+                && in_sbe
+                && pipeline[at + 1..].iter().any(|s| {
+                    matches!(
+                        stage_name(s),
+                        "$sort" | "$setWindowFields" | "$_internalSetWindowFields"
+                    )
+                });
+            // The stages that can take some of a `$lookup`'s documents
+            // before it has made the rest.
+            let behind = pipeline[at + 1..]
+                .iter()
+                .take_while(|s| {
+                    stage_name(s) == secantus_core::sbe::ENGINE_STAGE
+                        || secantus_core::aggregate::is_per_document(s)
+                })
+                .count();
+            let can_go = name == "$lookup"
+                && behind > 0
+                && (!counted_as_built || secantus_core::process_memory::limited());
+            let mut onward = Onward {
+                run: can_go.then(|| {
+                    let stages = &pipeline[at + 1..=at + behind];
+                    let later = &pipeline[at + 1 + behind..];
+                    let ns = &ns;
+                    let engine = secantus_core::sbe::active();
+                    Box::new(move |docs, last: bool| {
+                        let _after = secantus_core::aggregate::downstream(later);
+                        // The rest are joined in the engine the stage is of.
+                        let _engine = (!last).then(|| secantus_core::sbe::enter(engine));
+                        core_run(docs, stages, vars, collation, Some(ns))
+                    }) as OnwardRun<'_>
+                }),
+                went: false,
+            };
             secantus_core::aggregate::set_left_stores(None);
             docs = apply_storage_stage(
                 name,
@@ -4502,7 +4546,13 @@ pub(crate) fn run_segmented(
                 storage,
                 collation,
                 bypass,
+                &mut onward,
             )?;
+            if onward.went {
+                ran = behind;
+                carried = None;
+                continue;
+            }
             // A `$unionWith` passes the documents ahead of it on as they
             // are and adds those its pipeline made, each as stored.
             let added = secantus_core::aggregate::take_left_stores();
@@ -4517,15 +4567,7 @@ pub(crate) fn run_segmented(
                 // stages after it each document as SBE built it (a `makeObj`
                 // of the record and the joined array), which a `$sort` or a
                 // window then counts: not as BSON read (RM-827).
-                ("$lookup", _, _)
-                    if in_sbe
-                        && pipeline[at + 1..].iter().any(|s| {
-                            matches!(
-                                stage_name(s),
-                                "$sort" | "$setWindowFields" | "$_internalSetWindowFields"
-                            )
-                        }) =>
-                {
+                ("$lookup", _, _) if counted_as_built => {
                     // The scan under it projects what the pipeline reads
                     // and the joins' local fields, so only those are in the
                     // record SBE builds the document over.
@@ -4716,7 +4758,9 @@ fn core_run(
     // aggregations. `may_name_runtime_error` scans the pipeline SPEC for the
     // shapes that can actually fail this way.
     let nameable = secantus_core::aggregate::may_name_runtime_error(stages);
-    let saved = nameable.then(|| docs.clone());
+    let saved = nameable
+        .then(|| secantus_core::aggregate::copied(&docs))
+        .transpose()?;
     secantus_core::aggregate::apply_pipeline(docs, stages, vars, collation).map_err(|fault| {
         // The engine can now name the error itself, which is the common case for
         // a bad ARGUMENT (`{$round: ["$n", 1.5]}`, `{$range: [0, 5, 0]}`,
@@ -5092,14 +5136,177 @@ fn budget_error(f: secantus_core::fallback::Fallback) -> CommandError {
     )
 }
 
+/// Runs the stages behind a `$lookup` on some of its documents; `true` for
+/// the last of them.
+type OnwardRun<'a> =
+    Box<dyn FnMut(Vec<Document>, bool) -> Result<Vec<Document>, CommandError> + 'a>;
+
+/// Where a `$lookup` can hand on what it has made.
+///
+/// mongod joins a document when the stage behind asks for one, so it holds
+/// one joined document at a time. Here a stage makes all of its documents
+/// before the next one runs, which for a `$lookup` is each outer document
+/// with every match in it. Past [`HANDED_ON`] of those the per-document
+/// stages behind it run on what there is, before the rest is made.
+struct Onward<'a> {
+    run: Option<OnwardRun<'a>>,
+    /// The stages behind have run, on every document.
+    went: bool,
+}
+
+const HANDED_ON: usize = 16 << 20;
+
+/// What a `$lookup` makes, handed on as it grows.
+struct Joins<'a, 'b> {
+    held: Vec<Document>,
+    bytes: usize,
+    done: Vec<Document>,
+    onward: &'a mut Onward<'b>,
+}
+
+impl<'a, 'b> Joins<'a, 'b> {
+    fn new(onward: &'a mut Onward<'b>) -> Self {
+        Joins {
+            held: Vec::new(),
+            bytes: 0,
+            done: Vec::new(),
+            onward,
+        }
+    }
+
+    /// `doc` with `joined` at `as_field`. They come to `bytes`.
+    fn push(
+        &mut self,
+        mut doc: Document,
+        as_field: &str,
+        joined: Vec<Document>,
+        bytes: usize,
+    ) -> Result<(), CommandError> {
+        let joined = Bson::Array(joined.into_iter().map(Bson::Document).collect());
+        set_field_path(&mut doc, as_field, joined);
+        self.held.push(doc);
+        self.bytes += bytes;
+        JOINED.with(|j| j.set(j.get() + bytes));
+        if self.bytes > HANDED_ON {
+            if let Some(run) = self.onward.run.as_mut() {
+                self.onward.went = true;
+                self.bytes = 0;
+                self.done
+                    .extend(run(std::mem::take(&mut self.held), false)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<Document>, CommandError> {
+        match self.onward.run.as_mut() {
+            Some(run) if self.onward.went => {
+                self.done.extend(run(self.held, true)?);
+                Ok(self.done)
+            }
+            _ => Ok(self.held),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pools {
+    documents: std::collections::HashMap<(String, String), std::rc::Rc<Vec<Document>>>,
+    /// The `$lookup`s that read once for all outer documents and have, by
+    /// their `from` and `as`.
+    read: std::collections::HashSet<(String, String, String)>,
+}
+
+thread_local! {
+    /// The bytes the `$lookup`s on this thread have joined
+    /// ([`take_joined`]).
+    static JOINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The collections `$lookup`s on this thread have read whole, while
+    /// something keeps them ([`keep_pools`]).
+    static POOLS: std::cell::RefCell<Option<Pools>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The bytes joined on this thread since this was last asked.
+pub(crate) fn take_joined() -> usize {
+    JOINED.with(|j| j.replace(0))
+}
+
+/// Until this drops, a collection a `$lookup` reads whole is read once,
+/// however few documents each run of the stage is given.
+pub(crate) struct KeepPools(Option<Pools>);
+
+pub(crate) fn keep_pools() -> KeepPools {
+    KeepPools(POOLS.with(|p| p.replace(Some(Pools::default()))))
+}
+
+impl Drop for KeepPools {
+    fn drop(&mut self) {
+        POOLS.with(|p| p.replace(self.0.take()));
+    }
+}
+
+/// Whether this is the first run of a `$lookup` whose one read of `from`
+/// serves all outer documents, while the pools are kept.
+fn first_read(db: &str, from: &str, as_field: &str) -> bool {
+    POOLS.with(|p| {
+        p.borrow_mut().as_mut().is_none_or(|pools| {
+            pools
+                .read
+                .insert((db.to_string(), from.to_string(), as_field.to_string()))
+        })
+    })
+}
+
+/// Every document of `from`, read once while the pools are kept.
+fn pool_of(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    from: &str,
+    collation: Option<&Collation>,
+) -> Result<std::rc::Rc<Vec<Document>>, CommandError> {
+    let key = (db.to_string(), from.to_string());
+    if let Some(held) = POOLS.with(|p| p.borrow().as_ref()?.documents.get(&key).cloned()) {
+        return Ok(held);
+    }
+    let all = collection_documents(storage, db, from, &Document::new(), collation)?;
+    let all = std::rc::Rc::new(all);
+    POOLS.with(|p| {
+        if let Some(pools) = p.borrow_mut().as_mut() {
+            pools.documents.insert(key, all.clone());
+        }
+    });
+    Ok(all)
+}
+
+/// Whether `from` is too large to be held for a join, and is queried for each
+/// outer document instead. mongod holds a collection of at most 100 MB in a
+/// hash join (`internalQueryCollectionMaxDataSizeBytesToChooseHashJoin`); one
+/// with a limit on its memory holds less.
+fn too_large_to_pool(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    from: &str,
+) -> Result<bool, CommandError> {
+    if crate::views::is_view(storage, db, from) {
+        return Ok(false);
+    }
+    let most = if secantus_core::process_memory::limited() {
+        32 << 20
+    } else {
+        100 << 20
+    };
+    let sizes = storage.collection_sizes(db, from).map_err(command_error)?;
+    Ok(sizes.data_size > most)
+}
+
 /// The documents a `$lookup` joins to one outer document, held to mongod's
-/// 100 MiB for one result (RM-211).
-fn lookup_budget(joined: &[Document], from: &str) -> Result<(), CommandError> {
+/// 100 MiB for one result (RM-211). Answers what they come to.
+fn lookup_budget(joined: &[Document], from: &str) -> Result<usize, CommandError> {
     let mut used = 0usize;
     for (n, d) in joined.iter().enumerate() {
         secantus_core::memlimit::lookup_add(&mut used, n, d, from).map_err(budget_error)?;
     }
-    Ok(())
+    Ok(used)
 }
 
 /// Dispatch one storage-backed stage.
@@ -5114,6 +5321,7 @@ fn apply_storage_stage(
     storage: &dyn crate::storage::Storage,
     collation: Option<&Collation>,
     bypass_validation: bool,
+    onward: &mut Onward<'_>,
 ) -> Result<Vec<Document>, CommandError> {
     match name {
         "$lookup" => {
@@ -5137,7 +5345,7 @@ fn apply_storage_stage(
                     ));
                 }
             }
-            apply_lookup(spec, docs, db, vars, storage, collation)
+            apply_lookup(spec, docs, db, vars, storage, collation, onward)
         }
         "$graphLookup" => apply_graph_lookup(spec, docs, db, vars, storage),
         "$facet" => apply_facet(spec, docs, db, coll, vars, storage, collation),
@@ -5256,6 +5464,7 @@ fn apply_lookup(
     vars: &Vars,
     storage: &dyn crate::storage::Storage,
     collation: Option<&Collation>,
+    onward: &mut Onward<'_>,
 ) -> Result<Vec<Document>, CommandError> {
     let spec = spec
         .and_then(Bson::as_document)
@@ -5295,6 +5504,7 @@ fn apply_lookup(
                 vars,
                 storage,
                 collation,
+                onward,
             );
         }
         return Err(CommandError::new(
@@ -5358,7 +5568,7 @@ fn apply_lookup(
         // mongod puts the `localField` / `foreignField` match right after the
         // `$documents` that make the candidates, ahead of the rest.
         let (source, rest) = sub.split_at(sub.len().min(1));
-        let mut out = Vec::with_capacity(docs.len());
+        let mut out = Joins::new(onward);
         for doc in docs {
             let sub_vars = bind(&doc)?;
             let _sub = InSubPipeline::enter(SubPipeline::Lookup);
@@ -5380,13 +5590,10 @@ fn apply_lookup(
                 made = lookup_joined(&made, &lookup_filter(&doc, lf, ff), collation)?;
             }
             let joined = run(made, rest)?;
-            lookup_budget(&joined, COLLECTIONLESS_COLL)?;
-            let mut new = doc;
-            let arr = Bson::Array(joined.into_iter().map(Bson::Document).collect());
-            set_field_path(&mut new, as_field, arr);
-            out.push(new);
+            let bytes = lookup_budget(&joined, COLLECTIONLESS_COLL)?;
+            out.push(doc, as_field, joined, bytes)?;
         }
-        return Ok(out);
+        return out.finish();
     };
 
     // A collectionless `aggregate` holds no lock, so each read of `from`
@@ -5421,7 +5628,10 @@ fn apply_lookup(
                 .and_then(|p| p.first())
                 .is_some_and(|first| uses_variable(first, let_spec));
         let once = !correlated || (sub_pipeline.is_none() && secantus_core::sbe::active());
-        let take = if once { 1 } else { docs.len() };
+        let take = match once {
+            true => usize::from(first_read(db, from, as_field)),
+            false => docs.len(),
+        };
         for doc in docs.iter().take(take) {
             let mut stages: Vec<Bson> = Vec::new();
             if let Some((lf, ff)) = joins {
@@ -5444,26 +5654,24 @@ fn apply_lookup(
         }
     }
 
+    let query_each = local_field.is_some()
+        && foreign_field.is_some()
+        && !docs.is_empty()
+        && too_large_to_pool(storage, db, from)?;
     // Index-driven simple form: with no sub-pipeline and an index that leads
     // with `foreignField`, each outer document's query runs on the foreign
     // collection, and `as` is in the order it returns (index order).
     if sub_pipeline.is_none() {
         if let (Some(lf), Some(ff)) = (local_field, foreign_field) {
-            if foreign_field_has_leading_index(storage, db, from, ff)? {
-                let mut out = Vec::with_capacity(docs.len());
+            if query_each || foreign_field_has_leading_index(storage, db, from, ff)? {
+                let mut out = Joins::new(onward);
                 for doc in docs {
                     let filter = lookup_filter(&doc, lf, ff);
                     let joined = collection_documents(storage, db, from, &filter, collation)?;
-                    lookup_budget(&joined, from)?;
-                    let mut new = doc;
-                    set_field_path(
-                        &mut new,
-                        as_field,
-                        Bson::Array(joined.into_iter().map(Bson::Document).collect()),
-                    );
-                    out.push(new);
+                    let bytes = lookup_budget(&joined, from)?;
+                    out.push(doc, as_field, joined, bytes)?;
                 }
-                return Ok(out);
+                return out.finish();
             }
         }
     }
@@ -5519,13 +5727,16 @@ fn apply_lookup(
     }
     let searched_rest = searched.as_ref().map(|found| found.rest.clone());
     let sub_pipeline = searched_rest.as_ref().or(sub_pipeline);
-    // Materialise the foreign collection once (the whole join's candidate pool).
-    let foreign: Vec<Document> = match searched {
-        Some(found) => found.docs,
-        None => collection_documents(storage, db, from, &Document::new(), collation)?,
+    // Materialise the foreign collection once (the whole join's candidate
+    // pool), unless each outer document's part of it is asked for.
+    let query_each = query_each && searched.is_none();
+    let foreign = match searched {
+        Some(found) => std::rc::Rc::new(found.docs),
+        None if query_each => std::rc::Rc::default(),
+        None => pool_of(storage, db, from, collation)?,
     };
 
-    let mut out = Vec::with_capacity(docs.len());
+    let mut out = Joins::new(onward);
     for doc in docs {
         let joined: Vec<Document> = if let Some(sub) = sub_pipeline {
             // Pipeline form: bind `let` vars against the outer doc, pick the
@@ -5534,10 +5745,14 @@ fn apply_lookup(
             // pipeline over them.
             let sub_vars = bind(&doc)?;
             let candidates: Vec<Document> = match (local_field, foreign_field) {
+                (Some(lf), Some(ff)) if query_each => {
+                    let filter = lookup_filter(&doc, lf, ff);
+                    collection_documents(storage, db, from, &filter, collation)?
+                }
                 (Some(lf), Some(ff)) => {
                     lookup_joined(&foreign, &lookup_filter(&doc, lf, ff), collation)?
                 }
-                _ => foreign.clone(),
+                _ => secantus_core::aggregate::copied(&foreign)?,
             };
             let _sub = InSubPipeline::enter(SubPipeline::Lookup);
             run_segmented(
@@ -5559,13 +5774,10 @@ fn apply_lookup(
                 .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
             lookup_joined(&foreign, &lookup_filter(&doc, lf, ff), collation)?
         };
-        lookup_budget(&joined, from)?;
-        let mut new = doc;
-        let arr = Bson::Array(joined.into_iter().map(Bson::Document).collect());
-        set_field_path(&mut new, as_field, arr);
-        out.push(new);
+        let bytes = lookup_budget(&joined, from)?;
+        out.push(doc, as_field, joined, bytes)?;
     }
-    Ok(out)
+    out.finish()
 }
 
 /// Whether the foreign collection has an index whose *leading* column is `field`
@@ -5745,7 +5957,7 @@ fn apply_facet(
         let _ahead = secantus_core::aggregate::facet_ahead(&ahead);
         let before = secantus_core::memlimit::sorted_so_far();
         let res = run_segmented(
-            docs.clone(),
+            secantus_core::aggregate::copied(&docs)?,
             sub_pipeline,
             db,
             coll,
@@ -6076,6 +6288,7 @@ fn graph_walk(
             let target = secantus_core::get_path(fdoc, connect_to);
             if graph_values_match(&value, target) {
                 seen.insert(id_key);
+                secantus_core::deadline::check_memory()?;
                 let mut nd = fdoc.clone();
                 if let Some(df) = depth_field {
                     nd.insert(df, Bson::Int64(depth));
@@ -6182,6 +6395,7 @@ fn lookup_joined(
         let matched =
             query::matches(doc, filter, &vars, collation).map_err(crate::ts_store::match_error)?;
         if matched {
+            secantus_core::deadline::check_memory()?;
             joined.push(doc.clone());
         }
     }

@@ -1,12 +1,14 @@
 """The HTTP control API."""
 
+import http.client
 import re
 import shutil
 
 import psycopg
 import pymongo
 import pytest
-from conftest import with_port
+
+from conftest import TOKEN, wait_for, with_port
 
 
 def test_every_path_wants_the_token(gateway):
@@ -33,6 +35,22 @@ def test_a_databases_life(gateway):
     gone = gateway.ask("DELETE", f"/v1/databases/{made['id']}")
     assert gone.body == {"id": made["id"], "deleted": True}
     assert gateway.ask("DELETE", f"/v1/databases/{made['id']}").status == 404
+
+
+def test_a_deletion_nobody_waits_for_is_finished(start, monkeypatch):
+    monkeypatch.setenv("SECANTUS_CLOUD_STORE_DELAY_MS", "50,1")
+    gateway = start()
+    made = gateway.create("postgresql")
+    with gateway.pg(made) as connection:
+        for n in range(20):
+            connection.execute(f"create table t{n}(a int primary key)")
+    asking = http.client.HTTPConnection("127.0.0.1", gateway.ports["api"])
+    path = f"/v1/databases/{made['id']}"
+    asking.request("DELETE", path, headers={"Authorization": f"Bearer {TOKEN}"})
+    wait_for(lambda: gateway.state(made) == "deleting")
+    asking.close()
+    wait_for(lambda: gateway.ask("GET", path).status == 404, 10)
+    assert [p.name for p in (gateway.home / "store").iterdir() if (p / "seg").exists()] == []
 
 
 def test_listing_in_pages(gateway):
@@ -82,7 +100,6 @@ def test_what_a_branch_can_be_of(gateway):
     assert branch.status == 201
     assert branch.body["id"] != made["id"]
     assert gateway.stats()["databases"] == 2
-
 
 
 @pytest.mark.parametrize("engine", ["mongodb", "postgresql"])

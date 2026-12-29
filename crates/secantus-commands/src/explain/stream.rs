@@ -1971,7 +1971,10 @@ impl Stage {
                         all.push(m);
                     }
                     if let Some(kept) = kept {
-                        *kept = all.iter().filter_map(|m| m.doc.clone()).collect();
+                        for doc in all.iter().filter_map(|m| m.doc.as_ref()) {
+                            secantus_core::deadline::check_memory().map_err(|_| out_of_time())?;
+                            kept.push(doc.clone());
+                        }
                     }
                     let (out, counted) = sort_members(
                         cx,

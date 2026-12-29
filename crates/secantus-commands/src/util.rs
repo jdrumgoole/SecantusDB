@@ -411,8 +411,9 @@ pub(crate) fn docs_to_bson(batch: Vec<Vec<u8>>) -> Result<Vec<Bson>, CommandErro
 /// `secantus-core` engines, e.g. the aggregation pipeline).
 pub(crate) fn decode_docs(batch: Vec<Vec<u8>>) -> Result<Vec<Document>, CommandError> {
     batch
-        .iter()
+        .into_iter()
         .map(|b| {
+            secantus_core::deadline::check_memory()?;
             secantus_core::bsondoc::from_bytes(b.as_slice()).map_err(|e| {
                 CommandError::new(
                     1,
@@ -444,9 +445,10 @@ pub(crate) fn decode_docs_minimal(
     fields: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<Document>, CommandError> {
     batch
-        .iter()
+        .into_iter()
         .map(|b| {
-            secantus_core::bsondoc::fields(b, |key| fields.contains(key))
+            secantus_core::deadline::check_memory()?;
+            secantus_core::bsondoc::fields(&b, |key| fields.contains(key))
                 .map_err(minimal_decode_err)
         })
         .collect()
@@ -455,35 +457,25 @@ pub(crate) fn decode_docs_minimal(
 /// Encode owned `Document`s back to bytes (for the cursor / storage seam).
 /// [`encode_docs`] without taking ownership.
 pub(crate) fn encode_docs_ref(docs: &[Document]) -> Result<Vec<Vec<u8>>, CommandError> {
-    docs.iter()
-        .map(|d| {
-            let mut v = Vec::new();
-            crate::bsondoc::write(d, &mut v).map_err(|e| {
-                CommandError::new(
-                    1,
-                    "InternalError",
-                    format!("failed to encode document: {e}"),
-                )
-            })?;
-            Ok(v)
-        })
-        .collect()
+    docs.iter().map(encode_kept).collect()
 }
 
+/// Each document is freed as its bytes are made.
 pub(crate) fn encode_docs(docs: Vec<Document>) -> Result<Vec<Vec<u8>>, CommandError> {
-    docs.iter()
-        .map(|d| {
-            let mut v = Vec::new();
-            crate::bsondoc::write(d, &mut v).map_err(|e| {
-                CommandError::new(
-                    1,
-                    "InternalError",
-                    format!("failed to encode document: {e}"),
-                )
-            })?;
-            Ok(v)
-        })
-        .collect()
+    docs.into_iter().map(|d| encode_kept(&d)).collect()
+}
+
+fn encode_kept(doc: &Document) -> Result<Vec<u8>, CommandError> {
+    secantus_core::deadline::check_memory()?;
+    let mut v = Vec::new();
+    crate::bsondoc::write(doc, &mut v).map_err(|e| {
+        CommandError::new(
+            1,
+            "InternalError",
+            format!("failed to encode document: {e}"),
+        )
+    })?;
+    Ok(v)
 }
 
 /// mongod's wrapper for an EXECUTION-time update error.

@@ -227,8 +227,11 @@ fn the_second_writer_is_fenced_and_acknowledges_nothing() {
     assert!(matches!(b.sync(), Err(Error::Fenced { segment: 1 })));
     assert!(matches!(b.sync(), Err(Error::Fenced { .. })));
     assert!(b.write_at(fb, 0, b"again").is_err());
+    assert!(matches!(b.lost(), Some(Error::Fenced { segment: 1 })));
     a.write_at(fa, 0, b"still").unwrap();
     a.sync().unwrap();
+    a.close().unwrap();
+    assert!(a.lost().is_none(), "closed on purpose");
     let c = open("c");
     let mut out = [0; 6];
     c.read_at(c.find("x").unwrap(), 0, &mut out).unwrap();
@@ -483,6 +486,201 @@ impl ObjectStore for Forgetful {
     fn delete(&self, key: &str) -> Result<()> {
         self.inner.delete(key)
     }
+}
+
+/// A store that is slow to say that an index was written.
+struct SlowIndex(FileStore);
+impl SlowIndex {
+    fn after<T>(key: &str, done: Result<T>) -> Result<T> {
+        if key.contains("/idx/") {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        done
+    }
+}
+impl ObjectStore for SlowIndex {
+    fn create(&self, key: &str, data: &[u8]) -> Result<Created> {
+        Self::after(key, self.0.create(key, data))
+    }
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        Self::after(key, self.0.put(key, data))
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.0.get(key)
+    }
+    fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.0.get_range(key, offset, len)
+    }
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        self.0.list(prefix, after, limit)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.0.delete(key)
+    }
+}
+
+/// The index taken every 512 segments is saved after the sync that made it
+/// due has returned, so a close can come while it is on its way. Saved a
+/// second time, it named leaves only the first had.
+#[test]
+fn a_close_waits_for_an_index_on_its_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SlowIndex(FileStore::new(dir.path().join("s")).unwrap()));
+    create(&*store, "v").unwrap();
+    let v = Volume::open(store.clone(), "v", &options(&dir.path().join("a"), None)).unwrap();
+    let f = v.create_file("x").unwrap();
+    let mut model = vec![0; 511 * 100 + 1];
+    for i in 0..512usize {
+        model[i * 100] = i as u8;
+        v.write_at(f, i as u64 * 100, &[i as u8; 1]).unwrap();
+        v.sync().unwrap();
+    }
+    assert_eq!(v.durable(), 512, "a segment for each sync");
+    v.close().unwrap();
+    let again = Volume::open(store.clone(), "v", &options(&dir.path().join("b"), None)).unwrap();
+    let mut out = vec![1; model.len()];
+    again
+        .read_at(again.find("x").unwrap(), 0, &mut out)
+        .unwrap();
+    assert!(out == model);
+}
+
+/// An index already there is never replaced: whoever read its root is about
+/// to read its leaves.
+#[test]
+fn an_index_is_written_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = FileStore::new(dir.path().join("s")).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(FileStore::new(dir.path().join("s")).unwrap());
+    let index = |seq: u64| format!("v/idx/{:016x}", u64::MAX - seq);
+    let cache = |name: &str| options(&dir.path().join(name), None);
+    let write = |v: &Volume, name: &str, byte: u8| {
+        let f = v
+            .find(name)
+            .map_or_else(|| v.create_file(name), Ok)
+            .unwrap();
+        v.write_at(f, 0, &[byte; 5000]).unwrap();
+        v.sync().unwrap();
+    };
+    create(&*store, "v").unwrap();
+    let v = Volume::open(store.clone(), "v", &cache("a")).unwrap();
+    write(&v, "x", 1);
+    assert_eq!(v.close().unwrap(), 1);
+    let v = Volume::open(store.clone(), "v", &cache("b")).unwrap();
+    write(&v, "y", 2);
+    drop(v);
+
+    // Read from the first segment on, the index at 2 has every leaf in it;
+    // read from the index at 1, only the new one.
+    let first = files.get(&index(1)).unwrap().unwrap();
+    files.delete(&index(1)).unwrap();
+    let v = Volume::open(store.clone(), "v", &cache("c")).unwrap();
+    assert_eq!(v.close().unwrap(), 2);
+    let whole = files.get(&index(2)).unwrap().unwrap();
+    files.delete(&index(2)).unwrap();
+    files.put(&index(1), &first).unwrap();
+
+    let v = Volume::open(store.clone(), "v", &cache("d")).unwrap();
+    files.put(&index(2), &whole).unwrap();
+    assert_eq!(v.close().unwrap(), 2);
+    assert!(files.get(&index(2)).unwrap().unwrap() == whole);
+    // On the same host, from what the close left, and on another.
+    for (name, head) in [("d", Some(2)), ("e", None)] {
+        let v = Volume::open(store.clone(), "v", &options(&dir.path().join(name), head)).unwrap();
+        for (file, byte) in [("x", 1), ("y", 2)] {
+            let mut out = [0; 5000];
+            v.read_at(v.find(file).unwrap(), 0, &mut out).unwrap();
+            assert_eq!(out, [byte; 5000], "{name} {file}");
+        }
+    }
+}
+
+/// A store whose listing passes a name just before it is made.
+struct Overlooks {
+    inner: FileStore,
+    name: String,
+}
+impl ObjectStore for Overlooks {
+    fn create(&self, key: &str, data: &[u8]) -> Result<Created> {
+        self.inner.create(key, data)
+    }
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.inner.put(key, data)
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len)
+    }
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        let mut found = self.inner.list(prefix, after, limit)?;
+        found.retain(|k| *k != self.name);
+        Ok(found)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+/// A branch lists its parent's segments while the parent writes them, and a
+/// listing made then can name a segment and not the one before it. One that
+/// is really gone is still damage.
+#[test]
+fn a_segment_a_listing_overlooked_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Overlooks {
+        inner: FileStore::new(dir.path().join("s")).unwrap(),
+        name: format!("v/seg/{:016x}", 3),
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(store);
+    create(&*store, "v").unwrap();
+    let v = Volume::open(store.clone(), "v", &options(&dir.path().join("a"), None)).unwrap();
+    let f = v.create_file("x").unwrap();
+    for i in 1..=5u8 {
+        v.write_at(f, u64::from(i), &[i]).unwrap();
+        v.sync().unwrap();
+    }
+    assert_eq!(v.durable(), 5, "a segment for each sync");
+    assert_eq!(branch(&*store, "v", None, "b").unwrap(), 5);
+    let b = Volume::open(store.clone(), "b", &options(&dir.path().join("b"), None)).unwrap();
+    let mut out = [9; 6];
+    b.read_at(b.find("x").unwrap(), 0, &mut out).unwrap();
+    assert_eq!(out, [0, 1, 2, 3, 4, 5]);
+
+    store.delete(&format!("v/seg/{:016x}", 3)).unwrap();
+    assert!(matches!(
+        branch(&*store, "v", None, "c"),
+        Err(Error::Corrupt(_))
+    ));
+}
+
+/// The host's cache holds copies. One it has no room for costs a read of the
+/// store later, not the volume.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_cache_with_no_room_is_done_without() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(FileStore::new(dir.path().join("s")).unwrap());
+    create(&*store, "v").unwrap();
+    let cache = dir.path().join("a");
+    std::fs::create_dir(&cache).unwrap();
+    // Every write to it fails as on a full disk.
+    std::os::unix::fs::symlink("/dev/full", cache.join("cache.dat")).unwrap();
+    let v = Volume::open(store.clone(), "v", &options(&cache, None)).unwrap();
+    let f = v.create_file("x").unwrap();
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i / 7) as u8).collect();
+    v.write_at(f, 0, &bytes).unwrap();
+    v.sync().unwrap();
+    let mut out = vec![0; bytes.len()];
+    v.read_at(f, 0, &mut out).unwrap();
+    assert!(out == bytes, "read back from the store");
+    assert!(v.lost().is_none());
+    assert_eq!(v.close().unwrap(), v.durable());
+    let v = Volume::open(store, "v", &options(&dir.path().join("b"), None)).unwrap();
+    out.fill(0);
+    v.read_at(v.find("x").unwrap(), 0, &mut out).unwrap();
+    assert!(out == bytes);
 }
 
 #[test]
