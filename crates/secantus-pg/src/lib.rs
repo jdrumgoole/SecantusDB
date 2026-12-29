@@ -3650,15 +3650,45 @@ fn set_key_tail(def: &TableDef, fields: &[String], options: &mut Document) {
 ///
 /// An array column too: a storage index over it is multikey, one key per
 /// element as `mongod`'s is, where `array_eq` / `array_cmp` compare the
-/// whole value, so `{1,3}` would collide with `{1,2}` (RP-1556).
+/// whole value, so `{1,3}` would collide with `{1,2}` (RP-1556). And an
+/// interval, which `interval_cmp_value` compares as one count of
+/// microseconds: `24 hours` is `1 day`, though the two are stored apart.
 fn unique_needs_expression(def: &TableDef, col: &str) -> bool {
     def.column(col).is_some_and(|c| {
         (c.pg_type == "bpchar" && c.typmod <= 4)
+            || c.pg_type == "interval"
             || c.pg_type.ends_with("[]")
             || matches!(c.pg_type.as_str(), "int2vector" | "oidvector")
     }) || def
         .field_of(col)
         .is_some_and(|f| secantus_pgplan::is_literal_only_column_field(def, &f))
+}
+
+/// The SQL an expression index keys the column `col` by: itself, or an
+/// interval's sort key (`interval_cmp_value`).
+fn column_key(def: &TableDef, col: &str) -> String {
+    let quoted = quote_ident(col);
+    match def.column(col) {
+        Some(c) if c.pg_type == "interval" => {
+            format!("__interval_key({quoted})")
+        }
+        _ => quoted,
+    }
+}
+
+/// The column an expression index's key is of where the key is one of this
+/// server's own (a collation's or an interval's sort key), which
+/// stands for the column itself; `None` for any other expression.
+fn keyed_column(expr: &str) -> Option<&str> {
+    let call = |name: &str| {
+        expr.strip_prefix(name)?
+            .strip_prefix('(')?
+            .strip_suffix(')')
+    };
+    call("__coll_key")
+        .and_then(|args| args.split_once("', "))
+        .map(|(_, col)| col)
+        .or_else(|| call("__interval_key"))
 }
 
 /// Whether a `numeric` column can hold a value too wide for Decimal128,
@@ -5812,6 +5842,10 @@ pub struct PgHandler {
     /// The parameters Bind decoded for the portal it stored, with what the
     /// decoding read (`BoundParams`), for its Execute to take.
     bound_params: Mutex<Option<BoundParams>>,
+    /// The types a statement's context gives its undeclared parameters, by
+    /// its text: the state they were read under, the types known without the
+    /// catalog, and the types with it (`context_param_types`).
+    context_types: Mutex<HashMap<String, ContextTypesAt>>,
     /// A unique index's insert-time SSI checks, `(index, leaf)`, held to
     /// the statement's end (`ssi_flush_unique`).
     ssi_unique_pending: Mutex<Vec<(i64, u32)>>,
@@ -6452,6 +6486,7 @@ impl PgHandler {
             rc_apart: AtomicBool::new(false),
             ssi_registered: AtomicBool::new(false),
             bound_params: Mutex::new(None),
+            context_types: Mutex::new(HashMap::new()),
             ssi_unique_pending: Mutex::new(Vec::new()),
             no_snapshot_stmt: AtomicBool::new(false),
             first_snapshot_set: AtomicBool::new(false),
@@ -8512,10 +8547,11 @@ impl PgHandler {
     ) -> PgWireResult<(Vec<Option<String>>, Vec<Bson>)> {
         self.install_user_types();
         self.check_cached_result_type(portal.statement.as_ref())?;
-        let declared = self.param_type_names(portal.statement.as_ref());
+        let planned = self.planned_param_types(portal.statement.as_ref());
+        let param_types = self.bound_param_types(portal);
         if result_formats > 1 {
             if let Ok(fields) =
-                self.describe_fields(&portal.statement.statement.sql, declared.len(), &declared)
+                self.describe_fields(&portal.statement.statement.sql, planned.len(), &planned)
             {
                 let columns = fields.map_or(0, |f| f.len());
                 if columns != result_formats {
@@ -8529,9 +8565,6 @@ impl PgHandler {
                 }
             }
         }
-        let mut param_types =
-            secantus_pgplan::infer_param_types(&portal.statement.statement.sql, &declared);
-        self.type_untyped_binary_params(portal, &mut param_types);
         // A binary value is held to its type's receive function first: the
         // decoder below reads more forgivingly than PostgreSQL does.
         let utf8 = matches!(self.client_encoding(), encoding::ClientEncoding::Utf8);
@@ -8560,7 +8593,37 @@ impl PgHandler {
         }
         // Installed at the top of this check, on this thread.
         let params = self.portal_params_installed(portal, &param_types)?;
+        self.check_domain_params(portal, &params)?;
         Ok((param_types, params))
+    }
+
+    /// An undeclared parameter assigned to a domain column is of the domain,
+    /// and `domain_in` checks its constraints as the parameter is read --
+    /// whether or not the statement then writes a row.
+    fn check_domain_params(
+        &self,
+        portal: &Portal<ParsedStatement>,
+        params: &[Bson],
+    ) -> PgWireResult<()> {
+        let context = self.context_param_types(portal.statement.as_ref());
+        for (ty, value) in context.iter().zip(params) {
+            let Some((base, _, _)) = ty
+                .as_deref()
+                .and_then(secantus_pgplan::domains::base_type_and_typmod)
+            else {
+                continue;
+            };
+            let domain = ty.as_deref().unwrap_or_default();
+            let read = match value {
+                Bson::String(text) => {
+                    secantus_pgplan::cast_text_to(text, &base, &self.session_timezone())
+                        .map_err(|e| Self::err(&e))?
+                }
+                other => other.clone(),
+            };
+            secantus_pgplan::domains::domain_check(domain, &read).map_err(|e| Self::err(&e))?;
+        }
+        Ok(())
     }
 
     /// The state a portal's parameters were decoded under, when it can be
@@ -8706,28 +8769,8 @@ impl PgHandler {
         // integer for every other use, so `lower($1)` beside it is 42883.
         // Under the cancel hook: the first count of a large statement's
         // parameters scans its text apart (RP-202).
-        let declared = self.with_cancel_hook(|| self.param_type_names(stmt));
+        let param_types = self.with_cancel_hook(|| self.planned_param_types(stmt));
         self.check_cancel()?;
-        let column_type = |table: &str, column: secantus_pgplan::ColumnRef<'_>| {
-            self.lookup(table).and_then(|def| {
-                let col = match column {
-                    secantus_pgplan::ColumnRef::Name(name) => def.column(name),
-                    secantus_pgplan::ColumnRef::Position(pos) => def.columns.get(pos),
-                };
-                col.map(|c| c.pg_type.clone())
-            })
-        };
-        // Under the cancel hook too: a large statement's scan for its
-        // parameters runs apart, and answers a cancel while it does.
-        let inferred = self.with_cancel_hook(|| {
-            secantus_pgplan::catalog_param_types_opt(sql, &declared, &column_type)
-        });
-        self.check_cancel()?;
-        let param_types: Vec<Option<String>> = declared
-            .iter()
-            .enumerate()
-            .map(|(i, d)| d.clone().or_else(|| inferred.get(i).cloned().flatten()))
-            .collect();
         // Under the cancel hook, and a cancellation point after it: the
         // Parse is a message cycle of its own (psycopg's `prepare`), and a
         // cancel left pending when it answered was cleared as stale at the
@@ -8780,18 +8823,13 @@ impl PgHandler {
             .version
             .load(std::sync::atomic::Ordering::SeqCst);
         let sql = stmt.statement.sql.clone();
-        let declared = self.param_type_names(stmt);
-        let column_type = |table: &str, column: secantus_pgplan::ColumnRef<'_>| {
-            self.lookup(table).and_then(|def| {
-                let col = match column {
-                    secantus_pgplan::ColumnRef::Name(name) => def.column(name),
-                    secantus_pgplan::ColumnRef::Position(pos) => def.columns.get(pos),
-                };
-                col.map(|c| c.pg_type.clone())
-            })
-        };
         self.install_user_types();
-        let arg_types = secantus_pgplan::catalog_param_types(&sql, &declared, &column_type);
+        let planned = self.planned_param_types(stmt);
+        let arg_types: Vec<String> = self
+            .context_param_types(stmt)
+            .into_iter()
+            .map(|t| t.unwrap_or_else(|| "text".to_string()))
+            .collect();
         let parameter_types = arg_types
             .iter()
             .map(|t| secantus_pgplan::display_type(t))
@@ -8801,7 +8839,7 @@ impl PgHandler {
         // so this describe is most of its named Parse, and the Parse's own
         // check after the record takes what a walk saw (RP-303).
         let result_types = secantus_pgplan::cancel::with_walk_checks(|| {
-            self.describe_fields(&sql, declared.len(), &declared)
+            self.describe_fields(&sql, planned.len(), &planned)
         })
         .ok()
         .flatten()
@@ -17086,10 +17124,11 @@ impl PgHandler {
                 Some((exprs, _)) => exprs
                     .iter()
                     .map(|e| {
+                        let e = keyed_column(e).unwrap_or(e);
                         let bare = e
                             .strip_prefix('"')
                             .and_then(|r| r.strip_suffix('"'))
-                            .map_or_else(|| e.clone(), |r| r.replace("\"\"", "\""));
+                            .map_or_else(|| e.to_string(), |r| r.replace("\"\"", "\""));
                         t.attnum_of(&bare).map_or(0, i32::from)
                     })
                     .collect(),
@@ -18970,7 +19009,8 @@ impl PgHandler {
         let column_type = |table: &str, column: secantus_pgplan::ColumnRef<'_>| {
             self.lookup(table).and_then(|def| {
                 let col = match column {
-                    secantus_pgplan::ColumnRef::Name(name) => def.column(name),
+                    secantus_pgplan::ColumnRef::Name(name)
+                    | secantus_pgplan::ColumnRef::Target(name) => def.column(name),
                     secantus_pgplan::ColumnRef::Position(pos) => def.columns.get(pos),
                 };
                 col.map(|c| c.pg_type.clone())
@@ -21743,12 +21783,10 @@ impl PgHandler {
     /// `pg_class` carry.
     fn index_defs(&self) -> Vec<secantus_pgplan::IndexDefText> {
         let system = || {
-            catalog_meta::system_indexes()
-                .iter()
-                .map(|ix| {
-                    let shown = ix.def.replacen(" ON pg_catalog.", " ON ", 1);
-                    (ix.oid, ix.def.clone(), shown)
-                })
+            catalog_meta::system_indexes().iter().map(|ix| {
+                let shown = ix.def.replacen(" ON pg_catalog.", " ON ", 1);
+                (ix.oid, ix.def.clone(), shown)
+            })
         };
         // With no index of a user's, `pg_indexes` (one index-list read per
         // table) has nothing to add to the system's (RP-715).
@@ -22691,13 +22729,9 @@ impl PgHandler {
                 ),
                 v => (v.clone(), v),
             };
-            // A collated key (`__coll_key('c', col)`) is SHOWN as its column's
-            // value, as PostgreSQL shows `Key (s)=(Apple)`.
-            let display = match e
-                .strip_prefix("__coll_key(")
-                .and_then(|rest| rest.rsplit_once(", "))
-                .map(|(_, col)| col.trim_end_matches(')'))
-            {
+            // A sort key is SHOWN as its column's value, as PostgreSQL
+            // shows `Key (s)=(Apple)`.
+            let display = match keyed_column(e) {
                 Some(col) => {
                     let inner = secantus_pgplan::plan_check_expression(col, def)
                         .map_err(|e| Self::err(&e))?;
@@ -23283,7 +23317,11 @@ impl PgHandler {
             // blanks (RP-693): the UNIQUE index is an expression index over
             // the columns' keys instead.
             let mut ci = ci;
-            ci.expressions = ci.columns.iter().map(|(c, _)| quote_ident(c)).collect();
+            ci.expressions = ci
+                .columns
+                .iter()
+                .map(|(c, _)| column_key(&def, c))
+                .collect();
             return self.create_expression_index(&def, &name, &ci);
         }
         if ci.columns.iter().any(|(c, _)| {
@@ -29963,6 +30001,33 @@ impl PgHandler {
                 return Some(rows?.filtered(filter));
             }
         }
+        let pinned = catalog_key(name, filter);
+        Some(self.catalog_rows_of_cycle(name, pinned)?.filtered(filter))
+    }
+
+    /// What catalog rows built now may be read under: the message cycle, the
+    /// catalog version and the settings generation.
+    fn catalog_rows_key(&self) -> (u64, u64, u64) {
+        (
+            self.message_cycle
+                .load(std::sync::atomic::Ordering::Relaxed),
+            catalog_cache()
+                .version
+                .load(std::sync::atomic::Ordering::SeqCst),
+            self.settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation(),
+        )
+    }
+
+    /// [`Self::catalog_rows_keyed`], built once for a message cycle: rows no
+    /// `pinned` leaves out, and maybe others.
+    pub(crate) fn catalog_rows_of_cycle(
+        &self,
+        name: &str,
+        pinned: Option<(String, i64)>,
+    ) -> Option<Arc<CatalogRows>> {
         const CACHED: &[&str] = &[
             "pg_am",
             "pg_attrdef",
@@ -29989,19 +30054,9 @@ impl PgHandler {
             "pg_type",
         ];
         if !CACHED.contains(&name) {
-            return self.virtual_rows_uncached(name, filter);
+            return Some(Arc::new(self.catalog_rows(name)?));
         }
-        let key = (
-            self.message_cycle
-                .load(std::sync::atomic::Ordering::Relaxed),
-            catalog_cache()
-                .version
-                .load(std::sync::atomic::Ordering::SeqCst),
-            self.settings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .generation(),
-        );
+        let key = self.catalog_rows_key();
         // A read whose filter pins the relation (`attrelid = $1`, `oid =
         // $1`) builds that relation's rows alone, as PostgreSQL answers it
         // with an index scan of the catalog's oid index and reads no other
@@ -30013,7 +30068,6 @@ impl PgHandler {
         // the schema holds, so it is always built alone and does not count
         // as another: a table of an `int` and a `text` column asked for two
         // and built every user type (RP-927).
-        let pinned = catalog_key(name, filter);
         let schema_free = |k: i64| name == "pg_type" && k < Self::FIRST_USER_TYPE_OID;
         // A user type's key builds its one row (RP-970), at the cost of a
         // pass over the type lists rather than of every row they make, so
@@ -30099,7 +30153,7 @@ impl PgHandler {
                 rows
             }
         };
-        Some(rows.filtered(filter))
+        Some(rows)
     }
 
     /// `pg_attribute`'s rows for PostgreSQL's own relations, filled, built
@@ -30120,10 +30174,6 @@ impl PgHandler {
             self.fill_catalog_columns("pg_attribute", def, &mut rows);
             Arc::new(rows)
         }))
-    }
-
-    fn virtual_rows_uncached(&self, name: &str, filter: &Document) -> Option<Vec<Document>> {
-        Some(self.catalog_rows(name)?.filtered(filter))
     }
 
     /// Every row of one virtual table, unfiltered: those built for this
@@ -30151,6 +30201,14 @@ impl PgHandler {
     /// filled, since filling sets columns of the rows it is given and never
     /// adds or drops one (RP-715).
     pub(crate) fn catalog_row_count(&self, name: &str) -> Option<usize> {
+        let key = self.catalog_rows_key();
+        let cache = self.virtual_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((c, v, g, rows)) = cache.get(name) {
+            if (*c, *v, *g) == key {
+                return Some(rows.len());
+            }
+        }
+        drop(cache);
         Some(self.build_catalog_rows(name, None, false)?.len())
     }
 
@@ -34867,7 +34925,10 @@ impl PgHandler {
             .iter()
             .map(|c| match c.strip_prefix(mark) {
                 Some(e) => normalize(e),
-                None => normalize(&quote_ident(c)),
+                None => normalize(&match &def {
+                    Some(def) => column_key(def, c),
+                    None => quote_ident(c),
+                }),
             })
             .collect();
         want.sort();
@@ -35043,7 +35104,7 @@ impl PgHandler {
                     .iter()
                     .map(|c| secantus_pgplan::scalar::quote_identifier(c))
                     .collect();
-                let exprs: Vec<String> = uq.columns.iter().map(|c| quote_ident(c)).collect();
+                let exprs: Vec<String> = uq.columns.iter().map(|c| column_key(def, c)).collect();
                 let (key, partial) = Self::expression_index_storage(
                     def,
                     &uq.name,
@@ -38235,8 +38296,14 @@ fn pretty_index_def(plain: &str, table: &TableDef) -> String {
     };
     // The table's schema is left out where the search path finds the table.
     let head = plain[..at].replacen(
-        &format!(" ON {}", secantus_pgplan::schemas::qualified_relation(&table.name)),
-        &format!(" ON {}", secantus_pgplan::schemas::shown_relation(&table.name)),
+        &format!(
+            " ON {}",
+            secantus_pgplan::schemas::qualified_relation(&table.name)
+        ),
+        &format!(
+            " ON {}",
+            secantus_pgplan::schemas::shown_relation(&table.name)
+        ),
         1,
     );
     let mut tail = plain[at..].to_string();
@@ -38917,6 +38984,19 @@ impl PgHandler {
                 &source_name,
                 entry.map_or(-1, |t| t.location),
             )));
+        }
+        // A constant is coerced to its column as the statement is planned
+        // (`eval_const_expressions`), whether or not the query has a row.
+        let (names, values): (Vec<String>, Vec<Bson>) = ins
+            .targets
+            .iter()
+            .zip(&per_column)
+            .filter_map(|(name, entry)| Some((name.clone(), entry.as_ref()?.constant.clone()?)))
+            .filter(|(_, value)| *value != Bson::Null)
+            .unzip();
+        if !values.is_empty() && !secantus_pgplan::user_casts::any() {
+            secantus_pgplan::insert_row_typed(def, &names, true, values, &[])
+                .map_err(|e| Self::err(&e))?;
         }
         Ok(types)
     }
@@ -40072,7 +40152,15 @@ impl PgHandler {
                         if_not_exists: *if_not_exists,
                     }));
                 }
-                if !column.nullable && column.default.is_none() && self.table_has_rows(table)? {
+                // A computed value is judged once each row has its own, as the
+                // table is rewritten.
+                let computed =
+                    column.default_expr().is_some() || column.extra.get_str("generated").is_ok();
+                if !column.nullable
+                    && column.default.is_none()
+                    && !computed
+                    && self.table_has_rows(table)?
+                {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
                         "23502".into(), // not_null_violation
@@ -40421,11 +40509,20 @@ impl PgHandler {
                 // ALTER (23502 / 23514); an empty table checks nothing.
                 let domain = column.extra.get_str("domain_type").ok();
                 let check = |v: &Bson| -> PgWireResult<()> {
-                    match domain {
-                        Some(d) => secantus_pgplan::domains::domain_check(d, v)
-                            .map_err(|e| PgHandler::err(&e)),
-                        None => Ok(()),
+                    if let Some(d) = domain {
+                        secantus_pgplan::domains::domain_check(d, v)
+                            .map_err(|e| PgHandler::err(&e))?;
                     }
+                    if !column.nullable && *v == Bson::Null {
+                        return Err(Self::user_error(
+                            "23502",
+                            format!(
+                                "column \"{}\" of relation \"{table}\" contains null values",
+                                column.name
+                            ),
+                        ));
+                    }
+                    Ok(())
                 };
                 // A stored generated column is computed for every row
                 // already there, by a rewrite (`ATRewriteTable`).
@@ -61872,7 +61969,8 @@ impl PgHandler {
                 let column_type = |table: &str, column: secantus_pgplan::ColumnRef<'_>| {
                     self.lookup(table).and_then(|def| {
                         let col = match column {
-                            secantus_pgplan::ColumnRef::Name(name) => def.column(name),
+                            secantus_pgplan::ColumnRef::Name(name)
+                            | secantus_pgplan::ColumnRef::Target(name) => def.column(name),
                             secantus_pgplan::ColumnRef::Position(pos) => def.columns.get(pos),
                         };
                         col.map(|c| c.pg_type.clone())
@@ -67461,7 +67559,7 @@ fn aggregate_wire_type(item: &AggItem) -> Type {
 
 thread_local! {
     /// A catalog read that failed while a virtual catalog's rows were being
-    /// built (`virtual_rows_uncached` has no error channel): raised by the
+    /// built (`catalog_rows` has no error channel): raised by the
     /// reader of those rows (`virtual_rows_checked`), and it keeps the rows
     /// out of the per-message cache.
     static CATALOG_FILL_ERROR: std::cell::RefCell<Option<PgWireError>> =
@@ -68051,14 +68149,7 @@ fn compute_basic_aggregate(item: &AggItem, rows: &[Document]) -> Bson {
                         _ => 0,
                     })
                     .sum();
-                match i64::try_from(total) {
-                    Ok(t) => Bson::Int64(t),
-                    Err(_) => {
-                        let text = total.to_string();
-                        secantus_pgplan::numeric::sum_numeric_texts(std::iter::once(text.as_str()))
-                            .unwrap_or(Bson::Null)
-                    }
-                }
+                agg_state::integer_sum(item, total)
             } else if matches!(item.source_type.as_deref(), Some("real" | "float4")) {
                 // `sum(real)` is `float4pl`: a `real` total, rounded to
                 // single precision at every step, and 22003 when it
@@ -70548,14 +70639,17 @@ fn decode_parameter(
         encoding::decode(cenc, bytes).map_err(|b| encoding::undecodable(cenc, b))?,
     );
     match ty.map(|t| t.oid()) {
-        Some(23) | Some(21) => text
-            .parse::<i32>()
-            .map(Bson::Int32)
-            .map_err(|_| invalid_text(&text, "integer")),
-        Some(20) => text
-            .parse::<i64>()
-            .map(Bson::Int64)
-            .map_err(|_| invalid_text(&text, "bigint")),
+        Some(oid @ (21 | 23)) => match text.parse::<i32>() {
+            Ok(v) if oid == 23 || i16::try_from(v).is_ok() => Ok(Bson::Int32(v)),
+            // Blanks around it, or the type's own refusal.
+            _ => {
+                let target = if oid == 23 { "int4" } else { "int2" };
+                secantus_pgplan::cast_text_to(&text, target, tz).map_err(|e| PgHandler::err(&e))
+            }
+        },
+        Some(20) => text.parse::<i64>().map(Bson::Int64).or_else(|_| {
+            secantus_pgplan::cast_text_to(&text, "int8", tz).map_err(|e| PgHandler::err(&e))
+        }),
         Some(26) => text
             .trim()
             .parse::<i64>()
@@ -70565,16 +70659,28 @@ fn decode_parameter(
             .ok_or_else(|| invalid_text(&text, "oid")),
         Some(700) | Some(701) => text
             .parse::<f64>()
-            .map(Bson::Double)
-            .map_err(|_| invalid_text(&text, "double precision")),
+            .ok()
+            .filter(|v| v.is_finite())
+            .and_then(|v| match ty.map(Type::oid) {
+                Some(700) => Some(f64::from(v as f32)).filter(|f| (*f == 0.0) == (v == 0.0)),
+                _ => Some(v),
+            })
+            .filter(|v| v.is_finite())
+            .map(|v| Ok(Bson::Double(v)))
+            .unwrap_or_else(|| {
+                let target = match ty.map(Type::oid) {
+                    Some(700) => "float4",
+                    _ => "float8",
+                };
+                secantus_pgplan::cast_text_to(&text, target, tz).map_err(|e| PgHandler::err(&e))
+            }),
         // A `numeric` parameter is EXACT, and was being parsed as an f64 --
         // so a client binding Decimal("0.1") got a float, and one binding
         // `1.50` lost the scale that makes it a different value from `1.5`.
         Some(1700) => secantus_pgplan::parse_numeric(&text).map_err(|e| PgHandler::err(&e)),
-        Some(16) => Ok(Bson::Boolean(matches!(
-            text.as_ref(),
-            "t" | "true" | "TRUE" | "1" | "y" | "yes" | "on"
-        ))),
+        Some(16) => {
+            secantus_pgplan::cast_text_to(&text, "bool", tz).map_err(|e| PgHandler::err(&e))
+        }
         Some(25) | Some(1043) | Some(19) | Some(1042) => Ok(Bson::String(text.into_owned())),
         Some(17) => secantus_pgplan::bytea::parse_text(&text)
             .map(secantus_pgplan::bytea::to_binary)
@@ -70611,7 +70717,7 @@ fn decode_parameter(
         // produces for the same oid, which is the whole point: a parameter's
         // meaning cannot depend on the format a client happened to send it in.
         //
-        // Left out, they fell through to `sniff_text` and became plain strings,
+        // Left out, they became plain strings,
         // so `array[...] = %s` compared an array to a string and reported
         // "cannot compare" -- 98 failures whose message pointed at comparison
         // when the cause was here, one layer earlier.
@@ -70671,7 +70777,7 @@ fn decode_parameter(
             secantus_pgplan::cast_text_to(&text, "text[]", tz).map_err(|e| PgHandler::err(&e))
         }
         // A range or multirange sent as TEXT. Without these it fell through to
-        // `sniff_text` and stayed the literal the client wrote, UNCANONICALISED
+        // the end and stayed the literal the client wrote, UNCANONICALISED
         // -- so `int4range(10, 20, '[]') = %s` was FALSE against the same range
         // bound as a parameter, because the left side had been rewritten to
         // `[10,21)` and the right side had not. The binary path already went
@@ -70685,9 +70791,9 @@ fn decode_parameter(
                 .expect("checked");
             secantus_pgplan::cast_text_to(&text, target, tz).map_err(|e| PgHandler::err(&e))
         }
-        // oid 0 = the client left the type to us. PostgreSQL infers from
-        // context; sniffing the literal covers the shapes this server plans.
-        _ => Ok(sniff_text(&text)),
+        // Any other type's text, and oid 0's: a literal of the type, or of
+        // type `unknown`, which its context reads.
+        _ => Ok(Bson::String(text.into_owned())),
     }
 }
 
@@ -70699,109 +70805,157 @@ fn invalid_text(text: &str, want: &str) -> PgWireError {
     )))
 }
 
-fn sniff_text(text: &str) -> Bson {
-    // Only treat it as a number when the number ROUND-TRIPS to the same text.
-    // `01` parses as 1, but it is not how anyone writes 1 -- and a client that
-    // sent `01` for an unspecified parameter may be sending JSON, where `01`
-    // is invalid and must stay invalid. Sniffing must not make a value more
-    // acceptable than the client wrote it.
-    let round_trips = |rendered: String| rendered == text;
-    if let Ok(i) = text.parse::<i32>() {
-        if round_trips(i.to_string()) {
-            return Bson::Int32(i);
-        }
-    }
-    if let Ok(i) = text.parse::<i64>() {
-        if round_trips(i.to_string()) {
-            return Bson::Int64(i);
-        }
-    }
-    if let Ok(f) = text.parse::<f64>() {
-        if round_trips(f.to_string()) {
-            return Bson::Double(f);
-        }
-    }
-    Bson::String(text.to_string())
+/// The parameter types a statement gives without the catalog, and with it.
+type ContextTypes = (Vec<Option<String>>, Vec<Option<String>>);
+
+/// Those, and the state of the catalog they were read under.
+type ContextTypesAt = ((u64, u64), ContextTypes);
+
+/// The wire name of the numeric type `name` (its modifier left out), if it
+/// is one.
+fn numeric_type_name(name: &str) -> Option<&'static str> {
+    let bare = name.split_once('(').map_or(name, |(bare, _)| bare).trim();
+    Some(match bare {
+        "int2" | "smallint" => "int2",
+        "int4" | "integer" | "int" => "int4",
+        "int8" | "bigint" => "int8",
+        "float4" | "real" => "float4",
+        "float8" | "double precision" => "float8",
+        "numeric" | "decimal" => "numeric",
+        "oid" => "oid",
+        _ => return None,
+    })
 }
 
 impl PgHandler {
+    /// The type a statement gives each of its parameters: what the client
+    /// declared, else what the parameter is compared with or put in, as
+    /// `parse_analyze_varparams` resolves it (`phone = $1` makes `$1` text,
+    /// `insert into t values ($1)` the column's type), else `None`.
+    ///
+    /// The session's user types are installed on the thread already. The
+    /// types depend on the statement and the catalog alone, and a prepared
+    /// statement asks again at every Bind: they are kept while the catalog
+    /// stands.
+    fn context_param_types(&self, stmt: &StoredStatement<ParsedStatement>) -> Vec<Option<String>> {
+        let declared = self.param_type_names(stmt);
+        if declared.iter().all(Option::is_some) {
+            return declared;
+        }
+        let sql = &stmt.statement.sql;
+        let state = self.param_decoding_state();
+        if let Some(state) = state {
+            let kept = self.context_types.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, (of, types))) = kept.get(sql) {
+                if *at == state && *of == declared {
+                    return types.clone();
+                }
+            }
+        }
+        let column_type = |table: &str, column: secantus_pgplan::ColumnRef<'_>| {
+            self.lookup(table).and_then(|def| {
+                let col = match column {
+                    secantus_pgplan::ColumnRef::Name(name)
+                    | secantus_pgplan::ColumnRef::Target(name) => def.column(name),
+                    secantus_pgplan::ColumnRef::Position(pos) => def.columns.get(pos),
+                };
+                col.map(|c| match (column, c.extra.get_str("domain_type")) {
+                    (secantus_pgplan::ColumnRef::Name(_), _) | (_, Err(_)) => c.pg_type.clone(),
+                    (_, Ok(domain)) => domain.to_string(),
+                })
+            })
+        };
+        let types = secantus_pgplan::catalog_param_types_opt(sql, &declared, &column_type);
+        let types =
+            secantus_pgplan::operand_param_types(sql, &types, &|table: &str| self.lookup(table));
+        if let Some(state) = state {
+            let mut kept = self.context_types.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() >= 256 {
+                kept.clear();
+            }
+            kept.insert(sql.clone(), (state, (declared, types.clone())));
+        }
+        types
+    }
+
+    /// [`Self::context_param_types`] as the planner takes them: without
+    /// their modifiers (a parameter has none), and a domain as its base type:
+    /// its constraints are checked at Bind (`check_domain_params`).
+    fn planned_param_types(&self, stmt: &StoredStatement<ParsedStatement>) -> Vec<Option<String>> {
+        self.context_param_types(stmt)
+            .into_iter()
+            .map(|t| {
+                let t = secantus_pgplan::without_typmod(&t?);
+                Some(match secantus_pgplan::domains::base_type_and_typmod(&t) {
+                    Some((base, _, _)) => secantus_pgplan::without_typmod(&base),
+                    None => t,
+                })
+            })
+            .collect()
+    }
+
+    /// The parameters' types for a Bind: [`Self::planned_param_types`], where
+    /// one sent in BINARY format that nothing types is `text`. Its bytes mean
+    /// something only under a type: psycopg sends an empty `Multirange([])`
+    /// untyped (oid 0 -- no element to name the type from) and in binary as
+    /// four zero bytes.
+    fn bound_param_types(&self, portal: &Portal<ParsedStatement>) -> Vec<Option<String>> {
+        let mut types = self.planned_param_types(portal.statement.as_ref());
+        for (i, slot) in types.iter_mut().enumerate() {
+            let binary = match &portal.parameter_format {
+                Format::UnifiedText => false,
+                Format::UnifiedBinary => true,
+                Format::Individual(codes) => codes.get(i).copied().unwrap_or(0) == 1,
+            };
+            let undeclared = portal
+                .statement
+                .parameter_oids
+                .get(i)
+                .is_none_or(|o| *o == 0);
+            if slot.is_none() && binary && undeclared {
+                *slot = Some("text".to_string());
+            }
+        }
+        types
+    }
+
+    /// The value of an undeclared parameter sent as text, read by the input
+    /// function of the type its context gives it. `None` where the type is
+    /// decoded as a declared one is, or not at all here.
+    fn context_text_value(
+        &self,
+        text: &[u8],
+        name: &str,
+        tz: &secantus_pgplan::TimeZoneSetting,
+        cenc: ClientEncoding,
+    ) -> PgWireResult<Option<Bson>> {
+        if matches!(name, "text" | "varchar" | "bpchar" | "char" | "name")
+            || numeric_type_name(name).is_some()
+        {
+            return Ok(None);
+        }
+        let text = encoding::decode(cenc, text).map_err(|b| encoding::undecodable(cenc, b))?;
+        // A `bit` parameter has no length, which the name alone reads as 1.
+        let target = if name == "bit" { "varbit" } else { name };
+        match secantus_pgplan::cast_text_to(&text, target, tz) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) => match Self::err(&e) {
+                PgWireError::UserError(info) if info.code == "0A000" => Ok(None),
+                e => Err(e),
+            },
+        }
+    }
+
     /// Every bound parameter of a portal, decoded in order.
     ///
     /// `param_types` is the planner name for each parameter -- the client's
     /// declaration, or the type INFERRED from the statement when the client
-    /// gave none (`infer_param_types`). A parameter the client left untyped
+    /// gave none (`bound_param_types`). A parameter the client left untyped
     /// but the statement compares against a range is decoded AS that range:
     /// psycopg's bare `Range(empty=True)` arrives with oid 0 and, in binary,
     /// as the single flag byte `\x01`, which read as text is a control
     /// character and not a range at all. Only the inferred name can route it
     /// to the range decoder.
-    /// Give an UNTYPED parameter sent in BINARY format the type the catalog
-    /// implies for it (the column an `insert ... values ($1)` puts it in).
-    ///
-    /// A text parameter can stay untyped until the planner casts it, but a
-    /// binary one cannot: the bytes only mean something under a type.
-    /// psycopg sends an empty `Multirange([])` untyped (oid 0 -- no element to
-    /// name the type from) and in binary as four zero bytes, and read as text
-    /// those were `malformed multirange literal: "\0\0\0\0"`. PostgreSQL
-    /// resolves the parameter's type from the target column at Parse, so the
-    /// same statement inserts an empty multirange there. Text-format slots
-    /// are left alone so their path is unchanged.
-    fn type_untyped_binary_params(
-        &self,
-        portal: &Portal<ParsedStatement>,
-        param_types: &mut [Option<String>],
-    ) {
-        let binary_at = |i: usize| match &portal.parameter_format {
-            Format::UnifiedText => false,
-            Format::UnifiedBinary => true,
-            Format::Individual(codes) => codes.get(i).copied().unwrap_or(0) == 1,
-        };
-        let untyped_binary: Vec<usize> = (0..portal.parameters.len())
-            .filter(|&i| {
-                binary_at(i)
-                    && portal
-                        .statement
-                        .parameter_types
-                        .get(i)
-                        .is_none_or(Option::is_none)
-                    && portal
-                        .statement
-                        .parameter_oids
-                        .get(i)
-                        .is_none_or(|o| *o == 0)
-                    && param_types.get(i).is_none_or(Option::is_none)
-            })
-            .collect();
-        if untyped_binary.is_empty() {
-            return;
-        }
-        let column_type = |table: &str, column: secantus_pgplan::ColumnRef<'_>| {
-            self.lookup(table).and_then(|def| {
-                let col = match column {
-                    secantus_pgplan::ColumnRef::Name(name) => def.column(name),
-                    secantus_pgplan::ColumnRef::Position(pos) => def.columns.get(pos),
-                };
-                col.map(|c| c.pg_type.clone())
-            })
-        };
-        let inferred = secantus_pgplan::catalog_param_types_opt(
-            &portal.statement.statement.sql,
-            param_types,
-            &column_type,
-        );
-        for i in untyped_binary {
-            if let Some(slot) = param_types.get_mut(i) {
-                // What context cannot type is `unknown`, which PostgreSQL
-                // resolves as `text` -- and a binary text must be valid UTF-8
-                // (a NUL byte is 22021), so it decodes as one.
-                *slot = Some(match inferred.get(i) {
-                    Some(Some(name)) => name.clone(),
-                    _ => "text".to_string(),
-                });
-            }
-        }
-    }
-
     fn portal_params<S>(
         &self,
         portal: &Portal<S>,
@@ -70913,6 +71067,17 @@ impl PgHandler {
                 let declared_ty = enum_ty.as_ref().or(declared_ty);
                 if let (false, Some(raw)) = (binary, raw.as_ref()) {
                     self.check_server_bytes(cenc, raw)?;
+                }
+                let undeclared = oids.get(i).is_none_or(|o| *o == 0);
+                if let (false, true, Some(text), Some(name)) = (
+                    binary,
+                    undeclared,
+                    raw.as_ref(),
+                    param_types.get(i).and_then(|n| n.as_deref()),
+                ) {
+                    if let Some(value) = self.context_text_value(text, name, &tz, cenc)? {
+                        return Ok(value);
+                    }
                 }
                 let value = decode_parameter(raw.as_ref(), declared_ty, binary, &tz, cenc)?;
                 self.check_enum_param(i, oids.get(i).copied(), declared_ty, &value)?;
@@ -71783,7 +71948,7 @@ impl ExtendedQueryHandler for PgHandler {
         // message may land on a worker that last served another session.
         self.install_user_types();
         let declared = &target.parameter_types;
-        let param_types = self.param_type_names(target);
+        let param_types = self.planned_param_types(target);
         // Positioned as from a simple query (RP-012). A statement's
         // description is its analysed query's, before any constant is folded
         // (`PlanCacheComputeResultDesc`); a portal's is its plan's (RP-493).
@@ -71809,20 +71974,7 @@ impl ExtendedQueryHandler for PgHandler {
         // `$1 = 'a'` as text on PostgreSQL 16 -- and `unknown` only when
         // nothing in the statement types it, which is what PostgreSQL does
         // when it cannot infer.
-        let column_type = |table: &str, column: secantus_pgplan::ColumnRef<'_>| {
-            self.lookup(table).and_then(|def| {
-                let col = match column {
-                    secantus_pgplan::ColumnRef::Name(name) => def.column(name),
-                    secantus_pgplan::ColumnRef::Position(pos) => def.columns.get(pos),
-                };
-                col.map(|c| c.pg_type.clone())
-            })
-        };
-        let inferred = secantus_pgplan::catalog_param_types_opt(
-            &target.statement.sql,
-            &param_types,
-            &column_type,
-        );
+        let inferred = self.context_param_types(target);
         let types: Vec<Type> = (0..param_types.len())
             .map(|i| {
                 declared.get(i).cloned().flatten().unwrap_or_else(|| {
@@ -72125,7 +72277,7 @@ impl ExtendedQueryHandler for PgHandler {
         // without (RP-014).
         self.note_result_format(&target.result_column_format);
         self.check_cached_result_type(target.statement.as_ref())?;
-        let param_types = self.param_type_names(target.statement.as_ref());
+        let param_types = self.planned_param_types(target.statement.as_ref());
         let fields = self
             .describe_fields(
                 &target.statement.statement.sql,
@@ -72169,16 +72321,13 @@ impl ExtendedQueryHandler for PgHandler {
         // What Bind decoded, when nothing it read has changed since: the
         // same values decoding again would give.
         let bound = self.take_bound_params(portal);
-        let mut param_types = match &bound {
+        let param_types = match &bound {
             Some((types, _)) => types.clone(),
-            None => secantus_pgplan::infer_param_types(
-                &portal.statement.statement.sql,
-                &self.param_type_names(portal.statement.as_ref()),
-            ),
+            None => {
+                self.install_user_types();
+                self.bound_param_types(portal)
+            }
         };
-        if bound.is_none() {
-            self.type_untyped_binary_params(portal, &mut param_types);
-        }
         // Every statement between two `Sync`s runs in ONE transaction that
         // the `Sync` commits -- or rolls back, if any of them failed. A
         // pipelining client counts on the rollback: after an error, nothing
@@ -72245,16 +72394,7 @@ impl ExtendedQueryHandler for PgHandler {
 /// planned: what runs ahead of planning (the privilege check) must not
 /// take the block's snapshot for it either.
 fn sql_takes_no_snapshot(sql: &str) -> bool {
-    // The leading ASCII letters, compared without a copy (asked of every
-    // statement, RP-014): none of the words is longer than 10 letters.
-    let sql = sql.trim_start();
-    let len = sql.bytes().take_while(u8::is_ascii_alphabetic).count();
-    if len > 10 {
-        return false;
-    }
-    let mut buf = [0u8; 10];
-    buf[..len].copy_from_slice(&sql.as_bytes()[..len]);
-    buf[..len].make_ascii_lowercase();
+    let (buf, len) = leading_word(sql);
     matches!(
         &buf[..len],
         b"set"
@@ -72276,6 +72416,21 @@ fn sql_takes_no_snapshot(sql: &str) -> bool {
             | b"fetch"
             | b"move"
     )
+}
+
+/// The leading ASCII letters of `sql` in lower case, compared without a copy
+/// (asked of every statement, RP-014). None when there are more than 10: no
+/// word asked about is longer.
+fn leading_word(sql: &str) -> ([u8; 10], usize) {
+    let sql = sql.trim_start();
+    let mut buf = [0u8; 10];
+    let len = sql.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if len > buf.len() {
+        return (buf, 0);
+    }
+    buf[..len].copy_from_slice(&sql.as_bytes()[..len]);
+    buf[..len].make_ascii_lowercase();
+    (buf, len)
 }
 
 fn is_empty_query(sql: &str) -> bool {

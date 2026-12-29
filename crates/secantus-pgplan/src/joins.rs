@@ -1555,9 +1555,20 @@ pub(crate) fn truncate_planned_joins(n: usize) {
     PLANNED_JOINS.with(|j| j.borrow_mut().truncate(n));
 }
 
-/// Forget the join sources of the statement just planned.
-pub(crate) fn clear_planned_joins() {
-    PLANNED_JOINS.with(|j| j.borrow_mut().clear());
+/// One statement's planning: the join sources it plans are forgotten when it
+/// ends, and those of a statement whose planning this one runs inside are kept.
+pub(crate) struct PlannedJoins(usize);
+
+impl PlannedJoins {
+    pub(crate) fn of_a_statement() -> Self {
+        Self(planned_joins_len())
+    }
+}
+
+impl Drop for PlannedJoins {
+    fn drop(&mut self) {
+        truncate_planned_joins(self.0);
+    }
 }
 
 /// A message naming a joined column by its key reads `j.id`, as PostgreSQL
@@ -8488,6 +8499,35 @@ mod tests {
             Some(TableDef::new(name, cols))
         };
         pushdown_filters(s, &lookup).4
+    }
+
+    #[test]
+    fn a_statement_leaves_no_planned_join_behind() {
+        let lookup = |name: &str| {
+            let column = Column::new("id", "int4", true);
+            matches!(name, "a" | "b").then(|| TableDef::new(name, vec![column]))
+        };
+        let joined = "select a.id from a join b on a.id = b.id";
+        // A statement planned inside another's planning keeps the outer's.
+        let run = |_: &Statement| {
+            let before = planned_joins_len();
+            crate::plan(joined, &lookup)?;
+            assert_eq!(planned_joins_len(), before);
+            Ok(vec![vec![Bson::Int32(1)]])
+        };
+        for sql in [
+            joined.to_string(),
+            format!("select id from ({joined}) q where id = 1"),
+            format!("select a.id, (select b.id from b) from a join ({joined}) j on j.id = a.id"),
+            "select a.nothing from a join b on a.id = b.id".into(),
+        ] {
+            let refused = sql.contains("nothing");
+            let planned = crate::plan_with_subqueries(&sql, &lookup, &[], &run);
+            assert_eq!(planned.is_err(), refused, "{sql}: {planned:?}");
+            assert_eq!(planned_joins_len(), 0, "{sql}");
+            let _ = crate::plan(&sql, &lookup);
+            assert_eq!(planned_joins_len(), 0, "{sql}");
+        }
     }
 
     #[test]
