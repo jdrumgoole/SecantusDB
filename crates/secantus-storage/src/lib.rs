@@ -30316,6 +30316,7 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
             field.ends_with("$**") || matches!(kind.as_str(), Some("2d" | "hashed" | "text"))
         });
         let text = key.values().any(|kind| kind.as_str() == Some("text"));
+        let flagged = opts.get_bool("multikey").unwrap_or(false);
         indexes.push(mdb_catalog::CatalogIndex {
             spec,
             // An index whose build failed and left it listed is not ready,
@@ -30324,9 +30325,10 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
             multikey: if pathless {
                 // A wildcard index is multikey once a document has held an
                 // array under it, with no paths (its own entries say where);
-                // a `2d` one once a document has held several locations.
-                text || (key.keys().any(|f| f.ends_with("$**"))
-                    && opts.get_bool("multikey").unwrap_or(false))
+                // a `2d` one once a document has held several locations, and
+                // a text one once a document has given it two keys (measured
+                // 8.2.11, 2026-12-29).
+                ((text || key.keys().any(|f| f.ends_with("$**"))) && flagged)
                     || (key.values().any(|kind| kind.as_str() == Some("2d"))
                         && !components.is_empty())
             } else if key.values().any(|kind| kind.as_str() == Some("2dsphere")) {
@@ -30334,7 +30336,7 @@ fn sync_catalog_entry(session: &Session, db: &str, coll: &str) -> Result<()> {
                 // than one key for a field, which the recorded paths say.
                 !components.is_empty()
             } else {
-                opts.get_bool("multikey").unwrap_or(false)
+                flagged
             },
             multikey_paths: (!pathless).then(|| mdb_catalog::multikey_paths(&key, &components)),
         });
