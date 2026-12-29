@@ -245,6 +245,7 @@ def test_a_time_series_collection_is_listed_without_a_uuid(rust_mongo: Any, mong
         db = fresh(client, "ts_listed")
         db.create_collection("ts", timeseries={"timeField": "t", "metaField": "m"})
         batch = db.command("listCollections")["cursor"]["firstBatch"]
-        return {c["name"]: sorted(c["info"]) for c in batch}
+        # In whatever order each keeps its catalog in.
+        return {c["name"]: sorted(c["info"]) for c in sorted(batch, key=lambda c: c["name"])}
 
     same(listed(rust_mongo), listed(mongod))
