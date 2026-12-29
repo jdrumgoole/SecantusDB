@@ -13,10 +13,12 @@ one fault of the server's, in what `currentOp` lists, fixed here too.
   `originatingCommand`. The operation now keeps the cursor as the `getMore`
   took it, as mongod's does (`a_get_mores_row_keeps_the_cursor_it_drained`).
 - `tests/backlog/conftest.py`: the reference mongods keep dropped tables for
-  the length of a run (`minSnapshotHistoryWindowInSeconds`). By default
-  mongod removes them after five minutes, from a background thread, and a
+  the length of a run. mongod removes them from a background thread, and a
   read that meets the catalog change counts one or two yields more: 183 of
-  974 reads while tables were being removed, none with the removal paused.
+  974 reads while tables were being removed, none with the removal paused. A
+  replicated collection's table goes after five minutes
+  (`minSnapshotHistoryWindowInSeconds`), and `system.profile`'s, which every
+  comparison drops, at the next checkpoint (`syncdelay`), so both are set.
   Fixes RM-10082 and RM-10081 (`tests/mongod_live/test_yield_iterations.py`).
 - `tests/mongod_live/test_yield_iterations.py`: the write tests whose
   subject is a plan's yields acknowledge at `w: 1`. A majority wait that is

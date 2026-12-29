@@ -360,16 +360,38 @@ def rust_mongo_server(store: Any, *extra_args: str, direct: bool = False) -> Ite
         stop_server(proc, timeout=120)
 
 
-#: mongod keeps a dropped table for `minSnapshotHistoryWindowInSeconds`
-#: (300), then removes it at a checkpoint, from a background thread. Each
+#: mongod removes a dropped table later, from a background thread. Each
 #: removal changes the collection catalog, and a lock-free reader that sees
 #: the catalog change between its two looks takes its snapshot again, which
 #: `~SnapshotAttempt` counts in `numYields` with no lock taken again. So a
-#: reference that had run for five minutes counted one or two yields too many
-#: now and then, in CI only (RM-10082; mongod 8.2.11, 2026-12-29: 183 of 974
-#: reads while 900 drops were removed, 0 of 974 with the removal paused). No
-#: test's mongod lives a day, so none removes a table under a test.
-KEEP_DROPPED_TABLES = "minSnapshotHistoryWindowInSeconds=86400"
+#: reference counted one or two yields too many now and then, in CI only
+#: (RM-10082; mongod 8.2.11, 2026-12-29: 183 of 974 reads while 900 drops
+#: were removed, 0 of 974 with the removal paused).
+#:
+#: When a table goes depends on its drop. A replicated collection's has a
+#: timestamp, and waits `minSnapshotHistoryWindowInSeconds` (300). One with
+#: none -- `system.profile`'s, which every `logged` operation makes and
+#: drops, and every drop on a standalone -- waits only for the next
+#: checkpoint, one each `syncdelay` seconds (60): of 416 profile tables
+#: dropped in 150 s, 345 were removed, and none with `syncdelay` 0, which
+#: takes no periodic checkpoint. Both are needed, and no test's mongod lives
+#: a day, so none removes a collection's or an index's table under a test. An
+#: index build's scratch tables (`internal-...`) still go within a second or
+#: so, and move nothing: they are not in the catalog (0 of 215 reads that
+#: overlapped one, where 207 of 505 moved under a collection's).
+KEEP_DROPPED_TABLES = ("minSnapshotHistoryWindowInSeconds=86400", "syncdelay=0")
+
+
+def _keep_dropped_tables(given: tuple[str, ...] = ()) -> list[str]:
+    """`KEEP_DROPPED_TABLES` as arguments, less those `given` sets itself:
+    mongod refuses a parameter given twice."""
+    named = {p.split("=")[0] for p in given}
+    return [
+        arg
+        for p in KEEP_DROPPED_TABLES
+        if p.split("=")[0] not in named
+        for arg in ("--setParameter", p)
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -379,7 +401,7 @@ def mongod() -> Iterator[Any]:
     from tests.mongod_reference import MONGOD, _start_mongod, _stop_mongod
 
     assert MONGOD, "no mongod on PATH: the reference server is required"
-    proc, uri, dbpath = _start_mongod(extra_args=("--setParameter", KEEP_DROPPED_TABLES))
+    proc, uri, dbpath = _start_mongod(extra_args=_keep_dropped_tables())
     client = pymongo.MongoClient(uri, serverSelectionTimeoutMS=10_000)
     try:
         yield client
@@ -466,11 +488,7 @@ def _replica_set(*parameters: str, extra_args: tuple[str, ...] = ()) -> Iterator
                     f"delinquentAcquisitionIntervalMillis={NO_DELINQUENCY_MILLIS}",
                 )
             ),
-            *(
-                ()
-                if any(p.startswith("minSnapshotHistoryWindowInSeconds=") for p in parameters)
-                else ("--setParameter", KEEP_DROPPED_TABLES)
-            ),
+            *_keep_dropped_tables(parameters),
             *(arg for p in parameters for arg in ("--setParameter", p)),
             *extra_args,
         )

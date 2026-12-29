@@ -133,7 +133,8 @@ a yield.
 
 **Causes found and fixed, 2026-12-29** (`changelog.d/mongod-live-counts-hold-still.md`).
 Not concurrent DDL itself but what follows it: mongod removes a dropped table
-five minutes later, and a reader that meets the catalog change counts a yield.
+later (a replicated collection's after five minutes, `system.profile`'s at the
+next checkpoint), and a reader that meets the catalog change counts a yield.
 None of the reds was this server's. All five items are closed, with #3625 and
 #3994; what is left is the exit.
 
