@@ -212,6 +212,31 @@ pub(crate) fn language_problem(arg: &Document) -> Option<(i32, String)> {
     })
 }
 
+/// What mongod does not take beside a `$text` (measured 8.2.11, 2026-12-28).
+pub(crate) fn read_problem(
+    filter: &Document,
+    hint: Option<&Bson>,
+    sort: Option<&Document>,
+    tailable: bool,
+) -> Option<(i32, String)> {
+    if !holds(filter) {
+        return None;
+    }
+    let hinted = hint.is_some_and(|h| !matches!(h, Bson::Document(d) if d.is_empty()));
+    let why = if matches!(crate::near::find_near(filter), Ok(Some(_))) {
+        "text and geoNear not allowed in same query"
+    } else if sort.is_some_and(|s| s.contains_key("$natural")) {
+        "text expression not allowed with $natural sort order"
+    } else if hinted {
+        "text and hint not allowed in same query"
+    } else if tailable {
+        "text and tailable cursor not allowed in same query"
+    } else {
+        return None;
+    };
+    Some((2, why.to_string()))
+}
+
 /// How a `$text` all documents found must match is read: which entries of
 /// the index, and what is left to test.
 pub(crate) struct Access {
@@ -353,17 +378,11 @@ pub(crate) fn sort_by_score(sort: &Document) -> (Document, bool) {
     (sort, any)
 }
 
-/// Put each document's score into it, under [`SCORE`].
-pub(crate) fn attach_scores(filter: &Document, blobs: &mut [Vec<u8>]) -> Result<(), StorageError> {
-    for blob in blobs {
-        let mut doc = secantus_core::bsondoc::from_bytes(blob)
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-        if let Some(score) = score(filter, &doc) {
-            doc.insert(SCORE, score);
-            *blob = bson::to_vec(&doc).map_err(|e| StorageError::Internal(e.to_string()))?;
-        }
+/// Put a document's score into it, under [`SCORE`].
+pub(crate) fn attach_score(filter: &Document, doc: &mut Document) {
+    if let Some(score) = score(filter, doc) {
+        doc.insert(SCORE, score);
     }
-    Ok(())
 }
 
 /// mongod's refusal of a read of the text score where there is none.

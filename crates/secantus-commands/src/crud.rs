@@ -994,8 +994,9 @@ pub(crate) fn count_text_problem(
     Ok(text_query_problem(storage, db, coll, filter))
 }
 
-/// A `$text` query needs a text index, and this server builds none: mongod's
-/// answer where there is none is 27 (measured 8.2.11, 2026-10-12).
+/// What mongod's parser refuses in a filter with a `$text`: its argument, a
+/// collection with no text index to search (27; measured 8.2.11,
+/// 2026-10-12), a language there is none of, and where it stands.
 pub(crate) fn text_query_problem(
     storage: &dyn crate::Storage,
     db: &str,
@@ -1023,18 +1024,12 @@ pub(crate) fn text_query_problem(
             format!("text index required for $text query (no such collection '{db}.{coll}')"),
         ));
     }
-    // An index declared as text is not one this server can search; the
-    // query is left to fail as it did.
-    let declared = storage
-        .list_indexes(db, coll)
-        .unwrap_or_default()
-        .iter()
-        .any(|index| {
-            index
-                .get_document("key")
-                .is_ok_and(|key| key.values().any(|v| v.as_str() == Some("text")))
-        });
-    (!declared).then(|| (27, "text index required for $text query".to_string()))
+    if crate::text::indexes(storage, db, coll).is_ok_and(|found| found.is_empty()) {
+        return Some((27, "text index required for $text query".to_string()));
+    }
+    crate::text::argument(filter)
+        .and_then(crate::text::language_problem)
+        .or_else(|| crate::text::placed_problem(filter))
 }
 
 /// The fields `count` and `distinct` share with every sampled or mirrored
