@@ -403,6 +403,9 @@ impl PgHandler {
 
     /// Run one statement as this session, outside any block.
     fn run_internal_statement(&self, sql: &str) -> pgwire::error::PgWireResult<()> {
+        // An index's expression can be over a type of the database's own, or
+        // an extension's.
+        self.install_user_types();
         let stmt = self.plan_internal(sql)?;
         let out = self.execute(stmt, 0).map(|_| ());
         // It was a transaction of its own, whose xid, if it took one, is

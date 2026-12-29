@@ -6929,7 +6929,7 @@ impl PgHandler {
         })));
     }
 
-    fn install_user_types(&self) {
+    pub(crate) fn install_user_types(&self) {
         self.install_session_state();
         self.install_temp_namespace();
     }

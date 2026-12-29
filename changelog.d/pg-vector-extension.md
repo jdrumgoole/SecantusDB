@@ -50,8 +50,13 @@ computed by AVX2, AVX-512 or NEON code chosen at run time.
   (`secantus-pg/tests/table_memory.rs`).
 - A statement that does need more memory than such a server has is refused
   (53200) in more places: while it decodes, rewrites, inserts, updates or
-  deletes rows. The server's own records are never refused.
+  deletes rows, and before a large transaction commits, when it can still be
+  rolled back (`secantus-storage/tests/commit_memory.rs`). The server's own
+  records are never refused.
 - A large transaction no longer makes the cache of such a server grow to
   several times what it writes.
 - The cloud worker gives back at once the memory WiredTiger frees, and its
   files stay within `--worker-disk-mb`.
+- Autovacuum vacuums and analyzes a table with an index on an expression over
+  an extension's or a user's type; it failed with `0A000`
+  (`secantus-pg/tests/vector.rs`).

@@ -362,19 +362,32 @@ type Seen = (NodeId, usize, usize);
 type Dead = HashSet<(NodeId, i64)>;
 
 /// An index's shape and entry point: its first row.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Meta {
     entry: Option<Entry>,
-    /// Ids below the highest that no node had after the last vacuum.
-    gaps: u64,
+    /// The nodes the last vacuum left, and the next ids at that time. No later
+    /// node has an id below them.
+    nodes: u64,
+    next: [NodeId; 2],
+}
+
+impl Default for Meta {
+    fn default() -> Meta {
+        Meta {
+            entry: None,
+            nodes: 0,
+            next: [0, BASE],
+        }
+    }
 }
 
 impl Meta {
-    const VERSION: u8 = 1;
+    const VERSION: u8 = 2;
 
     fn bytes(&self) -> Vec<u8> {
         let mut out = vec![Self::VERSION];
-        out.extend(self.gaps.to_le_bytes());
+        out.extend(self.nodes.to_le_bytes());
+        self.next.iter().for_each(|id| push_id(&mut out, *id));
         if let Some(e) = self.entry {
             out.push(e.level as u8);
             push_id(&mut out, e.node);
@@ -387,7 +400,8 @@ impl Meta {
         let Some((&Self::VERSION, rest)) = bytes.split_first() else {
             return Err(wrong());
         };
-        let (gaps, entry) = rest.split_first_chunk().ok_or_else(wrong)?;
+        let (nodes, rest) = rest.split_first_chunk().ok_or_else(wrong)?;
+        let (next, entry) = rest.split_at_checked(2 * ID).ok_or_else(wrong)?;
         let entry = match entry {
             [] => None,
             [level, id @ ..] if id.len() == ID => Some(Entry {
@@ -398,7 +412,8 @@ impl Meta {
         };
         Ok(Meta {
             entry,
-            gaps: u64::from_le_bytes(*gaps),
+            nodes: u64::from_le_bytes(*nodes),
+            next: [read_id(&next[..ID]), read_id(&next[ID..])],
         })
     }
 }
@@ -541,17 +556,12 @@ impl Table {
         put(&self.nodes, &[META], &meta.bytes())
     }
 
-    /// How many ids there are up to the highest of each kind.
-    fn ids(&self) -> Result<u64> {
-        let of = |kind| Ok::<u64, StorageError>(self.last_id(kind)?.map_or(0, |id| id - kind + 1));
-        Ok(of(0)? + of(BASE)?)
-    }
-
-    /// The ids after the highest of each kind.
+    /// The next id of each kind.
     fn next_ids(&self) -> Result<[NodeId; 2]> {
+        let [upper, base] = self.meta()?.next;
         Ok([
-            self.last_id(0)?.map_or(0, |id| id + 1),
-            self.last_id(BASE)?.map_or(BASE, |id| id + 1),
+            self.last_id(0)?.map_or(upper, |id| upper.max(id + 1)),
+            self.last_id(BASE)?.map_or(base, |id| base.max(id + 1)),
         ])
     }
 
@@ -1751,7 +1761,14 @@ impl Storage {
             node: ids[e.node as usize],
             level: e.level,
         });
-        add(&[META], &Meta { entry, gaps: 0 }.bytes())?;
+        add(
+            &[META],
+            &Meta {
+                entry,
+                ..Meta::default()
+            }
+            .bytes(),
+        )?;
         for (i, n) in order.iter().flatten().enumerate() {
             check(i)?;
             let b = node(*n)?;
@@ -1832,7 +1849,9 @@ impl Storage {
         let walk = self.pooled_session()?;
         let table = Table::open(&walk, &ident, index.width())?;
         reading(&walk, || {
-            Ok(table.ids()?.saturating_sub(table.meta()?.gaps))
+            let (meta, next) = (table.meta()?, table.next_ids()?);
+            let later = (0..2).map(|kind| next[kind] - meta.next[kind]);
+            Ok(meta.nodes + later.sum::<u64>())
         })
     }
 
@@ -2497,10 +2516,11 @@ impl Vacuum<'_> {
         if !gone.is_empty() {
             self.target.state.kept.forget();
         }
-        let _link = hold(&self.target.state.link);
+        let link = hold(&self.target.state.link);
         writing(self.session, || {
             let meta = Meta {
-                gaps: table.ids()?.saturating_sub(self.done.nodes),
+                nodes: self.done.nodes,
+                next: link.map_or_else(|| table.next_ids(), Ok)?,
                 ..table.meta()?
             };
             put(&table.nodes, &[META], &meta.bytes())

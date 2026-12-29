@@ -220,9 +220,21 @@ fn writes_and_vacuums_keep_the_index_true() {
     insert(&st, &mut rows, 0..300);
     assert_eq!(agrees(&st), 300);
     answers(&st, &rows);
+    // Nor do ids that will not come back count as nodes: the last ones here.
+    let nodes = |st: &Storage| st.vector_index_nodes("d", "c", "v_ix").unwrap();
+    assert_eq!(nodes(&st), 300);
+    let late = doc! {"_id": {"$gte": 100}};
+    st.delete_matching("d", "c", &late, 0, &Vars::new(), None)
+        .unwrap();
+    rows.retain(|i, _| *i < 100);
+    assert_eq!(vacuum(&st).nodes, 100);
+    assert_eq!(nodes(&st), 100);
+    insert(&st, &mut rows, 300..350);
+    assert_eq!(nodes(&st), 150);
     drop(st);
     let st = open(&home);
-    assert_eq!(agrees(&st), 300);
+    assert_eq!(nodes(&st), 150);
+    assert_eq!(agrees(&st), 150);
     answers(&st, &rows);
     drop(st);
     std::fs::remove_dir_all(&home).unwrap();
