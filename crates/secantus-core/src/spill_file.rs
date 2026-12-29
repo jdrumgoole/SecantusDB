@@ -214,6 +214,30 @@ pub(crate) fn read_member(at: &mut Cursor) -> R<Vec<u8>> {
     Ok(at.bytes[start..at.pos].to_vec())
 }
 
+/// The document, as BSON, and the RecordId a [`write_rid_and_obj_member`]
+/// wrote.
+pub(crate) fn rid_and_obj(member: &[u8]) -> R<(Vec<u8>, RecordId)> {
+    let mut at = Cursor::new(member);
+    if at.byte()? != RID_AND_OBJ {
+        return Err(corrupt("a working-set member of no document read"));
+    }
+    at.take(8)?;
+    let mut bson = Vec::new();
+    document_to_bson(&mut at, &mut bson)?;
+    let rid = match at.byte()? {
+        0 => {
+            let n: [u8; 8] = at.take(8)?.try_into().map_err(corrupt)?;
+            RecordId::Long(i64::from_le_bytes(n))
+        }
+        1 => {
+            let n = at.len()?;
+            RecordId::Bytes(at.take(n)?.to_vec())
+        }
+        _ => return Err(corrupt("a RecordId of no format")),
+    };
+    Ok((bson, rid))
+}
+
 /// The bytes a [`write_index_key_member`] wrote, read as
 /// `WorkingSetMember::deserialize` reads them.
 pub(crate) fn read_index_key_member(at: &mut Cursor) -> R<Vec<u8>> {

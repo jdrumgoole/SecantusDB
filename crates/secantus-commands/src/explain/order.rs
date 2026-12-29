@@ -3956,6 +3956,12 @@ pub(crate) struct Counted {
     /// What the plan's blocking sort of documents took in, in the order it
     /// took it, when `keep_sort_input` asked and the plan has one.
     pub sort_input: Option<Vec<Vec<u8>>>,
+    /// The read outgrew [`super::stream::LARGE`]: `docs` is what it returned
+    /// until then, and this goes on from there.
+    pub rest: Option<Box<super::stream::Stream>>,
+    /// The plan's blocking sort was not run: `docs` and `rest` are what it
+    /// takes in.
+    pub unsorted: bool,
 }
 
 /// A read mongod answers with a COUNT_SCAN (RM-494): a pipeline's query
@@ -4017,6 +4023,8 @@ pub(crate) fn count_scanned(
             docs_examined: all.docs_examined,
             summary: None,
             sort_input: None,
+            rest: None,
+            unsorted: false,
         },
         summary.join(", "),
     )))
@@ -4028,12 +4036,15 @@ pub(crate) fn count_scanned(
 /// is the plan's (0: none); `projection` decides whether the plan covers
 /// the read. `keep_sort_input`: also hand back what a blocking sort of
 /// documents took in, in the plan's order, for the pipeline's `$sort` to
-/// count as mongod's sorter does (RM-399). `None`: read as before.
+/// count as mongod's sorter does (RM-399). `large`: a read past
+/// [`super::stream::LARGE`] stops there, to be read on ([`Counted::rest`]).
+/// `None`: read as before.
 pub(crate) fn find_counted(
     storage: &dyn Storage,
     ask: &Ask,
     projection: Option<&Document>,
     keep_sort_input: bool,
+    large: bool,
 ) -> Result<Option<Counted>, StorageError> {
     let flags = StreamFlags {
         sorts_documents: true,
@@ -4078,13 +4089,20 @@ pub(crate) fn find_counted(
             trial.cached.then_some(&plan),
         )?;
     }
-    let all = stream.read_all(storage)?;
+    let unsorted = large && stream.outgrows_sort(storage)?;
+    let (all, ended) = if large {
+        stream.read_held(storage)?
+    } else {
+        (stream.read_all(storage)?, true)
+    };
     Ok(Some(Counted {
         docs: all.docs,
         keys_examined: all.keys_examined,
         docs_examined: all.docs_examined,
         summary,
         sort_input: stream.take_sort_input(),
+        rest: (!ended).then(|| Box::new(stream)),
+        unsorted,
     }))
 }
 

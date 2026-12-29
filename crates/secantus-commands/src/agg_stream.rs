@@ -22,6 +22,7 @@ use bson::{doc, Bson, Document};
 
 use crate::cursors::{StreamCursor, StreamedBatch};
 use crate::explain::stream::Stream;
+use crate::pipe::Pipe;
 use crate::storage::Storage;
 use crate::{CommandContext, CommandError, MAX_GETMORE_BATCH_BYTES};
 
@@ -4631,6 +4632,9 @@ enum Feed {
     Plan(Box<Stream>),
     Buckets(Box<crate::ts_buckets::BucketScan>),
     Union(Box<AggStream>),
+    /// A `$unionWith`'s pipeline that is not one of these, over a collection
+    /// too large to hold.
+    Nested(Box<crate::pipe::Nested>),
     Read(Vec<Vec<u8>>),
 }
 
@@ -4770,6 +4774,12 @@ struct AggStream {
     /// its first `getNext` builds it: a `batchSize: 0` aggregate's is the
     /// first `getMore`'s (measured 8.2.11, 2026-12-11: 4 then 5).
     express_check_owed: bool,
+    /// The bytes a blocking stage's input came to so far.
+    held: usize,
+    /// The pipeline once that input outgrew what is held, and what was
+    /// examined for its first batch before then.
+    large: Option<Box<Pipe>>,
+    large_read: (i64, i64),
     /// A transaction's statement has locked the foreign collection of its
     /// `$lookup` sub-pipelines: the lock is held to the transaction's end,
     /// so only the first acquisition is a grant.
@@ -4985,6 +4995,9 @@ impl AggStream {
             plan: None,
             express_lead: false,
             express_check_owed: false,
+            held: 0,
+            large: None,
+            large_read: (0, 0),
             foreign_locked: false,
             cached: vec![None; stages_len],
             prefix_docs: vec![None; stages_len],
@@ -5985,18 +5998,17 @@ impl AggStream {
         let _engine = secantus_core::sbe::enter(false);
         let _budgets = secantus_core::memlimit::with_budgets(self.budgets);
         let _spill = secantus_core::spill_table::with_tables(storage.spill_tables());
-        let docs = crate::aggregate::run_segmented(
-            Vec::new(),
-            &[Bson::Document(doc! { "$unionWith": spec })],
+        let union = crate::aggregate::open_union(
+            Some(&spec),
             &self.db,
-            Some(&self.coll),
             &self.vars,
             storage,
             self.collation.as_ref(),
-            &self.command,
-            None,
         )?;
-        Ok(Feed::Read(crate::util::encode_docs(docs)?))
+        Ok(match union {
+            crate::pipe::Union::Held(docs) => Feed::Read(crate::util::encode_docs(docs)?),
+            crate::pipe::Union::Nested(nested) => Feed::Nested(nested),
+        })
     }
 
     /// The feed's next documents: a cursor-stage buffer, or what the batch
@@ -6192,6 +6204,22 @@ impl AggStream {
                 let read = inner.next_batch(storage, left, max_bytes);
                 secantus_core::deadline::resume_ticks(outer);
                 read
+            }
+            Feed::Nested(nested) => {
+                let _command = crate::aggregate::InCommand::enter(&self.ns);
+                let _budgets = secantus_core::memlimit::with_budgets(self.budgets);
+                let _spill = secantus_core::spill_table::with_tables(storage.spill_tables());
+                let _disk_use = secantus_core::memlimit::allow_disk_use(
+                    self.command.get_bool("allowDiskUse").unwrap_or(true),
+                );
+                let _sub = crate::aggregate::in_union();
+                let docs = nested.next_raw(storage)?;
+                Ok(StreamedBatch {
+                    exhausted: docs.is_none(),
+                    docs: docs.unwrap_or_default(),
+                    keys_examined: 0,
+                    docs_examined: 0,
+                })
             }
             Feed::Read(docs) if self.nothing_there && self.modelled => {
                 // The cursor stage of a read of nothing loads its one buffer
@@ -6609,6 +6637,64 @@ impl AggStream {
         Ok(())
     }
 
+    /// The pipeline's blocking stage was given [`LARGE`] bytes and there are
+    /// more: it runs from here on as one that pulls its input ([`Pipe`]).
+    ///
+    /// [`LARGE`]: crate::explain::stream::LARGE
+    fn pull(&mut self) {
+        let env = crate::pipe::Env {
+            db: self.db.clone(),
+            coll: self.coll.clone(),
+            ns: self.ns.clone(),
+            vars: self.vars.clone(),
+            collation: self.collation.clone(),
+            command: self.command.clone(),
+            budgets: self.budgets,
+        };
+        self.large = Some(Box::new(Pipe::new(env, &self.stages, None)));
+        self.counted = false;
+        self.read_extra.clear();
+    }
+
+    fn next_large(
+        &mut self,
+        storage: &dyn Storage,
+        want: usize,
+        max_bytes: usize,
+    ) -> Result<StreamedBatch, CommandError> {
+        let Some(mut pipe) = self.large.take() else {
+            return Err(CommandError::new(1, "InternalError", "no pipeline to pull"));
+        };
+        let (mut keys, mut examined) = std::mem::take(&mut self.large_read);
+        let batch = pipe.next_batch(
+            storage,
+            &mut |storage| loop {
+                if !self.read.is_empty() {
+                    return Ok(Some(crate::pipe::chunk_of(&mut self.read)));
+                }
+                if self.source_done {
+                    return Ok(None);
+                }
+                let read = self.read_feed(storage, 0, max_bytes)?;
+                self.fresh_extra.clear();
+                keys += read.keys_examined;
+                examined += read.docs_examined;
+                self.source_done = read.exhausted;
+                self.read.extend(read.docs);
+            },
+            want,
+            max_bytes,
+        );
+        self.large = Some(pipe);
+        let (docs, exhausted) = batch?;
+        Ok(StreamedBatch {
+            docs,
+            exhausted,
+            keys_examined: keys,
+            docs_examined: examined,
+        })
+    }
+
     /// The sub-pipelines a pull of the cursor runs: the `$lookup`s' for the
     /// document it takes, or the results it takes of one's.
     fn run_pull(&mut self, storage: &dyn Storage, pull: &Pull) -> Result<(), CommandError> {
@@ -6686,6 +6772,9 @@ impl StreamCursor for AggStream {
     ) -> Result<StreamedBatch, CommandError> {
         let _active = secantus_core::collation::activate(self.collation.as_ref());
         let _notablescan = crate::notablescan::aggregate_on(self.notablescan.clone());
+        if self.large.is_some() {
+            return self.next_large(storage, want, max_bytes);
+        }
         // The pings of a plan the slot-based engine runs are not counted on
         // this path (RM-355).
         // A streamed `$lookup` counts its own in `check_joined`.
@@ -6809,9 +6898,18 @@ impl StreamCursor for AggStream {
                     keys += read.keys_examined;
                     examined += read.docs_examined;
                     self.source_done = read.exhausted;
+                    self.held += read.docs.iter().map(Vec::len).sum::<usize>();
                     self.read.extend(read.docs);
                     self.read_extra
                         .extend(std::mem::take(&mut self.fresh_extra));
+                    if self.held >= crate::explain::stream::LARGE
+                        && !self.source_done
+                        && self.unions.is_empty()
+                    {
+                        self.pull();
+                        (self.large_read.0, self.large_read.1) = (keys, examined);
+                        return self.next_large(storage, want, max_bytes);
+                    }
                     continue;
                 }
                 // The cursor stage's call for each bucket is made as the

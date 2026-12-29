@@ -103,7 +103,6 @@ _DRIVER_SYNC_FUNCTIONAL_INCLUDES: list[str] = [
     # Widen — basic CRUD / connectivity / index surface.
     "com.mongodb.client.ConnectivityTest",
     "com.mongodb.client.InContextMqlValuesFunctionalTest",
-    "com.mongodb.client.unified.IndexManagementTest",
     "com.mongodb.client.unified.UnifiedCrudTest",
     # Wave 2 widening — each is a unified spec runner that drives
     # YAML test files. The runner's ``runOnRequirements`` blocks
@@ -138,6 +137,14 @@ _DRIVER_SYNC_FUNCTIONAL_INCLUDES: list[str] = [
     # - CollectionManagementTest — clustered indexes + time-series
     #   collections; both are MongoDB 5.0+ features this gauge
     #   doesn't aim to support yet.
+    # - unified.IndexManagementTest (since 2026-12-29) — the
+    #   ``index-management`` spec: createSearchIndex(es),
+    #   dropSearchIndex, listSearchIndexes, updateSearchIndex. Each
+    #   operation expects an error whose text names "Atlas", the answer
+    #   of a server that has no vector search. ``secantusd-mdb`` has it
+    #   and carries them out. What is lost: the only check here that
+    #   this driver sends the search index commands in the right shape;
+    #   the repository's own tests cover the commands themselves.
     # - CrudProseTest — depends on writeErrors[].errInfo (rich
     #   validation-error details, MongoDB 5.0+); accept-on-the-wire
     #   only today.

@@ -78,7 +78,7 @@ pub enum SortSource {
 }
 
 impl SortSource {
-    fn overhead(self) -> usize {
+    pub(crate) fn overhead(self) -> usize {
         match self {
             SortSource::QueryLayer => 16,
             SortSource::Stored => 96,
@@ -801,7 +801,7 @@ use crate::stl::build_heap as heap;
 struct TopK<'a> {
     k: usize,
     cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
-    sizing: &'a Sizing<'a>,
+    sizing: Sizing<'a>,
     effective: usize,
     iterators: usize,
     parallel: usize,
@@ -829,7 +829,7 @@ impl<'a> TopK<'a> {
     fn new(
         k: usize,
         cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
-        sizing: &'a Sizing<'a>,
+        sizing: Sizing<'a>,
         effective: usize,
         iterators: usize,
         parallel: usize,
@@ -913,7 +913,7 @@ impl<'a> TopK<'a> {
     /// `item` as this holds it.
     fn held(&self, item: Held) -> R<Held> {
         if self.pack {
-            packed(item, self.sizing, None)
+            packed(item, &self.sizing, None)
         } else {
             Ok(item)
         }
@@ -994,7 +994,7 @@ impl<'a> TopK<'a> {
         let mut held = std::mem::take(&mut self.data).into_iter();
         self.runs.push(write_run(
             || Ok(held.next().map(|(h, _)| h)),
-            self.sizing,
+            &self.sizing,
             self.pack,
         )?);
         self.used = 0;
@@ -1005,7 +1005,7 @@ impl<'a> TopK<'a> {
                 self.iterators / 2,
                 self.parallel,
                 self.cmp,
-                self.sizing,
+                &self.sizing,
                 Some(self.k),
                 self.pack,
             )?;
@@ -1026,7 +1026,7 @@ impl<'a> TopK<'a> {
             self.parallel,
             self.parallel,
             self.cmp,
-            self.sizing,
+            &self.sizing,
             Some(self.k),
             self.pack,
         )?;
@@ -1121,7 +1121,7 @@ enum Hold<'a> {
 /// which then keeps only that many, as its top-k sorter ([`TopK`]) does.
 pub struct Sorter<'a> {
     cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
-    sizing: &'a Sizing<'a>,
+    sizing: Sizing<'a>,
     effective: usize,
     iterators: usize,
     parallel: usize,
@@ -1137,7 +1137,7 @@ pub(crate) const WORTH_SPILLING: usize = 4 << 20;
 impl<'a> Sorter<'a> {
     pub fn new(
         cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
-        sizing: &'a Sizing<'a>,
+        sizing: Sizing<'a>,
         limit: Option<usize>,
     ) -> Self {
         Self::with(cmp, sizing, limit, false)
@@ -1148,7 +1148,7 @@ impl<'a> Sorter<'a> {
     /// keeps nothing of a document it has written.
     pub fn packing(
         cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
-        sizing: &'a Sizing<'a>,
+        sizing: Sizing<'a>,
         limit: Option<usize>,
     ) -> Self {
         Self::with(cmp, sizing, limit, true)
@@ -1156,7 +1156,7 @@ impl<'a> Sorter<'a> {
 
     fn with(
         cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
-        sizing: &'a Sizing<'a>,
+        sizing: Sizing<'a>,
         limit: Option<usize>,
         pack: bool,
     ) -> Self {
@@ -1207,10 +1207,10 @@ impl<'a> Sorter<'a> {
         crate::deadline::check()?;
         let size = sized_key(&item.0, self.sizing.source)
             + size.unwrap_or_else(|| match &item.1 {
-                Body::Doc(d) => doc_size(d, self.sizing),
+                Body::Doc(d) => doc_size(d, &self.sizing),
                 Body::Raw(b) | Body::Packed(b, _) => b.len() + self.sizing.source.overhead(),
             });
-        let sizing = self.sizing;
+        let sizing = &self.sizing;
         match &mut self.hold {
             Hold::One(..) => Ok(()),
             Hold::Top(top) => {
@@ -1259,14 +1259,14 @@ impl<'a> Sorter<'a> {
         }
         sort_held(held, self.cmp);
         let mut taken = std::mem::take(held).into_iter();
-        runs.push(write_run(|| Ok(taken.next()), self.sizing, self.pack)?);
+        runs.push(write_run(|| Ok(taken.next()), &self.sizing, self.pack)?);
         if runs.len() >= self.iterators {
             *runs = merge_spills(
                 std::mem::take(runs),
                 self.iterators / 2,
                 self.parallel,
                 self.cmp,
-                self.sizing,
+                &self.sizing,
                 None,
                 self.pack,
             )?;
@@ -1309,7 +1309,7 @@ impl<'a> Sorter<'a> {
                     self.parallel,
                     self.parallel,
                     self.cmp,
-                    self.sizing,
+                    &self.sizing,
                     None,
                     self.pack,
                 )?;
@@ -1320,7 +1320,7 @@ impl<'a> Sorter<'a> {
             out,
             source,
             slots: (source == SortSource::Sbe)
-                .then(|| sbe_slots(self.sizing))
+                .then(|| sbe_slots(&self.sizing))
                 .flatten(),
         })
     }
@@ -1362,7 +1362,7 @@ fn sort_items(
     sizing: &Sizing,
     limit: Option<usize>,
 ) -> R<Vec<(Vec<Bson>, Document, i64)>> {
-    let mut sorter = Sorter::new(cmp, sizing, limit);
+    let mut sorter = Sorter::new(cmp, *sizing, limit);
     for (at, (key, doc)) in items.into_iter().enumerate() {
         let size = sizing.sizes.map(|sizes| sizes[at]);
         sorter.add(key, Body::Doc(doc), size)?;
@@ -1524,6 +1524,14 @@ pub fn rid_obj_size(doc: &Document) -> usize {
     owned_obj_size(doc) + RECORD_ID
 }
 
+/// The bytes of a document read at `rid`, as a `RID_AND_OBJ` member.
+pub(crate) fn rid_obj_member(doc: &Document, rid: &crate::recordid::RecordId) -> R<Vec<u8>> {
+    let mut bytes = Vec::new();
+    spill_file::write_rid_and_obj_member(doc, SNAPSHOT_ID, rid, &mut bytes)
+        .map_err(|e| Fallback::mongo(1, format!("the sort could not {}: {}", e.what, e.detail)))?;
+    Ok(bytes)
+}
+
 /// mongod 8.2's `default` SORT over documents a FETCH or a COLLSCAN read
 /// (`showRecordId`, or a projection reading a `$meta` the simple sort
 /// would drop: RM-472), run for what it counts: each `RID_AND_OBJ`
@@ -1550,11 +1558,7 @@ pub fn sort_rid_objs(
             doc.remove(hidden);
         }
         sizes.push(rid_obj_size(&doc));
-        let mut bytes = Vec::new();
-        spill_file::write_rid_and_obj_member(&doc, SNAPSHOT_ID, &rid, &mut bytes).map_err(|e| {
-            Fallback::mongo(1, format!("the sort could not {}: {}", e.what, e.detail))
-        })?;
-        items.push((key, member_doc(bytes)));
+        items.push((key, member_doc(rid_obj_member(&doc, &rid)?)));
     }
     sort_members(items, &sizes, &descending, budget, limit)
 }
@@ -1607,8 +1611,52 @@ pub fn sort_documents(
 
 /// The key a `$sort` by `spec` gives a document, its `$meta` keys included.
 pub(crate) fn sort_key(doc: &Document, spec: &Bson) -> R<Vec<Bson>> {
-    let (sort, metas) = meta_sort_fields(spec)?;
-    keyed(doc, &sort, &metas)
+    SortKeys::of(spec)?.of_doc(doc)
+}
+
+/// The keys a `$sort` gives its documents, and how they compare.
+pub(crate) struct SortKeys {
+    fields: Vec<(String, bool)>,
+    metas: Vec<(usize, MetaKey)>,
+    descending: Vec<bool>,
+}
+
+impl SortKeys {
+    pub(crate) fn of(spec: &Bson) -> R<SortKeys> {
+        let (fields, metas) = meta_sort_fields(spec)?;
+        let mut descending: Vec<bool> = fields.iter().map(|(_, rev)| *rev).collect();
+        for (at, _) in &metas {
+            // A `$meta` key sorts descending, as mongod's does.
+            descending.insert(*at, true);
+        }
+        Ok(SortKeys {
+            fields,
+            metas,
+            descending,
+        })
+    }
+
+    pub(crate) fn of_doc(&self, doc: &Document) -> R<Vec<Bson>> {
+        keyed(doc, &self.fields, &self.metas)
+    }
+
+    /// Whether the key reads the top-level field `name`.
+    pub(crate) fn reads(&self, name: &str) -> bool {
+        self.fields
+            .iter()
+            .any(|(path, _)| path.split('.').next() == Some(name))
+    }
+
+    pub(crate) fn cmp(&self, a: &[Bson], b: &[Bson]) -> Ordering {
+        for (i, rev) in self.descending.iter().enumerate() {
+            let c = crate::order::cmp(&a[i], &b[i]);
+            let c = if *rev { c.reverse() } else { c };
+            if c != Ordering::Equal {
+                return c;
+            }
+        }
+        Ordering::Equal
+    }
 }
 
 fn keyed(doc: &Document, sort: &[(String, bool)], metas: &[(usize, MetaKey)]) -> R<Vec<Bson>> {
@@ -1632,26 +1680,12 @@ pub fn sort_documents_placed(
     sizing: &Sizing,
     limit: Option<usize>,
 ) -> R<(Vec<Document>, Vec<usize>)> {
-    let (sort, metas) = meta_sort_fields(spec)?;
+    let keys = SortKeys::of(spec)?;
     let keyed = docs
         .into_iter()
-        .map(|d| Ok((keyed(&d, &sort, &metas)?, d)))
+        .map(|d| Ok((keys.of_doc(&d)?, d)))
         .collect::<R<Vec<(Vec<Bson>, Document)>>>()?;
-    let mut dirs: Vec<bool> = sort.iter().map(|(_, rev)| *rev).collect();
-    for (at, _) in &metas {
-        // A `$meta` key sorts descending, as mongod's does.
-        dirs.insert(*at, true);
-    }
-    let cmp = |ka: &[Bson], kb: &[Bson]| {
-        for (i, rev) in dirs.iter().enumerate() {
-            let c = crate::order::cmp(&ka[i], &kb[i]);
-            let c = if *rev { c.reverse() } else { c };
-            if c != Ordering::Equal {
-                return c;
-            }
-        }
-        Ordering::Equal
-    };
+    let cmp = |ka: &[Bson], kb: &[Bson]| keys.cmp(ka, kb);
     let sorted = sort_items(keyed, &cmp, sizing, limit)?;
     Ok(sorted
         .into_iter()

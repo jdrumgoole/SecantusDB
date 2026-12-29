@@ -2906,10 +2906,10 @@ impl<'a> Grouping<'a> {
         ROW_STORE.with(|r| *r.borrow_mut() = None);
         let fields: Vec<String> = self.compiled.iter().map(|c| c.field.to_string()).collect();
         if self.spills.is_empty() {
-            return Ok(Groups::Held {
+            return Ok(Groups(Made::Held {
                 groups: self.ids.into_iter().zip(self.states),
                 fields,
-            });
+            }));
         }
         // What is still in memory is spilled too, and every group comes out
         // of the merge, in key order.
@@ -2919,33 +2919,34 @@ impl<'a> Grouping<'a> {
             .iter()
             .map(|c| (c.field.to_string(), c.op.to_string(), c.arg.clone()))
             .collect();
-        crate::group_spill::Merged::of(self.spills, accs, self.shape, self.vars).map(Groups::Merged)
+        crate::group_spill::Merged::of(self.spills, accs, self.shape, self.vars)
+            .map(|m| Groups(Made::Merged(m)))
     }
 }
 
 /// The groups a [`Grouping`] made, handed out one at a time.
-pub enum Groups {
-    #[doc(hidden)]
+pub struct Groups(Made);
+
+enum Made {
     Held {
         groups: std::iter::Zip<std::vec::IntoIter<Bson>, std::vec::IntoIter<Vec<Acc>>>,
         fields: Vec<String>,
     },
-    #[doc(hidden)]
     Merged(crate::group_spill::Merged),
 }
 
 impl Groups {
     /// The next group; `None` after the last. The engine the `$group` ran in
     /// is the one it is asked in.
-    pub fn next(&mut self) -> R<Option<Document>> {
-        match self {
-            Groups::Held { groups, fields } => groups
+    pub fn next_group(&mut self) -> R<Option<Document>> {
+        match &mut self.0 {
+            Made::Held { groups, fields } => groups
                 .next()
                 .map(|(id, accs)| {
                     finalize(id, fields.iter().map(String::as_str).zip(accs).collect())
                 })
                 .transpose(),
-            Groups::Merged(merged) => merged.next(),
+            Made::Merged(merged) => merged.next(),
         }
     }
 }
@@ -2996,7 +2997,7 @@ fn run_group(
         .collect::<R<Vec<Compiled>>>()?;
     let mut groups = grouping.finish()?;
     let mut out = Vec::new();
-    while let Some(d) = groups.next()? {
+    while let Some(d) = groups.next_group()? {
         out.push(d);
     }
     let mut shared = match &input_stores {

@@ -886,14 +886,17 @@ fn sbe_record(id: Bson, accs: Vec<Acc>) -> R<Vec<u8>> {
     Ok(buf)
 }
 
-/// How many records a run read back from the spill table reads at once.
+/// How many records a run read back from the spill table reads at once, at
+/// most, and how many bytes they may come to by the size of the last ones.
 const TABLE_BATCH: usize = 64;
+const READ_AT_ONCE: usize = 256 << 10;
 
 /// Where a run is read back from.
 enum Source {
     File(BufReader<File>),
-    /// The spill table: the next record id, and the records read ahead.
-    Table(i64, std::collections::VecDeque<Vec<u8>>),
+    /// The spill table: the next record id, the records read ahead, and how
+    /// many the next read takes.
+    Table(i64, std::collections::VecDeque<Vec<u8>>, usize),
 }
 
 /// A run being read back: its source and the group at its head.
@@ -913,11 +916,13 @@ impl Reader {
         self.left -= 1;
         let bytes = match &mut self.input {
             Source::File(input) => Self::read_file(input, &self.path)?,
-            Source::Table(next, ahead) => {
+            Source::Table(next, ahead, take) => {
                 if ahead.is_empty() {
                     let table = table.expect("a table run reads from the spill table");
-                    let n = (self.left + 1).min(TABLE_BATCH);
+                    let n = (self.left + 1).min(*take);
                     ahead.extend(table.read(*next, n).map_err(|e| table_error("read", e))?);
+                    let bytes: usize = ahead.iter().map(Vec::len).sum();
+                    *take = (READ_AT_ONCE.saturating_mul(n) / bytes.max(1)).clamp(1, TABLE_BATCH);
                     *next += n as i64;
                 }
                 ahead
@@ -1000,7 +1005,7 @@ impl SbeMerge {
         for &(first, groups) in &spills.table_runs {
             let mut reader = Reader {
                 path: PathBuf::from("the spill table"),
-                input: Source::Table(first, std::collections::VecDeque::new()),
+                input: Source::Table(first, std::collections::VecDeque::new(), 1),
                 left: groups,
                 head: None,
             };

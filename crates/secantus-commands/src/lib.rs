@@ -98,6 +98,7 @@ mod notablescan;
 pub mod opdebug;
 pub mod ops;
 pub mod params;
+mod pipe;
 mod privileges;
 mod procstats;
 pub mod profiler;

@@ -465,7 +465,7 @@ pub(crate) fn encode_docs(docs: Vec<Document>) -> Result<Vec<Vec<u8>>, CommandEr
     docs.into_iter().map(|d| encode_kept(&d)).collect()
 }
 
-fn encode_kept(doc: &Document) -> Result<Vec<u8>, CommandError> {
+pub(crate) fn encode_kept(doc: &Document) -> Result<Vec<u8>, CommandError> {
     secantus_core::deadline::check_memory()?;
     let mut v = Vec::new();
     crate::bsondoc::write(doc, &mut v).map_err(|e| {

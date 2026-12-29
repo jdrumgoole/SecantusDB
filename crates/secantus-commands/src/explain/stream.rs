@@ -58,6 +58,7 @@ use secantus_core::collation::Collation;
 use secantus_core::geoorder::near::{Candidate, Measure, NearSearch, Source};
 use secantus_core::geoorder::FieldBounds;
 use secantus_core::heap::{Heap, HeapOrder};
+use secantus_core::pulled;
 use secantus_core::sortkey::{self, COMPOUND_SEP};
 
 use super::exec::{contiguous, outside_of, ranges, reversed_key, Ranges};
@@ -72,6 +73,9 @@ const CHUNK: usize = 256;
 /// bounds; reading ahead in whole chunks made a short range read and
 /// decode 256 entries to return ten (RM-365).
 const FIRST_CHUNK: usize = 16;
+
+/// What a scan's next chunk of documents may come to, by those of the last.
+const READ_AT_ONCE: usize = 8 << 20;
 
 /// What one stage did as it ran, counted as mongod's `PlanStage` counts its
 /// `CommonStats` (RM-359): a profile entry's `execStats`.
@@ -933,7 +937,9 @@ impl CollScan {
                 }
                 self.end = rows.len() < self.chunk;
                 self.short_at = self.end.then(secantus_core::deadline::yields);
-                self.chunk = (self.chunk * 2).min(CHUNK);
+                let bytes: usize = rows.iter().map(|(_, blob)| blob.len()).sum();
+                let fit = READ_AT_ONCE.saturating_mul(rows.len()) / bytes.max(1);
+                self.chunk = (self.chunk * 2).min(CHUNK).min(fit.max(1));
                 self.buf.extend(rows);
                 if self.buf.is_empty() {
                     return Ok(None);
@@ -1203,6 +1209,9 @@ enum Stage {
         input: Box<Stage>,
         counted: bool,
         ahead: Option<VecDeque<Ahead>>,
+        /// How many documents of the size of those last read ahead come to
+        /// [`READ_AT_ONCE`].
+        fit: usize,
         t: Tally,
     },
     Skip {
@@ -1261,8 +1270,138 @@ enum Stage {
         /// Every document it took in, in the order it took them, when asked
         /// for ([`Options::keep_sort_input`]).
         kept: Option<Vec<Vec<u8>>>,
+        /// What it took in before it sorts ([`Stream::outgrows`]).
+        taken: Vec<Member>,
+        /// The sort of an input past [`LARGE`], which its sorter holds to
+        /// its budget; `None` where what it hands out needs more of each
+        /// document than that sorter keeps (its index key).
+        outside: Option<Outside>,
     },
     Near(Box<NearStage>),
+}
+
+/// How many bytes of documents a blocking stage takes in before it runs held
+/// to its budget in this process's memory too, as mongod's stage runs from
+/// its first document. Below it the whole input is held, and every count
+/// mongod reports of the stage worked out from it.
+pub(crate) const LARGE: usize = 16 << 20;
+
+/// A blocking sort of documents whose input is not held.
+#[derive(Default)]
+enum Outside {
+    /// The input has not outgrown [`LARGE`].
+    #[default]
+    Not,
+    Sorted(Box<(pulled::Sort, secantus_core::sorter::Sorted)>),
+}
+
+impl Outside {
+    fn next(&mut self) -> Result<Option<Member>, StorageError> {
+        let Outside::Sorted(sorted) = self else {
+            return Ok(None);
+        };
+        let (sort, sorted) = sorted.as_mut();
+        let row = sort.next(sorted).map_err(sort_fault)?;
+        let (doc, rid) = match row {
+            None => return Ok(None),
+            Some(pulled::Row::Raw(doc)) => (doc, RecordId::Long(0)),
+            Some(pulled::Row::Read(doc, rid)) => (doc, rid),
+            Some(pulled::Row::Doc(_)) => {
+                return Err(StorageError::Internal(
+                    "a sort of read documents that made one".into(),
+                ))
+            }
+        };
+        Ok(Some(Member {
+            rid,
+            doc: Some(doc),
+            entry: None,
+            stale: false,
+            from_keys: false,
+        }))
+    }
+}
+
+/// Whether a projection of a document it already projected leaves it as it
+/// is: it only keeps fields by name, or only leaves them out.
+fn projects_once(spec: &Document) -> bool {
+    fn plain(v: &Bson) -> bool {
+        match v {
+            Bson::Boolean(_) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => true,
+            Bson::Document(d) => {
+                !d.is_empty() && d.iter().all(|(k, v)| !k.starts_with('$') && plain(v))
+            }
+            _ => false,
+        }
+    }
+    spec.iter().all(|(k, v)| !k.contains('$') && plain(v))
+}
+
+/// The next document `input` gives, read when no stage below read it.
+fn next_read(input: &mut Stage, cx: &mut Cx) -> Result<Option<Member>, StorageError> {
+    while let Some(mut m) = input.next(cx)? {
+        if m.doc.is_none() {
+            match cx.read(m.rid.clone())? {
+                Some(blob) => m.doc = Some(blob),
+                None => continue,
+            }
+        }
+        return Ok(Some(m));
+    }
+    Ok(None)
+}
+
+/// [`sort_members`] of an input too large to hold: `taken`, then the rest of
+/// `input`, each given to the sorter as it is read.
+#[allow(clippy::too_many_arguments)]
+fn sort_outside(
+    cx: &mut Cx,
+    taken: Vec<Member>,
+    input: &mut Stage,
+    pattern: &Document,
+    limit: Option<i64>,
+    collation: Option<&Collation>,
+    (budgets, disk): (secantus_core::memlimit::Budgets, bool),
+    project: Option<&(Document, Option<Document>)>,
+    keeps_metadata: bool,
+) -> Result<(Outside, secantus_core::memlimit::SpillReport), StorageError> {
+    let top = limit.filter(|n| *n > 0).map(|n| n as usize);
+    let before = secantus_core::memlimit::report();
+    let _disk = secantus_core::memlimit::allow_disk_use(disk);
+    let _budgets = secantus_core::memlimit::with_budgets(budgets);
+    let _collation = secantus_core::collation::activate(collation);
+    let members = keeps_metadata && project.is_none() && super::order::plain_sort(pattern);
+    let sort = pulled::Sort::of_query(pattern, top, members).map_err(sort_fault)?;
+    let cmp = |a: &[Bson], b: &[Bson]| sort.compare(a, b);
+    let mut sorting = pulled::Sorting::new(&sort, &cmp);
+    let mut taken = taken.into_iter();
+    loop {
+        let Some(m) = (match taken.next() {
+            Some(m) => Some(m),
+            None => next_read(input, cx)?,
+        }) else {
+            break;
+        };
+        let Some(blob) = m.doc else { continue };
+        secantus_core::deadline::check_memory().map_err(|_| out_of_time())?;
+        let added = match project {
+            Some((spec, query)) => {
+                let doc = secantus_core::bsondoc::from_bytes(&blob).map_err(undecodable)?;
+                let held = secantus_core::projection::apply_projection(&doc, spec, query.as_ref())
+                    .map_err(fault)?;
+                sorting.add_projected(&doc, blob, &held, projects_once(spec))
+            }
+            None if members => {
+                let doc = secantus_core::bsondoc::from_bytes(&blob).map_err(undecodable)?;
+                sorting.add_member(&doc, &m.rid)
+            }
+            None => sorting.add_raw(blob),
+        };
+        added.map_err(sort_fault)?;
+    }
+    let sorted = sorting.finish().map_err(sort_fault)?;
+    let report = secantus_core::memlimit::report().less(&before);
+    Ok((Outside::Sorted(Box::new((sort, sorted))), report))
 }
 
 /// A sort's refusal (292 past its budget) as the executor reports it.
@@ -1658,6 +1797,7 @@ impl Stage {
                 input,
                 counted,
                 ahead,
+                fit,
                 t,
             } => {
                 // Its input at its end: the work that finds it there. The
@@ -1675,7 +1815,8 @@ impl Stage {
                             let room = match cx.want {
                                 0 => CHUNK,
                                 n => n.min(CHUNK),
-                            };
+                            }
+                            .min(*fit);
                             let mut members = Vec::with_capacity(room);
                             while members.len() < room {
                                 let snap = scan.snapshot(cx.keys);
@@ -1696,6 +1837,8 @@ impl Stage {
                                     "this store cannot stream".into(),
                                 ));
                             };
+                            let bytes: usize = found.iter().flatten().map(Vec::len).sum();
+                            *fit = (READ_AT_ONCE.saturating_mul(found.len()) / bytes.max(1)).max(1);
                             for ((member, snap), blob) in members.into_iter().zip(found) {
                                 queue.push_back(Ahead { member, blob, snap });
                             }
@@ -1957,37 +2100,66 @@ impl Stage {
                 t,
                 report,
                 kept,
+                taken,
+                outside,
             } => {
                 if sorted.is_none() {
-                    let mut all: Vec<Member> = Vec::new();
-                    while let Some(mut m) = input.next(cx)? {
-                        if m.doc.is_none() {
-                            // Read to sort, by a stage below that did not.
-                            match cx.read(m.rid.clone())? {
-                                Some(blob) => m.doc = Some(blob),
-                                None => continue,
+                    let mut all: Vec<Member> = std::mem::take(taken);
+                    let mut bytes = 0;
+                    while let Some(m) = next_read(input, cx)? {
+                        bytes += m.doc.as_ref().map_or(0, Vec::len);
+                        all.push(m);
+                        if bytes < LARGE {
+                            continue;
+                        }
+                        if let (Some(out), Some(budget), None) =
+                            (outside.as_mut(), budget.as_ref(), kept.as_ref())
+                        {
+                            let counted;
+                            (*out, counted) = sort_outside(
+                                cx,
+                                std::mem::take(&mut all),
+                                input,
+                                pattern,
+                                *limit,
+                                collation.as_ref(),
+                                *budget,
+                                project.as_deref(),
+                                *keeps_metadata,
+                            )?;
+                            *report = Some(Box::new(counted));
+                            *sorted = Some(VecDeque::new());
+                            break;
+                        }
+                    }
+                    if sorted.is_none() {
+                        if let Some(kept) = kept {
+                            for doc in all.iter().filter_map(|m| m.doc.as_ref()) {
+                                secantus_core::deadline::check_memory()
+                                    .map_err(|_| out_of_time())?;
+                                kept.push(doc.clone());
                             }
                         }
-                        all.push(m);
+                        let (out, counted) = sort_members(
+                            cx,
+                            all,
+                            pattern,
+                            *limit,
+                            collation.as_ref(),
+                            *budget,
+                            project.as_deref(),
+                            *keeps_metadata,
+                        )?;
+                        *sorted = Some(out);
+                        *report = counted.map(Box::new);
                     }
-                    if let Some(kept) = kept {
-                        for doc in all.iter().filter_map(|m| m.doc.as_ref()) {
-                            secantus_core::deadline::check_memory().map_err(|_| out_of_time())?;
-                            kept.push(doc.clone());
-                        }
+                }
+                if let Some(out) = outside {
+                    let _collation = secantus_core::collation::activate(collation.as_ref());
+                    if let Some(m) = out.next()? {
+                        t.own += 1;
+                        return Ok(Some(m));
                     }
-                    let (out, counted) = sort_members(
-                        cx,
-                        all,
-                        pattern,
-                        *limit,
-                        collation.as_ref(),
-                        *budget,
-                        project.as_deref(),
-                        *keeps_metadata,
-                    )?;
-                    *sorted = Some(out);
-                    *report = counted.map(Box::new);
                 }
                 Ok(sorted_next(sorted, t))
             }
@@ -2318,6 +2490,7 @@ fn stage_of(
                 input: Box::new(input),
                 counted: true,
                 ahead: None,
+                fit: CHUNK,
                 t: Tally::default(),
             })
         }
@@ -2346,6 +2519,7 @@ fn stage_of(
                     input: Box::new(s),
                     counted: false,
                     ahead: None,
+                    fit: CHUNK,
                     t: Tally::default(),
                 })
             } else {
@@ -2367,6 +2541,7 @@ fn stage_of(
                 input: Box::new(Stage::Ix(Box::new(s))),
                 counted: !covered,
                 ahead: None,
+                fit: CHUNK,
                 t: Tally::default(),
             })
         }
@@ -2832,6 +3007,8 @@ impl Stream {
                     t: Tally::default(),
                     report: None,
                     kept: opts.keep_sort_input.then(Vec::new),
+                    taken: Vec::new(),
+                    outside: (!opts.keys).then(Outside::default),
                 };
                 below.skip = skip;
                 below.skip_given = skip;
@@ -2862,6 +3039,7 @@ impl Stream {
                         input: Box::new(other),
                         counted: false,
                         ahead: None,
+                        fit: CHUNK,
                         t: Tally::default(),
                     },
                 })
@@ -3123,6 +3301,93 @@ impl Stream {
                 return Ok(out);
             }
         }
+    }
+
+    /// [`Self::read_all`], stopping past [`LARGE`] bytes: what it read, and
+    /// whether that is all of it.
+    pub(crate) fn read_held(
+        &mut self,
+        storage: &dyn Storage,
+    ) -> Result<(ReadAll, bool), StorageError> {
+        let (mut out, mut bytes) = (ReadAll::default(), 0);
+        loop {
+            let batch = self.batch(storage, CHUNK, LARGE, false, None)?;
+            out.keys_examined += batch.keys_examined;
+            out.docs_examined += batch.docs_examined;
+            bytes += batch.docs.iter().map(Vec::len).sum::<usize>();
+            out.rids.extend(batch.rids);
+            out.docs.extend(batch.docs);
+            out.keys.extend(batch.keys);
+            if batch.exhausted || bytes >= LARGE {
+                return Ok((out, batch.exhausted));
+            }
+        }
+    }
+
+    /// Whether the plan's blocking sort of documents at the top takes in more
+    /// than [`LARGE`] bytes. The stream then reads what the sort takes in,
+    /// from the start and in the plan's order, for the caller to sort.
+    pub(crate) fn outgrows_sort(&mut self, storage: &dyn Storage) -> Result<bool, StorageError> {
+        let Stage::SortDocs {
+            sorted: None,
+            input,
+            taken,
+            ..
+        } = &mut self.root
+        else {
+            return Ok(false);
+        };
+        // A trial's results are the sort's already.
+        if self.done || !self.stashed.is_empty() {
+            return Ok(false);
+        }
+        let (keys, docs) = std::mem::take(&mut self.carried);
+        let mut cx = Cx {
+            storage,
+            db: &self.db,
+            coll: &self.coll,
+            vars: &self.vars,
+            keys,
+            docs,
+            want: 0,
+            write: self.write,
+        };
+        let mut bytes = 0;
+        while bytes < LARGE {
+            let Some(m) = next_read(input, &mut cx)? else {
+                break;
+            };
+            bytes += m.doc.as_ref().map_or(0, Vec::len);
+            taken.push(m);
+        }
+        self.carried = (cx.keys, cx.docs);
+        if bytes < LARGE {
+            return Ok(false);
+        }
+        self.stashed = std::mem::take(taken)
+            .into_iter()
+            .filter_map(|m| {
+                Some(Found {
+                    doc: m.doc?,
+                    rid: m.rid,
+                    entry: m.entry,
+                    yields: secantus_core::deadline::yields(),
+                    from_keys: m.from_keys,
+                })
+            })
+            .collect();
+        let input = std::mem::replace(
+            input,
+            Box::new(Stage::Coll(CollScan::new(false, None, true))),
+        );
+        self.root = *input;
+        (self.skip, self.skip_given, self.limit) = (0, 0, None);
+        // What is left is not the plan `explain` gives, whose works are not
+        // counted any further.
+        self.plan = None;
+        self.cached = None;
+        self.without_pings();
+        Ok(true)
     }
 
     /// The plan reads one index scan (or none): mongod gives a document's
@@ -3964,9 +4229,13 @@ impl Stream {
                     }
                     _ => ask,
                 };
-                // A buffer stops reading at the document that fills it.
-                let budget = (reaching && self.skip <= 0 && weighing.is_none())
-                    .then(|| max_bytes.saturating_sub(bytes));
+                // A buffer stops reading at the document that fills it, a
+                // batch at the one it does not hold.
+                let budget = (self.skip <= 0 && weighing.is_none()).then(|| {
+                    max_bytes
+                        .saturating_sub(bytes)
+                        .saturating_add(usize::from(!reaching))
+                });
                 fresh = self.read(storage, ask, budget)?.into();
                 if fresh.is_empty() {
                     self.done = true;

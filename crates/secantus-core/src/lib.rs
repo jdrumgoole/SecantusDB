@@ -47,6 +47,7 @@ pub mod oid;
 pub mod passed;
 pub mod process_memory;
 pub mod projection;
+pub mod pulled;
 pub mod query;
 pub mod rawstr;
 pub mod recordid;
