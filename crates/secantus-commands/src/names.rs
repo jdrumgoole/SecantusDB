@@ -147,6 +147,12 @@ fn fix_command(doc: &mut Document, changed: &mut bool) -> Result<(), CommandErro
     Ok(())
 }
 
+/// The commands whose first value names a user or a role, not a collection:
+/// one with a NUL in it matches nothing, and is no error.
+pub(crate) fn names_a_principal(command: &str) -> bool {
+    matches!(command, "usersInfo" | "rolesInfo")
+}
+
 /// The command with every name that is not UTF-8 escaped, or `None` when it
 /// names nothing of the kind.
 pub fn from_bytes(doc: &Document) -> Result<Option<Document>, CommandError> {
@@ -164,7 +170,8 @@ pub fn from_bytes_named(doc: &Document) -> Result<Option<(Document, Vec<String>)
             return Err(e);
         }
     }
-    if let Some(Bson::String(first)) = doc.values().next() {
+    if let Some((_, Bson::String(first))) = doc.iter().next().filter(|(k, _)| !names_a_principal(k))
+    {
         if let Some(e) = crate::nul_in_namespace("collection name", first) {
             return Err(e);
         }

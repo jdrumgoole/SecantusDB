@@ -65,16 +65,22 @@ pub(crate) fn daynr_from_weeknr(iy: i64, iw: i64, id: i64) -> i64 {
     day + ((iw - 1) * 7) + id
 }
 
+/// `*field += amount` as mongod's build of timelib adds: a sum past the
+/// int64 limits wraps.
+fn add(field: &mut i64, amount: i64) {
+    *field = field.wrapping_add(amount);
+}
+
 /// `do_range_limit`.
 fn do_range_limit(start: i64, end: i64, adj: i64, a: &mut i64, b: &mut i64) {
     if *a < start {
         let a_plus_1 = *a + 1;
-        *b -= (start - a_plus_1) / adj + 1;
+        *b = b.wrapping_sub((start - a_plus_1) / adj + 1);
         *a += adj * ((start - a_plus_1) / adj);
         *a += adj;
     }
     if *a >= end {
-        *b += *a / adj;
+        add(b, *a / adj);
         *a -= adj * (*a / adj);
     }
 }
@@ -83,7 +89,7 @@ fn do_range_limit(start: i64, end: i64, adj: i64, a: &mut i64, b: &mut i64) {
 fn do_range_limit_days(y: &mut i64, m: &mut i64, d: &mut i64) -> bool {
     let mut retval = false;
     if *d >= DAYS_PER_ERA || *d <= -DAYS_PER_ERA {
-        *y += YEARS_PER_ERA * (*d / DAYS_PER_ERA);
+        add(y, YEARS_PER_ERA * (*d / DAYS_PER_ERA));
         *d -= DAYS_PER_ERA * (*d / DAYS_PER_ERA);
     }
     do_range_limit(1, 13, 12, m, y);
@@ -193,13 +199,13 @@ fn do_adjust_relative(t: &mut Time) {
     }
     do_normalize(t);
     if t.have_relative {
-        t.us += t.relative.us;
-        t.s += t.relative.s;
-        t.i += t.relative.i;
-        t.h += t.relative.h;
-        t.d += t.relative.d;
-        t.m += t.relative.m;
-        t.y += t.relative.y;
+        add(&mut t.us, t.relative.us);
+        add(&mut t.s, t.relative.s);
+        add(&mut t.i, t.relative.i);
+        add(&mut t.h, t.relative.h);
+        add(&mut t.d, t.relative.d);
+        add(&mut t.m, t.relative.m);
+        add(&mut t.y, t.relative.y);
     }
     match t.relative.first_last_day_of {
         SPECIAL_FIRST_DAY_OF_MONTH => t.d = 1,
@@ -260,12 +266,12 @@ fn do_adjust_special_early(t: &mut Time) {
         match t.relative.special_type {
             SPECIAL_DAY_OF_WEEK_IN_MONTH => {
                 t.d = 1;
-                t.m += t.relative.m;
+                add(&mut t.m, t.relative.m);
                 t.relative.m = 0;
             }
             SPECIAL_LAST_DAY_OF_WEEK_IN_MONTH => {
                 t.d = 1;
-                t.m += t.relative.m + 1;
+                add(&mut t.m, t.relative.m.wrapping_add(1));
                 t.relative.m = 0;
             }
             _ => {}
@@ -300,12 +306,13 @@ pub(crate) fn update_ts(t: &mut Time) {
     do_adjust_relative(t);
     do_adjust_special(t);
     t.sse = t.h * SECS_PER_HOUR + t.i * 60 + t.s;
-    t.sse += epoch_days_from_time(t) * (SECS_PER_DAY / 2);
-    t.sse += epoch_days_from_time(t) * (SECS_PER_DAY / 2);
+    let half_days = epoch_days_from_time(t).wrapping_mul(SECS_PER_DAY / 2);
+    add(&mut t.sse, half_days);
+    add(&mut t.sse, half_days);
     // do_adjust_timezone, with no zone database.
     match t.zone_type {
-        ZONETYPE_OFFSET => t.sse += -t.z,
-        ZONETYPE_ABBR => t.sse += -t.z - t.dst * SECS_PER_HOUR,
+        ZONETYPE_OFFSET => add(&mut t.sse, -t.z),
+        ZONETYPE_ABBR => add(&mut t.sse, -t.z - t.dst * SECS_PER_HOUR),
         _ => {}
     }
     t.have_relative = false;

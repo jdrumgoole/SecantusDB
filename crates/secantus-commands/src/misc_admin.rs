@@ -35,15 +35,6 @@ pub fn repl_set_get_rbid(_doc: &Document, _ctx: &mut CommandContext) -> HandlerR
     Ok(doc! {"rbid": 1_i32, "ok": 1.0})
 }
 
-/// `replSetFreeze`: a primary cannot be frozen.
-pub fn repl_set_freeze(_doc: &Document, _ctx: &mut CommandContext) -> HandlerResult {
-    Err(CommandError::new(
-        95,
-        "NotSecondary",
-        "Cannot freeze node when primary or running for election, state: Primary",
-    ))
-}
-
 /// `replSetMaintenance`: a primary cannot enter maintenance mode.
 pub fn repl_set_maintenance(_doc: &Document, _ctx: &mut CommandContext) -> HandlerResult {
     Err(CommandError::new(
@@ -289,7 +280,7 @@ const MD5_FAILED: i32 = 12220700;
 /// mongod's `BSONElement::numberInt`: a number saturated at the int32 range
 /// (a double truncated, a decimal rounded half to even, NaN as 0), anything
 /// else 0.
-fn number_int(v: &Bson) -> i32 {
+pub(crate) fn number_int(v: &Bson) -> i32 {
     let clamp = |n: i64| n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     match v {
         Bson::Int32(n) => *n,

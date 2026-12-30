@@ -89,7 +89,7 @@ pub(crate) fn principal_argument(
                         }
                     }
                 }
-                Ok(())
+                crate::ddl_checks::check_principal_db(name.get_str("db").unwrap_or_default())
             }
             _ => Err(bad(format!("{kind} must be either a string or an object"))),
         }
@@ -986,6 +986,8 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Int64(5),
         ),
+        // Since mongod 8.2.12.
+        (crate::ts_buckets::LAX_VALIDATOR, true, Bson::Boolean(false)),
         ("transactionLifetimeLimitSeconds", true, Bson::Int32(60)),
         ("ttlMonitorEnabled", true, Bson::Boolean(true)),
         ("ttlMonitorSleepSecs", true, Bson::Int32(60)),

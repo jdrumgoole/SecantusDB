@@ -19,8 +19,7 @@ use crate::{dispatch, CommandContext, CommandError};
 pub(crate) fn intercept(name: &str, doc: &Document, ctx: &mut CommandContext) -> Option<Document> {
     let handled = matches!(
         name,
-        "insert"
-            | "update"
+        "update"
             | "delete"
             | "findAndModify"
             | "findandmodify"
@@ -40,7 +39,6 @@ pub(crate) fn intercept(name: &str, doc: &Document, ctx: &mut CommandContext) ->
     let layout = Layout::of(&options)?;
     let ns = format!("{db}.{buckets}");
     match name {
-        "insert" => insert(doc, ctx, &layout, &buckets),
         // A write to a bucket by hand: the catalog forgets the buckets it
         // may change (mongod's `directWriteStart` clears them), and the
         // write runs on the buckets as on any collection.
@@ -159,15 +157,15 @@ fn listed_on_buckets(ix: Document, layout: &Layout) -> Document {
         out.insert("name", name.clone());
     }
     if let Ok(filter) = ix.get_document("partialFilterExpression") {
-        out.insert(
-            "partialFilterExpression",
-            crate::timeseries::index_bucket_filter(
-                filter,
-                &layout.time,
-                layout.meta.as_deref(),
-                layout.span_ms,
-            ),
-        );
+        // `createIndexes` refuses a filter that has none.
+        if let Ok(over_buckets) = crate::timeseries::index_bucket_filter(
+            filter,
+            &layout.time,
+            layout.meta.as_deref(),
+            layout.span_ms,
+        ) {
+            out.insert("partialFilterExpression", over_buckets);
+        }
     }
     for (k, v) in &ix {
         let skip = matches!(k.as_str(), "v" | "key" | "name" | "partialFilterExpression")
@@ -180,6 +178,20 @@ fn listed_on_buckets(ix: Document, layout: &Layout) -> Document {
         out.insert("originalSpec", original.clone());
     }
     out
+}
+
+/// [`forget_written`] for a write run by another command, when `coll` is the
+/// buckets of a time-series collection.
+pub(crate) fn note_write(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    name: &str,
+    doc: &Document,
+) {
+    if coll.starts_with(ts_buckets::BUCKETS_PREFIX) {
+        forget_written(storage, db, coll, name, doc);
+    }
 }
 
 /// Forget, in the bucket catalog, every bucket a write's filters match.
@@ -229,77 +241,4 @@ fn forget_written(
             Err(_) => catalog.clear(&uuid),
         }
     }
-}
-
-/// An insert of bucket documents by hand. Each is checked against the
-/// validator `mongod` gives the bucket namespace; when every one passes,
-/// the insert runs on the buckets as on any collection (`None`).
-fn insert(
-    doc: &Document,
-    ctx: &CommandContext,
-    layout: &Layout,
-    buckets: &str,
-) -> Option<Document> {
-    let documents: Vec<Document> = match &ctx.raw_insert_documents {
-        Some(raw) => raw
-            .iter()
-            .filter_map(|b| secantus_core::bsondoc::from_bytes(&b[..]).ok())
-            .collect(),
-        None => doc
-            .get_array("documents")
-            .map(|a| a.iter().filter_map(Bson::as_document).cloned().collect())
-            .unwrap_or_default(),
-    };
-    let ordered = !matches!(doc.get("ordered"), Some(Bson::Boolean(false)));
-    let validator = ts_buckets::validator(&layout.time);
-    // A validator no interrupt reaches (RM-313).
-    let _opaque = secantus_core::deadline::opaque();
-    let passes: Vec<bool> = documents
-        .iter()
-        .map(|d| {
-            secantus_core::query::matches(d, &validator, &secantus_core::vars::Vars::new(), None)
-                .unwrap_or(true)
-        })
-        .collect();
-    if passes.iter().all(|p| *p) {
-        return None;
-    }
-    let storage = ctx.storage.clone()?;
-    let mut errors: Vec<Document> = Vec::new();
-    let mut kept: Vec<Vec<u8>> = Vec::new();
-    let mut kept_index: Vec<usize> = Vec::new();
-    for (index, d) in documents.iter().enumerate() {
-        if passes[index] {
-            kept.push(crate::bsondoc::to_vec(d).ok()?);
-            kept_index.push(index);
-            continue;
-        }
-        errors.push(doc! {
-            "index": index as i32,
-            "code": 121_i32,
-            "errmsg": "Document failed validation",
-            "errInfo": crate::crud::validation_error_info(&validator, d),
-        });
-        if ordered {
-            break;
-        }
-    }
-    let mut n = 0_i32;
-    if !kept.is_empty() {
-        match storage.insert(&ctx.db_name, buckets, kept, ordered) {
-            Ok((inserted, failed)) => {
-                n = inserted as i32;
-                for mut e in failed {
-                    if let Some(local) = e.get("index").and_then(crate::util::as_i64) {
-                        let orig = kept_index.get(local as usize).copied().unwrap_or(0);
-                        e.insert("index", orig as i32);
-                    }
-                    errors.push(e);
-                }
-            }
-            Err(e) => return Some(crate::util::command_error(e).into_reply()),
-        }
-    }
-    errors.sort_by_key(|e| e.get_i32("index").unwrap_or(0));
-    Some(doc! { "n": n, "writeErrors": errors, "ok": 1.0 })
 }
