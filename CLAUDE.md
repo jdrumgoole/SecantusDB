@@ -131,6 +131,12 @@ throughput / concurrency work to `crates/`.
 
   "Stable within a major" is a default, not a guarantee (measured
   counterexamples, and stale "probed 6.0.16" comments: `differential-probe`).
+- **No reading mongod's source** (Joe, 2026-12-29). No session or subagent
+  opens, fetches, searches or quotes it -- its `.cpp`, `.h` and `.idl` files or
+  its own tests, online or in a local copy. mongod's behaviour comes from its
+  public documentation and from probing a running `mongod`. For the MongoDB
+  server, "model the mechanism" and "most faithful", below, are limited by this
+  rule; PostgreSQL's source is not part of it.
 - **`pymongo` is the conformance target.** Behaviour is "correct" when a `pymongo` client cannot tell SecantusDB apart from a real `mongod` for the operations it supports. When in doubt, write a test that runs the same code against `pymongo` → SecantusDB and `pymongo` → real MongoDB and assert the responses match.
 - **Every server's exemplar is the REAL product it imitates, never another
   SecantusDB server**: the MongoDB servers' exemplar is **`mongod`**, the PG
