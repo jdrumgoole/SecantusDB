@@ -1003,10 +1003,12 @@ pub(crate) fn room_to_spill() -> Result<(), crate::fallback::Fallback> {
         // A share smaller than what is to stay free of a whole disk would
         // have room for no spill at all.
         least = least.min(share.most / 8);
-        let used = (share.used)().map_err(|e| {
+        let unknown = |e: String| {
             crate::fallback::Fallback::mongo(1, format!("what is on the disk to spill to: {e}"))
-        })?;
-        let left = share.most.saturating_sub(used);
+        };
+        let used = (share.used)().map_err(|e| unknown(e.to_string()))?;
+        let coming = crate::spill_table::unwritten().map_err(unknown)?;
+        let left = share.most.saturating_sub(used.saturating_add(coming));
         free = Some(free.map_or(left, |free| free.min(left)));
     }
     match free {
@@ -1021,7 +1023,7 @@ pub(crate) fn room_to_spill() -> Result<(), crate::fallback::Fallback> {
 }
 
 /// Between looks at what a spill leaves of this process's share of the disk.
-const SPILLED_BETWEEN: i64 = 32 << 20;
+const SPILLED_BETWEEN: u64 = 32 << 20;
 
 /// What a spill has written, looked at as it grows: only where the disk is
 /// shared ([`share_disk`]), since past its share the process is ended.
@@ -1031,7 +1033,11 @@ pub(crate) struct Spilling(i64);
 impl Spilling {
     /// It has come to `written` bytes.
     pub(crate) fn at(&mut self, written: i64) -> Result<(), crate::fallback::Fallback> {
-        if written - self.0 < SPILLED_BETWEEN || SHARE.get().is_none() {
+        let Some(share) = SHARE.get() else {
+            return Ok(());
+        };
+        // Well inside what is to stay free ([`room_to_spill`]).
+        if ((written - self.0) as u64) < SPILLED_BETWEEN.min(share.most / 32) {
             return Ok(());
         }
         self.0 = written;

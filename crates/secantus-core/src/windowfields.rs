@@ -2001,6 +2001,7 @@ impl CacheSpill {
         /// How much goes to the table at a time.
         const AT_ONCE: i64 = 16 << 20;
         let (mut bytes, mut written) = (0i64, 0i64);
+        let mut spilling = crate::memlimit::Spilling::default();
         loop {
             let (mut records, mut some) = (Vec::new(), 0i64);
             for i in &mut *places {
@@ -2023,6 +2024,7 @@ impl CacheSpill {
                 break;
             }
             bytes += some;
+            spilling.at(bytes)?;
             match self.to.as_mut().expect("opened above") {
                 SpillTo::Table(table) => table.insert(&records).map_err(|e| io("write", &e))?,
                 SpillTo::File(_, out) => {
@@ -4863,6 +4865,9 @@ mod budget_tests {
             fn create(&self) -> Result<Box<dyn SpillTable>, String> {
                 self.0.lock().unwrap().tables += 1;
                 Ok(Box::new(Table(self.0.clone())))
+            }
+            fn unwritten(&self) -> Result<u64, String> {
+                Ok(0)
             }
         }
         impl SpillTable for Table {

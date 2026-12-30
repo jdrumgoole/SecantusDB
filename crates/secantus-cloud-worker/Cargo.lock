@@ -2465,7 +2465,6 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "crc32fast",
  "hmac 0.12.1",
- "libc",
  "sha2 0.10.9",
  "ureq",
  "zstd",

@@ -279,6 +279,26 @@ impl SpillEngine {
         Ok((opened, dropped))
     }
 
+    /// What is in the engine's cache and not on the disk; 0 before it is open.
+    fn dirty_bytes(&self) -> Result<u64> {
+        const DIRTY: &str = "cache: tracked dirty bytes in the cache";
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(conn) = conn else {
+            return Ok(0);
+        };
+        let session = conn.open_session()?;
+        let cursor = session.open_cursor("statistics:", None)?;
+        while cursor.next()? {
+            let (description, value) = cursor.get_value_stat()?;
+            if description == DIRTY {
+                return Ok(value.max(0) as u64);
+            }
+        }
+        Err(StorageError::Internal(format!(
+            "the spill engine's statistics have no \"{DIRTY}\""
+        )))
+    }
+
     /// What `serverStatus.spillWiredTiger` reports at mongod 8.2's
     /// `spillWiredTigerServerStatusVerbosity` 1 (`SpillWiredTigerKVEngine`'s
     /// server-status section, measured on 8.2.11, 2026-11-18): the bytes
@@ -517,6 +537,10 @@ impl secantus_core::spill_table::SpillTables for SpillEngine {
             .map(|t| Box::new(t) as Box<dyn secantus_core::spill_table::SpillTable>)
             .map_err(|e| e.to_string())
     }
+
+    fn unwritten(&self) -> std::result::Result<u64, String> {
+        self.dirty_bytes().map_err(|e| e.to_string())
+    }
 }
 
 impl secantus_core::spill_table::SpillTable for SpillTable {
@@ -595,8 +619,11 @@ mod tests {
         let engine = SpillEngine::new(dir.path(), 100);
         let mut table = engine.create_table().unwrap();
         let records: Vec<(i64, Vec<u8>)> = (1..=300).map(|i| (i, vec![b'x'; 1050])).collect();
+        let before = engine.dirty_bytes().unwrap();
         table.insert(&records).unwrap();
         assert_eq!(table.storage_size().unwrap(), 4096);
+        // What its file does not show is known to be coming.
+        assert!(engine.dirty_bytes().unwrap() - before >= 300 * 1050);
         let files = || {
             std::fs::read_dir(engine.home())
                 .unwrap()

@@ -449,9 +449,11 @@ fn open(
     // stops short of that.
     #[cfg(target_os = "linux")]
     {
-        let dirs = [own.to_owned(), options.cache_dir.clone()];
+        let dirs = [own.to_owned()];
+        let cache = disk_cache(most.disk_mb);
         secantus_core::memlimit::share_disk(u64::from(most.disk_mb) << 20, move || {
-            secantus_volume::disk::used_by(std::process::id(), &dirs)
+            // The volume's cache fills at any time.
+            Ok(cache + secantus_volume::disk::used_by(std::process::id(), &dirs)?)
         });
     }
     limit_files((u64::from(most.disk_mb) << 20) - disk_cache(most.disk_mb))

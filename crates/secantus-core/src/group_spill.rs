@@ -262,6 +262,7 @@ pub(crate) fn spill(
         groups: 0,
     });
     let mut records = 0usize;
+    let mut spilling = memlimit::Spilling::default();
     for (key, accs) in groups {
         let buf = out.buffer();
         key.write(buf).map_err(fail)?;
@@ -276,6 +277,7 @@ pub(crate) fn spill(
         }
         .map_err(fail)?;
         out.added().map_err(fail)?;
+        spilling.at(out.stored())?;
         records += 1;
     }
     let written = out.done().map_err(fail)?;
@@ -805,12 +807,15 @@ fn spill_sbe(ids: Vec<Bson>, states: Vec<Vec<Acc>>, spills: &mut Spills, held: u
         // Written as they are encoded, so the groups' memory is given back as
         // they go and no write is larger than the engine's cache takes.
         let (mut records, mut bytes) = (Vec::new(), 0);
+        let (mut written, mut spilling) = (0, memlimit::Spilling::default());
         for (at, i) in order.into_iter().enumerate() {
             let (id, accs) = groups[i].take().expect("each group is written once");
             let record = sbe_record(id, accs)?;
             bytes += record.len();
             records.push((first + at as i64, record));
             if bytes >= WRITTEN_AT_ONCE {
+                written += bytes as i64;
+                spilling.at(written)?;
                 table
                     .insert(&records)
                     .map_err(|e| table_error("write", e))?;
@@ -845,12 +850,14 @@ fn spill_sbe(ids: Vec<Bson>, states: Vec<Vec<Acc>>, spills: &mut Spills, held: u
     let mut out = BufWriter::new(file);
     let mut bytes: i64 = 0;
     let mut records: i64 = 0;
+    let mut spilling = memlimit::Spilling::default();
     for i in order {
         let (id, accs) = groups[i].take().expect("each group is written once");
         let buf = sbe_record(id, accs)?;
         out.write_all(&buf)
             .map_err(|e| io_error("write", &path, e))?;
         bytes += buf.len() as i64;
+        spilling.at(bytes)?;
         records += 1;
     }
     out.flush().map_err(|e| io_error("write", &path, e))?;
@@ -1705,6 +1712,9 @@ mod tests {
             fn create(&self) -> Result<Box<dyn SpillTable>, String> {
                 self.0.lock().unwrap().tables += 1;
                 Ok(Box::new(Table(self.0.clone())))
+            }
+            fn unwritten(&self) -> Result<u64, String> {
+                Ok(0)
             }
         }
         impl SpillTable for Table {
