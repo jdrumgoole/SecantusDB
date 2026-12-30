@@ -1323,7 +1323,7 @@ impl Checker<'_> {
             .get_document("collation")
             .ok()
             .and_then(secantus_core::collation::parse);
-        let source = if coll == "system.views" || collation.is_some() {
+        let source = if coll == "system.views" {
             Source::Sorted
         } else if collection.contains_key("clusteredIndex") {
             Source::Records
@@ -1518,7 +1518,9 @@ impl Scan {
                     .collect();
                 let from = match at {
                     Position::Index(resume) => IndexFrom::Resume(resume),
-                    _ if first.is_empty() => IndexFrom::Edge,
+                    // A bound is compared with no collation, so it is no
+                    // place in a collated index: that is read from its edge.
+                    _ if first.is_empty() || self.collation.is_some() => IndexFrom::Edge,
                     _ => IndexFrom::Values(&first),
                 };
                 let entries = storage

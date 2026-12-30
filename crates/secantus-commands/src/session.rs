@@ -1531,6 +1531,7 @@ fn txn_write_targets(name: &str, doc: &Document, db_name: &str) -> Vec<(String, 
                 })
                 .unwrap_or_default();
             let mut out: Vec<(String, String)> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for op in doc.get_array("ops").map(Vec::as_slice).unwrap_or_default() {
                 let Bson::Document(op) = op else { continue };
                 let Some(idx) = ["insert", "update", "delete"]
@@ -1546,7 +1547,7 @@ fn txn_write_targets(name: &str, doc: &Document, db_name: &str) -> Vec<(String, 
                 else {
                     continue;
                 };
-                if !out.iter().any(|(d, c)| d == db && c == coll) {
+                if seen.insert((db, coll)) {
                     out.push((db.to_string(), coll.to_string()));
                 }
             }

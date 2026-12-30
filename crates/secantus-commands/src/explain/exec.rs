@@ -608,11 +608,61 @@ pub(crate) fn distinct_entries(ix: &IxScan, width: usize, env: &Env) -> Vec<(usi
     out
 }
 
-/// One field's intervals in scan order: `(low, inclusive, high, inclusive)`.
-pub(crate) type Ranges = Vec<(Vec<u8>, bool, Vec<u8>, bool)>;
+/// One interval: `(low, inclusive, high, inclusive)`.
+type Range = (Vec<u8>, bool, Vec<u8>, bool);
+
+/// One field's intervals in scan order, by their low ends.
+pub(crate) struct Ranges {
+    list: Vec<Range>,
+    /// No two overlap, so one search finds the only one that can hold a key.
+    apart: bool,
+}
+
+impl std::ops::Deref for Ranges {
+    type Target = [Range];
+
+    fn deref(&self) -> &[Range] {
+        &self.list
+    }
+}
+
+impl Ranges {
+    fn new(mut list: Vec<Range>) -> Ranges {
+        list.sort();
+        let apart = list.iter().all(|r| r.0 <= r.2)
+            && list
+                .windows(2)
+                .all(|w| w[0].2 < w[1].0 || (w[0].2 == w[1].0 && !(w[0].3 && w[1].1)));
+        Ranges { list, apart }
+    }
+
+    /// How many intervals start at `part` or before it.
+    fn started(&self, part: &[u8]) -> usize {
+        self.list.partition_point(|r| r.0.as_slice() <= part)
+    }
+
+    fn hold(&self, part: &[u8]) -> bool {
+        let started = &self.list[..self.started(part)];
+        if self.apart {
+            started.last().is_some_and(|r| inside(part, r))
+        } else {
+            started.iter().any(|r| inside(part, r))
+        }
+    }
+
+    /// The first interval that starts past `part`. At one low end an
+    /// exclusive interval is listed before an inclusive one.
+    fn first_after(&self, part: &[u8]) -> Option<&Range> {
+        let at = self.list.partition_point(|r| r.0.as_slice() < part);
+        match self.list.get(at) {
+            Some(r) if r.0.as_slice() == part && !r.1 => Some(r),
+            _ => self.list.get(self.started(part)),
+        }
+    }
+}
 
 pub(crate) fn ranges(list: &[Interval], reversed: bool, collation: Option<&Collation>) -> Ranges {
-    let mut out: Ranges = list
+    let list = list
         .iter()
         .map(|i| {
             if reversed {
@@ -632,8 +682,7 @@ pub(crate) fn ranges(list: &[Interval], reversed: bool, collation: Option<&Colla
             }
         })
         .collect();
-    out.sort();
-    out
+    Ranges::new(list)
 }
 
 fn inside(key: &[u8], r: &(Vec<u8>, bool, Vec<u8>, bool)) -> bool {
@@ -828,7 +877,7 @@ impl Scan {
         // `IndexBoundsChecker::getStartSeekPoint` finds no start when a
         // field has no interval, and `IndexScan` is at EOF before it reads a
         // key (measured 8.2.11: `{a: {$gte: 99, $lt: 5}}` examines 0). RM-995.
-        let done = ranges.iter().any(Vec::is_empty);
+        let done = ranges.iter().any(|list| list.is_empty());
         Scan {
             entries: all,
             after_run,
@@ -917,16 +966,11 @@ pub(crate) fn contiguous(bounds: &[Vec<Interval>]) -> bool {
 /// The first field whose key is outside `ranges`, and whether a later
 /// interval of that field could still be reached.
 pub(crate) fn outside_of(ranges: &[Ranges], key: &[Vec<u8>]) -> Option<(usize, bool)> {
-    for (f, (part, list)) in key.iter().zip(ranges).enumerate() {
-        if list.iter().any(|r| inside(part, r)) {
-            continue;
-        }
-        let ahead = list
-            .iter()
-            .any(|r| part.as_slice() < r.0.as_slice() || (!r.1 && part == &r.0));
-        return Some((f, ahead));
-    }
-    None
+    key.iter()
+        .zip(ranges)
+        .enumerate()
+        .find(|(_, (part, list))| !list.hold(part))
+        .map(|(f, (part, list))| (f, list.first_after(part).is_some()))
 }
 
 impl Scan {
@@ -1039,8 +1083,7 @@ impl Scan {
                 // start, and the first interval's start of each later field.
                 let part = &key[field];
                 let next = self.ranges[field]
-                    .iter()
-                    .find(|r| part.as_slice() < r.0.as_slice() || (!r.1 && part == &r.0))
+                    .first_after(part)
                     .map(|r| (r.0.clone(), r.1));
                 let mut start: Vec<(Vec<u8>, bool)> =
                     key[..field].iter().map(|k| (k.clone(), true)).collect();

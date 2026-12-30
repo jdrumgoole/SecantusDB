@@ -49,6 +49,7 @@
 //! documents (mongod reads it whole for the first batch too), plans that
 //! intersect, and a geo read other than a `$near`, or a text read.
 
+use secantus_core::query::Matcher;
 use secantus_core::vars::Vars;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -371,9 +372,9 @@ impl Cx<'_> {
         Ok(found.pop().flatten())
     }
 
-    fn matches(&self, blob: &[u8], filter: &Document) -> Result<bool, StorageError> {
+    fn matches(&self, blob: &[u8], filter: &Matcher) -> Result<bool, StorageError> {
         let raw = bson::RawDocument::from_bytes(blob).map_err(undecodable)?;
-        secantus_core::query::matches_raw(raw, filter, self.vars, None).map_err(fault)
+        filter.matches_raw(raw, self.vars).map_err(fault)
     }
 }
 
@@ -796,7 +797,7 @@ struct CollScan {
     /// After this RecordId (before it, backward).
     after: Option<RecordId>,
     backward: bool,
-    filter: Option<Document>,
+    filter: Option<Matcher>,
     buf: VecDeque<(RecordId, Vec<u8>)>,
     end: bool,
     /// The statement's yields (`deadline::yields`) at the short read that set
@@ -832,7 +833,7 @@ impl CollScan {
         CollScan {
             after: None,
             backward,
-            filter,
+            filter: filter.map(Matcher::from),
             buf: VecDeque::new(),
             end,
             short_at: None,
@@ -1240,7 +1241,7 @@ struct NearStage {
     /// The command's filter, which each document the search hands out is
     /// matched against (the rest of the query is a filter over what the
     /// stage returns).
-    filter: Option<Document>,
+    filter: Option<Matcher>,
     /// The collection as this batch's rings read it: read when the batch
     /// first reaches a ring, dropped at its end.
     held: Option<NearRows>,
@@ -1309,7 +1310,7 @@ enum Stage {
     /// time (`ahead`), no more than the batch can still take, and gives back
     /// at a yield what it did not hand out.
     Fetch {
-        filter: Option<Document>,
+        filter: Option<Matcher>,
         input: Box<Stage>,
         counted: bool,
         ahead: Option<VecDeque<Ahead>>,
@@ -2484,7 +2485,7 @@ fn index_scan(ix: &IxScan, opts: &Options) -> Result<Option<IndexScan>, StorageE
             };
             firsts.push((v.clone(), *dir));
         }
-        let done = ranges.iter().any(Vec::is_empty) || firsts.len() != dirs.len();
+        let done = ranges.iter().any(|list| list.is_empty()) || firsts.len() != dirs.len();
         let start = if done {
             Start::Edge
         } else {
@@ -2641,7 +2642,7 @@ fn stage_of(
                 None => filter.clone(),
             };
             Some(Stage::Fetch {
-                filter,
+                filter: filter.map(Matcher::from),
                 input: Box::new(input),
                 counted: true,
                 ahead: None,
@@ -3287,7 +3288,7 @@ impl Stream {
         let root = Stage::Near(Box::new(NearStage {
             search: NearSearch::new(measure.clone(), base),
             measure,
-            filter: (!filter.is_empty()).then(|| filter.clone()),
+            filter: (!filter.is_empty()).then(|| filter.clone().into()),
             held: None,
             t: Tally::default(),
         }));

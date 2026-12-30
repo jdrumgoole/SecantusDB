@@ -103,6 +103,8 @@ impl CursorProducer for TailableFindProducer {
                 }
                 let _active = secantus_core::collation::activate(self.collation.as_ref());
                 let mut out = Vec::with_capacity(rows.len());
+                let in_sets = secantus_core::query::InSets::prepare(&self.filter);
+                let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
                 for (rid, blob) in rows {
                     let Ok(d) = secantus_core::bsondoc::from_bytes(blob.as_slice()) else {
                         continue;
