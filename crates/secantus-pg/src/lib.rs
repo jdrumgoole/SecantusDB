@@ -40359,9 +40359,9 @@ impl PgHandler {
     /// rows in the tree's root, shaped as rows of the partition (they are
     /// stored under the root's fields, not in the partition's own table).
     fn alter_check_rows(&self, table: &str, before: &TableDef) -> PgWireResult<Vec<Document>> {
-        match self.partition_rows(before)? {
+        match self.partition_rows_to_check(before)? {
             Some((root, rows)) => Self::reshape_rows(&root, before, &rows),
-            None => self.table_docs(table),
+            None => self.docs_to_index(table),
         }
     }
 
@@ -40604,6 +40604,19 @@ impl PgHandler {
                     });
                 }
                 let value = typed_default(column)?.unwrap_or(Bson::Null);
+                if value == Bson::Null {
+                    // A row committed since the snapshot is left without the
+                    // field, which reads as NULL.
+                    if let Err(e) = check(&value) {
+                        if !self.docs_to_index(table)?.is_empty() {
+                            return Err(e);
+                        }
+                    }
+                    return self.rewrite_docs(table, self.table_docs(table)?, |d| {
+                        d.insert(column.field(), Bson::Null);
+                        Ok(())
+                    });
+                }
                 self.rewrite_rows(table, |d| {
                     check(&value)?;
                     d.insert(column.field(), value.clone());
@@ -40858,6 +40871,37 @@ impl PgHandler {
             .to_string()
     }
 
+    /// The rows of `table`, for a statement that writes every one of them
+    /// again. A transaction cannot write a row committed since its snapshot,
+    /// and one left as it was would keep the shape the statement does away
+    /// with: a row without its key, or with a dropped column's value. So it
+    /// is 40001, as a row updated or deleted since the snapshot is.
+    /// PostgreSQL writes the table to a new file, which takes those rows too.
+    pub(crate) fn docs_to_rewrite(&self, table: &str) -> PgWireResult<Vec<Document>> {
+        self.refuse_unseen_rows(table, |_| Ok(true))?;
+        self.table_docs(table)
+    }
+
+    /// 40001 when a row of `table` that `writes` accepts was committed since
+    /// the transaction's snapshot.
+    pub(crate) fn refuse_unseen_rows(
+        &self,
+        table: &str,
+        writes: impl Fn(&Document) -> PgWireResult<bool>,
+    ) -> PgWireResult<()> {
+        let rows = self
+            .storage
+            .latest_rows(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        for raw in rows.iter().flat_map(|r| &r.unseen) {
+            let row = decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+            if writes(&row)? {
+                return Err(Self::serialization_failure());
+            }
+        }
+        Ok(())
+    }
+
     /// Read every row of a table, transform it, and write the table back.
     ///
     /// A whole-table rewrite, which is what makes an ALTER O(table) here where
@@ -40867,9 +40911,18 @@ impl PgHandler {
     fn rewrite_rows(
         &self,
         table: &str,
+        f: impl FnMut(&mut Document) -> PgWireResult<()>,
+    ) -> PgWireResult<()> {
+        self.rewrite_docs(table, self.docs_to_rewrite(table)?, f)
+    }
+
+    /// [`Self::rewrite_rows`] over `docs`, the table's rows.
+    fn rewrite_docs(
+        &self,
+        table: &str,
+        docs: Vec<Document>,
         mut f: impl FnMut(&mut Document) -> PgWireResult<()>,
     ) -> PgWireResult<()> {
-        let docs = self.table_docs(table)?;
         if docs.is_empty() {
             return Ok(());
         }
@@ -40922,7 +40975,7 @@ impl PgHandler {
                 self.new_heap_relfilenodes(&p.name)?;
             }
         }
-        let mut docs = self.table_docs(table)?;
+        let mut docs = self.docs_to_rewrite(table)?;
         if docs.is_empty() {
             return Ok(());
         }
@@ -41106,7 +41159,7 @@ impl PgHandler {
         columns: &[String],
         deferrable: bool,
     ) -> PgWireResult<()> {
-        let docs = self.table_docs(table)?;
+        let docs = self.docs_to_index(table)?;
         // Each key column's field BEFORE it became the key -- in table-column
         // order, which a composite key's subdocument follows. A column this
         // same statement added is at its ordinary (non-key) field.
@@ -41138,6 +41191,9 @@ impl PgHandler {
         if deferrable {
             return Ok(());
         }
+        // One deleted since the snapshot is not in `docs`, and removing it
+        // below is the write conflict it should be.
+        self.refuse_unseen_rows(table, |_| Ok(true))?;
         // A key of one column is `_id` itself, but for a timestamp's, a
         // member with its microseconds (`Column::set_key_field`).
         let composite = old.len() > 1
@@ -41368,7 +41424,7 @@ impl PgHandler {
                 )
             })
             .collect();
-        let docs = self.table_docs(table)?;
+        let docs = self.docs_to_rewrite(table)?;
         let mut out = Vec::with_capacity(docs.len());
         for mut d in docs {
             // A composite key's columns come back as `_id.<column>` fields
@@ -63410,6 +63466,7 @@ impl PgHandler {
                         heap::without_dead_tuples(|| self.delete_partition_rows(&def))?;
                         continue;
                     }
+                    self.refuse_unseen_rows(table, |_| Ok(true))?;
                     heap::without_dead_tuples(|| {
                         self.storage.delete_matching(
                             self.db(),
