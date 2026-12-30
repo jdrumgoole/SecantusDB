@@ -13,7 +13,6 @@ import datetime
 import json
 import socket
 import struct
-import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -23,6 +22,7 @@ from pymongo.errors import OperationFailure
 
 from tests.backlog.conftest import rust_mongo_server
 from tests.mongod_live.conftest import same
+from tests.mongod_live.server_cost import cost
 
 
 def _reply(db: Any, cmd: dict[str, Any]) -> Any:
@@ -342,12 +342,6 @@ def test_a_legacy_query(
     same(run(rust_mongo_direct), run(mongod_rs))
 
 
-def _timed(run: Any) -> float:
-    started = time.monotonic()
-    run()
-    return time.monotonic() - started
-
-
 @pytest.mark.parametrize("shape", ["series", "fields"])
 def test_a_time_series_insert_costs_in_step_with_its_length(rust_mongo: Any, shape: str) -> None:
     """Four times the series, or the fields, took sixteen times as long."""
@@ -361,7 +355,7 @@ def test_a_time_series_insert_costs_in_step_with_its_length(rust_mongo: Any, sha
             docs = [{"t": when, "m": i} for i in range(n)]
         else:
             docs = [{"t": when, "m": 1, **{f"f{i}": 1 for i in range(n)}}]
-        took = _timed(lambda: db.ts.insert_many(docs))
+        took = cost(rust_mongo, lambda: db.ts.insert_many(docs), runs=1).cpu
         assert db.ts.count_documents({}) == len(docs)
         return took
 

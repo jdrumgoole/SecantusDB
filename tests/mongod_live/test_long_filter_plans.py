@@ -11,13 +11,13 @@ a new cache entry drops its debug information once the caches hold
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 import pymongo
 import pytest
 
 from tests.mongod_live.conftest import same
+from tests.mongod_live.server_cost import cost
 
 _STRIP = "internalQueryCacheMaxSizeBytesBeforeStripDebugInfo"
 _ENTRIES = "internalQueryCacheMaxEntriesPerCollection"
@@ -113,17 +113,12 @@ def test_clauses_are_sorted_and_deduplicated_as_mongod_does(
 
 
 def _took(db: Any, filter: dict) -> float:
-    """The best of three. A query over `slowms` is planned once more for its
+    """The server's CPU time, the least of three. A query over `slowms` is planned once more for its
     log line, which doubles its time and falls between the two lengths these
     tests compare: no query here is slow enough to be logged."""
     before = db.command("profile", 0, slowms=600_000)["slowms"]
     try:
-        best = float("inf")
-        for _ in range(3):
-            began = time.perf_counter()
-            db.command("find", "c", filter=filter)
-            best = min(best, time.perf_counter() - began)
-        return best
+        return cost(db.client, lambda: db.command("find", "c", filter=filter)).cpu
     finally:
         db.command("profile", 0, slowms=before)
 
