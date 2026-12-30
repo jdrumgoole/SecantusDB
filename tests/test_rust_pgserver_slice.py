@@ -22744,3 +22744,53 @@ def test_an_update_to_an_equal_value_leaves_the_row_in_its_index(
         assert c.execute(f"select id from t where n = {after}").fetchall() == []
         c.execute(f"insert into t values (1, {before}, {before})")
         assert c.execute(f"select id from t where n = {after}").fetchall() == [(1,)]
+
+
+def test_reindex_computes_an_expression_index_again(home: Path) -> None:
+    """REINDEX builds an index's keys from the rows, so an index on a
+    function that was replaced holds the new function's values after it. It
+    rebuilt nothing. A UNIQUE one whose new values collide is refused as a
+    build of it is. Every answer is PostgreSQL's (measured on 16.16)."""
+
+    def function(body: str) -> str:
+        return (
+            "create or replace function zf(int) returns int "
+            f"language sql immutable as 'select {body}'"
+        )
+
+    with _Server(home) as server, server.connect() as c:
+        c.autocommit = True
+        c.execute(function("$1 + 1"))
+        c.execute("create table z (id int primary key, n int)")
+        c.execute("insert into z select g, g from generate_series(1, 50) g")
+        c.execute("create unique index z_f on z (zf(n))")
+        c.execute("set enable_seqscan = off")
+        c.execute(function("$1 + 100"))
+        c.execute("reindex index z_f")
+        assert c.execute("select id from z where zf(n) = 103").fetchall() == [(3,)]
+        assert c.execute("select id from z where zf(n) = 4").fetchall() == []
+        c.execute(function("7"))
+        with pytest.raises(psycopg.errors.UniqueViolation) as refused:
+            c.execute("reindex table z")
+        assert refused.value.diag.message_primary == 'could not create unique index "z_f"'
+        assert refused.value.diag.message_detail == "Key (zf(n))=(7) is duplicated."
+
+
+def test_reindex_under_an_older_snapshot_keeps_rows_committed_since(home: Path) -> None:
+    """A REPEATABLE READ block that REINDEXes does not see the rows committed
+    after its snapshot. Their index entries stay, as PostgreSQL's do."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table z (id int primary key, n int)")
+        a.execute("create index z_n on z (n)")
+        a.execute("insert into z select g, g from generate_series(1, 50) g")
+        a.execute("begin isolation level repeatable read")
+        a.execute("select count(*) from z")
+        b.execute("insert into z values (100, 100)")
+        b.execute("delete from z where id = 4")
+        a.execute("reindex table z")
+        a.execute("commit")
+        b.execute("set enable_seqscan = off")
+        assert b.execute("select id from z where n = 100").fetchall() == [(100,)]
+        assert b.execute("select n from z where id = 100").fetchall() == [(100,)]
+        assert b.execute("select id from z where n = 4").fetchall() == []

@@ -15,6 +15,9 @@
 //! `<name>_ccnew`, which a failure leaves not ready too, and which success
 //! swaps in under the old name with the new index's oid
 //! (`ReindexRelationConcurrently`, measured on PostgreSQL 15.20).
+//!
+//! REINDEX of an index that is ready corrects its entries from the rows
+//! (`reindex_stored`).
 
 use bson::Document;
 use pgwire::error::{PgWireError, PgWireResult};
@@ -118,6 +121,74 @@ impl crate::PgHandler {
                 }
                 rebuilt.push((def.clone(), ix));
             }
+        }
+        Ok(())
+    }
+
+    /// REINDEX's work on the indexes of `table` that are ready, or on the one
+    /// named `only`: each is brought to exactly the entries the rows give it
+    /// (`Storage::correct_index`), so one that lost entries finds its rows
+    /// again. SHARE on the table, as `reindex_relation` takes, keeps writers
+    /// out meanwhile. An expression is computed again for every row, as a
+    /// build computes it. A UNIQUE index over rows that share a key is 23505
+    /// `could not create unique index`. The rows of every partition are
+    /// stored with the root of the partition tree, and so are its indexes:
+    /// REINDEX of a partition or of its index corrects all of the root's.
+    pub(crate) fn reindex_stored(&self, table: &str, only: Option<&str>) -> PgWireResult<()> {
+        let Some(def) = self.lookup(table) else {
+            return Ok(());
+        };
+        self.lock_reached_relation(table, crate::table_locks::SHARE)?;
+        if crate::partition::parent_of(&def).is_some() {
+            return self.reindex_stored(&self.partition_root(&def).name, None);
+        }
+        let primary = crate::pk_constraint_name(&def);
+        let has_key = def.columns.iter().any(|c| c.pk);
+        let mut stored = self
+            .storage
+            .list_indexes(self.db(), table)
+            .map_err(|e| Self::storage_err("could not list the indexes", e))?;
+        stored.retain(secantus_storage::index_ready);
+        // A table's indexes in oid order, its key first.
+        stored.sort_by_key(|ix| ix.get_i64("sqlOid").unwrap_or(0));
+        let mut expressions = false;
+        for ix in &stored {
+            let name = ix.get_str("name").unwrap_or_default();
+            let shown = if name == "_id_" && has_key {
+                primary.as_str()
+            } else {
+                name
+            };
+            if only.is_some_and(|o| o != shown) {
+                continue;
+            }
+            if ix.contains_key("sqlExpressions") {
+                self.check_expr_keys(&def, ix)?;
+                expressions = true;
+                // The rows take new keys below: what a build would refuse
+                // is refused before one is written.
+                if ix.get_bool("unique").unwrap_or(false) && self.expr_fields_changed(&def, ix)? {
+                    self.check_expression_build(&def, shown, ix)?;
+                }
+            }
+            self.storage
+                .correct_index(self.db(), table, name)
+                .map_err(|e| {
+                    let key = ix.get_document("key").cloned().unwrap_or_default();
+                    // The key as its expressions compute it, which only the
+                    // check of the rows themselves can print.
+                    if matches!(e, secantus_storage::StorageError::DuplicateKey(_))
+                        && ix.contains_key("sqlExpressions")
+                    {
+                        if let Err(e) = self.check_expression_build(&def, shown, ix) {
+                            return e;
+                        }
+                    }
+                    Self::index_build_error(&def, shown, &key, e)
+                })?;
+        }
+        if expressions {
+            self.refresh_expr_fields(table, &Document::new())?;
         }
         Ok(())
     }

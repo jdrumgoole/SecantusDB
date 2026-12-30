@@ -23475,35 +23475,46 @@ impl PgHandler {
         self.storage
             .create_index(self.db(), &def.name, name, key_spec, options)
             .map(|_| ())
-            .map_err(|e| match e {
-                secantus_storage::StorageError::DuplicateKey(c) => {
-                    // Each key field's column, and its value by its type's
-                    // output function (RP-1438).
-                    let (names, values): (Vec<String>, Vec<String>) = key_spec
-                        .keys()
-                        .map(|f| {
-                            let column = def.columns.iter().find(|col| col.field() == *f);
-                            (
-                                column.map_or_else(|| f.clone(), |col| col.name.clone()),
-                                detail_value_text(column, c.key_value.get(f)),
-                            )
-                        })
-                        .unzip();
-                    let mut info = ErrorInfo::new(
-                        "ERROR".into(),
-                        "23505".into(),
-                        format!("could not create unique index \"{name}\""),
-                    );
-                    info.detail = Some(format!(
-                        "Key ({})=({}) is duplicated.",
-                        names.join(", "),
-                        values.join(", ")
-                    ));
-                    PgWireError::UserError(Box::new(info))
-                }
-                other => Self::storage_err("could not create the index", other),
-            })
-            .map_err(|e| Self::index_build_fields(e, def))
+            .map_err(|e| Self::index_build_error(def, name, key_spec, e))
+    }
+
+    /// A storage error of building index `name` of `def` over its rows, as
+    /// PostgreSQL's build of it (`CREATE INDEX`, `REINDEX`) gives it.
+    pub(crate) fn index_build_error(
+        def: &TableDef,
+        name: &str,
+        key_spec: &Document,
+        e: secantus_storage::StorageError,
+    ) -> PgWireError {
+        let e = match e {
+            secantus_storage::StorageError::DuplicateKey(c) => {
+                // Each key field's column, and its value by its type's
+                // output function (RP-1438).
+                let (names, values): (Vec<String>, Vec<String>) = key_spec
+                    .keys()
+                    .map(|f| {
+                        let column = def.columns.iter().find(|col| col.field() == *f);
+                        (
+                            column.map_or_else(|| f.clone(), |col| col.name.clone()),
+                            detail_value_text(column, c.key_value.get(f)),
+                        )
+                    })
+                    .unzip();
+                let mut info = ErrorInfo::new(
+                    "ERROR".into(),
+                    "23505".into(),
+                    format!("could not create unique index \"{name}\""),
+                );
+                info.detail = Some(format!(
+                    "Key ({})=({}) is duplicated.",
+                    names.join(", "),
+                    values.join(", ")
+                ));
+                PgWireError::UserError(Box::new(info))
+            }
+            other => Self::storage_err("could not create the index", other),
+        };
+        Self::index_build_fields(e, def)
     }
 
     /// `CREATE [OR REPLACE] VIEW`: the definition is planned now, so a view
@@ -61834,6 +61845,10 @@ impl PgHandler {
                         .filter(|n| secantus_pgplan::schemas::split_key(n).0 == *schema)
                         .collect();
                     for t in &named {
+                        // A partition's indexes are corrected with its root's.
+                        if !self.partition_root_is_among(t, &named) {
+                            self.reindex_stored(t, None)?;
+                        }
                         self.btree_reindex(t)?;
                         self.new_index_relfilenodes(t)?;
                     }
@@ -61845,6 +61860,10 @@ impl PgHandler {
                         tables.iter().map(|(t, _)| t.clone()).collect()
                     };
                     for t in &named {
+                        // A partition's indexes are corrected with its root's.
+                        if !self.partition_root_is_among(t, &named) {
+                            self.reindex_stored(t, None)?;
+                        }
                         self.btree_reindex(t)?;
                         self.new_index_relfilenodes(t)?;
                         // REINDEX DATABASE also rebuilds the catalogs'
@@ -61869,6 +61888,7 @@ impl PgHandler {
                             .find(|ix| ix.is_named(index))
                             .map(|ix| (ix.table.name.clone(), ix.name));
                         if let Some((t, name)) = owner {
+                            self.reindex_stored(&t, Some(&name))?;
                             if let Some(oid) = self
                                 .index_relations()
                                 .into_iter()

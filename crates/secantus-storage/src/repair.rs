@@ -293,6 +293,174 @@ impl Storage {
         self.rebuild_indexes_of(db, coll, false).map(|_| ())
     }
 
+    /// Bring index `name` of `(db, coll)` to exactly the entries its documents
+    /// give it: SQL's `REINDEX`. The entries are corrected in place, by
+    /// difference, and not dropped and built again: a transaction whose
+    /// snapshot is older than rows other transactions have committed would
+    /// build an index without them, where a difference between the entries
+    /// and the documents of one snapshot leaves theirs alone. It is also
+    /// safe under readers, which never see an entry missing that was there.
+    ///
+    /// Answers how many entries it wrote or removed. A unique index over
+    /// documents that share a key is a [`StorageError::DuplicateKey`], and
+    /// is left as it was. An index not ready is not touched. The caller
+    /// keeps other transactions from writing the collection meanwhile.
+    pub fn correct_index(&self, db: &str, coll: &str, name: &str) -> Result<u64> {
+        /// The most entries one transaction outside a user's writes.
+        const CHUNK: usize = 1000;
+        let _planner = PlannerScope::new();
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ns_lock = self.coll_lock(db, coll);
+        let _c = ns_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (wanting, stale) = self.retry_write_conflicts("correct_index", || {
+            let session = self.op_session()?;
+            // One snapshot for the documents and the entries.
+            self.with_statement_txn(&session, || self.index_faults(&session, db, coll, name))
+        })?;
+        let changed = (wanting.len() + stale.len()) as u64;
+        let write = |wanting: &[EntryKey], stale: &[EntryKey]| {
+            self.retry_write_conflicts("correct_index", || {
+                let session = self.op_session()?;
+                self.with_statement_txn(&session, || {
+                    let cur = open_index_cursor(&session, db, coll, name, Some("overwrite=false"))?;
+                    for entry in wanting {
+                        if !self.put_index_entry(&session, &cur, db, coll, name, entry)? {
+                            cur.reset()?;
+                            cur.set_key_u(&entry.key);
+                            cur.set_value_u(&entry.note);
+                            cur.update()?;
+                        }
+                    }
+                    for entry in stale {
+                        self.drop_index_entry(&session, &cur, db, coll, name, &entry.key)?;
+                    }
+                    Ok(())
+                })
+            })
+        };
+        // Writing one twice changes nothing, so a crash between two chunks
+        // leaves an index the next run finishes.
+        for chunk in wanting.chunks(CHUNK) {
+            write(chunk, &[])?;
+        }
+        for chunk in stale.chunks(CHUNK) {
+            write(&[], chunk)?;
+        }
+        Ok(changed)
+    }
+
+    /// What is wrong with index `name` in `session`'s snapshot: the entries
+    /// it lacks or holds with another value, and the ones no document gives
+    /// it.
+    fn index_faults(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        name: &str,
+    ) -> Result<(Vec<EntryKey>, Vec<EntryKey>)> {
+        let entries = if name == ID_INDEX_NAME {
+            if index_table_of(session, db, coll, name)?.is_none() {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            self.id_index_entries(session, db, coll)?
+        } else {
+            let Some((_, key, mut options)) = self
+                .iter_indexes(session, db, coll)?
+                .into_iter()
+                .find(|(n, _, o)| n == name && index_ready(o))
+            else {
+                return Ok((Vec::new(), Vec::new()));
+            };
+            for stamp in BUILD_STAMPS {
+                options.remove(*stamp);
+            }
+            let collation = options
+                .get_document("collation")
+                .ok()
+                .and_then(secantus_core::collation::parse);
+            let order = index_bindata_order(&options);
+            let mut stored = options.clone();
+            self.plan_index_entries(
+                session,
+                db,
+                coll,
+                name,
+                &key,
+                &options,
+                &mut stored,
+                order,
+                parse_geo_2d(&key, &options),
+                parse_geo_sphere(&key, &options),
+                collation,
+            )?
+            .map(|plan| plan.entries)
+            .unwrap_or_default()
+        };
+        // The first of several with one key is the entry, as a build writes
+        // them.
+        let mut expected: HashMap<Vec<u8>, Vec<u8>> = HashMap::with_capacity(entries.len());
+        for e in entries {
+            expected.entry(e.key).or_insert(e.note);
+        }
+        let (mut wanting, mut stale) = (Vec::new(), Vec::new());
+        let cur = open_index_cursor(session, db, coll, name, None)?;
+        while cur.next()? {
+            let (key, held) = (cur.get_key_u()?, cur.get_value_u()?);
+            match expected.remove(&key) {
+                Some(note) if note == held => {}
+                Some(note) => wanting.push(EntryKey { key, note }),
+                None => {
+                    let entry = EntryKey { key, note: held };
+                    // A wildcard index's metadata keys are no document's.
+                    if name == ID_INDEX_NAME || !is_metadata_entry(&entry) {
+                        stale.push(entry);
+                    }
+                }
+            }
+        }
+        wanting.extend(
+            expected
+                .into_iter()
+                .map(|(key, note)| EntryKey { key, note }),
+        );
+        wanting.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok((wanting, stale))
+    }
+
+    /// The `_id` index's entry for every document, two of one `_id` a
+    /// [`StorageError::DuplicateKey`].
+    fn id_index_entries(&self, session: &Session, db: &str, coll: &str) -> Result<Vec<EntryKey>> {
+        let shape = self.id_shape(session, db, coll)?;
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let mut out = Vec::new();
+        self.visit_docs(session, db, coll, |recordid, blob| {
+            let Some(long) = recordid.as_long() else {
+                return Ok(());
+            };
+            let doc = decode_doc(blob)?;
+            let entry = shape
+                .id_entry(doc.get("_id").unwrap_or(&Bson::Null), long)
+                .map_err(|_| StorageError::UnsupportedId)?;
+            if !seen.insert(entry.key.clone()) {
+                return Err(StorageError::DuplicateKey(Box::new(UniqueConflict::new(
+                    format!("{db}.{coll}"),
+                    ID_INDEX_NAME,
+                    &bson::doc! {"_id": 1},
+                    &doc,
+                    &entry.key,
+                    None,
+                ))));
+            }
+            out.push(EntryKey {
+                key: entry.key,
+                note: entry.value,
+            });
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     /// Write `entries` to the emptied `_id` index `table`, in one
     /// transaction. The first document with an `_id` keeps it; the number of
     /// later ones is returned.
@@ -483,5 +651,105 @@ impl Storage {
             }
         }
         Ok(duplicates)
+    }
+}
+
+#[cfg(test)]
+mod correct_index_tests {
+    use super::*;
+
+    /// `db.c` with three documents, an index on `a` that is `unique` or not,
+    /// and the index's entries tampered with by `f`.
+    fn damaged(
+        dir: &std::path::Path,
+        unique: bool,
+        name: &str,
+        f: impl Fn(&Storage, &Session, &Cursor, Vec<(Vec<u8>, Vec<u8>)>),
+    ) -> Storage {
+        let st = Storage::open(dir.to_str().unwrap()).unwrap();
+        let docs = [1, 2, 3].map(|i| encode_doc(&bson::doc! {"_id": i, "a": i}).unwrap());
+        let (_, errors) = st.insert("db", "c", docs.to_vec(), true).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        st.create_index(
+            "db",
+            "c",
+            "a_1",
+            &bson::doc! {"a": 1},
+            &bson::doc! {"unique": unique},
+        )
+        .unwrap();
+        {
+            let session = st.conn.open_session().unwrap();
+            let cur =
+                open_index_cursor(&session, "db", "c", name, Some("overwrite=false")).unwrap();
+            let mut held = Vec::new();
+            while cur.next().unwrap() {
+                held.push((cur.get_key_u().unwrap(), cur.get_value_u().unwrap()));
+            }
+            assert_eq!(held.len(), 3);
+            f(&st, &session, &cur, held);
+        }
+        st
+    }
+
+    fn rows(st: &Storage, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let session = st.conn.open_session().unwrap();
+        let cur = open_index_cursor(&session, "db", "c", name, None).unwrap();
+        let mut out = Vec::new();
+        while cur.next().unwrap() {
+            out.push((cur.get_key_u().unwrap(), cur.get_value_u().unwrap()));
+        }
+        out
+    }
+
+    #[test]
+    fn lost_stale_and_mistyped_entries_are_corrected() {
+        for name in ["a_1", ID_INDEX_NAME] {
+            let dir = tempfile::tempdir().unwrap();
+            let was = std::cell::RefCell::new(Vec::new());
+            let st = damaged(dir.path(), true, name, |st, session, cur, held| {
+                // The first lost, the second under a key no document has,
+                // the third with another value.
+                for (key, _) in &held {
+                    st.drop_index_entry(session, cur, "db", "c", name, key)
+                        .unwrap();
+                }
+                let mut stray = held[1].0.clone();
+                stray.push(9);
+                for (key, note) in [(stray, held[1].1.clone()), (held[2].0.clone(), vec![7; 9])] {
+                    let entry = EntryKey { key, note };
+                    assert!(st
+                        .put_index_entry(session, cur, "db", "c", name, &entry)
+                        .unwrap());
+                }
+                *was.borrow_mut() = held;
+            });
+            let sized = st.sizes.get("db", "c");
+            assert_eq!(st.correct_index("db", "c", name).unwrap(), 4, "{name}");
+            assert_eq!(rows(&st, name), *was.borrow(), "{name}");
+            assert_ne!(st.sizes.get("db", "c"), sized);
+            assert_eq!(st.correct_index("db", "c", name).unwrap(), 0, "{name}");
+        }
+    }
+
+    /// The entry lost, the unique index let a second document of the value
+    /// in: that is reported, and nothing is written.
+    #[test]
+    fn a_unique_index_over_a_duplicate_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = damaged(dir.path(), true, "a_1", |st, session, cur, held| {
+            st.drop_index_entry(session, cur, "db", "c", "a_1", &held[0].0)
+                .unwrap();
+        });
+        let twin = encode_doc(&bson::doc! {"_id": 4, "a": 1}).unwrap();
+        let (_, errors) = st.insert("db", "c", vec![twin], true).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let before = rows(&st, "a_1");
+        let err = st.correct_index("db", "c", "a_1").unwrap_err();
+        assert!(matches!(err, StorageError::DuplicateKey(_)), "{err:?}");
+        assert_eq!(rows(&st, "a_1"), before);
+        st.delete_by_id("db", "c", &Bson::Int32(4)).unwrap();
+        assert_eq!(st.correct_index("db", "c", "a_1").unwrap(), 1);
+        assert_eq!(rows(&st, "a_1").len(), 3);
     }
 }
