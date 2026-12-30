@@ -6009,8 +6009,14 @@ fn partition_compound_range_filter(filter: &Document) -> Option<(Document, Strin
     Some((eq_fields, of, operator_ops.unwrap_or_default()))
 }
 
-/// `(index name, packed entry key)` pairs an update must insert or remove.
-type EntryOps = Vec<(String, EntryKey)>;
+/// What an update does to the entries of its indexes, each with its index's
+/// name: [`ixkeys::EntryChanges`] over all of them.
+#[derive(Default)]
+struct EntryOps {
+    added: Vec<(String, EntryKey)>,
+    retyped: Vec<(String, EntryKey)>,
+    removed: Vec<(String, EntryKey)>,
+}
 
 /// The per-collection write-lock registry: `(db, coll) → lock`.
 /// The per-collection write locks, and the size at which the next new
@@ -16865,12 +16871,11 @@ impl Storage {
                 if !descs.is_empty() {
                     // `update_by_id` is a bare-`_id` path (not used for timeseries), so the
                     // key is the canonical `id_key(_id)` — let the helper recompute it.
-                    let (additions, removals) =
-                        self.index_entry_diff(&old_doc, &doc, &descs, &recordid)?;
+                    let entry_ops = self.index_entry_diff(&old_doc, &doc, &descs, &recordid)?;
                     self.move_unique_claims(&session, db, coll, &old_doc, &doc, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, Some(&old_doc), Some(&doc), &descs)?;
-                    self.insert_index_entries(&session, db, coll, &additions)?;
-                    self.remove_index_entries(&session, db, coll, &removals)?;
+                    self.insert_index_entries(&session, db, coll, &entry_ops)?;
+                    self.remove_index_entries(&session, db, coll, &entry_ops.removed)?;
                     self.maybe_mark_multikey(&session, db, coll, &doc, &descs)?;
                 }
                 self.index_build_side_write(
@@ -21435,7 +21440,8 @@ impl Storage {
     /// Write one index entry with `cur` (opened `overwrite=false` on the
     /// index's own table), counting its bytes into the index's size when it
     /// is new. One a document already has (two geo cells sharing an ancestor,
-    /// an array repeating a value) is there once and counted once.
+    /// an array repeating a value) is there once and counted once: `false`,
+    /// and it is left as it was.
     fn put_index_entry(
         &self,
         session: &Session,
@@ -21444,7 +21450,7 @@ impl Storage {
         coll: &str,
         name: &str,
         entry: &EntryKey,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         cur.reset()?;
         cur.set_key_u(&entry.key);
         cur.set_value_u(&entry.note);
@@ -21456,9 +21462,9 @@ impl Storage {
                     coll,
                     Delta::entries(name, entry.key.len() as i64),
                 );
-                Ok(())
+                Ok(true)
             }
-            Err(e) if e.is_duplicate_key() => Ok(()),
+            Err(e) if e.is_duplicate_key() => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -21488,50 +21494,44 @@ impl Storage {
         }
     }
 
-    /// Index maintenance for an update: the set difference between the old and
-    /// new doc's packed entry keys, per index. Unchanged keys get NO WT
-    /// operations — which is both the fast path (a `$set` of an unindexed
-    /// field touches no entries at all) and the correctness path for
-    /// lock-free readers: the old delete-everything-then-rewrite scheme
-    /// opened a window where a doc vanished from an index whose value the
-    /// update never changed. Callers insert `additions` before or right after
-    /// the doc-row write and remove `removals` last, so an interleaving
-    /// reader only ever sees a superset (deduped and re-verified by the
-    /// matcher), never a missing entry for a committed doc.
+    /// Index maintenance for an update: what changes between the entries of
+    /// the old and the new document, per index ([`ixkeys::entry_changes`]).
+    /// Unchanged entries get NO WT operations — which is both the fast path
+    /// (a `$set` of an unindexed field touches no entries at all) and the
+    /// correctness path for lock-free readers: the old
+    /// delete-everything-then-rewrite scheme opened a window where a doc
+    /// vanished from an index whose value the update never changed. Callers
+    /// write `added` and `retyped` before or right after the doc-row write
+    /// ([`Self::insert_index_entries`]) and remove `removed` last, so an
+    /// interleaving reader only ever sees a superset (deduped and re-verified
+    /// by the matcher), never a missing entry for a committed doc.
     fn index_entry_diff(
         &self,
         old_doc: &Document,
         new_doc: &Document,
         descs: &[IndexDesc],
         recordid: &RecordId,
-    ) -> Result<(EntryOps, EntryOps)> {
-        let mut additions = Vec::new();
-        let mut removals = Vec::new();
-        if descs.is_empty() {
-            return Ok((additions, removals));
-        }
+    ) -> Result<EntryOps> {
+        let mut ops = EntryOps::default();
         // `_id` is immutable, so an update keeps the SAME RecordId — one value
         // serves both sides of the diff.
         for desc in descs {
-            let old_keys: HashSet<EntryKey> = self
-                .packed_entry_keys(old_doc, desc, recordid)?
-                .into_iter()
-                .collect();
-            let new_keys: HashSet<EntryKey> = self
-                .packed_entry_keys(new_doc, desc, recordid)?
-                .into_iter()
-                .collect();
-            for packed in new_keys.difference(&old_keys) {
-                additions.push((desc.name.clone(), packed.clone()));
-            }
-            for packed in old_keys.difference(&new_keys) {
-                if is_metadata_entry(packed) {
-                    continue;
-                }
-                removals.push((desc.name.clone(), packed.clone()));
-            }
+            let old_keys = self.packed_entry_keys(old_doc, desc, recordid)?;
+            let new_keys = self.packed_entry_keys(new_doc, desc, recordid)?;
+            let changes = ixkeys::entry_changes(&old_keys, &new_keys);
+            let named = |e: &EntryKey| (desc.name.clone(), e.clone());
+            ops.added.extend(changes.added.into_iter().map(named));
+            ops.retyped.extend(changes.retyped.into_iter().map(named));
+            // A wildcard index's metadata keys belong to no document.
+            ops.removed.extend(
+                changes
+                    .removed
+                    .into_iter()
+                    .filter(|e| !is_metadata_entry(e))
+                    .map(named),
+            );
         }
-        Ok((additions, removals))
+        Ok(ops)
     }
 
     /// The keys mongod holds for `doc` in the index `desc`, as a set
@@ -21609,21 +21609,32 @@ impl Storage {
         Ok(())
     }
 
+    /// Write the entries an update adds, and give the ones it retypes their
+    /// new type note.
     fn insert_index_entries(
         &self,
         session: &Session,
         db: &str,
         coll: &str,
-        items: &[(String, EntryKey)],
+        ops: &EntryOps,
     ) -> Result<()> {
         let mut open: Option<(&str, Cursor)> = None;
-        for (name, entry) in items {
+        let added = ops.added.iter().map(|op| (op, false));
+        let retyped = ops.retyped.iter().map(|op| (op, true));
+        for ((name, entry), retype) in added.chain(retyped) {
             if open.as_ref().is_none_or(|(n, _)| *n != name.as_str()) {
                 let cur = open_index_cursor(session, db, coll, name, Some("overwrite=false"))?;
                 open = Some((name.as_str(), cur));
             }
             let (_, cur) = open.as_ref().expect("just opened");
-            self.put_index_entry(session, cur, db, coll, name, entry)?;
+            // Inserted first, a retyped entry too: an index an earlier build
+            // took the document out of has no entry to update.
+            if !self.put_index_entry(session, cur, db, coll, name, entry)? && retype {
+                cur.reset()?;
+                cur.set_key_u(&entry.key);
+                cur.set_value_u(&entry.note);
+                cur.update()?;
+            }
         }
         Ok(())
     }
@@ -25472,10 +25483,10 @@ impl Storage {
             }
             modified += 1;
             chunk_bytes += new_blob.len();
-            let (additions, removals) = self.index_entry_diff(&doc, &new, &descs, &recordid)?;
+            let entry_ops = self.index_entry_diff(&doc, &new, &descs, &recordid)?;
             self.move_unique_claims(session, db, coll, &doc, &new, &descs, &recordid)?;
             self.count_index_keys(session, db, coll, Some(&doc), Some(&new), &descs)?;
-            self.insert_index_entries(session, db, coll, &additions)?;
+            self.insert_index_entries(session, db, coll, &entry_ops)?;
             cur.reset()?;
             note_row(db, coll, &recordid)?;
             let id_k = id_key_of_blob(&blob)?;
@@ -25490,7 +25501,7 @@ impl Storage {
                 Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
             );
             self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
-            self.remove_index_entries(session, db, coll, &removals)?;
+            self.remove_index_entries(session, db, coll, &entry_ops.removed)?;
             self.maybe_mark_multikey(session, db, coll, &new, &descs)?;
             self.index_build_side_write(session, db, coll, Some(&doc), Some(&new), &recordid)?;
             if oplog_on {
@@ -25658,11 +25669,10 @@ impl Storage {
                         // before the doc-row write and removals after, so a lock-free
                         // reader interleaving here sees at worst a superset (see
                         // `index_entry_diff`), never a missing entry for this doc.
-                        let (additions, removals) =
-                            self.index_entry_diff(&doc, &new, &descs, &recordid)?;
+                        let entry_ops = self.index_entry_diff(&doc, &new, &descs, &recordid)?;
                         self.move_unique_claims(&session, db, coll, &doc, &new, &descs, &recordid)?;
                         self.count_index_keys(&session, db, coll, Some(&doc), Some(&new), &descs)?;
-                        self.insert_index_entries(&session, db, coll, &additions)?;
+                        self.insert_index_entries(&session, db, coll, &entry_ops)?;
                         // The doc stays at its RecordId (unchanged — `_id` is immutable).
                         let cur = open_doc_cursor(&session, db, coll, None)?;
                         note_row(db, coll, &recordid)?;
@@ -25678,7 +25688,7 @@ impl Storage {
                             Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
                         );
                         self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
-                        self.remove_index_entries(&session, db, coll, &removals)?;
+                        self.remove_index_entries(&session, db, coll, &entry_ops.removed)?;
                         self.maybe_mark_multikey(&session, db, coll, &new, &descs)?;
                         self.index_build_side_write(
                             &session,

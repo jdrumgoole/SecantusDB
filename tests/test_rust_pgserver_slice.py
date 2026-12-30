@@ -22700,3 +22700,47 @@ def test_a_template_stores_into_a_checked_column_only_what_passes_its_check(home
     with _Server(home) as server, server.connect() as c:
         got = _checked_store(c)
     assert got == _CHECKED_STORE_PG15
+
+
+@pytest.mark.parametrize(
+    ("kind", "before", "after"),
+    [
+        ("numeric", "1", "1.00"),
+        ("numeric", "1.00", "1"),
+        ("float8", "0", "'-0'"),
+        ("float8", "'-0'", "0"),
+    ],
+)
+@pytest.mark.parametrize("unique", ["", "unique"])
+def test_an_update_to_an_equal_value_leaves_the_row_in_its_index(
+    home: Path, kind: str, before: str, after: str, unique: str
+) -> None:
+    """An UPDATE that changes a number's scale or sign of zero and not its
+    place in the order keeps the row's index entry. The entry was removed:
+    an indexed read missed the row, and a UNIQUE index took a second row of
+    the same value. Every answer is PostgreSQL's (measured on 16.16)."""
+    with _Server(home) as server, server.connect() as c:
+        c.autocommit = True
+        c.execute(f"create table t (id int primary key, n {kind}, m {kind})")
+        c.execute(f"create {unique} index t_n on t (n)")
+        c.execute(f"create {unique} index t_m on t (m desc, id)")
+        c.execute("insert into t select g, g + 100, g + 100 from generate_series(2, 50) g")
+        c.execute(f"insert into t values (1, {before}, {before})")
+        c.execute(f"update t set n = {after}, m = {after} where id = 1")
+        c.execute("analyze t")
+        c.execute("set enable_seqscan = off")
+        for col, index in (("n", "t_n"), ("m", "t_m")):
+            for value in (before, after):
+                query = f"select id, {col}::text from t where {col} = {value}"
+                plan = c.execute(f"explain {query}").fetchall()
+                assert index in str(plan), plan
+                shown = after.strip("'")
+                assert c.execute(query).fetchall() == [(1, shown)]
+        if unique:
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                c.execute(f"insert into t values (999, {before}, 5)")
+        # The entry goes with its row, and the value is free again.
+        c.execute("delete from t where id = 1")
+        assert c.execute(f"select id from t where n = {after}").fetchall() == []
+        c.execute(f"insert into t values (1, {before}, {before})")
+        assert c.execute(f"select id from t where n = {after}").fetchall() == [(1,)]
