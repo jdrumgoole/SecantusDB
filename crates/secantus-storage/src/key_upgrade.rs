@@ -554,17 +554,18 @@ mod tests {
             let product =
                 secantus_core::index_keys::combined_keys(&doc, &["a.x", "a.y"], false, 1_000_000)
                     .unwrap();
-            for entry in storage.packed_entry_keys(&doc, &desc, &rid).unwrap() {
-                storage
-                    .drop_index_entry(&session, &cur, "db", "c", "xy", &entry.key)
-                    .unwrap();
-            }
-            for values in product.iter().take(60) {
-                let entry = shape.entry(values, &rid).unwrap();
-                storage
-                    .put_index_entry(&session, &cur, "db", "c", "xy", &entry)
-                    .unwrap();
-            }
+            storage
+                .upgrade_txn(&session, || {
+                    for entry in storage.packed_entry_keys(&doc, &desc, &rid)? {
+                        storage.drop_index_entry(&session, &cur, "db", "c", "xy", &entry.key)?;
+                    }
+                    for values in product.iter().take(60) {
+                        let entry = shape.entry(values, &rid).unwrap();
+                        storage.put_index_entry(&session, &cur, "db", "c", "xy", &entry)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
         }
     }
 
@@ -687,9 +688,13 @@ mod tests {
                 .insert("unique", true);
             let blob = encode_doc(&payload).unwrap();
             let write = session.open_cursor(IDX_TABLE, None).unwrap();
-            write.set_key_sss("db", "c", "xy");
-            write.set_value_u(&blob);
-            write.update().unwrap();
+            storage
+                .upgrade_txn(&session, || {
+                    write.set_key_sss("db", "c", "xy");
+                    write.set_value_u(&blob);
+                    Ok(write.update()?)
+                })
+                .unwrap();
         }
         storage.ddl_generation.fetch_add(1, Ordering::AcqRel);
         let report = storage.check_collection("db", "c").unwrap();
