@@ -5200,6 +5200,12 @@ fn sorts_for_write(read: Node) -> Node {
 /// write plan alike (`findAndModify` of `{x: 3, y: 0}` over `x_1` and `y_1`
 /// counts 14, as a `find` of it does, RM-1103).
 fn note_enumerated(q: &Query, catalog: &[Arc<IndexInfo>], node: &Node) {
+    // The checks are made once per operation, and nothing else reads the
+    // count: a plan after them (index-use counting, the `Slow query` line)
+    // would work it out for nobody, at the cost of the plan itself.
+    if CHECKED.with(std::cell::Cell::get) {
+        return;
+    }
     // The express executor serves a query on one `_id` before the planner
     // runs, sorted or not: it enumerates no plan, so the candidates the
     // port's list holds (an index's walk for a sort) cost no check
@@ -5210,11 +5216,10 @@ fn note_enumerated(q: &Query, catalog: &[Arc<IndexInfo>], node: &Node) {
         return;
     }
     if DEPTH.with(std::cell::Cell::get) == 1 {
-        let rooted = clauses(q.canonical)
-            .iter()
-            .any(|c| c.len() == 1 && c.contains_key("$or"));
+        let parts = clauses(q.canonical);
+        let rooted = parts.iter().any(|c| c.len() == 1 && c.contains_key("$or"));
         // A `$near` has one plan, whose scan the enumerator's list holds.
-        let mandatory = all_mandatory(&clauses(q.canonical));
+        let mandatory = all_mandatory(&parts);
         if MULTI.with(std::cell::Cell::get) || rooted || mandatory {
             let scans = enumerated_scans(q, catalog, Some(node));
             ENUMERATED.with(|e| e.set(scans));

@@ -113,12 +113,19 @@ def test_clauses_are_sorted_and_deduplicated_as_mongod_does(
 
 
 def _took(db: Any, filter: dict) -> float:
-    best = float("inf")
-    for _ in range(3):
-        began = time.perf_counter()
-        db.command("find", "c", filter=filter)
-        best = min(best, time.perf_counter() - began)
-    return best
+    """The best of three. A query over `slowms` is planned once more for its
+    log line, which doubles its time and falls between the two lengths these
+    tests compare: no query here is slow enough to be logged."""
+    before = db.command("profile", 0, slowms=600_000)["slowms"]
+    try:
+        best = float("inf")
+        for _ in range(3):
+            began = time.perf_counter()
+            db.command("find", "c", filter=filter)
+            best = min(best, time.perf_counter() - began)
+        return best
+    finally:
+        db.command("profile", 0, slowms=before)
 
 
 @pytest.mark.parametrize("indexes", [(), ("a", "b")], ids=["no index", "two indexes"])
