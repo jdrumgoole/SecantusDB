@@ -242,7 +242,11 @@ def test_the_log_keeps_a_megabyte(logged: list[Any]) -> None:
             held = sum(sizes)
             assert kept >= 2, (client, size, kept)
             assert held <= 1 << 20 or len(sizes) == 2, (client, size, sizes)
-            assert held + max(sizes) > 1 << 20, (client, size, sizes)
+            # Ours keeps every line that fits. mongod now and then drops one
+            # more than it has to: 48 lines of 21,144 bytes where 49 fit, in
+            # 4,632 of 34,305 rounds against it alone (8.2.11, 2026-12-30).
+            spare = 1 if client is logged[0] else 2
+            assert held + spare * max(sizes) > 1 << 20, (client, size, sizes)
 
 
 def test_drops_of_names_that_never_were(rust_mongo: Any) -> None:
