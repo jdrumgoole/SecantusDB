@@ -25,6 +25,7 @@ import pytest
 from tests.backlog.conftest import RS_BINARY
 from tests.mongod_live.conftest import same
 from tests.mongod_reference import MONGOD, _free_port, _wait_owned
+from tests.server_pipes import watch_server
 from tests.server_process import SPAWN_KWARGS
 from tests.server_process import stop as stop_server
 
@@ -50,6 +51,7 @@ def _started(binary: Any, home: Path, parameters: tuple[str, ...]) -> Iterator[t
         proc = subprocess.Popen(
             argv, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, umask=0o022, **SPAWN_KWARGS
         )
+        watch_server(proc, home / "db")
         try:
             assert _wait_owned(proc, port, 60)
             with pymongo.MongoClient("127.0.0.1", port, directConnection=True) as client:
