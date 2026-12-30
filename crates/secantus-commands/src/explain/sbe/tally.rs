@@ -39,9 +39,10 @@ fn ops(root: &Stage) -> Option<(Vec<Op<'_>>, BTreeSet<Slot>)> {
             Stage::Filter { predicate, .. } => read(&mut live, predicate),
             Stage::Project { binds, .. } => {
                 for (i, (slot, e)) in binds.iter().enumerate().rev() {
+                    // A sort key is refused for parallel arrays, read or not.
                     let mut fails = false;
                     super::gen_expression::walk(e, &mut |e| {
-                        fails |= matches!(e, Expr::Func("fail", _));
+                        fails |= matches!(e, Expr::Func("fail" | "generateSortKey", _));
                     });
                     if fails || live.contains(slot) {
                         read(&mut live, e);
