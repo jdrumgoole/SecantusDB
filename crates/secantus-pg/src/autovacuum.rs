@@ -340,7 +340,7 @@ impl PgHandler {
             // PostgreSQL's DROP waits and cancels the worker.
             let pid = self.backend_pid.load(Ordering::Relaxed);
             let locked = crate::table_locks::acquire::<()>(
-                &self.lock_tag(&def.name),
+                &def.name,
                 pid,
                 crate::table_locks::SHARE_UPDATE_EXCLUSIVE,
                 true,

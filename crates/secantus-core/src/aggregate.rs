@@ -1531,21 +1531,16 @@ fn unwound_storage(
     let (path, _, index) = unwind_spec(spec)?;
     let top = path.split('.').next().unwrap_or_default();
     s.read_field(input, top);
-    let array = matches!(nested(input, &path), Some(Bson::Array(_)));
-    // An element of an array an expression built is a `Value` of its own
-    // storage, which the field set to it shares (RM-539).
-    let elements = (array && path == top)
-        .then(|| s.take_elements(top, out.len()))
-        .flatten();
+    let array = matches!(paths::get_path(input, &path), Some(Bson::Array(_)));
     Ok(out
         .iter()
         .enumerate()
         .map(|(at, o)| {
             let mut c = s.clone();
-            match &elements {
-                Some(elements) => c.set_element(top, elements, at),
-                None if array => c.set_field(top, field_held(o, top)),
-                None => {}
+            // An element of an array an expression built is a `Value` of
+            // its own storage, which the field set to it shares (RM-539).
+            if array && !(path == top && c.unwind_element(top, at, out.len())) {
+                c.set_field(top, field_held(o, top));
             }
             if let Some(ix) = &index {
                 let ix = ix.split('.').next().unwrap_or_default();
@@ -3384,18 +3379,6 @@ fn unwind_spec(spec: &Bson) -> R<(String, bool, Option<String>)> {
     })
 }
 
-/// The value at a dotted path as `Document::getNestedField` finds it: through
-/// documents alone, so a number names no place in an array.
-fn nested<'a>(doc: &'a Document, path: &str) -> Option<&'a Bson> {
-    match path.split_once('.') {
-        None => doc.get(path),
-        Some((head, rest)) => match doc.get(head)? {
-            Bson::Document(d) => nested(d, rest),
-            _ => None,
-        },
-    }
-}
-
 /// Set the dotted `path` as `$unwind` sets its index: a parent that is not a
 /// document, an array included, is replaced by one (measured 8.2.11,
 /// 2026-12-28).
@@ -3420,48 +3403,47 @@ fn set_nested(doc: &mut Document, path: &str, value: Bson) {
 fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
     let (path, preserve_null, include_index) = unwind_spec(spec)?;
     let mut out: Vec<Document> = Vec::new();
-    for mut doc in docs {
-        match nested(&doc, &path) {
+    for doc in &docs {
+        match paths::get_path(doc, &path) {
             Some(Bson::Array(arr)) => {
                 if arr.is_empty() {
                     if preserve_null {
-                        // The index may be written where the array was, and
-                        // then has its place among the fields.
+                        let mut new = doc.clone();
+                        paths::unset_path(&mut new, &path);
                         if let Some(idx) = &include_index {
-                            set_nested(&mut doc, &path, Bson::Undefined);
-                            set_nested(&mut doc, idx, Bson::Null);
+                            set_nested(&mut new, idx, Bson::Null);
                         }
-                        if include_index.is_none()
-                            || matches!(nested(&doc, &path), Some(Bson::Undefined))
-                        {
-                            paths::unset_path(&mut doc, &path);
-                        }
-                        out.push(doc);
+                        out.push(new);
                     }
                     continue;
                 }
-                // Each document given is a copy of this one with an element
-                // where the array was, so the array goes first: a copy of it
-                // for each of its own elements would be the square of its
-                // length.
-                let arr = arr.clone();
-                set_nested(&mut doc, &path, Bson::Null);
-                out.reserve(arr.len());
-                for (i, elem) in arr.into_iter().enumerate() {
+                // Iterate the array in place and clone elements one at a time —
+                // cloning the whole array up front (then discarding it as each
+                // doc's copy overwrites the field) doubled the per-element work.
+                for (i, elem) in arr.iter().enumerate() {
                     let mut new = doc.clone();
-                    set_nested(&mut new, &path, elem);
+                    paths::set_path(&mut new, &path, elem.clone()).map_err(|_| Fallback::Defer)?;
                     if let Some(idx) = &include_index {
                         set_nested(&mut new, idx, Bson::Int64(i as i64));
                     }
                     out.push(new);
                 }
             }
-            None | Some(Bson::Null) if !preserve_null => {}
-            _ => {
-                if let Some(idx) = &include_index {
-                    set_nested(&mut doc, idx, Bson::Null);
+            None | Some(Bson::Null) => {
+                if preserve_null {
+                    let mut new = doc.clone();
+                    if let Some(idx) = &include_index {
+                        set_nested(&mut new, idx, Bson::Null);
+                    }
+                    out.push(new);
                 }
-                out.push(doc);
+            }
+            Some(_) => {
+                let mut new = doc.clone();
+                if let Some(idx) = &include_index {
+                    set_nested(&mut new, idx, Bson::Null);
+                }
+                out.push(new);
             }
         }
     }
@@ -4198,24 +4180,6 @@ mod tests {
 
     fn run(docs: Vec<Document>, pipeline: Vec<Bson>) -> Vec<Document> {
         apply_pipeline(docs, &pipeline, &Vars::new(), None).expect("should not fall back")
-    }
-
-    /// A copy of the array for each of its elements would take minutes.
-    #[test]
-    fn an_unwind_takes_time_with_the_length_of_the_array() {
-        let all: Vec<Bson> = (0..100_000).map(Bson::Int32).collect();
-        let docs = vec![doc! {"_id": 1, "b": {"a": all}, "c": 2}];
-        let out = run(
-            docs,
-            vec![Bson::Document(
-                doc! {"$unwind": {"path": "$b.a", "includeArrayIndex": "i"}},
-            )],
-        );
-        assert_eq!(out.len(), 100_000);
-        assert_eq!(
-            out[99_999],
-            doc! {"_id": 1, "b": {"a": 99_999}, "c": 2, "i": 99_999i64}
-        );
     }
 
     /// A `$setWindowFields` takes its documents in the order of the

@@ -2719,8 +2719,6 @@ fn nul_name_in_stage(name: &str, spec: &Bson) -> Option<(i32, String)> {
             Some(Bson::Array(fields)) => fields.iter().find_map(|f| nul(Some(f))).map(field),
             _ => None,
         },
-        // The stage's fields are checked before a path is read.
-        "$unwind" if unwind_problem(spec).is_some() => None,
         "$unwind" => {
             let path_refused = || {
                 Some((
@@ -2748,71 +2746,6 @@ fn nul_name_in_stage(name: &str, spec: &Bson) -> Option<(i32, String)> {
             }
         }
         _ => None,
-    }
-}
-
-/// What `DocumentSourceUnwind::createFromBson` refuses before it reads the
-/// path itself.
-pub(crate) fn unwind_problem(spec: &Bson) -> Option<(i32, String)> {
-    match spec {
-        Bson::String(s) if s.is_empty() => {
-            Some((28812, "no path specified to $unwind stage".to_string()))
-        }
-        Bson::String(_) => None,
-        Bson::Document(d) => {
-            // Each option is checked as it comes, and the path
-            // that is not there last (measured 8.2.11, 2026-12-29).
-            let refused = d.iter().find_map(|(k, v)| match (k.as_str(), v) {
-                ("path", Bson::String(_)) | ("preserveNullAndEmptyArrays", Bson::Boolean(_)) => {
-                    None
-                }
-                ("path", _) => Some((
-                    28808,
-                    format!(
-                        "expected a string as the path for $unwind stage, got {}",
-                        bson_type_name(v)
-                    ),
-                )),
-                ("preserveNullAndEmptyArrays", _) => Some((
-                    28809,
-                    format!(
-                        "expected a boolean for the preserveNullAndEmptyArrays option \
-                         to $unwind stage, got {}",
-                        bson_type_name(v)
-                    ),
-                )),
-                ("includeArrayIndex", Bson::String(ix)) if ix.starts_with('$') => Some((
-                    28822,
-                    format!(
-                        "includeArrayIndex option to $unwind stage should not be \
-                         prefixed with a '$': {ix}"
-                    ),
-                )),
-                ("includeArrayIndex", Bson::String(ix)) if !ix.is_empty() => None,
-                ("includeArrayIndex", _) => Some((
-                    28810,
-                    // Two spaces, as mongod has it.
-                    format!(
-                        "expected a non-empty string for the includeArrayIndex  option \
-                         to $unwind stage, got {}",
-                        bson_type_name(v)
-                    ),
-                )),
-                _ => Some((28811, format!("unrecognized option to $unwind stage: {k}"))),
-            });
-            refused.or_else(|| {
-                (!d.contains_key("path"))
-                    .then(|| (28812, "no path specified to $unwind stage".to_string()))
-            })
-        }
-        other => Some((
-            15981,
-            format!(
-                "expected either a string or an object as specification for \
-                 $unwind stage, got {}",
-                bson_type_name(other)
-            ),
-        )),
     }
 }
 
@@ -2912,7 +2845,36 @@ pub fn stage_spec_error(pipeline: &[Bson]) -> Option<(i32, String)> {
                     None
                 }
             }
-            "$unwind" => unwind_problem(spec),
+            "$unwind" => match spec {
+                Bson::String(s) if s.is_empty() => {
+                    Some((28812, "no path specified to $unwind stage".to_string()))
+                }
+                Bson::String(_) => None,
+                Bson::Document(d) => {
+                    // An UNKNOWN option is reported before the missing `path`,
+                    // so `{$unwind: {a: 1}}` names `a` (probed 8.2.11).
+                    const KNOWN: &[&str] =
+                        &["path", "includeArrayIndex", "preserveNullAndEmptyArrays"];
+                    if let Some(field) = d.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+                        Some((
+                            28811,
+                            format!("unrecognized option to $unwind stage: {field}"),
+                        ))
+                    } else if !d.contains_key("path") {
+                        Some((28812, "no path specified to $unwind stage".to_string()))
+                    } else {
+                        None
+                    }
+                }
+                other => Some((
+                    15981,
+                    format!(
+                        "expected either a string or an object as specification for \
+                         $unwind stage, got {}",
+                        bson_type_name(other)
+                    ),
+                )),
+            },
             // --- stages added by the 2026-08-31 wide sweep --------------------
             // Each carries mongod's own code AND its own wording; the family
             // looks uniform and is not. Four different verbs ("must be an

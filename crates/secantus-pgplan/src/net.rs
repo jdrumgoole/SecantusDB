@@ -81,126 +81,19 @@ fn host_bits_clear(addr: IpAddr, bits: u8) -> bool {
     }
 }
 
-/// The decimal octets `text` starts with, separated by single dots, and
-/// what follows them (empty, or from the `/`).
-fn decimal_octets(text: &str) -> Option<(Vec<u8>, &str)> {
-    let (octets, rest) = match text.find('/') {
-        Some(i) => text.split_at(i),
-        None => (text, ""),
-    };
-    let octets = octets
-        .split('.')
-        .map(|o| {
-            let digits = !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit());
-            digits.then(|| o.trim_start_matches('0')).and_then(|o| {
-                if o.is_empty() {
-                    Some(0)
-                } else {
-                    o.parse::<u8>().ok()
-                }
-            })
-        })
-        .collect::<Option<Vec<u8>>>()?;
-    (octets.len() <= 4).then_some((octets, rest))
-}
-
-/// The octets of a hexadecimal `cidr` (`0x0a01/16`), a last odd digit the
-/// high half of its octet.
-fn hex_octets(text: &str) -> Option<(Vec<u8>, &str)> {
-    let digits = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))?;
-    let end = digits
-        .find(|c: char| !c.is_ascii_hexdigit())
-        .unwrap_or(digits.len());
-    let (hex, rest) = digits.split_at(end);
-    let octets = hex
-        .as_bytes()
-        .chunks(2)
-        .map(|pair| {
-            let nibble = |i: usize| {
-                pair.get(i)
-                    .and_then(|b| char::from(*b).to_digit(16))
-                    .unwrap_or(0) as u8
-            };
-            nibble(0) << 4 | nibble(1)
-        })
-        .collect::<Vec<u8>>();
-    ((1..=4).contains(&octets.len())).then_some((octets, rest))
-}
-
-/// The mask length after an address's `/`: `Some(None)` where there is none.
-fn mask_length(rest: &str) -> Option<Option<u8>> {
-    let Some(digits) = rest.strip_prefix('/') else {
-        return rest.is_empty().then_some(None);
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let bits: u32 = digits.parse().ok()?;
-    (bits <= 32).then_some(Some(bits as u8))
-}
-
-/// An IPv4 literal as PostgreSQL's `pg_inet_net_pton` reads it. An address
-/// may be cut short where its mask is given (`10/8`), and a `cidr` without a
-/// mask takes the one its class implies, widened to the octets written.
-fn parse_ipv4(text: &str, is_cidr: bool) -> Option<(IpAddr, u8)> {
-    let (mut octets, rest) = match hex_octets(text).filter(|_| is_cidr) {
-        Some(hex) => hex,
-        None => decimal_octets(text)?,
-    };
-    let written = octets.len() as u8;
-    let bits = match (mask_length(rest)?, is_cidr) {
-        // `inet_net_pton_ipv4`: a mask longer than the octets written is
-        // refused, and only a whole address may leave it out.
-        (Some(bits), false) => (bits / 8 <= written).then_some(bits)?,
-        (None, false) => (written == 4).then_some(32)?,
-        (Some(bits), true) => bits,
-        // `inet_cidr_pton_ipv4`.
-        (None, true) => {
-            let class = match octets[0] {
-                240.. => 32,
-                224.. => 8,
-                192.. => 24,
-                128.. => 16,
-                _ => 8,
-            };
-            match class.max(written * 8) {
-                8 if octets[0] == 224 => 4,
-                bits => bits,
-            }
-        }
-    };
-    octets.resize(4, 0);
-    let addr = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
-    Some((IpAddr::V4(addr), bits))
-}
-
-/// An `inet` / `cidr` literal (`network_in`).
-fn network_in(s: &str, is_cidr: bool) -> Result<String> {
-    let ty = if is_cidr { "cidr" } else { "inet" };
-    let parsed = if s.contains(':') {
-        (s.trim() == s).then(|| parse_addr_bits(s, false)).flatten()
-    } else {
-        parse_ipv4(s, is_cidr)
-    };
-    let (addr, bits) = parsed.ok_or_else(|| {
-        Error::InvalidText(format!("invalid input syntax for type {ty}: \"{s}\""))
-    })?;
-    if is_cidr && !host_bits_clear(addr, bits) {
-        return Err(Error::InvalidText(format!("invalid cidr value: \"{s}\"")));
-    }
-    Ok(format!("{addr}/{bits}"))
-}
-
 /// Normalise an `inet` literal to canonical `addr/masklen` text.
 pub fn normalize_inet(s: &str) -> Result<String> {
-    network_in(s, false)
+    let (addr, bits) = parse_addr_bits(s, false).ok_or_else(|| {
+        Error::InvalidText(format!("invalid input syntax for type inet: \"{s}\""))
+    })?;
+    Ok(format!("{addr}/{bits}"))
 }
 
 /// Normalise a `cidr` literal to canonical `network/masklen` text (strict).
 pub fn normalize_cidr(s: &str) -> Result<String> {
-    network_in(s, true)
+    let (addr, bits) = parse_addr_bits(s, true)
+        .ok_or_else(|| Error::InvalidText(format!("invalid cidr value: \"{s}\"")))?;
+    Ok(format!("{addr}/{bits}"))
 }
 
 /// Re-parse a stored canonical value for wire encoding.
@@ -319,20 +212,7 @@ fn mask(bits: u8, width: u8) -> u128 {
 /// the full address. One bit per character (`1` / `2`) with a `0`
 /// terminator makes "a prefix sorts first" plain string order, and the
 /// canonical value rides after `|` so an extreme can be read back.
-///
-/// A `timetz` (which no network text can be read as) is keyed as
-/// `timetz_cmp_internal` compares it: the instant, then the zone in seconds
-/// west of Greenwich.
 pub fn sort_key(stored: &str) -> Option<String> {
-    if stored.contains(':') && !stored.contains('/') {
-        if let Ok((micros, zone)) = crate::hashfn::timetz_parts(&Bson::String(stored.into())) {
-            // A day either side of midnight keeps both numbers positive.
-            const DAY: i64 = 86_400;
-            let instant = micros + (i64::from(zone) + DAY) * 1_000_000;
-            let zone = i64::from(zone) + DAY;
-            return Some(format!("{instant:015}{zone:06}|{stored}"));
-        }
-    }
     let (addr, bits) = parse_addr_bits(stored, false)?;
     let (n, width) = bits_of(addr);
     let mut key = String::with_capacity(usize::from(bits) + 40);

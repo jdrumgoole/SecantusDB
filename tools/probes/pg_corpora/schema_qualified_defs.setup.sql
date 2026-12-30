@@ -1,3 +1,0 @@
-# reference-version: 15
-DROP SCHEMA IF EXISTS sqd CASCADE
-CREATE SCHEMA sqd

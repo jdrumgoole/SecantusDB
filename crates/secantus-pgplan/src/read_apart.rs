@@ -189,56 +189,6 @@ fn reads_with(sql: &str, user: &dyn UserReads) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// May `sql` read more than one relation as written: a subquery or a WITH
-/// item, a JOIN, or a FROM list of several items? Textual, so it says yes to
-/// more than reads several (a comma inside a FROM function's arguments).
-pub fn reads_several(sql: &str) -> bool {
-    has_subquery(sql) || joins(sql)
-}
-
-fn joins(sql: &str) -> bool {
-    const ENDS: [&[u8]; 9] = [
-        b"where",
-        b"group",
-        b"order",
-        b"having",
-        b"limit",
-        b"offset",
-        b"window",
-        b"for",
-        b"returning",
-    ];
-    let bytes = sql.as_bytes();
-    // `USING` lists a DELETE's or a MERGE's other relations; a join's own
-    // `USING` has its JOIN before it.
-    let mut in_from = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if !(b.is_ascii_alphabetic() || b == b'_') {
-            if in_from && b == b',' {
-                return true;
-            }
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        let word = &bytes[start..i];
-        if word.eq_ignore_ascii_case(b"join") || word.eq_ignore_ascii_case(b"using") {
-            return true;
-        }
-        if word.eq_ignore_ascii_case(b"from") {
-            in_from = true;
-        } else if in_from && ENDS.iter().any(|e| word.eq_ignore_ascii_case(e)) {
-            in_from = false;
-        }
-    }
-    false
-}
-
 /// Does `sql` hold a subquery or a WITH item anywhere -- something the
 /// planner may RUN while planning? A cheap textual test first: no `select`
 /// beyond a SELECT's own keyword, and no `with`, means no subquery.

@@ -2759,12 +2759,10 @@ impl Interp<'_> {
         match name {
             "tg_op" => text(&t.op),
             "tg_name" => text(&t.name),
-            "tg_table_name" | "tg_relname" => {
-                text(&secantus_pgplan::schemas::split_key(&t.table).1)
-            }
+            "tg_table_name" | "tg_relname" => text(&t.table),
             "tg_when" => text(&t.when),
             "tg_level" => text(&t.level),
-            "tg_table_schema" => text(&secantus_pgplan::schemas::split_key(&t.table).0),
+            "tg_table_schema" => text("public"),
             "tg_nargs" => Some((Bson::Int32(t.args.len() as i32), "int4".to_string())),
             "tg_argv" => Some((
                 Bson::Array(t.args.iter().map(|a| Bson::String(a.clone())).collect()),

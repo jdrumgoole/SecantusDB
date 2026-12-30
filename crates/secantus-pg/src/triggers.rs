@@ -11,8 +11,6 @@
 //! AFTER ROW triggers run once the statement's rows are written, where their
 //! return value is ignored; STATEMENT triggers run once, even for no rows.
 
-use std::collections::HashMap;
-
 use bson::{Bson, Document};
 use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
@@ -186,7 +184,10 @@ impl PgHandler {
                 ),
             ));
         }
-        let Some(function) = self.nullary_function(&def.function)? else {
+        let function = self.user_function_docs()?.into_iter().find(|d| {
+            d.get_str("name") == Ok(def.function.as_str()) && d.get_i32("nargs") == Ok(0)
+        });
+        let Some(function) = function else {
             return Err(user_error(
                 "42883",
                 format!("function {}() does not exist", def.function),
@@ -215,8 +216,7 @@ impl PgHandler {
                     "42710",
                     format!(
                         "trigger \"{}\" for relation \"{}\" already exists",
-                        def.name,
-                        secantus_pgplan::schemas::relname_of(&def.table)
+                        def.name, def.table
                     ),
                 ));
             }
@@ -231,7 +231,6 @@ impl PgHandler {
             "events": def.events.clone(),
             "level": &def.level,
             "function": &def.function,
-            "function_oid": self.function_oid(function.get_str("_id").unwrap_or_default()),
             "args": def.args.clone(),
             "update_columns": def.update_columns.clone(),
         };
@@ -261,159 +260,97 @@ impl PgHandler {
         )) | 0x0800_0000
     }
 
-    /// The function taking no arguments that `written` (`f` or `schema.f`)
-    /// names, as `LookupFuncName` finds it: along the search path when it is
-    /// bare.
-    pub(crate) fn nullary_function(&self, written: &str) -> PgWireResult<Option<Document>> {
-        let path = secantus_pgplan::schemas::routine_search_path();
-        let written = match written.strip_prefix("pg_temp.") {
-            Some(f) => format!("{}.{f}", self.temp_schema_name()),
-            None => written.to_string(),
-        };
-        Ok(self
-            .user_function_docs()?
-            .into_iter()
-            .filter(|d| d.get_i32("nargs") == Ok(0))
-            .filter_map(|d| {
-                let rank = secantus_pgplan::schemas::routine_rank(
-                    &written,
-                    d.get_str("schema").unwrap_or("public"),
-                    d.get_str("name").unwrap_or_default(),
-                    &path,
-                )?;
-                Some((rank, d))
+    /// Every trigger's `(oid, pg_get_triggerdef text)`, with the table
+    /// schema-qualified (the non-pretty form).
+    pub(crate) fn trigger_defs(&self) -> Vec<(i64, String)> {
+        self.trigger_docs()
+            .unwrap_or_default()
+            .iter()
+            .map(|t| {
+                let strs = |k: &str| -> Vec<String> {
+                    t.get_array(k)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let mut events = strs("events");
+                if events.is_empty() {
+                    events.push(t.get_str("event").unwrap_or_default().to_string());
+                }
+                // ruleutils' order: the TRIGGER_TYPE_* bits, low to high.
+                let update_columns = strs("update_columns");
+                let mut parts = Vec::new();
+                for e in ["INSERT", "DELETE", "UPDATE", "TRUNCATE"] {
+                    if events.iter().any(|x| x == e) {
+                        if e == "UPDATE" && !update_columns.is_empty() {
+                            parts.push(format!("UPDATE OF {}", update_columns.join(", ")));
+                        } else {
+                            parts.push(e.to_string());
+                        }
+                    }
+                }
+                let constraint = t.get_bool("constraint").unwrap_or(false);
+                let mut text = format!(
+                    "CREATE {}TRIGGER {} {} {} ON public.{}",
+                    if constraint { "CONSTRAINT " } else { "" },
+                    t.get_str("name").unwrap_or_default(),
+                    t.get_str("timing").unwrap_or("BEFORE"),
+                    parts.join(" OR "),
+                    t.get_str("table").unwrap_or_default(),
+                );
+                if constraint {
+                    text.push_str(if t.get_bool("deferrable").unwrap_or(false) {
+                        if t.get_bool("initially_deferred").unwrap_or(false) {
+                            " DEFERRABLE INITIALLY DEFERRED"
+                        } else {
+                            " DEFERRABLE INITIALLY IMMEDIATE"
+                        }
+                    } else {
+                        " NOT DEFERRABLE INITIALLY IMMEDIATE"
+                    });
+                }
+                let old_t = t.get_str("transition_old").ok();
+                let new_t = t.get_str("transition_new").ok();
+                if old_t.is_some() || new_t.is_some() {
+                    text.push_str(" REFERENCING");
+                    if let Some(o) = old_t {
+                        text.push_str(&format!(" OLD TABLE AS {o}"));
+                    }
+                    if let Some(n) = new_t {
+                        text.push_str(&format!(" NEW TABLE AS {n}"));
+                    }
+                }
+                text.push_str(&format!(
+                    " FOR EACH {}",
+                    t.get_str("level").unwrap_or("ROW")
+                ));
+                if let Ok(when) = t.get_str("when") {
+                    text.push_str(&format!(" WHEN ({when})"));
+                }
+                let args: Vec<String> = strs("args")
+                    .iter()
+                    .map(|a| secantus_pgplan::scalar::quote_literal(a))
+                    .collect();
+                text.push_str(&format!(
+                    " EXECUTE FUNCTION {}({})",
+                    {
+                        // A built-in (`suppress_redundant_updates_trigger`)
+                        // is `pg_catalog`'s, always found.
+                        let f = t.get_str("function").unwrap_or_default();
+                        if secantus_pgplan::is_known_function(f) && !f.contains('.') {
+                            f.to_string()
+                        } else {
+                            secantus_pgplan::schemas::visible_name(f)
+                        }
+                    },
+                    args.join(", ")
+                ));
+                (Self::trigger_oid(t), text)
             })
-            .min_by_key(|(rank, _)| *rank)
-            .map(|(_, d)| d))
-    }
-
-    /// The function a stored trigger runs, by the oid its CREATE recorded:
-    /// a rename, another schema, or a function of the same name earlier on
-    /// the path does not change it.
-    pub(crate) fn trigger_function(&self, trg: &Document) -> PgWireResult<Option<Document>> {
-        let Some(oid) = trg.get("function_oid").and_then(crate::bson_i64) else {
-            return Ok(None);
-        };
-        Ok(self
-            .user_function_docs()?
-            .into_iter()
-            .find(|d| self.function_oid(d.get_str("_id").unwrap_or_default()) == oid))
-    }
-
-    /// `pg_get_triggerdef(trigger [, pretty])`, NULL where no trigger has the
-    /// oid. `memo` holds the statement's triggers by oid.
-    pub(crate) fn triggerdef_call(
-        &self,
-        args: &[Bson],
-        memo: &std::cell::OnceCell<HashMap<i64, Document>>,
-    ) -> Bson {
-        let Some(oid) = args.first().and_then(crate::oid_argument) else {
-            return Bson::Null;
-        };
-        let pretty = match args.get(1) {
-            Some(Bson::Null) => return Bson::Null,
-            other => matches!(other, Some(Bson::Boolean(true))),
-        };
-        memo.get_or_init(|| {
-            self.trigger_docs()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|t| (Self::trigger_oid(&t), t))
-                .collect()
-        })
-        .get(&oid)
-        .map_or(Bson::Null, |t| {
-            let text = self.trigger_def(t, pretty);
-            Bson::String(secantus_pgplan::stored_names::printed(&text))
-        })
-    }
-
-    /// The CREATE TRIGGER that makes `t` (`pg_get_triggerdef_worker`).
-    fn trigger_def(&self, t: &Document, pretty: bool) -> String {
-        let quote = secantus_pgplan::scalar::quote_identifier;
-        // ruleutils' order: the TRIGGER_TYPE_* bits, low to high.
-        let events = events_of(t);
-        let update_columns: Vec<String> = strings(t, "update_columns")
-            .iter()
-            .map(|c| quote(c))
-            .collect();
-        let mut parts = Vec::new();
-        for e in ["INSERT", "DELETE", "UPDATE", "TRUNCATE"] {
-            if events.iter().any(|x| x == e) {
-                if e == "UPDATE" && !update_columns.is_empty() {
-                    parts.push(format!("UPDATE OF {}", update_columns.join(", ")));
-                } else {
-                    parts.push(e.to_string());
-                }
-            }
-        }
-        let table = t.get_str("table").unwrap_or_default();
-        let constraint = t.get_bool("constraint").unwrap_or(false);
-        let mut text = format!(
-            "CREATE {}TRIGGER {} {} {} ON {}",
-            if constraint { "CONSTRAINT " } else { "" },
-            quote(t.get_str("name").unwrap_or_default()),
-            t.get_str("timing").unwrap_or("BEFORE"),
-            parts.join(" OR "),
-            secantus_pgplan::ruleutils::rule_table(table, pretty),
-        );
-        if constraint {
-            text.push_str(if t.get_bool("deferrable").unwrap_or(false) {
-                if t.get_bool("initially_deferred").unwrap_or(false) {
-                    " DEFERRABLE INITIALLY DEFERRED"
-                } else {
-                    " DEFERRABLE INITIALLY IMMEDIATE"
-                }
-            } else {
-                " NOT DEFERRABLE INITIALLY IMMEDIATE"
-            });
-        }
-        let old_t = t.get_str("transition_old").ok();
-        let new_t = t.get_str("transition_new").ok();
-        if old_t.is_some() || new_t.is_some() {
-            text.push_str(" REFERENCING");
-            if let Some(o) = old_t {
-                text.push_str(&format!(" OLD TABLE AS {}", quote(o)));
-            }
-            if let Some(n) = new_t {
-                text.push_str(&format!(" NEW TABLE AS {}", quote(n)));
-            }
-        }
-        text.push_str(&format!(
-            " FOR EACH {}",
-            t.get_str("level").unwrap_or("ROW")
-        ));
-        if let Ok(when) = t.get_str("when") {
-            let shown = self.with_ruleutils_catalog(|cat| {
-                secantus_pgplan::ruleutils::trigger_when(table, when, cat, pretty)
-            });
-            text.push_str(&format!(" WHEN ({})", shown.as_deref().unwrap_or(when)));
-        }
-        let args: Vec<String> = strings(t, "args")
-            .iter()
-            .map(|a| secantus_pgplan::scalar::quote_literal(a))
-            .collect();
-        text.push_str(&format!(
-            " EXECUTE FUNCTION {}({})",
-            self.trigger_function_text(t),
-            args.join(", ")
-        ));
-        text
-    }
-
-    /// A trigger's function as `generate_function_name` prints it: bare where
-    /// a bare call would find it.
-    fn trigger_function_text(&self, t: &Document) -> String {
-        let Ok(Some(f)) = self.trigger_function(t) else {
-            return t.get_str("function").unwrap_or_default().to_string();
-        };
-        let name = f.get_str("name").unwrap_or_default();
-        let found = self.nullary_function(name).ok().flatten();
-        if found.is_some_and(|d| d.get_str("_id") == f.get_str("_id")) {
-            secantus_pgplan::scalar::quote_identifier(name)
-        } else {
-            secantus_pgplan::schemas::dotted(f.get_str("schema").unwrap_or("public"), name)
-        }
+            .collect()
     }
 
     pub(crate) fn drop_trigger(
@@ -479,13 +416,13 @@ impl PgHandler {
         self.drop_table_rules(table)
     }
 
-    /// The triggers that call the function `oid`, for DROP FUNCTION's
-    /// dependency check.
-    pub(crate) fn triggers_calling(&self, oid: i64) -> PgWireResult<Vec<Document>> {
+    /// The triggers that call `function`, for DROP FUNCTION's dependency
+    /// check.
+    pub(crate) fn triggers_calling(&self, function: &str) -> PgWireResult<Vec<Document>> {
         Ok(self
             .trigger_docs()?
             .into_iter()
-            .filter(|d| d.get("function_oid").and_then(crate::bson_i64) == Some(oid))
+            .filter(|d| d.get_str("function") == Ok(function))
             .collect())
     }
 
@@ -538,7 +475,9 @@ impl PgHandler {
     ) -> PgWireResult<Option<Record>> {
         let function = trg.get_str("function").unwrap_or_default();
         let doc = self
-            .trigger_function(trg)?
+            .user_function_docs()?
+            .into_iter()
+            .find(|d| d.get_str("name") == Ok(function) && d.get_i32("nargs") == Ok(0))
             .ok_or_else(|| user_error("42883", format!("function {function}() does not exist")))?;
         let source = crate::plpgsql_create_sql(&doc);
         let table = trg.get_str("table").unwrap_or_default();

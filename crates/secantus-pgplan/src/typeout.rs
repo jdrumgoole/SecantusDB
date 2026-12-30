@@ -43,8 +43,6 @@ pub fn needs_type(ty: &str) -> bool {
             | "timestamp with time zone"
             | "timestamp"
             | "timestamp without time zone"
-            | "tstzrange"
-            | "tstzmultirange"
             | "inet"
             | "cidr"
             | "int2vector"
@@ -135,13 +133,6 @@ fn render(v: &Bson, ty: &str, cast: bool, styled: bool) -> String {
         ("timestamptz" | "timestamp with time zone", _) => {
             crate::timestamptz_value_text(v, &session_timezone())
                 .unwrap_or_else(|| crate::value_text(v))
-        }
-        ("tstzrange", Bson::String(t)) => {
-            crate::range::render_in_zone(t, &session_timezone()).unwrap_or_else(|_| t.clone())
-        }
-        ("tstzmultirange", Bson::String(t)) => {
-            crate::range::render_multirange_in_zone(t, &session_timezone())
-                .unwrap_or_else(|_| t.clone())
         }
         // `inet_out` drops a full host mask; `text(inet)` keeps it.
         ("inet", Bson::String(s)) if cast => s.clone(),

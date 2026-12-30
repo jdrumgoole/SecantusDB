@@ -472,7 +472,9 @@ impl crate::PgHandler {
             // An expression's key is its stored field (`expr_index`); a
             // column's sort key under its nondeterministic collation is the
             // column's, hashed under the collation (RP-1838).
-            let collated = crate::collated_key_column(def, &crate::stored_expressions(d));
+            let collated = (ix.keys[0] == 0)
+                .then(|| crate::collated_key_column(def, &crate::stored_expressions(d)))
+                .flatten();
             let field = collated.map_or(field, |c| c.field());
             let col = if collated.is_some() {
                 collated

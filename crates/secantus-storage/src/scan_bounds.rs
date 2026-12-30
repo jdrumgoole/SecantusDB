@@ -166,66 +166,6 @@ impl Bounds {
     }
 }
 
-impl Bounds {
-    /// The one value the field may take, when there is but one.
-    pub fn one_value(&self) -> Option<&Bson> {
-        match self.values()?.as_slice() {
-            [v] => Some(v),
-            _ => None,
-        }
-    }
-
-    /// The values the field may take, when they are a list of them.
-    pub fn values(&self) -> Option<Vec<&Bson>> {
-        self.stretches
-            .iter()
-            .map(|s| match (&s.lo, s.as_point()) {
-                (Some(End::Key(k)), Some(_)) => Some(&k.value),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Whether a NULL, or a missing field, is within the bounds.
-    pub fn holds_null(&self) -> bool {
-        let null = Stretch::bracket(rank(&Bson::Null));
-        self.stretches.iter().any(|s| s.intersect(&null).is_some())
-    }
-
-    /// The least and the greatest value of a class within the bounds, each
-    /// `None` when a value of it may be past every one named. A stretch that
-    /// starts at a value outside the class holds none of the class (a range
-    /// stays within its operand's type).
-    pub fn ends(&self, class: impl Fn(&Bson) -> bool) -> (Option<&Bson>, Option<&Bson>) {
-        let outside = |e: &Option<End>| matches!(e, Some(End::Key(k)) if !class(&k.value));
-        let of: Vec<&Stretch> = self
-            .stretches
-            .iter()
-            .filter(|s| !outside(&s.lo) && !outside(&s.hi))
-            .collect();
-        let pick = |low: bool| {
-            let mut found: Option<&EndKey> = None;
-            for s in &of {
-                let Some(End::Key(k)) = (if low { &s.lo } else { &s.hi }) else {
-                    return None;
-                };
-                if found.is_none_or(|f| (k.sort < f.sort) == low) {
-                    found = Some(k);
-                }
-            }
-            found.map(|k| &k.value)
-        };
-        (pick(true), pick(false))
-    }
-
-    /// Every stretch ends at a value on both sides.
-    pub fn closed(&self) -> bool {
-        self.stretches
-            .iter()
-            .all(|s| matches!((&s.lo, &s.hi), (Some(End::Key(_)), Some(End::Key(_)))))
-    }
-}
-
 /// The type rank of a value's key.
 pub(crate) fn rank(v: &Bson) -> u8 {
     encode_value(v, None).map(|k| k[0]).unwrap_or(0)
@@ -689,69 +629,6 @@ pub(crate) fn for_predicate(pred: &Bson, multikey: bool, desc: bool) -> Option<B
     Some(Bounds { stretches, broad })
 }
 
-/// The stretches of either list, low to high, overlaps merged.
-fn union(mut all: Vec<Stretch>) -> Vec<Stretch> {
-    all.retain(|s| !s.is_empty());
-    all.sort_by_key(Stretch::lo_pos);
-    let mut out: Vec<Stretch> = Vec::with_capacity(all.len());
-    for s in all {
-        match out.last_mut() {
-            Some(last) if last.hi_pos().is_none_or(|h| s.lo_pos() <= h) => {
-                let further = match (last.hi_pos(), s.hi_pos()) {
-                    (None, _) => false,
-                    (_, None) => true,
-                    (Some(a), Some(b)) => b > a,
-                };
-                if further {
-                    last.hi = s.hi;
-                }
-            }
-            _ => out.push(s),
-        }
-    }
-    out
-}
-
-/// The bounds a whole filter puts on the scalar `field`: the overlap of what
-/// its clauses do, an `$or`'s being those of its arms together. So
-/// `(f > a or f = 'infinity') and (f < b or f = '-infinity')`, how the
-/// PostgreSQL server spells a range of timestamps, is one stretch from `a` to
-/// `b`. `None`: some value is as good as another.
-pub(crate) fn for_filter(filter: &Document, field: &str, desc: bool) -> Option<Bounds> {
-    let mut have: Option<Bounds> = None;
-    let mut and = |b: Option<Bounds>| {
-        have = match (have.take(), b) {
-            (Some(a), Some(b)) => Some(Bounds {
-                stretches: intersect(&a.stretches, &b.stretches),
-                broad: a.broad && b.broad,
-            }),
-            (a, b) => a.or(b),
-        };
-    };
-    for (k, v) in filter {
-        match (k.as_str(), v) {
-            ("$and", Bson::Array(conjuncts)) => {
-                for c in conjuncts.iter().filter_map(Bson::as_document) {
-                    and(for_filter(c, field, desc));
-                }
-            }
-            ("$or", Bson::Array(arms)) => {
-                let arms: Option<Vec<Bounds>> = arms
-                    .iter()
-                    .map(|a| for_filter(a.as_document()?, field, desc))
-                    .collect();
-                and(arms.filter(|a| !a.is_empty()).map(|arms| Bounds {
-                    broad: arms.iter().any(|b| b.broad),
-                    stretches: union(arms.into_iter().flat_map(|b| b.stretches).collect()),
-                }));
-            }
-            (k, v) if k == field => and(for_predicate(v, false, desc)),
-            _ => {}
-        }
-    }
-    have
-}
-
 /// One stretch of an index's entries as stored: from `lo` (inclusive) to
 /// `hi` (exclusive), on the key bytes of the field.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -763,7 +640,7 @@ pub(crate) struct Span {
 /// The byte that starts the index keys of sort-key type rank `rank`
 /// ([`secantus_core::index_key::class`]), or `0xFF` past the last rank: the
 /// edge of the rank's bracket in an index's order.
-pub(crate) fn ks_floor_byte(rank: u8) -> u8 {
+fn ks_floor_byte(rank: u8) -> u8 {
     use secantus_core::index_key::class;
     match rank {
         0 | 1 => class::MIN_KEY,

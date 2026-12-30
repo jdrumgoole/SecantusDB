@@ -1,3 +1,0 @@
-# reference-version: 15
-DROP SCHEMA IF EXISTS lct CASCADE
-CREATE SCHEMA lct

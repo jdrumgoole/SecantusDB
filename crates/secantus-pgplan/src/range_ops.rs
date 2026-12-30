@@ -275,11 +275,11 @@ enum Side {
 fn side(v: &Bson, ty: &str) -> Result<Side> {
     let text = crate::render_value_text(v);
     if range::is_range_type(ty) {
-        return Ok(Side::Range(range::of_value(&text, ty)?, ty.to_string()));
+        return Ok(Side::Range(range::from_text(&text, ty)?, ty.to_string()));
     }
     if range::is_multirange_type(ty) {
         let member = range::multirange_member(ty).unwrap_or_default();
-        return Ok(Side::Multi(range::multirange_of_value(&text, ty)?, member));
+        return Ok(Side::Multi(range::multirange_from_text(&text, ty)?, member));
     }
     Ok(Side::Elem(v.clone()))
 }
@@ -317,11 +317,11 @@ pub fn range_intersect_agg(values: &[Bson], ty: &str) -> Result<Bson> {
         return Ok(Bson::Null);
     };
     if range::is_range_type(ty) {
-        let mut acc = range::of_value(&crate::render_value_text(first), ty)?;
+        let mut acc = range::from_text(&crate::render_value_text(first), ty)?;
         for v in rest {
             acc = intersect(
                 &acc,
-                &range::of_value(&crate::render_value_text(v), ty)?,
+                &range::from_text(&crate::render_value_text(v), ty)?,
                 ty,
             )?;
         }
@@ -395,13 +395,13 @@ fn eval(op: &str, lhs: &Bson, rhs: &Bson, lt: &str, rt: &str) -> Result<Bson> {
             let e = element(t)?;
             return Ok(Bson::Boolean(contains_elem(
                 r,
-                &range::value_bound(v, &e),
+                &crate::render_value_text(v),
                 &e,
             )?));
         }
         (Side::Multi(m, t), Side::Elem(v), "@>") | (Side::Elem(v), Side::Multi(m, t), "<@") => {
             let e = element(t)?;
-            let text = range::value_bound(v, &e);
+            let text = crate::render_value_text(v);
             let mut any = false;
             for r in m {
                 any |= contains_elem(r, &text, &e)?;

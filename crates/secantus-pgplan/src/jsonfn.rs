@@ -70,11 +70,11 @@ pub fn to_json_value(v: &Bson, ty: &str) -> Json {
         | "timestamptz"
         | "timestamp with time zone" => match crate::instant_micros(v) {
             Some(m) => {
+                let text = crate::render_timestamp(m).replacen(' ', "T", 1);
                 if ty.contains("tz") || ty.contains("with time zone") {
-                    let text = crate::render_timestamptz(m, &crate::session_timezone());
-                    Json::Str(xsd_offset(&text.replacen(' ', "T", 1)))
+                    Json::Str(format!("{text}+00:00"))
                 } else {
-                    Json::Str(crate::render_timestamp(m).replacen(' ', "T", 1))
+                    Json::Str(text)
                 }
             }
             None => Json::Str(crate::value_text(v)),
@@ -96,19 +96,6 @@ pub fn to_json_value(v: &Bson, ty: &str) -> Json {
             Json::Str(crate::value_text(v))
         }
         _ => number_or_text(v),
-    }
-}
-
-/// A `timestamptz`'s text with its zone's minutes always written, as XSD and
-/// so JSON has it: `+00:00` where the ISO style prints `+00`.
-fn xsd_offset(text: &str) -> String {
-    let (body, era) = match text.strip_suffix(" BC") {
-        Some(body) => (body, " BC"),
-        None => (text, ""),
-    };
-    match body.rfind(['+', '-']) {
-        Some(at) if !body[at..].contains(':') => format!("{body}:00{era}"),
-        _ => text.to_string(),
     }
 }
 

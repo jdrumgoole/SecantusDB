@@ -624,31 +624,7 @@ impl PgHandler {
             }
         }
         self.delete_type_doc(Self::FUNCTION_COLLECTION, &id)?;
-        let named = |d: &Document| {
-            (
-                d.get_str("schema").unwrap_or("public").to_string(),
-                d.get_str("name").unwrap_or_default().to_string(),
-            )
-        };
-        let (from, to) = (named(target), named(&doc));
         self.insert_type_doc(Self::FUNCTION_COLLECTION, &new_id, doc)?;
-        if from != to {
-            // The stored calls are this function's unless another of the
-            // name takes as many arguments.
-            let others: Vec<usize> = raw
-                .iter()
-                .filter(|d| d.get_str("_id") != Ok(id.as_str()) && named(d) == from)
-                .map(|d| d.get_i32("nargs").unwrap_or_default() as usize)
-                .collect();
-            self.rewrite_stored_sql(&|sql| {
-                secantus_pgplan::stored_names::function_moved(
-                    sql,
-                    (&from.0, &from.1),
-                    (&to.0, &to.1),
-                    &|n| others.is_empty() || (n == nargs && !others.contains(&n)),
-                )
-            })?;
-        }
         Ok(vec![Response::Execution(Tag::new(tag))])
     }
 }

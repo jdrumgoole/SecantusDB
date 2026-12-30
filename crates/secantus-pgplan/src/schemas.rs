@@ -272,11 +272,6 @@ pub fn set_relation_keys(
     });
 }
 
-/// The installed definition of the user table `key`.
-pub(crate) fn table_def(key: &str) -> Option<std::sync::Arc<TableDef>> {
-    RELATION_KEYS.with(|k| k.borrow().tables.iter().find(|t| t.name == key).cloned())
-}
-
 /// Add one relation key to the installed set: a TEMP table a statement
 /// created part-way through a larger one (a trigger's transition table, a
 /// function body's own temp table), which the next statement inside it must
@@ -310,24 +305,8 @@ pub fn public_shadows_catalog(name: &str) -> bool {
     crate::system_relation("pg_catalog", name).is_some()
 }
 
-thread_local! {
-    /// `DROP SCHEMA public` took it: unlike the others every database is
-    /// made with, it is a schema a user may drop and make again.
-    static PUBLIC_DROPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Install whether the database has a `public` schema.
-pub fn set_public_exists(exists: bool) {
-    if PUBLIC_DROPPED.with(|d| d.replace(!exists)) == exists {
-        bump_resolve_epoch();
-    }
-}
-
 /// Does `schema` exist?
 pub fn schema_exists(schema: &str) -> bool {
-    if schema == "public" {
-        return !PUBLIC_DROPPED.with(std::cell::Cell::get);
-    }
     is_builtin(schema) || USER_SCHEMAS.with(|s| s.borrow().iter().any(|n| n == schema))
 }
 
@@ -456,16 +435,6 @@ pub fn split_key(key: &str) -> (String, String) {
     ("public".to_string(), key.to_string())
 }
 
-/// Split a user TYPE's key into `(schema, name)`, as [`split_key`] splits a
-/// relation's: one in `public` sharing a built-in's name is kept as
-/// `public.uuid`, `pg_catalog` being searched first.
-pub fn split_type_key(key: &str) -> (String, String) {
-    match key.strip_prefix("public.") {
-        Some(n) => ("public".to_string(), n.to_string()),
-        None => split_key(key),
-    }
-}
-
 /// The session's `search_path`, as the schema names it lists (`"$user"`
 /// expanded to the session user when a schema of that name exists, dropped
 /// otherwise; quotes removed).
@@ -499,29 +468,6 @@ pub fn routine_search_path() -> Vec<String> {
         path.insert(0, "pg_catalog".into());
     }
     path
-}
-
-/// `schema.name` as `quote_qualified_identifier` prints it.
-pub fn dotted(schema: &str, name: &str) -> String {
-    let quote = crate::scalar::quote_identifier;
-    format!("{}.{}", quote(schema), quote(name))
-}
-
-/// A relation's catalog key as `generate_qualified_relation_name` prints it.
-pub fn qualified_relation(key: &str) -> String {
-    let (schema, name) = split_key(key);
-    dotted(&schema, &name)
-}
-
-/// A relation's catalog key as `generate_relation_name` prints it: bare
-/// where the search path finds it by its name alone.
-pub fn shown_relation(key: &str) -> String {
-    let (schema, name) = split_key(key);
-    if resolve_unqualified(&name) == key {
-        crate::scalar::quote_identifier(&name)
-    } else {
-        dotted(&schema, &name)
-    }
 }
 
 /// A stored name (`name` for `public`'s, `schema.name` for another schema's)
@@ -1014,12 +960,6 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
     };
     match node {
         N::CreateStmt(c) => columns(&mut c.table_elts)?,
-        // Nor the type a domain is made over.
-        N::CreateDomainStmt(d) => {
-            if let Some(tn) = d.type_name.as_mut() {
-                resolve(tn)?;
-            }
-        }
         // Nor a routine's signature: each parameter's type (a RETURNS TABLE
         // column's too) and the result's, which `ProcedureCreate` records
         // by oid, so as the path finds them when the routine is made.
@@ -1194,9 +1134,6 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
         N::AlterTypeStmt(a) => type_name_list(&mut a.type_name, &object)?,
         _ => {}
     }
-    // Nor an expression a definition keeps: a default, a check, a trigger's
-    // WHEN.
-    crate::stored_names::each_expression(node, &mut |n| resolve_expr_types(n, &resolve))?;
     resolve_tree_types(node, &resolve)
 }
 
@@ -1206,143 +1143,92 @@ pub fn resolve_type_names(node: &mut N) -> Result<()> {
 /// argument's or an indirection's argument, an aggregate's FILTER / ORDER
 /// BY or a window's PARTITION BY / ORDER BY, a CASE's operand, an
 /// `x IN (subquery)`'s tested expression, XML arguments, a VALUES list,
-/// LIMIT / OFFSET, a WINDOW clause or RETURNING (RP-1396). Each of those
-/// ([`unwalked_children`]) is walked here as an expression
-/// ([`resolve_expr_types`]). Resolving a name
+/// LIMIT / OFFSET, a WINDOW clause or RETURNING (RP-1396). Each of those is
+/// walked here as an expression ([`resolve_expr_types`]). Resolving a name
 /// twice leaves it as the first pass did.
 fn resolve_tree_types(
     node: &mut N,
     resolve: &dyn Fn(&mut pg_query::protobuf::TypeName) -> Result<()>,
 ) -> Result<()> {
     use pg_query::NodeMut as M;
-    let mut expr = |n: &mut pg_query::protobuf::Node| resolve_expr_types(n, resolve);
+    let expr = |n: Option<&mut pg_query::protobuf::Node>| match n {
+        Some(n) => resolve_expr_types(n, resolve),
+        None => Ok(()),
+    };
+    let exprs = |ns: &mut [pg_query::protobuf::Node]| {
+        ns.iter_mut()
+            .try_for_each(|n| resolve_expr_types(n, resolve))
+    };
     // SAFETY: the pointers `nodes_mut` hands out point into `node`, which
     // outlives the loop and is not otherwise touched while they are used.
+    // Each arm reaches only children the walk itself does not hand out.
     unsafe {
         for (n, _, _) in node.nodes_mut() {
-            match &n {
-                M::TypeName(tn) => resolve(&mut **tn)?,
+            match n {
+                M::TypeName(tn) => resolve(&mut *tn)?,
                 M::TypeCast(tc) => {
-                    if let Some(tn) = (**tc).type_name.as_mut() {
+                    if let Some(tn) = (*tc).type_name.as_mut() {
                         resolve(tn)?;
                     }
                 }
                 M::ColumnDef(cd) => {
-                    if let Some(tn) = (**cd).type_name.as_mut() {
+                    if let Some(tn) = (*cd).type_name.as_mut() {
                         resolve(tn)?;
                     }
+                }
+                // `(row(1)::t).a`, `(array['a'::e])[1]`, and a subscript's
+                // bounds.
+                M::AIndirection(a) => {
+                    let a = &mut *a;
+                    expr(a.arg.as_deref_mut())?;
+                    for ind in &mut a.indirection {
+                        if let Some(N::AIndices(idx)) = ind.node.as_mut() {
+                            expr(idx.lidx.as_deref_mut())?;
+                            expr(idx.uidx.as_deref_mut())?;
+                        }
+                    }
+                }
+                M::AArrayExpr(a) => exprs(&mut (*a).elements)?,
+                M::CollateClause(c) => expr((*c).arg.as_deref_mut())?,
+                M::BooleanTest(t) => expr((*t).arg.as_deref_mut())?,
+                M::NamedArgExpr(a) => expr((*a).arg.as_deref_mut())?,
+                M::GroupingFunc(g) => exprs(&mut (*g).args)?,
+                M::XmlExpr(x) => {
+                    exprs(&mut (*x).named_args)?;
+                    exprs(&mut (*x).args)?;
                 }
                 M::XmlSerialize(x) => {
-                    if let Some(tn) = (**x).type_name.as_mut() {
+                    expr((*x).expr.as_deref_mut())?;
+                    if let Some(tn) = (*x).type_name.as_mut() {
                         resolve(tn)?;
                     }
                 }
+                M::FuncCall(f) => {
+                    let f = &mut *f;
+                    exprs(&mut f.agg_order)?;
+                    expr(f.agg_filter.as_deref_mut())?;
+                    if let Some(w) = f.over.as_deref_mut() {
+                        exprs(&mut w.partition_clause)?;
+                        exprs(&mut w.order_clause)?;
+                    }
+                }
+                M::CaseExpr(c) => expr((*c).arg.as_deref_mut())?,
+                M::SubLink(l) => expr((*l).testexpr.as_deref_mut())?,
+                M::SelectStmt(s) => {
+                    let s = &mut *s;
+                    exprs(&mut s.values_lists)?;
+                    expr(s.limit_count.as_deref_mut())?;
+                    expr(s.limit_offset.as_deref_mut())?;
+                    exprs(&mut s.window_clause)?;
+                }
+                M::InsertStmt(s) => exprs(&mut (*s).returning_list)?,
+                M::UpdateStmt(s) => exprs(&mut (*s).returning_list)?,
+                M::DeleteStmt(s) => exprs(&mut (*s).returning_list)?,
                 _ => {}
             }
-            unwalked_children(n, &mut expr)?;
         }
     }
     Ok(())
-}
-
-/// Each child of `n` that `nodes_mut`, whose node it is, does not descend
-/// into (listed at [`resolve_tree_types`]).
-///
-/// # Safety
-/// `n` points into a tree that outlives the call and that nothing else
-/// touches meanwhile.
-unsafe fn unwalked_children(
-    n: pg_query::NodeMut,
-    visit: &mut dyn FnMut(&mut pg_query::protobuf::Node) -> Result<()>,
-) -> Result<()> {
-    use pg_query::protobuf::Node;
-    use pg_query::NodeMut as M;
-    let mut found: Vec<&mut Node> = Vec::new();
-    unsafe {
-        match n {
-            // `(row(1)::t).a`, `(array['a'::e])[1]`, and a subscript's
-            // bounds.
-            M::AIndirection(a) => {
-                let a = &mut *a;
-                found.extend(a.arg.as_deref_mut());
-                for ind in &mut a.indirection {
-                    if let Some(N::AIndices(idx)) = ind.node.as_mut() {
-                        found.extend(idx.lidx.as_deref_mut());
-                        found.extend(idx.uidx.as_deref_mut());
-                    }
-                }
-            }
-            M::AArrayExpr(a) => found.extend(&mut (*a).elements),
-            M::CollateClause(c) => found.extend((*c).arg.as_deref_mut()),
-            M::BooleanTest(t) => found.extend((*t).arg.as_deref_mut()),
-            M::NamedArgExpr(a) => found.extend((*a).arg.as_deref_mut()),
-            M::GroupingFunc(g) => found.extend(&mut (*g).args),
-            M::XmlExpr(x) => {
-                let x = &mut *x;
-                found.extend(&mut x.named_args);
-                found.extend(&mut x.args);
-            }
-            M::XmlSerialize(x) => found.extend((*x).expr.as_deref_mut()),
-            M::FuncCall(f) => {
-                let f = &mut *f;
-                found.extend(&mut f.agg_order);
-                found.extend(f.agg_filter.as_deref_mut());
-                if let Some(w) = f.over.as_deref_mut() {
-                    found.extend(&mut w.partition_clause);
-                    found.extend(&mut w.order_clause);
-                }
-            }
-            M::CaseExpr(c) => found.extend((*c).arg.as_deref_mut()),
-            M::SubLink(l) => found.extend((*l).testexpr.as_deref_mut()),
-            M::SelectStmt(s) => {
-                let s = &mut *s;
-                found.extend(&mut s.values_lists);
-                found.extend(s.limit_count.as_deref_mut());
-                found.extend(s.limit_offset.as_deref_mut());
-                found.extend(&mut s.window_clause);
-            }
-            M::InsertStmt(s) => found.extend(&mut (*s).returning_list),
-            M::UpdateStmt(s) => found.extend(&mut (*s).returning_list),
-            M::DeleteStmt(s) => found.extend(&mut (*s).returning_list),
-            _ => {}
-        }
-    }
-    found.into_iter().try_for_each(visit)
-}
-
-/// The subqueries of `node`'s tree its own walk does not reach -- one in a
-/// VALUES list, `insert into t values ((select max(id) + 1 from t))` -- and
-/// theirs: each a statement `nodes_mut` walks. Pointers into `node`.
-fn unwalked_subqueries(node: &mut N) -> Result<Vec<*mut N>> {
-    let mut found: Vec<*mut N> = Vec::new();
-    let mut at = 0;
-    let subquery = |n: &mut pg_query::protobuf::Node, found: &mut Vec<*mut N>| {
-        crate::walk_expr(n, &mut |n| {
-            if let Some(N::SubLink(sl)) = n.node.as_mut() {
-                found.extend(
-                    sl.subselect
-                        .as_deref_mut()
-                        .and_then(|s| s.node.as_mut())
-                        .map(|s| s as *mut N),
-                );
-            }
-            Ok(())
-        })
-    };
-    // SAFETY: every pointer points into `node`, which outlives the loop and
-    // is changed by nothing meanwhile.
-    unsafe {
-        for (n, _, _) in node.nodes_mut() {
-            unwalked_children(n, &mut |c| subquery(c, &mut found))?;
-        }
-        while let Some(&root) = found.get(at) {
-            at += 1;
-            for (n, _, _) in (*root).nodes_mut() {
-                unwalked_children(n, &mut |c| subquery(c, &mut found))?;
-            }
-        }
-    }
-    Ok(found)
 }
 
 /// Resolve the type names in an expression: each cast's, and a subquery's
@@ -1643,17 +1529,6 @@ pub(crate) fn relation_exists(key: &str) -> bool {
 /// holding it, else the bare name (whose lookup then fails as PostgreSQL's
 /// does, naming what the user wrote).
 pub fn resolve_unqualified(name: &str) -> String {
-    resolve_beside(name, None)
-}
-
-/// [`resolve_unqualified`] while a table is made, whose key is `making`: its
-/// own constraints find it as if it were there already.
-fn resolve_beside(name: &str, making: Option<&str>) -> String {
-    let relation_exists = |key: &str| making == Some(key) || relation_exists(key);
-    // The session may have no temp schema until this table makes it.
-    if let Some(key) = making.filter(|k| k.starts_with("pg_temp_") && split_key(k).1 == name) {
-        return key.to_string();
-    }
     // The session's temp schema is searched first for relations, as
     // PostgreSQL's implicit `pg_temp` is.
     if let Some(t) = temp_schema() {
@@ -1777,13 +1652,6 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
         r.schemaname.clear();
         return Ok(());
     }
-    // Which `public` is too, once dropped.
-    if !schema_exists(&r.schemaname) {
-        return Err(Error::Sqlstate(
-            "3F000",
-            format!("schema \"{}\" does not exist", r.schemaname),
-        ));
-    }
     if r.schemaname == "public" && public_shadows_catalog(&r.relname) {
         r.relname = relation_key("public", &r.relname);
         r.schemaname.clear();
@@ -1791,6 +1659,12 @@ fn qualify_target(r: &mut RangeVar) -> Result<()> {
     }
     if is_builtin(&r.schemaname) {
         return Ok(());
+    }
+    if !schema_exists(&r.schemaname) {
+        return Err(Error::Sqlstate(
+            "3F000",
+            format!("schema \"{}\" does not exist", r.schemaname),
+        ));
     }
     r.relname = relation_key(&r.schemaname, &r.relname);
     r.schemaname.clear();
@@ -2008,13 +1882,8 @@ fn qualify_constraint(
     Ok(())
 }
 
-/// Point every REFERENCES to the unqualified `bare` at `key`, the table being
-/// made, where that is what the name finds: in `create table s.t (...
-/// references t)` it is `public.t` while `s` is not on the path.
+/// Point every REFERENCES to the unqualified `bare` at `key`.
 fn self_references(elts: &mut [pg_query::protobuf::Node], bare: &str, key: &str) {
-    if resolve_beside(bare, Some(key)) != key {
-        return;
-    }
     let fix = |c: &mut pg_query::protobuf::Constraint| {
         if let Some(pk) = c.pktable.as_mut() {
             if pk.schemaname.is_empty() && pk.relname == bare {
@@ -2169,15 +2038,10 @@ pub fn qualify(node: &mut N) -> Result<()> {
     }
     let mut ctes: Vec<String> = Vec::new();
     let mut schemas: Vec<String> = Vec::new();
-    let mut roots = unwalked_subqueries(node)?;
-    roots.insert(0, node as *mut N);
-    // A subquery's own walk can meet a node its statement's did.
-    let mut seen: std::collections::HashSet<*mut RangeVar> = std::collections::HashSet::new();
     // SAFETY: the pointers `nodes_mut` hands out point into `node`, which
-    // outlives these loops and is not otherwise touched while they are used.
+    // outlives both loops and is not otherwise touched while they are used.
     unsafe {
-        let nodes = || roots.iter().flat_map(|r| (**r).nodes_mut());
-        for (n, _, _) in nodes() {
+        for (n, _, _) in node.nodes_mut() {
             if let pg_query::NodeMut::CommonTableExpr(c) = n {
                 ctes.push((*c).ctename.clone());
             }
@@ -2186,7 +2050,7 @@ pub fn qualify(node: &mut N) -> Result<()> {
         // statement is analysed -- `'t'::regclass`, `nextval('s')` -- is
         // looked up then, so `public` off the path hides it there too, with
         // PostgreSQL's 42P01 at the literal (RP-011).
-        for (n, _, _) in nodes() {
+        for (n, _, _) in node.nodes_mut() {
             if let Some((name, location)) = regclass_literal(&n) {
                 if hidden_in_public(&name, &path) {
                     return Err(not_on_path(&name, location));
@@ -2252,7 +2116,7 @@ pub fn qualify(node: &mut N) -> Result<()> {
                 qualify_one(r)?;
             }
         }
-        for (n, _, _) in nodes() {
+        for (n, _, _) in node.nodes_mut() {
             // The walk does not descend into a TABLESAMPLE's relation.
             let r = match n {
                 pg_query::NodeMut::RangeVar(r) => r,
@@ -2264,13 +2128,13 @@ pub fn qualify(node: &mut N) -> Result<()> {
                 }
                 _ => continue,
             };
-            if target.is_some_and(|t| std::ptr::eq(t, r)) || !seen.insert(r) {
+            if target.is_some_and(|t| std::ptr::eq(t, r)) {
                 continue;
             }
             qualify_one(&mut *r)?;
         }
         if !schemas.is_empty() {
-            for (n, _, _) in nodes() {
+            for (n, _, _) in node.nodes_mut() {
                 if let pg_query::NodeMut::ColumnRef(c) = n {
                     let c = &mut *c;
                     if c.fields.len() >= 3 {

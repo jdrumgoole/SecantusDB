@@ -208,7 +208,7 @@ impl PgHandler {
 
     /// The oid of `table`'s index `index` (the storage's `_id_` is its
     /// primary key), read once per catalog version.
-    pub(crate) fn stat_index_oid(&self, table: &str, index: &str) -> i64 {
+    fn stat_index_oid(&self, table: &str, index: &str) -> i64 {
         type Key = (u64, u64, String, String);
         thread_local! {
             static MEMO: std::cell::RefCell<HashMap<Key, i64>> = std::cell::RefCell::new(HashMap::new());

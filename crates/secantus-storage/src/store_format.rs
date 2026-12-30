@@ -32,13 +32,12 @@ use crate::{Result, StorageError};
 /// and a store at any other version is refused.
 ///
 /// 16: a compound index's keys are mongod's (fields of one array element by
-/// element). 17: a PostgreSQL timestamp's key has its microseconds. A store in
-/// format 15 or 16 is read, and its indexes re-keyed as it opens
-/// ([`StoreKind::Upgrade`]), unless it holds SQL tables: it is then refused.
-pub const STORE_FORMAT_VERSION: u32 = 17;
+/// element). A format-15 store is read, and its indexes re-keyed as it opens
+/// ([`StoreKind::Upgrade`]).
+pub const STORE_FORMAT_VERSION: u32 = 16;
 
-/// The earliest version this build opens: from it on the layout is this one's,
-/// and without SQL tables only index entries differ.
+/// The one earlier version this build opens: its layout is this one's, and
+/// only index entries differ.
 pub const REKEYED_FORMAT_VERSION: u32 = 15;
 
 /// The file holding [`STORE_FORMAT_VERSION`] in a SecantusDB-written store.
@@ -80,7 +79,7 @@ pub enum StoreKind {
     Created,
     /// A store this build wrote, at [`STORE_FORMAT_VERSION`].
     Current,
-    /// A store a build from [`REKEYED_FORMAT_VERSION`] on wrote. The open re-keys
+    /// A store a [`REKEYED_FORMAT_VERSION`] build wrote. The open re-keys
     /// its indexes and then [`mark_opened`] moves it on.
     Upgrade,
     /// A store mongod wrote (`storage.bson`, no [`FORMAT_FILE`]) holding
@@ -150,7 +149,7 @@ pub fn prepare(home: &Path) -> Result<StoreKind> {
             fs::create_dir_all(home.join(JOURNAL_DIR)).map_err(|e| io_error(home, e))?;
             Ok(StoreKind::Current)
         }
-        Ok(REKEYED_FORMAT_VERSION..STORE_FORMAT_VERSION) => {
+        Ok(REKEYED_FORMAT_VERSION) => {
             fs::create_dir_all(home.join(JOURNAL_DIR)).map_err(|e| io_error(home, e))?;
             Ok(StoreKind::Upgrade)
         }
@@ -728,11 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn the_previous_layouts_are_refused_and_this_one_is_format_17() {
-        // Format 16 kept a PostgreSQL timestamp key as its milliseconds alone;
-        // format 17 has its microseconds in the key, and writes the bounds of
-        // a `tstzrange` with their `+00`. A store with no SQL table in it is
-        // opened (`Storage::upgrade_index_keys`).
+    fn the_previous_layouts_are_refused_and_this_one_is_format_16() {
         // Format 15 keyed a compound index over fields of one array with
         // the product of their values; format 16 keys them element by
         // element as mongod does. The layout is the same, so a format-15
@@ -770,7 +765,7 @@ mod tests {
         // bytes and the clean-close marker in this server's own table.
         // Format 6 held a document in its table as `[id_key length][id_key]
         // [BSON]`; format 7 stores the document alone, as mongod does.
-        assert_eq!(STORE_FORMAT_VERSION, 17);
+        assert_eq!(STORE_FORMAT_VERSION, 16);
         for old in ["4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"] {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("WiredTiger.wt"), b"").unwrap();
@@ -778,21 +773,19 @@ mod tests {
             fs::write(dir.path().join(FORMAT_FILE), format!("{old}\n")).unwrap();
             let err = prepare(dir.path()).unwrap_err().to_string();
             assert!(err.contains(&format!("store format {old}")), "{err}");
-            assert!(err.contains("format 17 only"), "{err}");
+            assert!(err.contains("format 16 only"), "{err}");
         }
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("WiredTiger.wt"), b"").unwrap();
         fs::write(dir.path().join(STORAGE_BSON), mongod_storage_bson()).unwrap();
-        for old in ["15\n", "16\n"] {
-            fs::write(dir.path().join(FORMAT_FILE), old).unwrap();
-            assert_eq!(prepare(dir.path()).unwrap(), StoreKind::Upgrade);
-            // Only the open that finished re-keying moves it on.
-            assert_eq!(
-                fs::read_to_string(dir.path().join(FORMAT_FILE)).unwrap(),
-                old
-            );
-            mark_opened(dir.path()).unwrap();
-            assert_eq!(prepare(dir.path()).unwrap(), StoreKind::Current);
-        }
+        fs::write(dir.path().join(FORMAT_FILE), "15\n").unwrap();
+        assert_eq!(prepare(dir.path()).unwrap(), StoreKind::Upgrade);
+        // Only the open that finished re-keying moves it on.
+        assert_eq!(
+            fs::read_to_string(dir.path().join(FORMAT_FILE)).unwrap(),
+            "15\n"
+        );
+        mark_opened(dir.path()).unwrap();
+        assert_eq!(prepare(dir.path()).unwrap(), StoreKind::Current);
     }
 }

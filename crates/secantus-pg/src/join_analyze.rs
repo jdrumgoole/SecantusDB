@@ -1184,7 +1184,7 @@ impl PgHandler {
             }
             let mut joined = Document::new();
             for (key, field) in &keyed_fields {
-                crate::copy_joined_cell(&mut joined, key, Some(d), field);
+                joined.insert(key.clone(), d.get(field).cloned().unwrap_or(Bson::Null));
             }
             match keeps(&joined, &sel.filter, &sel.residual) {
                 Some(true) => kept += 1,

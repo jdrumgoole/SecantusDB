@@ -507,10 +507,7 @@ fn push(out: &mut Vec<(String, &'static str)>, table: &str, privilege: &'static 
 /// (1 ACCESS SHARE .. 8 ACCESS EXCLUSIVE): `ALTER TABLE`, `DROP TABLE`, a
 /// rename and `CLUSTER` take ACCESS EXCLUSIVE, so they wait for a session
 /// still reading the table; `CREATE INDEX` takes SHARE (which a reader does
-/// not block). `ALTER SEQUENCE` takes SHARE ROW EXCLUSIVE, which a reader of
-/// the sequence does not block and a `nextval` does, then the ROW EXCLUSIVE
-/// `init_sequence` takes; every other change of a sequence takes ACCESS
-/// EXCLUSIVE. Empty for any other statement.
+/// not block). Empty for any other statement.
 pub fn ddl_locks(sql: &str) -> Vec<(String, i32)> {
     thread_local! {
         static MEMO: std::cell::RefCell<TextMemo<Vec<(String, i32)>>> =
@@ -630,11 +627,7 @@ fn ddl_locks_uncached(sql: &str) -> Vec<(String, i32)> {
             continue;
         };
         match node {
-            // (`ALTER SEQUENCE s OWNER TO` is one of these too.)
-            N::AlterTableStmt(a)
-                if a.objtype == ObjectType::ObjectTable as i32
-                    || a.objtype == ObjectType::ObjectSequence as i32 =>
-            {
+            N::AlterTableStmt(a) if a.objtype == ObjectType::ObjectTable as i32 => {
                 if let Some(r) = &a.relation {
                     out.push((raw_key(r), alter_table_lock_level(&a.cmds)));
                 }
@@ -642,9 +635,7 @@ fn ddl_locks_uncached(sql: &str) -> Vec<(String, i32)> {
             N::RenameStmt(r)
                 if matches!(
                     ObjectType::try_from(r.rename_type),
-                    Ok(ObjectType::ObjectTable
-                        | ObjectType::ObjectColumn
-                        | ObjectType::ObjectSequence)
+                    Ok(ObjectType::ObjectTable | ObjectType::ObjectColumn)
                 ) =>
             {
                 if let Some(rel) = &r.relation {
@@ -661,21 +652,7 @@ fn ddl_locks_uncached(sql: &str) -> Vec<(String, i32)> {
                     out.push((raw_key(r), 5));
                 }
             }
-            N::AlterSeqStmt(a) => {
-                if let Some(r) = &a.sequence {
-                    out.push((raw_key(r), 6));
-                    out.push((raw_key(r), 3));
-                }
-            }
-            N::AlterObjectSchemaStmt(a) if a.object_type == ObjectType::ObjectSequence as i32 => {
-                if let Some(r) = &a.relation {
-                    out.push((raw_key(r), 8));
-                }
-            }
-            N::DropStmt(d)
-                if d.remove_type == ObjectType::ObjectTable as i32
-                    || d.remove_type == ObjectType::ObjectSequence as i32 =>
-            {
+            N::DropStmt(d) if d.remove_type == ObjectType::ObjectTable as i32 => {
                 for o in &d.objects {
                     if let Some(N::List(l)) = o.node.as_ref() {
                         let mut parts = l.items.iter().rev().filter_map(|n| match &n.node {

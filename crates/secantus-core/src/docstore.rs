@@ -87,9 +87,6 @@ enum Held {
     Array(Vec<Held>),
 }
 
-/// What the elements of an array hold ([`Stored::take_elements`]).
-pub struct Elements(Vec<Held>);
-
 impl Held {
     fn size(&self) -> usize {
         match self {
@@ -594,23 +591,17 @@ impl Stored {
         self.set_held(name, produced_over(expr, v, Some(root)));
     }
 
-    /// The elements of the array of `of` that the cached field `name` holds as
-    /// an expression built it, taken out of the cache: `$unwind` sets one of
-    /// them on each of its copies of this storage ([`Stored::set_element`]),
-    /// and none of the copies needs the others. `None`, and nothing taken,
-    /// when the cache holds no such array.
-    pub fn take_elements(&mut self, name: &str, of: usize) -> Option<Elements> {
-        match self.cached(name) {
-            Some(Held::Array(items)) if items.len() == of => Some(Elements(std::mem::take(items))),
-            _ => None,
-        }
-    }
-
-    /// Set the field `name` to one of the elements taken from it: the
-    /// element's own storage, as the expression built it (a `Value`, which
-    /// shares a document's storage).
-    pub fn set_element(&mut self, name: &str, elements: &Elements, at: usize) {
-        self.set_held(name, elements.0[at].clone());
+    /// `name`, a cached array an expression built, set to its element `at`
+    /// of `of` (`UnwindProcessor`: `setNestedField` with the element's
+    /// `Value`, which shares a document's storage). False when the cache
+    /// holds no such array, and nothing is set.
+    pub fn unwind_element(&mut self, name: &str, at: usize, of: usize) -> bool {
+        let element = match self.cached(name) {
+            Some(Held::Array(items)) if items.len() == of => items[at].clone(),
+            _ => return false,
+        };
+        self.set_held(name, element);
+        true
     }
 
     /// The storage of the sub-document at the dotted `path` of `doc`, the

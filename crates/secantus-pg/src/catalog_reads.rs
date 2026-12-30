@@ -4311,8 +4311,10 @@ impl PgHandler {
         self.session_user_name()
     }
 
-    fn virtual_rows_for(&self, name: &str) -> Option<Arc<crate::CatalogRows>> {
-        self.catalog_rows_of_cycle(name, None)
+    fn virtual_rows_for(&self, name: &str) -> Option<crate::CatalogRows> {
+        // Uncached: the statement's own read of the catalog, in its
+        // transaction, must not find rows read before it began.
+        self.catalog_rows(name)
     }
 
     fn catalog_def(&self, name: &str) -> Option<secantus_pgcatalog::TableDef> {
@@ -4358,7 +4360,7 @@ impl PgHandler {
     pub(crate) fn cr_namespace_heap_order(&self) -> Option<&'static [i64]> {
         let def = self.catalog_def("pg_namespace")?;
         let field = def.field_of("oid")?;
-        let rows = self.virtual_rows_for("pg_namespace")?;
+        let rows = self.catalog_rows_keyed("pg_namespace", None)?;
         let mut oids: Vec<i64> = rows
             .iter()
             .filter_map(|r| r.get(&field).and_then(crate::bson_i64))
@@ -4827,7 +4829,7 @@ impl PgHandler {
             None => bson::Document::new(),
         };
         let key = crate::catalog_key(&rel.name, &pins);
-        let Some(rows) = self.catalog_rows_of_cycle(&rel.name, key) else {
+        let Some(rows) = self.catalog_rows_keyed(&rel.name, key.as_ref()) else {
             return Vec::new();
         };
         let (foid, fname, fnsp) = (f("oid"), f("relname"), f("relnamespace"));
@@ -4885,7 +4887,7 @@ impl PgHandler {
         let def = self.catalog_def(&rel.name)?;
         let name = &rel.columns.iter().find(|c| c.0 == att)?.1;
         let field = def.field_of(name)?;
-        let rows = self.virtual_rows_for(&rel.name)?;
+        let rows = self.catalog_rows_keyed(&rel.name, None)?;
         let mut range: Option<(Bson, Bson)> = None;
         for v in rows.iter().filter_map(|r| r.get(&field)) {
             if matches!(v, Bson::Null) {
@@ -4961,7 +4963,8 @@ impl PgHandler {
         // alone (RP-715), as the scan reads no others.
         let pins: bson::Document = conds.iter().cloned().collect();
         let key = crate::catalog_key(&rel.name, &pins);
-        let Some(rows) = self.catalog_rows_of_cycle(&rel.name, key) else {
+        // Uncached, as `virtual_rows_for`.
+        let Some(rows) = self.catalog_rows_keyed(&rel.name, key.as_ref()) else {
             return 0;
         };
         rows.iter()
@@ -5723,7 +5726,7 @@ impl PgHandler {
         let Some(def) = Self::virtual_table("pg_proc") else {
             return;
         };
-        let Some(rows) = self.virtual_rows_for("pg_proc") else {
+        let Some(rows) = self.catalog_rows_keyed("pg_proc", None) else {
             return;
         };
         let get = |d: &bson::Document, col: &str| -> Option<Bson> {

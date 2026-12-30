@@ -1645,19 +1645,6 @@ impl Storage {
                 self.drop_ident_table(&ident);
             }
         }
-        // And are counted no longer.
-        let counted = self.sizes.get(&b.db, &b.coll).index_sizes;
-        let session = self.conn.open_session()?;
-        for ix in &b.indexes {
-            if let Some(bytes) = counted.get(&ix.name) {
-                self.sizes.adjust(
-                    &session,
-                    &b.db,
-                    &b.coll,
-                    sizes::Delta::entries(&ix.name, -*bytes),
-                );
-            }
-        }
         self.discard_side_rows(&b.uuid)
     }
 

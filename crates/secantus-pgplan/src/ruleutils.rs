@@ -1214,9 +1214,8 @@ impl<'a> Printer<'a> {
                 if let Some(t) = variadic_any(&name) {
                     return Some(t.into());
                 }
-                let parts = names(&f.funcname);
-                if parts.len() == 1 || parts[0] != "pg_catalog" {
-                    if let Some(u) = self.user_function(f, parts.last()?) {
+                if names(&f.funcname).len() == 1 {
+                    if let Some(u) = self.user_function(f, &name) {
                         return Some(base_type(&u.return_type));
                     }
                 }
@@ -3558,10 +3557,7 @@ impl<'a> Printer<'a> {
         let parts = names(&f.funcname);
         let name = parts.last()?.clone();
         if parts.len() > 1 && parts[0] != "pg_catalog" {
-            // A user function named with its schema, as a stored expression
-            // names it.
-            let u = self.user_function(f, &name)?;
-            return self.user_call(f, &u);
+            return None;
         }
         let sql_syntax = f.funcformat == pg_query::protobuf::CoercionForm::CoerceSqlSyntax as i32;
         // `SUBSTRING(x FROM a FOR b)` and `TRIM(BOTH c FROM x)`: SQL syntax
@@ -3840,8 +3836,8 @@ impl<'a> Printer<'a> {
         Some(())
     }
 
-    /// The one user function in the schema `f` names, else in `public`, a
-    /// plain call of `name` with `f`'s arguments resolves to: an overload whose parameters are exactly the
+    /// The one user function in `public` a plain call of `name` with `f`'s
+    /// arguments resolves to: an overload whose parameters are exactly the
     /// arguments' types (no implied cast), and no built-in of that name
     /// (`pg_catalog` is searched first). Anything else, `None`.
     fn user_function(
@@ -3855,23 +3851,11 @@ impl<'a> Printer<'a> {
             || f.over.is_some()
             || !f.agg_order.is_empty()
             || f.agg_filter.is_some()
+            || crate::funcsig::has_name(name)
         {
             return None;
         }
-        // Its schema, where the call names it.
-        let parts = names(&f.funcname);
-        let schema = match parts.as_slice() {
-            [schema, _] => Some(schema.as_str()),
-            _ => None,
-        };
-        if schema.is_none() && crate::funcsig::has_name(name) {
-            return None;
-        }
-        let mut candidates = (self.cat.functions)(name);
-        if candidates.is_empty() && schema.is_some() {
-            candidates = crate::correlated::user_functions();
-            candidates.retain(|u| u.name == name);
-        }
+        let candidates = (self.cat.functions)(name);
         if candidates.is_empty() {
             return None;
         }
@@ -3881,7 +3865,7 @@ impl<'a> Printer<'a> {
             .map(|a| self.typ(a))
             .collect::<Option<Vec<String>>>()?;
         let mut hits = candidates.into_iter().filter(|u| {
-            u.schema == schema.unwrap_or("public")
+            u.schema == "public"
                 && !u.variadic
                 && !u.returns_set
                 && u.arg_types.len() == types.len()
@@ -3894,12 +3878,11 @@ impl<'a> Printer<'a> {
         hits.next().is_none().then_some(one)
     }
 
-    /// `get_func_expr` of a call of the user's function `u`: its name, with
-    /// its schema unless the search path finds it, and each argument as the
-    /// analysed query carries it, `fi(t.k)`.
+    /// `get_func_expr` of a call of the user's function `u`: its name (a
+    /// function `public` holds is visible, so unqualified) and each argument
+    /// as the analysed query carries it, `fi(t.k)`.
     fn user_call(&mut self, f: &pg_query::protobuf::FuncCall, u: &crate::UserFn) -> Option<()> {
-        self.buf
-            .push_str(&crate::stored_names::function_text(&u.schema, &u.name));
+        self.buf.push_str(&q(&u.name));
         self.buf.push('(');
         for (i, a) in f.args.iter().enumerate() {
             if i > 0 {
@@ -6810,45 +6793,8 @@ impl Printer<'_> {
     }
 }
 
-/// The relation a rule or a trigger is on: qualified, or in the pretty form
-/// (PRETTYFLAG_SCHEMA) only where the search path does not find it.
-pub fn rule_table(table: &str, pretty: bool) -> String {
-    if pretty {
-        crate::schemas::shown_relation(table)
-    } else {
-        crate::schemas::qualified_relation(table)
-    }
-}
-
-/// A trigger's WHEN condition as `pg_get_triggerdef` prints it, `old` and
-/// `new` being rows of `table`.
-pub fn trigger_when(
-    table: &str,
-    condition: &str,
-    cat: &Catalog<'_>,
-    pretty: bool,
-) -> Option<String> {
-    let mut p = Printer::new(cat, 0);
-    let columns = p.relation_columns(table)?;
-    p.pretty = pretty;
-    p.scopes.push(
-        ["old", "new"]
-            .map(|n| Rte {
-                refname: n.into(),
-                name: n.into(),
-                columns: columns.clone(),
-                qualified_only: true,
-                ..Default::default()
-            })
-            .into(),
-    );
-    p.expr(&one_expr(condition)?)?;
-    Some(p.buf)
-}
-
 /// `pg_get_ruledef` / `pg_rules.definition` for an INSERT / UPDATE /
-/// DELETE rule (`make_ruledef`), `pretty` as `pg_get_ruledef(rule, true)`.
-#[allow(clippy::too_many_arguments)]
+/// DELETE rule (`make_ruledef` under PRETTYFLAG_INDENT).
 pub fn rule_def(
     name: &str,
     table: &str,
@@ -6857,7 +6803,6 @@ pub fn rule_def(
     condition: Option<&str>,
     actions: &[String],
     cat: &Catalog<'_>,
-    pretty: bool,
 ) -> Option<String> {
     let mut base = Printer::new(cat, 0);
     let columns = base.relation_columns(table)?;
@@ -6882,9 +6827,9 @@ pub fn rule_def(
         });
     }
     let mut out = format!(
-        "CREATE RULE {} AS\n    ON {event} TO {}",
+        "CREATE RULE {} AS\n    ON {event} TO public.{}",
         q(name),
-        rule_table(table, pretty)
+        q(table)
     );
     if let Some(c) = condition {
         let node = parse_select(&format!("SELECT {c}"))?;
@@ -6895,7 +6840,6 @@ pub fn rule_def(
             return None;
         };
         let mut p = Printer::new(cat, 0);
-        p.pretty = pretty;
         p.scopes.push(pseudo.clone());
         p.expr(rt.val.as_deref()?)?;
         out.push_str("\n   WHERE ");
@@ -6908,7 +6852,6 @@ pub fn rule_def(
     let render = |sql: &str| -> Option<String> {
         let node = parse_select(sql)?;
         let mut p = Printer::new(cat, 0);
-        p.pretty = pretty;
         p.scopes.push(pseudo.clone());
         p.dml(&node)?;
         Some(p.buf)
@@ -9679,58 +9622,22 @@ pub fn statistics_expr_def(sql: &str, def: &TableDef) -> Option<String> {
     expr_def(sql, def)
 }
 
-/// The type of an expression over one table's columns.
-pub fn expr_type(n: &Node, def: &TableDef) -> Option<String> {
-    let none_lookup = |_: &str| None;
-    let none_views = |_: &str| None;
-    let cat = Catalog {
-        lookup: &none_lookup,
-        view_sql: &none_views,
-        functions: &crate::ruleutils::installed_functions,
-    };
-    let mut p = Printer::new(&cat, 0);
-    p.scopes.push(vec![def_rte(def)]);
-    p.typ(n)
-}
-
-/// [`expr_type`] of an expression that is stored as its SQL.
-pub fn expr_sql_type(sql: &str, def: &TableDef) -> Option<String> {
-    expr_type(&one_expr(sql)?, def)
-}
-
-/// The expression that is all of `SELECT <sql>`.
-pub(crate) fn one_expr(sql: &str) -> Option<Node> {
-    selected_expr(&format!("SELECT {sql}"))
-}
-
-/// The one expression the statement `sql` selects.
-pub(crate) fn selected_expr(sql: &str) -> Option<Node> {
-    let node = parse_select(sql)?;
-    let Some(N::SelectStmt(s)) = node.node else {
-        return None;
-    };
-    let [target] = <[Node; 1]>::try_from(s.target_list).ok()?;
-    match target.node {
-        Some(N::ResTarget(rt)) => rt.val.map(|v| *v),
-        _ => None,
-    }
-}
-
 /// The same expression as `pg_get_statisticsobjdef` and its `_columns`
 /// print it (`pg_get_statisticsobj_worker`): pretty, and in parentheses
 /// unless it looks like a function call (`(a + b * c::integer)`,
 /// `lower(c)`).
 pub fn statistics_expr_def_pretty(sql: &str, def: &TableDef) -> Option<String> {
-    let printed = expr_def_pretty(sql, def)?;
-    Some(if looks_like_function(&one_expr(sql)?) {
-        printed
-    } else {
-        format!("({printed})")
-    })
-}
-
-/// [`expr_def`], pretty: with no parentheses that precedence makes needless.
-pub fn expr_def_pretty(sql: &str, def: &TableDef) -> Option<String> {
+    let node = parse_select(&format!("SELECT {sql}"))?;
+    let Some(N::SelectStmt(s)) = node.node.as_ref() else {
+        return None;
+    };
+    let [target] = s.target_list.as_slice() else {
+        return None;
+    };
+    let Some(N::ResTarget(rt)) = target.node.as_ref() else {
+        return None;
+    };
+    let expr = rt.val.as_deref()?;
     let none_lookup = |_: &str| None;
     let none_views = |_: &str| None;
     let cat = Catalog {
@@ -9741,9 +9648,24 @@ pub fn expr_def_pretty(sql: &str, def: &TableDef) -> Option<String> {
     let mut p = Printer::new(&cat, 0);
     p.unqualified = true;
     p.pretty = true;
-    p.scopes.push(vec![def_rte(def)]);
-    p.expr(&one_expr(sql)?)?;
-    Some(p.buf)
+    p.scopes.push(vec![Rte {
+        collations: def_collations(def),
+        refname: def.name.clone(),
+        name: def.name.clone(),
+        columns: def
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), base_type(&c.pg_type)))
+            .collect(),
+        qualified_only: false,
+        ..Default::default()
+    }]);
+    p.expr(expr)?;
+    Some(if looks_like_function(expr) {
+        p.buf
+    } else {
+        format!("({})", p.buf)
+    })
 }
 
 /// An index key column as `pg_get_indexdef_columns(index, true)` prints it,
