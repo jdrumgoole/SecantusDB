@@ -22919,42 +22919,199 @@ _OLDER_SNAPSHOT_REWRITES = {
     "change type": "alter table z alter column n type text",
     "drop column": "alter table z drop column n",
     "rename column": "alter table z rename column n to m",
+    "cluster": "cluster z using ix",
     "truncate": "truncate z",
     "truncate partition": "truncate p1",
     "detach partition": "alter table p detach partition p1",
 }
 
 
+def _older_snapshot_tables(a: psycopg.Connection, b: psycopg.Connection, table: str) -> None:
+    """Rows 1 to 4, then a block of `a` whose snapshot is older than b's
+    insert of 5, update of 2 and delete of 3."""
+    a.execute("create table z (id int not null, n int)")
+    a.execute("create table k (id int primary key, n int)")
+    a.execute("create table p (id int not null, n int) partition by range (id)")
+    a.execute("create table p1 partition of p for values from (0) to (100)")
+    a.execute(f"create index ix on {table} (n)")
+    a.execute(f"insert into {table} values (1, 10), (2, 20), (3, 30), (4, 40)")
+    a.execute("begin isolation level repeatable read")
+    a.execute(f"select count(*) from {table}")
+    b.execute(f"insert into {table} values (5, 50)")
+    b.execute(f"update {table} set n = 21 where id = 2")
+    b.execute(f"delete from {table} where id = 3")
+
+
 @pytest.mark.parametrize("ddl", _OLDER_SNAPSHOT_REWRITES.values(), ids=_OLDER_SNAPSHOT_REWRITES)
-def test_a_rewrite_under_an_older_snapshot_never_leaves_a_row_behind(home: Path, ddl: str) -> None:
-    """A row committed since the block's snapshot used to keep its old shape:
-    no key value after ADD PRIMARY KEY, still there after TRUNCATE. The block
-    cannot write such a row, so it is 40001 and works when run again.
-    PostgreSQL succeeds the first time, by writing a new file."""
+@pytest.mark.parametrize("end", ["commit", "rollback", "rollback to s"])
+def test_a_rewrite_under_an_older_snapshot_rewrites_every_row(
+    home: Path, ddl: str, end: str
+) -> None:
+    """PostgreSQL writes the table to a new file, so rows committed since the
+    block's snapshot are rewritten too, and a rollback leaves them as they
+    were. Before, such a row kept its old shape or the statement was 40001."""
     table = "k" if " k " in ddl else "p" if "p1" in ddl else "z"
     with _Server(home) as server, server.connect() as a, server.connect() as b:
         a.autocommit = b.autocommit = True
-        a.execute("create table z (id int, n int)")
-        a.execute("create table k (id int primary key, n int)")
-        a.execute("create table p (id int, n int) partition by range (id)")
-        a.execute("create table p1 partition of p for values from (0) to (100)")
-        for before in ("", f"insert into {table} values (1, 10)"):
-            if before:
-                a.execute(before)
-            a.execute("begin isolation level repeatable read")
-            a.execute(f"select count(*) from {table}")
-            b.execute(f"insert into {table} values (2, 20)")
-            with pytest.raises(psycopg.errors.SerializationFailure):
-                a.execute(ddl)
-            a.execute("rollback")
-            assert b.execute(f"select * from {table} where id = 2").fetchall() == [(2, 20)]
-            b.execute(f"delete from {table} where id = 2")
-        b.execute(f"insert into {table} values (2, 20)")
-        a.execute("begin isolation level repeatable read")
+        _older_snapshot_tables(a, b, table)
+        if end == "rollback to s":
+            a.execute("savepoint s")
         a.execute(ddl)
+        a.execute(end)
+        if end == "rollback to s":
+            a.execute("commit")
+        rows = {1: 10, 2: 21, 4: 40, 5: 50}
+        want: list[tuple] = sorted(rows.items())
+        if end == "commit":
+            if "truncate" in ddl or "p1" in ddl:
+                want = []
+            elif "default 7" in ddl:
+                want = [(i, n, 7) for i, n in want]
+            elif "stored" in ddl:
+                want = [(i, n, n * 2) for i, n in want]
+            elif "type text" in ddl:
+                want = [(i, str(n)) for i, n in want]
+            elif "drop column" in ddl:
+                want = [(i,) for i, _ in want]
+        got = b.execute(f"select * from {table} order by id").fetchall()
+        if end == "commit" and "serial" in ddl:
+            # The values follow the scan order, which is the server's own.
+            assert sorted(r[2] for r in got) == [1, 2, 3, 4]
+            got = [r[:2] for r in got]
+        assert got == want
+        b.execute("set enable_seqscan = off")
+        for i in range(1, 6):
+            found = b.execute(f"select id from {table} where id = {i}").fetchall()
+            assert found == [r[:1] for r in want if r[0] == i]
+        if end != "commit" or not ("column n" in ddl or "p1" in ddl):
+            n = "'21'" if end == "commit" and "text" in ddl else "21"
+            found = b.execute(f"select id from {table} where n = {n}").fetchall()
+            assert found == [r[:1] for r in want if r[0] == 2]
+
+
+@pytest.mark.parametrize(
+    "ddl", ["alter table z add primary key (id)", "alter table z add column c int default 7"]
+)
+def test_an_alter_that_is_no_rewrite_keeps_the_blocks_snapshot(home: Path, ddl: str) -> None:
+    """PostgreSQL does not write a new heap for these, so the block goes on
+    seeing its snapshot; the rows it does not see still count for the key."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        _older_snapshot_tables(a, b, "z")
+        a.execute(ddl)
+        seen = [(1, 10), (2, 20), (3, 30), (4, 40)]
+        assert a.execute("select id, n from z order by id").fetchall() == seen
+        assert a.execute("select id from z where id = 5").fetchall() == []
+        assert a.execute("select id from z where id = 3").fetchall() == [(3,)]
+        assert a.execute("update z set n = 11 where id = 1").rowcount == 1
+        assert a.execute("update z set n = 51 where id = 5").rowcount == 0
+        a.execute("savepoint s")
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            a.execute("update z set n = 22 where id = 2")
+        a.execute("rollback to s")
+        if "primary key" in ddl:
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                a.execute("insert into z values (5, 0)")
+            a.execute("rollback to s")
+        a.execute("insert into z values (6, 60)")
         a.execute("commit")
-        left = [] if "p1" in ddl or "truncate" in ddl else [(1,), (2,)]
-        assert b.execute(f"select id from {table} order by id").fetchall() == left
+        assert b.execute("select id, n from z order by id").fetchall() == [
+            (1, 11),
+            (2, 21),
+            (4, 40),
+            (5, 50),
+            (6, 60),
+        ]
+
+
+def test_a_rewrite_with_a_volatile_default_shows_the_block_every_row(home: Path) -> None:
+    """A value of its own for each row makes PostgreSQL write a new heap, whose
+    rows are the block's own."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        _older_snapshot_tables(a, b, "z")
+        a.execute("alter table z add column c int default (random() * 0 + 4)")
+        assert a.execute("select * from z order by id").fetchall() == [
+            (1, 10, 4),
+            (2, 21, 4),
+            (4, 40, 4),
+            (5, 50, 4),
+        ]
+        a.execute("commit")
+
+
+def test_a_write_to_a_table_rewritten_since_the_snapshot_is_refused(home: Path) -> None:
+    """The third session's snapshot still reads the old file; what it wrote
+    there would be lost, so it is 40001."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        with server.connect() as old:
+            a.autocommit = b.autocommit = old.autocommit = True
+            _older_snapshot_tables(a, b, "z")
+            # It takes the snapshot without a lock on the table, which the
+            # ALTER would wait for.
+            old.execute("begin isolation level repeatable read")
+            old.execute("select count(*) from k")
+            a.execute("alter table z add column c int default 7")
+            a.execute("commit")
+            old.execute("savepoint s")
+            for write in (
+                "insert into z values (9, 90)",
+                "update z set n = 1 where id = 1",
+                "delete from z where id = 1",
+                "select * from z where id = 1 for update",
+            ):
+                with pytest.raises(psycopg.errors.SerializationFailure):
+                    old.execute(write)
+                old.execute("rollback to s")
+            assert old.execute("select id, n from z order by id").fetchall() == [
+                (1, 10),
+                (2, 21),
+                (4, 40),
+                (5, 50),
+            ]
+            old.execute("rollback")
+        assert b.execute("select id, c from z order by id").fetchall() == [
+            (1, 7),
+            (2, 7),
+            (4, 7),
+            (5, 7),
+        ]
+
+
+@pytest.mark.skipif(_WINDOWS, reason="SIGKILL is a POSIX signal")
+@pytest.mark.parametrize("end", ["commit", "rollback", None])
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_a_rewritten_table_survives_a_kill(
+    home: Path, monkeypatch: pytest.MonkeyPatch, end: str | None, checkpoint: bool
+) -> None:
+    monkeypatch.setenv("SECANTUS_FORCE_DURABLE", "1")
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        _older_snapshot_tables(a, b, "z")
+        a.execute("alter table z add primary key (id)")
+        if checkpoint:
+            b.execute("checkpoint")
+        if end:
+            a.execute(end)
+            b.execute("insert into z values (6, 60)")
+        assert server.proc is not None
+        server.proc.kill()
+        server.proc.wait(timeout=10)
+        a.close()
+        b.close()
+    want = [(1, 10), (2, 21), (4, 40), (5, 50)] + ([(6, 60)] if end else [])
+    with _Server(home) as server, server.connect() as c:
+        c.autocommit = True
+        assert c.execute("select * from z order by id").fetchall() == want
+        c.execute("set enable_seqscan = off")
+        for i, n in want:
+            assert c.execute(f"select id from z where n = {n}").fetchall() == [(i,)]
+            assert c.execute(f"select n from z where id = {i}").fetchall() == [(n,)]
+        if end == "commit":
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                c.execute("insert into z values (5, 0)")
+        else:
+            c.execute("insert into z values (5, 0)")
 
 
 def test_truncate_of_a_partition_ignores_newer_rows_of_its_siblings(home: Path) -> None:

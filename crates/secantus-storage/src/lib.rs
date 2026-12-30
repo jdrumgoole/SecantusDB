@@ -81,6 +81,7 @@ mod lockfile;
 mod partial_cover;
 pub use lockfile::LockFileRecord;
 pub mod mdb_catalog;
+pub mod new_table;
 mod scan_bounds;
 mod sizes;
 pub mod store_format;
@@ -324,12 +325,17 @@ pub fn with_read_overlay<T>(overlays: ReadOverlays, f: impl FnOnce() -> T) -> T 
     f()
 }
 
-fn overlay_for(db: &str, coll: &str) -> Option<TableOverlay> {
+fn overlay_for(db: &str, coll: &str) -> Option<Arc<TableOverlay>> {
     let installed = READ_OVERLAY.with(|o| {
         o.borrow()
             .as_ref()
             .and_then(|m| m.get(&(db.to_string(), coll.to_string())).cloned())
     });
+    // What the snapshot saw of a table the transaction gave a new file goes
+    // under both. The two do not meet: a block's own is READ COMMITTED's.
+    let installed = installed
+        .map(Arc::new)
+        .or_else(|| new_table::rows_seen(db, coll));
     // The running statement's view of the rows its calls wrote (RP-473)
     // goes over the block's own: it is what they were before the calls.
     let Some(held) = active_held_rows() else {
@@ -339,11 +345,11 @@ fn overlay_for(db: &str, coll: &str) -> Option<TableOverlay> {
     let Some(view) = h.views.overlay(db, coll) else {
         return installed;
     };
-    let mut out = installed.unwrap_or_default();
+    let mut out = installed.map_or_else(TableOverlay::default, |o| (*o).clone());
     for (k, row) in &view.rows {
         out.rows.insert(k.clone(), row.clone());
     }
-    Some(out)
+    Some(Arc::new(out))
 }
 
 /// Opaque handle for a multi-document transaction. Owns a **dedicated** WT
@@ -6719,6 +6725,10 @@ pub struct Held {
     /// [`StatementViews`]). Kept across a move onto a new WiredTiger
     /// transaction, as the journal is.
     pub views: StatementViews,
+    /// What the snapshot sees of the tables the transaction gave a new file,
+    /// where that differs from what they hold
+    /// ([`Storage::note_rows_seen`]).
+    rows_seen: HashMap<(String, String), Arc<TableOverlay>>,
 }
 
 /// The rows a statement's reads see of the transaction's own writes made by
@@ -6862,6 +6872,11 @@ pub struct UndoFrame {
     pub rows: Vec<UndoRow>,
     /// Each collection first created or dropped since the savepoint.
     pub collections: Vec<UndoCollection>,
+    /// The tables of each collection given new ones since the savepoint
+    /// ([`Storage::start_new_table`]), as they were at the first time. No row
+    /// written to it after that is recorded: listing the old tables again
+    /// takes them all away.
+    pub tables: Vec<new_table::UndoTable>,
 }
 
 /// A row as it was when its savepoint was taken.
@@ -6888,9 +6903,15 @@ impl UndoFrame {
     /// this frame's are the older.
     fn absorb(&mut self, other: UndoFrame) {
         let UndoFrame {
-            rows, collections, ..
+            rows,
+            collections,
+            tables,
+            ..
         } = other;
         for row in rows {
+            if self.has_new_table(&row.db, &row.coll) {
+                continue;
+            }
             let key = (row.db.clone(), row.coll.clone(), undo_id_key(&row.id));
             if self.seen.insert(key) {
                 self.rows.push(row);
@@ -6901,6 +6922,16 @@ impl UndoFrame {
                 self.collections.push(c);
             }
         }
+        for t in tables {
+            if !self.has_new_table(&t.db, &t.coll) {
+                self.tables.push(t);
+            }
+        }
+    }
+
+    /// Has `(db, coll)` been given a new table since the savepoint?
+    fn has_new_table(&self, db: &str, coll: &str) -> bool {
+        self.tables.iter().any(|t| t.db == db && t.coll == coll)
     }
 }
 
@@ -7024,7 +7055,7 @@ fn undo_note_row(
         }
         let key = (db.to_string(), coll.to_string(), id_k.to_vec());
         let frame = h.undo.frames.last_mut().expect("recording");
-        if frame.seen.contains(&key) {
+        if frame.seen.contains(&key) || frame.has_new_table(db, coll) {
             return Ok(());
         }
         let src = prior.unwrap_or(id_src);
@@ -7076,6 +7107,21 @@ fn undo_note_collection(db: &str, coll: &str, existed: bool) {
     });
 }
 
+/// Record, for the user transaction running on this thread, the tables a
+/// collection had before it was given new ones (see [`UndoFrame::tables`]).
+fn undo_note_table(was: new_table::UndoTable) {
+    if let Some(held) = active_held_rows() {
+        let mut h = held.lock().unwrap_or_else(|e| e.into_inner());
+        if !h.undo.recording() {
+            return;
+        }
+        let frame = h.undo.frames.last_mut().expect("recording");
+        if !frame.has_new_table(&was.db, &was.coll) {
+            frame.tables.push(was);
+        }
+    }
+}
+
 /// The rows of the user transaction running on this thread (its undo
 /// journal among them); `None` outside one.
 pub fn active_held_rows() -> Option<HeldRows> {
@@ -7113,6 +7159,7 @@ impl Held {
         self.rows.clear();
         self.collections.clear();
         self.key_rows.clear();
+        self.rows_seen.clear();
     }
 
     /// This set's identity in the shared-lock table.
@@ -21702,13 +21749,13 @@ impl Storage {
             return Ok((self.index_descs(session, db, coll)?, WriteCatalog::none()));
         }
         let committed = self.pooled_session()?;
-        // Only over the same table: a collection rewritten since the
-        // snapshot (a new table) has indexes over the new table's rows, not
-        // the rows this write puts in the table its snapshot names.
+        // Only over the same table. One replaced since the snapshot
+        // ([`Self::start_new_table`]) is the collection's no more, and a row
+        // written there would be lost.
         let mine = effective_placement(session, db, coll)?;
         let theirs = effective_placement(&committed, db, coll)?;
         if mine.as_ref().map(|p| &p.ident) != theirs.as_ref().map(|p| &p.ident) {
-            return Ok((self.index_descs(session, db, coll)?, WriteCatalog::none()));
+            return Err(StorageError::WriteConflict);
         }
         // Nothing built or dropped since the snapshot: its own catalog is
         // the committed one, and its own reads see its own deletes.
@@ -23346,7 +23393,8 @@ impl Storage {
         force_scan: bool,
     ) -> Result<Vec<ScannedDoc>> {
         let pages = self.candidate_pages(session, db, coll, filter, force_scan)?;
-        self.read_whole(session, db, coll, pages)
+        let rows = self.read_whole(session, db, coll, pages)?;
+        new_table::writable(db, coll, filter, rows)
     }
 
     /// [`Self::candidate_docs`], not yet read: the RecordIds the router
@@ -24778,6 +24826,8 @@ impl Storage {
         let lock = self.coll_lock(db, coll);
         let _c = lock.lock().unwrap_or_else(|e| e.into_inner());
         let session = self.op_session()?;
+        // A lock on a row of a table replaced since would hold nothing.
+        self.write_index_descs(&session, db, coll)?;
         let vars = Vars::new();
         let mut rows = Vec::new();
         for (recordid, blob) in self.candidate_docs(&session, db, coll, filter, false)? {
@@ -26036,7 +26086,8 @@ impl Storage {
         hint: Option<&Hint>,
     ) -> Result<Vec<ScannedDoc>> {
         let pages = self.delete_candidate_pages(session, db, coll, filter, force_scan, hint)?;
-        self.read_whole(session, db, coll, pages)
+        let rows = self.read_whole(session, db, coll, pages)?;
+        new_table::writable(db, coll, filter, rows)
     }
 
     /// [`Self::delete_candidates`], not yet read
