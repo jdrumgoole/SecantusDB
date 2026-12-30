@@ -86,7 +86,7 @@ it in-process:
 
 ```toml
 [dependencies]
-secantus-mdb = "0.5.3-beta.204"     # or secantus-pg = { version = "0.1.0-beta.22", default-features = false }
+secantus-mdb = "0.5.3-beta.204"     # or secantus-pg = { version = "0.1.0-beta.23", default-features = false }
 ```
 
 ```rust
