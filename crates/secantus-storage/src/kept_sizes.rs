@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bson::{doc, Bson, Document};
-use secantus_wt::{Session, WtError};
+use secantus_wt::{Cursor, Session, WtError};
 
 use crate::sizes::{CollectionSizes, PRIVATE_TABLE};
 use crate::{decode_doc, encode_doc, Result, StorageError};
@@ -38,6 +38,10 @@ pub(crate) const TABLE: &str = "table:secantus_kept_sizes";
 pub(crate) const TABLE_CFG: &str = "key_format=u,value_format=u";
 
 /// The one row that says the table holds every size: written with the first.
+/// Its value is the first number no row had yet when rows were last taken
+/// away. A number is never used again: a row's key may keep the timestamp it
+/// was taken away or written at, and WiredTiger refuses a write to it without
+/// one.
 const COMPLETE: &[u8] = b"a";
 /// `b` and a namespace: its sizes, as last added up.
 const SUM: u8 = b'b';
@@ -145,6 +149,31 @@ fn number(key: &[u8]) -> Result<u64> {
         .map_err(|_| damaged("a row's key"))
 }
 
+/// What [`COMPLETE`] says, 0 where it is not there.
+fn unused_from(cur: &Cursor) -> Result<u64> {
+    cur.reset()?;
+    cur.set_key_u(COMPLETE);
+    match cur.search() {
+        Ok(()) => match cur.get_value_u()?.as_slice() {
+            [] => Ok(0),
+            value => value
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| damaged("the rows' next number")),
+        },
+        Err(e) if e.is_not_found() => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn set_unused_from(cur: &Cursor, n: u64) -> Result<()> {
+    cur.reset()?;
+    cur.set_key_u(COMPLETE);
+    cur.set_value_u(&n.to_be_bytes());
+    cur.insert()?;
+    Ok(())
+}
+
 impl Kept {
     /// The table as it is, for a store about to write.
     pub(crate) fn open(session: &Session) -> Result<Kept> {
@@ -158,8 +187,9 @@ impl Kept {
             }
             rows.insert(number(&key)?);
         }
+        let after = rows.last().map_or(0, |n| n + 1);
         Ok(Kept {
-            next: AtomicU64::new(rows.last().map_or(0, |n| n + 1)),
+            next: AtomicU64::new(after.max(unused_from(&cur)?)),
             rows: Mutex::new(rows),
         })
     }
@@ -295,6 +325,10 @@ impl Kept {
             cur.set_key_u(&move_key(*n));
             cur.remove()?;
         }
+        if let Some(last) = done.last() {
+            let unused = unused_from(&cur)?.max(last + 1);
+            set_unused_from(&cur, unused)?;
+        }
         Ok(done)
     }
 
@@ -342,8 +376,14 @@ pub(crate) fn restart(
 ) -> Result<()> {
     let cur = session.open_cursor(TABLE, None)?;
     let mut old = Vec::new();
+    let mut unused = unused_from(&cur)?;
+    cur.reset()?;
     while cur.next()? {
-        old.push(cur.get_key_u()?);
+        let key = cur.get_key_u()?;
+        if key.first() == Some(&MOVE) {
+            unused = unused.max(number(&key)? + 1);
+        }
+        old.push(key);
     }
     for key in old {
         cur.reset()?;
@@ -356,11 +396,7 @@ pub(crate) fn restart(
         cur.set_value_u(&encode_doc(&encode(&sizes))?);
         cur.insert()?;
     }
-    cur.reset()?;
-    cur.set_key_u(COMPLETE);
-    cur.set_value_u(&[]);
-    cur.insert()?;
-    Ok(())
+    set_unused_from(&cur, unused)
 }
 
 /// The oplog's size through one position.
@@ -406,4 +442,80 @@ pub(crate) fn set_oplog_size(session: &Session, size: Option<OplogSize>) -> Resu
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_table_cfg;
+    use secantus_wt::Connection;
+
+    fn number_written(kept: &Kept) -> u64 {
+        *kept.rows().last().unwrap()
+    }
+
+    /// WiredTiger refuses a write with no timestamp to a key that an earlier
+    /// write gave one, and a taken away row's key may keep its own on disk.
+    #[test]
+    fn a_rows_number_is_never_used_again() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = Connection::open(home.path().to_str().unwrap(), "create").unwrap();
+        let session = conn.open_session().unwrap();
+        session
+            .create(TABLE, &data_table_cfg(TABLE_CFG, true))
+            .unwrap();
+        let ns = || ("app".to_string(), "c".to_string());
+        let one = CollectionSizes {
+            records: 1,
+            ..CollectionSizes::default()
+        };
+        let mut written = 0;
+        // As the store begins: with the sizes it is found to have.
+        let begin = |records: i64| {
+            let sizes = CollectionSizes {
+                records,
+                ..CollectionSizes::default()
+            };
+            session
+                .begin_transaction(Some("no_timestamp=true"))
+                .unwrap();
+            restart(&session, [(ns(), sizes)]).unwrap();
+            session.commit_transaction(None).unwrap();
+            Arc::new(Kept::open(&session).unwrap())
+        };
+        let mut last = None;
+        for round in 0..3 {
+            let kept = begin(written);
+            for n in 0..4 {
+                session.begin_transaction(None).unwrap();
+                kept.moved(&session, "app", "c", one.clone());
+                if round < 2 {
+                    let at = 10 * (round + 1) + n;
+                    session
+                        .timestamp_transaction(&format!("commit_timestamp={at:x}"))
+                        .unwrap();
+                }
+                session.commit_transaction(None).unwrap();
+                written += 1;
+                let number = number_written(&kept);
+                assert!(last.is_none_or(|l| number > l), "{number} after {last:?}");
+                last = Some(number);
+            }
+            if round == 1 {
+                // Added up, and opened as a clean close leaves it.
+                session.begin_transaction(None).unwrap();
+                let done = kept.fold(&session).unwrap();
+                session
+                    .timestamp_transaction("commit_timestamp=100")
+                    .unwrap();
+                session.commit_transaction(None).unwrap();
+                kept.folded(&done);
+                assert_eq!((done.len(), kept.waiting()), (4, 0));
+                let next = Kept::open(&session).unwrap().next;
+                assert!(next.into_inner() > last.unwrap());
+            }
+            let sizes = load(&session).unwrap().unwrap();
+            assert_eq!(sizes[&ns()].records, written);
+        }
+    }
 }
