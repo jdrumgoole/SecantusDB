@@ -1087,6 +1087,19 @@ fn undefined_operand() -> Fallback {
     Fallback::mongo(2, "cannot compare to undefined")
 }
 
+/// A list holds no `undefined`. A hashed list ([`InSets`]) holds plain
+/// scalars alone, so it needs no look: this one is as long as the list, and
+/// is made for every document.
+fn no_undefined(list: &[Bson]) -> Result<(), Fallback> {
+    if list.iter().any(|e| matches!(e, Bson::Undefined)) {
+        return Err(Fallback::mongo(
+            2,
+            "Cannot insert undefined into InListData",
+        ));
+    }
+    Ok(())
+}
+
 fn op_matches(
     values: &[Cand],
     op: &str,
@@ -1118,16 +1131,6 @@ fn op_matches(
     {
         return Err(undefined_operand());
     }
-    if matches!(op, "$in" | "$nin") {
-        if let Bson::Array(a) = arg {
-            if a.iter().any(|e| matches!(e, Bson::Undefined)) {
-                return Err(Fallback::mongo(
-                    2,
-                    "Cannot insert undefined into InListData",
-                ));
-            }
-        }
-    }
     match op {
         "$eq" => eq_with_array(values, arg, coll, descend),
         "$ne" => Ok(!eq_with_array(values, arg, coll, descend)?),
@@ -1155,6 +1158,7 @@ fn op_matches(
             if let Some(hit) = in_set_lookup(arr, values, coll, descend) {
                 return Ok(hit);
             }
+            no_undefined(arr)?;
             in_elements_ok(arr)?;
             for cand in arr {
                 if in_candidate_matches(values, cand, coll, descend)? {
@@ -1170,6 +1174,7 @@ fn op_matches(
             if let Some(hit) = in_set_lookup(arr, values, coll, descend) {
                 return Ok(!hit);
             }
+            no_undefined(arr)?;
             in_elements_ok(arr)?;
             for cand in arr {
                 if in_candidate_matches(values, cand, coll, descend)? {
@@ -2275,32 +2280,11 @@ fn repr_at(v: &Bson, level: usize) -> String {
     }
 }
 
-/// A double as mongod echoes it in a PARSE error: the shortest round-trip form,
-/// keeping a whole double's `.0`. Rust's `{}` already drops nothing and prints
-/// `1e20` as `100000000000000000000`, so the exponent form is applied by hand
-/// at the same threshold Python's `repr` uses.
+/// A double as mongod echoes it in a PARSE error: sixteen significant
+/// digits, keeping a whole double's `.0` (measured 8.2.12: `9.8` is
+/// `9.800000000000001`).
 pub fn fmt_double_parse(d: f64) -> String {
-    if d.is_nan() {
-        return "nan".to_string();
-    }
-    if d.is_infinite() {
-        return (if d > 0.0 { "inf" } else { "-inf" }).to_string();
-    }
-    let abs = d.abs();
-    if d != 0.0 && !(1e-4..1e16).contains(&abs) {
-        let text = format!("{d:e}");
-        // Rust writes `1e20`; the form here is `1e+20`.
-        return match text.split_once('e') {
-            Some((m, exp)) if !exp.starts_with('-') => format!("{m}e+{exp}"),
-            _ => text,
-        };
-    }
-    let text = format!("{d}");
-    if text.contains(['.', 'e']) {
-        text
-    } else {
-        format!("{text}.0")
-    }
+    crate::numeric::format_double_spec(d)
 }
 
 pub fn bson_type_name(v: &Bson) -> &'static str {
@@ -2839,7 +2823,7 @@ pub fn mod_int(val: &Bson) -> Result<Option<i64>, Fallback> {
 /// A whole `Decimal128` is accepted. `None` means "not a numeric argument at
 /// all", which each caller words differently. Mirrors
 /// `secantus.bsontypes.coerce_int64_argument`.
-pub(crate) fn coerce_int64_argument(value: &Bson, label: &str) -> Option<Result<i64, Fallback>> {
+pub fn coerce_int64_argument(value: &Bson, label: &str) -> Option<Result<i64, Fallback>> {
     let bad = |msg: String| Some(Err(Fallback::mongo(9, msg)));
     match value {
         Bson::Boolean(_) => None,

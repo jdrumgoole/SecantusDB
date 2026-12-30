@@ -4343,7 +4343,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                         stage,
                         &mut listed,
                         behind.as_ref(),
-                    );
+                    )?;
                     counted(&mut listed, *n);
                 }
                 stages.push(Bson::Document(listed));
@@ -6003,7 +6003,7 @@ fn sbe_reply(
                     stage,
                     &mut listed,
                     behind.as_ref(),
-                );
+                )?;
                 counted(&mut listed, *n);
             }
             stages.push(Bson::Document(listed));
@@ -7079,7 +7079,7 @@ fn own_source_reply(
                     stage,
                     &mut listed,
                     behind.as_ref(),
-                );
+                )?;
                 counted(&mut listed, *n);
             }
             stages.push(Bson::Document(listed));

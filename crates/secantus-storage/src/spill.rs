@@ -541,6 +541,11 @@ impl secantus_core::spill_table::SpillTables for SpillEngine {
     fn unwritten(&self) -> std::result::Result<u64, String> {
         self.dirty_bytes().map_err(|e| e.to_string())
     }
+
+    /// `<dbpath>/_tmp`, which holds this engine's own directory.
+    fn directory(&self) -> Option<PathBuf> {
+        self.home.parent().map(Path::to_path_buf)
+    }
 }
 
 impl secantus_core::spill_table::SpillTable for SpillTable {

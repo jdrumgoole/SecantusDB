@@ -2884,13 +2884,12 @@ fn nelem_n_and_input(arg: &Bson, ctx: &Ctx) -> Result<(usize, Vec<Bson>), Fallba
 /// mongod-faithful `{n, input}` validation. Mirrors the pure `_first_last_n`.
 fn op_first_last_n(arg: &Bson, ctx: &Ctx, first: bool) -> R {
     let (n, arr) = nelem_n_and_input(arg, ctx)?;
-    let n = n.min(arr.len());
-    let out: Vec<Bson> = if first {
-        arr[..n].to_vec()
+    let kind = if first {
+        crate::group::NElemKind::First
     } else {
-        arr[arr.len() - n..].to_vec()
+        crate::group::NElemKind::Last
     };
-    Ok(Bson::Array(out))
+    crate::group::n_of_array(kind, n, arr).map(Bson::Array)
 }
 
 /// `$maxN` / `$minN` (expression form): the `n` largest / smallest elements of an
@@ -2902,12 +2901,6 @@ fn op_first_last_n(arg: &Bson, ctx: &Ctx, first: bool) -> R {
 /// `$sortArray` relies on. Mirrors the pure `_max_min_n`.
 fn op_max_min_n(arg: &Bson, ctx: &Ctx, largest: bool) -> R {
     let (n, arr) = nelem_n_and_input(arg, ctx)?;
-    // mongod ignores null elements; the rest must be in the sortable subset so
-    // `order::cmp` reproduces Python's `_SortKey` order (else defer).
-    let vals: Vec<Bson> = arr.into_iter().filter(|x| !is_null(x)).collect();
-    if !vals.iter().all(crate::order::is_sortable) {
-        return Err(Fallback::Defer);
-    }
     // mongod keeps the n best in an ordered multiset: a value goes in AFTER
     // the values equal to it, and once the set is full a value displaces the
     // worst only when strictly better. `$minN` reads the set forwards and
@@ -2916,34 +2909,12 @@ fn op_max_min_n(arg: &Bson, ctx: &Ctx, largest: bool) -> R {
     // under a collation -- so the order shows (measured 8.2.11, 2026-10-10:
     // `$maxN` of `[1, 2.0, long 2, 0, decimal 2, 2]`, n 3, is decimal, long,
     // double).
-    use std::cmp::Ordering as O;
-    let mut kept: Vec<Bson> = Vec::with_capacity(n.min(vals.len()) + 1);
-    for v in vals {
-        if n == 0 {
-            break;
-        }
-        if kept.len() == n {
-            let better = if largest {
-                crate::order::cmp(&v, &kept[0]) == O::Greater
-            } else {
-                crate::order::cmp(&v, &kept[n - 1]) == O::Less
-            };
-            if !better {
-                continue;
-            }
-            if largest {
-                kept.remove(0);
-            } else {
-                kept.pop();
-            }
-        }
-        let at = kept.partition_point(|k| crate::order::cmp(k, &v) != O::Greater);
-        kept.insert(at, v);
-    }
-    if largest {
-        kept.reverse();
-    }
-    Ok(Bson::Array(kept))
+    let kind = if largest {
+        crate::group::NElemKind::Max
+    } else {
+        crate::group::NElemKind::Min
+    };
+    crate::group::n_of_array(kind, n, arr).map(Bson::Array)
 }
 
 fn op_concat_arrays(arg: &Bson, ctx: &Ctx) -> R {
@@ -5679,7 +5650,13 @@ fn resolve_date_string(
         None => timelib::mongo_parse_bytes(text),
         Some(f) => timelib::mongo_parse_format(text, f),
     }
-    .map_err(FreeFormError::Conversion)?;
+    .map_err(|e| match e {
+        timelib::Refusal::Message(m) => FreeFormError::Conversion(m),
+        timelib::Refusal::TooLong(n) => FreeFormError::Other(Fallback::mongo(
+            13548,
+            format!("BufBuilder attempted to grow() to {n} bytes, past the 125MB limit."),
+        )),
+    })?;
     if !matches!(tz, MongoTz::Utc) {
         let refuse = |m: String| Err(FreeFormError::Conversion(m));
         match t.zone_type {

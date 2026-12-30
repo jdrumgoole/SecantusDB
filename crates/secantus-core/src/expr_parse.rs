@@ -19,6 +19,8 @@
 //! Errors are bare: the caller adds the stage's envelope where mongod has one
 //! (`Invalid $addFields :: caused by :: ...`).
 
+use std::collections::HashMap;
+
 use bson::{Bson, Document};
 
 use crate::expressions::{check_required_fields, KNOWN_EXPR_OPS};
@@ -454,12 +456,12 @@ enum ProjectType {
 
 /// A projection tree node, as `ProjectionPathASTNode` builds it.
 enum Node {
-    Inner(Vec<(String, Node)>),
+    Inner(HashMap<String, Node>),
     Leaf,
 }
 
 impl Node {
-    fn children(&mut self) -> Option<&mut Vec<(String, Node)>> {
+    fn children(&mut self) -> Option<&mut HashMap<String, Node>> {
         match self {
             Node::Inner(c) => Some(c),
             Node::Leaf => None,
@@ -510,7 +512,7 @@ fn projection_parse(spec: &Document, kind: ProjectionKind, ban_computed: bool) -
         ban_computed,
         above: 0,
     };
-    let mut root = Node::Inner(Vec::new());
+    let mut root = Node::Inner(HashMap::new());
     for (name, value) in spec {
         ctx.element(name, value, &mut root, true)?;
     }
@@ -522,22 +524,17 @@ fn add_node(parent: &mut Node, path: &str, new: Node) -> R {
     let mut node = parent;
     for (i, part) in parts.iter().enumerate() {
         let children = node.children().expect("inner node");
-        let at = children.iter().position(|(k, _)| k == part);
         if i + 1 == parts.len() {
-            if at.is_some() {
+            if children.contains_key(*part) {
                 return Err(Fallback::mongo(31250, format!("Path collision at {path}")).bare());
             }
-            children.push((part.to_string(), new));
+            children.insert(part.to_string(), new);
             return Ok(());
         }
-        let at = match at {
-            Some(at) => at,
-            None => {
-                children.push((part.to_string(), Node::Inner(Vec::new())));
-                children.len() - 1
-            }
-        };
-        if matches!(children[at].1, Node::Leaf) {
+        let child = children
+            .entry(part.to_string())
+            .or_insert_with(|| Node::Inner(HashMap::new()));
+        if matches!(child, Node::Leaf) {
             return Err(Fallback::mongo(
                 31249,
                 format!(
@@ -547,7 +544,7 @@ fn add_node(parent: &mut Node, path: &str, new: Node) -> R {
             )
             .bare());
         }
-        node = &mut children[at].1;
+        node = child;
     }
     Ok(())
 }
@@ -556,9 +553,7 @@ fn add_node(parent: &mut Node, path: &str, new: Node) -> R {
 fn inner_at<'a>(parent: &'a mut Node, path: &str) -> Option<&'a mut Node> {
     let mut node = parent;
     for part in path.split('.') {
-        let children = node.children()?;
-        let at = children.iter().position(|(k, _)| k == part)?;
-        node = &mut children[at].1;
+        node = node.children()?.get_mut(part)?;
     }
     node.children().is_some().then_some(node)
 }
@@ -749,7 +744,7 @@ impl ProjectionParse {
             }
         }
         if inner_at(parent, name).is_none() {
-            add_node(parent, name, Node::Inner(Vec::new()))?;
+            add_node(parent, name, Node::Inner(HashMap::new()))?;
         }
         let node = inner_at(parent, name).expect("added above");
         let levels = name.split('.').count();

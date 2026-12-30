@@ -1338,7 +1338,8 @@ fn near_search(
         _ => trailing_intervals(geo, env.query.unwrap_or(clause), &multikey)?,
     };
     let base = trailing_keys(&others)?;
-    let measure = secantus_core::geoorder::near::Measure::new(geo, &found.near)?;
+    let measure = secantus_core::geoorder::near::Measure::new(geo, &found.near)?
+        .filtering(super::geo::on_entries(geo, env.query.unwrap_or(clause)));
     let docs = env
         .docs
         .iter()

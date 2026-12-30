@@ -3387,27 +3387,19 @@ fn geo_part_value(part: &secantus_core::geoorder::KeyPart) -> Bson {
     }
 }
 
+/// Whether some entry of the index `cur` reads begins with `seed`.
+fn index_holds_prefix(cur: &Cursor, seed: &[u8]) -> Result<bool> {
+    Ok(seek_ge(cur, seed)? && cur.with_key_u(|key| key.starts_with(seed))?)
+}
+
 /// The geo index's cells for the value at `field`, distinct and in the order
 /// the covering gave them.
 fn geo_cells(index: &secantus_core::geoorder::GeoIndex, doc: &Document) -> Vec<Bson> {
-    let mut out: Vec<Bson> = Vec::new();
-    for part in index.geo_key_parts(doc) {
-        let cell = geo_part_value(&part);
-        if !out.contains(&cell) {
-            out.push(cell);
-        }
-    }
-    out
-}
-
-/// `dps::extractAllElementsAlongPath` into a `BSONElementSet`: the values at
-/// `path`, an array on the way or at its end contributing each of its
-/// elements (a nested array whole), distinct and in BSON order.
-fn extract_elements(doc: &Document, path: &str) -> Vec<Bson> {
-    let mut out = secantus_core::geoorder::elements_along_path(doc, path, true);
-    out.sort_by(order::cmp);
-    out.dedup_by(|a, b| order::cmp(a, b) == std::cmp::Ordering::Equal);
-    out
+    index
+        .geo_key_parts(doc)
+        .iter()
+        .map(geo_part_value)
+        .collect()
 }
 
 /// A `2d` geohash index's parameters (field + bucketing range / precision).
@@ -3440,12 +3432,7 @@ impl Geo2d {
                         if at == self.index.geo_at {
                             return cell.clone();
                         }
-                        let mut found = extract_elements(doc, field);
-                        match found.len() {
-                            0 => Bson::Null,
-                            1 => found.remove(0),
-                            _ => Bson::Array(found),
-                        }
+                        secantus_core::geoorder::GeoIndex::flat_value(doc, field)
                     })
                     .collect()
             })
@@ -6639,6 +6626,8 @@ struct CollLocks {
     /// key built for a lock already there (every write asks, RP-014).
     map: HashMap<String, HashMap<String, Arc<CollLock>>>,
     prune_at: usize,
+    /// The bytes of names added since the last pruning.
+    name_bytes: usize,
 }
 
 impl CollLocks {
@@ -6747,6 +6736,10 @@ impl Drop for CollGuard<'_> {
 
 /// The fewest entries at which `coll_lock` prunes.
 const COLL_LOCKS_PRUNE_FLOOR: usize = 1024;
+
+/// The bytes of names at which it prunes too: a read of a collection that
+/// does not exist takes its lock, and its name may be megabytes long.
+const COLL_LOCKS_NAME_BYTES: usize = 16 << 20;
 
 /// A capped collection's size and count, kept from one insert to the next so
 /// that bringing it back within bounds does not read the whole collection
@@ -10418,6 +10411,7 @@ impl Storage {
             coll_locks: Mutex::new(CollLocks {
                 map: HashMap::new(),
                 prune_at: COLL_LOCKS_PRUNE_FLOOR,
+                name_bytes: 0,
             }),
             log_tail: Mutex::new(None),
             ddl_generation: AtomicU64::new(0),
@@ -10731,13 +10725,16 @@ impl Storage {
         // one holds, so a server that has seen millions of collections does
         // not keep a mutex for each (RM-194). The threshold doubles past what
         // is still held, which keeps the pruning amortised.
-        if reg.len() >= reg.prune_at {
+        let bytes = db.len() + coll.len();
+        if reg.len() >= reg.prune_at || reg.name_bytes + bytes > COLL_LOCKS_NAME_BYTES {
             for colls in reg.map.values_mut() {
                 colls.retain(|_, lock| Arc::strong_count(lock) > 1);
             }
             reg.map.retain(|_, colls| !colls.is_empty());
             reg.prune_at = (reg.len() * 2).max(COLL_LOCKS_PRUNE_FLOOR);
+            reg.name_bytes = 0;
         }
+        reg.name_bytes += bytes;
         reg.map
             .entry(db.to_string())
             .or_default()
@@ -18398,8 +18395,14 @@ impl Storage {
         let _op = self.ddl_scope();
         let options = {
             let session = self.conn.open_session()?;
-            coll_options(&session, db, coll)?.filter(defines_view)
+            coll_options(&session, db, coll)?
         };
+        // A name that is no collection is not locked: the lock would keep
+        // the name, which a client may make any length.
+        if options.is_none() && !self.in_user_txn() {
+            return Ok(false);
+        }
+        let options = options.filter(defines_view);
         if options.is_some() {
             self.refuse_blocked_view_ddl(db)?;
         }
@@ -24221,7 +24224,7 @@ impl Storage {
                 docs.set_key_ssq(db, coll, &rid);
                 docs.search()?;
                 found.docs += 1;
-                let blob = docs.get_value_u()?.as_slice().to_vec();
+                let blob = docs.get_value_u()?.to_vec();
                 let raw = bson::RawDocument::from_bytes(&blob)
                     .map_err(|_| StorageError::QueryUnsupported)?;
                 let keep =
@@ -25678,14 +25681,17 @@ impl Storage {
             }
         }
         let indexes = self.read_planner_indexes(db, coll)?;
-        if let Some(generation) = generation {
+        // A collection that is not there has none, not even `_id_`; it is not
+        // kept, or a client naming ever new ones would grow the cache.
+        if let Some(generation) = generation.filter(|_| !indexes.is_empty()) {
             if planner_settled() == Some(generation) {
                 let mut cache = self
                     .planner_cache
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                // One generation's answers at a time.
-                if cache.values().any(|(g, _)| *g != generation) {
+                // One generation's answers at a time: all in it are of the
+                // one the first is of.
+                if cache.values().next().is_some_and(|(g, _)| *g != generation) {
                     cache.clear();
                 }
                 cache.insert(
@@ -29395,31 +29401,36 @@ impl Storage {
         // element (or `undefined`), the points mongod's bounds name. Each
         // combination is read in turn, the RecordIds kept once.
         if values.iter().any(|v| matches!(v, Bson::Array(_))) {
-            let mut probes: Vec<Vec<Bson>> = vec![Vec::new()];
-            for v in values {
-                let alternatives = match v {
-                    Bson::Array(items) => {
-                        vec![v.clone(), items.first().cloned().unwrap_or(Bson::Undefined)]
-                    }
-                    other => vec![other.clone()],
-                };
-                probes = probes
-                    .into_iter()
-                    .flat_map(|p| {
-                        alternatives.iter().map(move |a| {
-                            let mut p = p.clone();
-                            p.push(a.clone());
-                            p
-                        })
-                    })
-                    .collect();
-            }
+            note_routed(name);
+            let cur = open_index_cursor(session, db, coll, name, None)?;
             let mut seen: HashSet<RecordId> = HashSet::new();
             let mut out = Vec::new();
-            for probe in probes {
-                for rid in
-                    self.scan_index_holding(session, db, coll, name, shape, &probe, prefix)?
-                {
+            // Depth first, the array's own entries before its first
+            // element's. A choice no entry begins with is left there, so
+            // what is read follows the entries and not the combinations,
+            // which double with each array.
+            let mut open: Vec<Vec<Bson>> = vec![Vec::new()];
+            while let Some(mut held) = open.pop() {
+                if deadline::check().is_err() {
+                    return Err(StorageError::MaxTimeExpired);
+                }
+                if held.len() < values.len() {
+                    if !held.is_empty() && !index_holds_prefix(&cur, &shape.prefix(&held)?)? {
+                        continue;
+                    }
+                    match &values[held.len()] {
+                        Bson::Array(items) => {
+                            let mut first = held.clone();
+                            first.push(items.first().cloned().unwrap_or(Bson::Undefined));
+                            open.push(first);
+                            held.push(values[held.len()].clone());
+                        }
+                        other => held.push(other.clone()),
+                    }
+                    open.push(held);
+                    continue;
+                }
+                for rid in self.scan_index_holding(session, db, coll, name, shape, &held, prefix)? {
                     if seen.insert(rid.clone()) {
                         out.push(rid);
                     }

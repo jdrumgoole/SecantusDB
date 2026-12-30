@@ -378,6 +378,9 @@ fn parsed(filter: &Document, sorted_in: bool) -> Document {
         secantus_core::canonical_match(&Bson::Document(with_schemas_parsed(filter))),
         lone,
     );
+    if out_of_time() {
+        return canonical;
+    }
     // `{a: {$nin: []}}` excludes nothing, and mongod says so its own way.
     if let [(_, Bson::Document(pred))] = canonical.iter().collect::<Vec<_>>()[..] {
         let empty_nin = pred
@@ -395,9 +398,18 @@ fn parsed(filter: &Document, sorted_in: bool) -> Document {
         keep_one_in: false,
     };
     match tidy(Bson::Document(canonical), style) {
+        Bson::Document(d) if out_of_time() => d,
         Bson::Document(d) => optimize(d, sorted_in),
         _ => Document::new(),
     }
+}
+
+/// Whether the operation is killed or past its `maxTimeMS`, asked between
+/// the steps of parsing and planning a query: a wide one (an `$or` of
+/// 400,000 branches) takes seconds over them. The command fails once this
+/// has said yes, whatever the step that asked goes on to give.
+pub(super) fn out_of_time() -> bool {
+    secantus_core::deadline::poll_now().is_err()
 }
 
 /// `MatchExpression::sortTree` over a tree built unsorted: every `$and`,

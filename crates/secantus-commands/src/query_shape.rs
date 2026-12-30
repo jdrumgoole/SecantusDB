@@ -41,6 +41,8 @@
 //! search over `$search`, an option no one has measured), [`hash`] answers `None` and no hash is printed: a wrong hash would be worse than
 //! none (`tasks/backlog-rust-mongodb.md` names what is left).
 
+use std::collections::HashMap;
+
 use bson::{doc, oid::ObjectId, spec::BinarySubtype, Binary, Bson, DateTime, Document, Timestamp};
 use sha2::{Digest, Sha256};
 
@@ -1968,7 +1970,7 @@ enum Mode {
 }
 
 enum PNode {
-    Sub(Vec<(String, PNode)>),
+    Sub(PTree),
     Bool(bool),
     Slice(Bson),
     ElemMatch(Document),
@@ -1981,20 +1983,37 @@ struct Kind {
     exclusion: bool,
 }
 
-fn child<'a>(tree: &'a mut Vec<(String, PNode)>, name: &str) -> &'a mut Vec<(String, PNode)> {
-    let at = match tree.iter().position(|(k, _)| k == name) {
-        Some(at) => at,
-        None => {
-            tree.push((name.to_string(), PNode::Sub(Vec::new())));
-            tree.len() - 1
-        }
-    };
-    if !matches!(tree[at].1, PNode::Sub(_)) {
-        tree[at].1 = PNode::Sub(Vec::new());
+/// One level of a projection: its fields in order, and where each is while
+/// the level is built (a wide projection names each once).
+#[derive(Default)]
+struct PTree {
+    fields: Vec<(String, PNode)>,
+    at: HashMap<String, usize>,
+}
+
+impl PTree {
+    /// The field `name`, put last as `new` makes it when there is none.
+    fn field(&mut self, name: &str, new: impl FnOnce() -> PNode) -> &mut PNode {
+        let at = match self.at.get(name) {
+            Some(at) => *at,
+            None => {
+                self.at.insert(name.to_string(), self.fields.len());
+                self.fields.push((name.to_string(), new()));
+                self.fields.len() - 1
+            }
+        };
+        &mut self.fields[at].1
     }
-    match &mut tree[at].1 {
-        PNode::Sub(sub) => sub,
-        _ => unreachable!("made a sub-tree above"),
+
+    fn child(&mut self, name: &str) -> &mut PTree {
+        let node = self.field(name, || PNode::Sub(PTree::default()));
+        if !matches!(node, PNode::Sub(_)) {
+            *node = PNode::Sub(PTree::default());
+        }
+        match node {
+            PNode::Sub(sub) => sub,
+            _ => unreachable!("made a sub-tree above"),
+        }
     }
 }
 
@@ -2004,7 +2023,7 @@ fn build(
     spec: &Document,
     mode: Mode,
     above: usize,
-    tree: &mut Vec<(String, PNode)>,
+    tree: &mut PTree,
     kind: &mut Kind,
 ) -> Option<()> {
     for (key, v) in spec {
@@ -2020,11 +2039,11 @@ fn build(
         let last = parts.pop()?;
         let mut node = &mut *tree;
         for p in parts {
-            node = child(node, p);
+            node = node.child(p);
         }
         if positional {
             kind.inclusion = true;
-            node.push((format!("{last}.$"), PNode::Bool(true)));
+            node.fields.push((format!("{last}.$"), PNode::Bool(true)));
             continue;
         }
         let value = match v {
@@ -2062,7 +2081,7 @@ fn build(
                 }
             },
             Bson::Document(d) if !d.is_empty() => {
-                let sub = child(node, last);
+                let sub = node.child(last);
                 build(d, mode, depth, sub, kind)?;
                 continue;
             }
@@ -2072,10 +2091,7 @@ fn build(
                 PNode::Expr(other.clone())
             }
         };
-        match node.iter().position(|(k, _)| k == last) {
-            Some(at) => node[at].1 = value,
-            None => node.push((last.to_string(), value)),
-        }
+        *node.field(last, || PNode::Bool(true)) = value;
     }
     Some(())
 }
@@ -2084,7 +2100,7 @@ fn emit(tree: &[(String, PNode)]) -> Option<Document> {
     tree.iter()
         .map(|(k, v)| {
             let value = match v {
-                PNode::Sub(sub) => Bson::Document(emit(sub)?),
+                PNode::Sub(sub) => Bson::Document(emit(&sub.fields)?),
                 PNode::Bool(b) => Bson::Boolean(*b),
                 PNode::Slice(Bson::Array(_)) => {
                     Bson::Array(vec![lit(Bson::Int32(1)), lit(Bson::Int32(1))])
@@ -2107,9 +2123,10 @@ fn emit(tree: &[(String, PNode)]) -> Option<Document> {
 }
 
 fn projection(spec: &Document, mode: Mode) -> Option<Document> {
-    let mut tree = Vec::new();
+    let mut tree = PTree::default();
     let mut kind = Kind::default();
     build(spec, mode, 0, &mut tree, &mut kind)?;
+    let mut tree = tree.fields;
     if kind.inclusion && kind.exclusion && mode != Mode::AddFields {
         return None;
     }
@@ -2142,7 +2159,7 @@ fn node_order(tree: &mut [(String, PNode)], inclusion: bool) {
     tree.sort_by_key(rank);
     for (_, v) in tree.iter_mut() {
         if let PNode::Sub(sub) = v {
-            node_order(sub, inclusion);
+            node_order(&mut sub.fields, inclusion);
         }
     }
 }

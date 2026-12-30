@@ -141,6 +141,9 @@ pub enum ParamKind {
     Enum(&'static [&'static str]),
 }
 
+/// How much of one attribute a log line shows, in KB: mongod's
+/// `maxLogSizeKB`.
+pub(crate) const MAX_LOG_SIZE_KB: &str = "maxLogSizeKB";
 /// Whether `buildInfo` answers before a login (`--auth`): mongod's
 /// `buildInfoAuthMode`, `requiresAuth` by default.
 pub(crate) const BUILD_INFO_AUTH_MODE: &str = "buildInfoAuthMode";
@@ -150,6 +153,9 @@ const BUILD_INFO_AUTH_MODES: &[&str] = &["requiresAuth", "allowedPreAuth"];
 /// `(name, kind)` for every runtime-settable parameter.
 const SETTABLE: &[(&str, ParamKind)] = &[
     ("logLevel", ParamKind::LogLevel),
+    // How much of an attribute a log line shows (`crate::logbuf`), read for
+    // every line, so it is also kept in an atomic beside the stored value.
+    (MAX_LOG_SIZE_KB, ParamKind::Int32AtLeast(0)),
     // Read by the `--auth` gate for every `buildInfo` before a login.
     (BUILD_INFO_AUTH_MODE, ParamKind::Enum(BUILD_INFO_AUTH_MODES)),
     // mongod's FTDC sampling (`crate::ftdc`), read by the collector on
@@ -382,6 +388,12 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         "internalQuerySpillingMinAvailableDiskSpaceBytes",
         ParamKind::Int64AtLeast(0),
     ),
+    // `$firstN`, `$topN` and their kin: an int, and settable at startup and
+    // at runtime (mongod 8.2.12, 2026-12-29).
+    (
+        "internalQueryTopNAccumulatorBytes",
+        ParamKind::IntAbove(0, true),
+    ),
     // The SBE `$group`'s budget, settable at runtime and at startup on
     // mongod 8.2.11 (measured 2026-11-18, RM-612).
     (
@@ -604,6 +616,9 @@ impl ServerParams {
         }
         if let (YIELD_ITERATIONS, Bson::Int32(n)) = (name, &value) {
             secantus_core::deadline::set_yield_iterations(*n);
+        }
+        if let (MAX_LOG_SIZE_KB, Bson::Int32(kb)) = (name, &value) {
+            crate::logbuf::set_max_attr_kb(*kb);
         }
         self.set(name, value);
     }
@@ -927,6 +942,66 @@ pub const WRITE_PERIODIC_NOOPS: &str = "writePeriodicNoops";
 /// mongod's `periodicNoopIntervalSecs`, 1 to 10, default 10, startup only.
 pub const PERIODIC_NOOP_INTERVAL: &str = "periodicNoopIntervalSecs";
 
+/// Whether the process keeps the umask it was started with, startup only.
+pub const HONOR_SYSTEM_UMASK: &str = "honorSystemUmask";
+/// The umask the process sets otherwise, startup only.
+pub const PROCESS_UMASK: &str = "processUmask";
+/// `processUmask`'s default: what the server creates is its user's alone.
+pub const DEFAULT_UMASK: i32 = 0o077;
+
+/// The umask a server started with `params` sets, `None` for the one it was
+/// started with. mongod sets one before it creates a file, so its data, its
+/// spill files and its log are private to its user (8.2.12, 2026-12-30).
+pub fn startup_umask(params: &[(String, Bson)]) -> Option<i32> {
+    let last = |name: &str| params.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v);
+    if last(HONOR_SYSTEM_UMASK) == Some(&Bson::Boolean(true)) {
+        return None;
+    }
+    Some(match last(PROCESS_UMASK) {
+        Some(Bson::Int32(mask)) => *mask,
+        _ => DEFAULT_UMASK,
+    })
+}
+
+fn umasks_together() -> String {
+    format!("{HONOR_SYSTEM_UMASK} and {PROCESS_UMASK} may not be specified together")
+}
+
+/// One of the two umask parameters: an octal number of the group's and the
+/// others' bits, or a boolean, and not both (mongod 8.2.12, 2026-12-30).
+fn startup_umask_parameter(
+    name: &str,
+    value: &str,
+    earlier: &[(String, Bson)],
+) -> Result<Bson, String> {
+    if name == HONOR_SYSTEM_UMASK {
+        return match value {
+            "true" | "1" => Ok(Bson::Boolean(true)),
+            "false" | "0" => Ok(Bson::Boolean(false)),
+            _ => Err(format!("{name} must be 'true' or 'false'")),
+        };
+    }
+    if startup_umask(earlier).is_none() {
+        return Err(umasks_together());
+    }
+    // As `strtol` reads it: blanks and a sign may come first, and nothing at
+    // all is 0.
+    let unsigned = value.trim_ascii_start();
+    let digits = unsigned.strip_prefix(['+', '-']).unwrap_or(unsigned);
+    let octal = digits.bytes().all(|b| (b'0'..=b'7').contains(&b));
+    if !octal || (digits.is_empty() && !value.is_empty()) {
+        return Err(format!("'{value}' is not a valid octal value"));
+    }
+    let mask = match digits.trim_start_matches('0') {
+        "" => Some(0),
+        d => i32::from_str_radix(d, 8)
+            .ok()
+            .filter(|m| m & !DEFAULT_UMASK == 0 && !unsigned.starts_with('-')),
+    };
+    mask.map(Bson::Int32)
+        .ok_or_else(|| format!("'{value}' attempted to set invalid umask bits"))
+}
+
 /// Parse one `--setParameter name=value`, refusing as mongod 8.2.11 refuses
 /// at startup (measured 2026-10-27): a name it does not know is `Unknown
 /// --setParameter 'name'`, a whole number as [`startup_integer`] does, a
@@ -955,6 +1030,17 @@ pub fn parse_startup_parameter(
         return crate::admission::execution::parse_startup(name, value, test_commands, &current)
             .map(|v| (name.to_string(), v))
             .map_err(|why: String| bad(why.as_str()));
+    }
+    if name == HONOR_SYSTEM_UMASK || name == PROCESS_UMASK {
+        let parsed = startup_umask_parameter(name, value, earlier).map_err(|why| bad(&why))?;
+        // mongod reads the two in this order, so names the second.
+        if parsed == Bson::Boolean(true) && earlier.iter().any(|(n, _)| n == PROCESS_UMASK) {
+            return Err(format!(
+                "Bad value for parameter \"{PROCESS_UMASK}\": {}",
+                umasks_together()
+            ));
+        }
+        return Ok((name.to_string(), parsed));
     }
     if name == "timeseriesIdleBucketExpiryMemoryUsageThreshold" {
         // A long, any sign (mongod 8.2.11, 2026-11-27).
@@ -1000,6 +1086,7 @@ pub fn parse_startup_parameter(
         || name == crate::ftdc_file::CAPTURE_FREQUENCY
         || name == YIELD_PERIOD_MS
         || name == YIELD_ITERATIONS
+        || name == MAX_LOG_SIZE_KB
     {
         // An int of at least its runtime minimum (mongod 8.2.11, 2026-11-30;
         // the yield period 2026-12-01).
@@ -1528,6 +1615,7 @@ pub fn set_parameter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
                         s.query_stats.set_sample_rate(*rate);
                     }
                 }
+                (MAX_LOG_SIZE_KB, Bson::Int32(kb)) => crate::logbuf::set_max_attr_kb(*kb),
                 ("notablescan", Bson::Boolean(on)) => {
                     if let Some(s) = store.as_ref() {
                         s.notablescan
@@ -2365,6 +2453,42 @@ mod tests {
             startup_integer::<i64>("-9223372036854775809"),
             Err("Overflow")
         );
+    }
+
+    #[test]
+    fn a_startup_umask_is_the_others_bits_alone() {
+        let parse = |v: &str| parse_startup_parameter(&format!("{PROCESS_UMASK}={v}"), false, &[]);
+        for (value, mask) in [
+            ("027", 0o27),
+            ("0027", 0o27),
+            ("23", 0o23),
+            ("", 0),
+            ("-0", 0),
+            (" +7", 7),
+        ] {
+            let parsed = parse(value).unwrap();
+            assert_eq!(parsed.1, Bson::Int32(mask));
+            assert_eq!(startup_umask(&[parsed]), Some(mask));
+        }
+        for (value, why) in [
+            ("177", "'177' attempted to set invalid umask bits"),
+            ("-1", "'-1' attempted to set invalid umask bits"),
+            (" ", "' ' is not a valid octal value"),
+            ("8", "'8' is not a valid octal value"),
+            ("abc", "'abc' is not a valid octal value"),
+        ] {
+            assert_eq!(
+                parse(value),
+                Err(format!(
+                    "Bad value for parameter \"{PROCESS_UMASK}\": {why}"
+                ))
+            );
+        }
+        assert_eq!(startup_umask(&[]), Some(0o77));
+        let honor =
+            parse_startup_parameter(&format!("{HONOR_SYSTEM_UMASK}=1"), false, &[]).unwrap();
+        assert_eq!(startup_umask(std::slice::from_ref(&honor)), None);
+        assert!(parse_startup_parameter(&format!("{PROCESS_UMASK}=027"), false, &[honor]).is_err());
     }
 
     #[test]

@@ -272,8 +272,16 @@ driver may require an upgrade. For more details see \
 https://dochub.mongodb.org/core/legacy-opcode-removal";
 /// The error code that accompanies [`OP_GET_MORE_REMOVED_ERRMSG`].
 pub const OP_GET_MORE_REMOVED_CODE: i32 = 5739101;
+/// The `$err` text mongod 8.2.12 answers an `OP_QUERY` that is not a command
+/// with, under [`OP_GET_MORE_REMOVED_CODE`] too.
+pub const OP_QUERY_REMOVED_ERRMSG: &str = "OP_QUERY is no longer supported. The client driver \
+may require an upgrade. For more details see \
+https://dochub.mongodb.org/core/legacy-opcode-removal";
 /// `OP_REPLY` response flag: the query failed (`QueryFailure`).
 pub const OP_REPLY_FLAG_QUERY_FAILURE: u32 = 1 << 1;
+/// `OP_REPLY` response flag mongod sets on every command's reply
+/// (`AwaitCapable`), a refusal's included.
+pub const OP_REPLY_FLAG_AWAIT_CAPABLE: u32 = 1 << 3;
 
 /// The `OP_MSG` flag bits a receiver must understand: the low 16. mongod
 /// refuses a message with any it does not know, where the high 16 are

@@ -472,6 +472,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // bucket's `control.count` on mongod (RM-719).
     if let (Ok(storage), Some(c)) = (ctx.storage(), coll.as_deref()) {
         crate::agg_stream::count_bucket_controls(storage, &ctx.db_name, c, &mut pipeline);
+        let options = storage.get_collection_options(&ctx.db_name, c).ok();
+        if let Some(fields) = options.and_then(|o| crate::timeseries::Fields::of(&o)) {
+            crate::explain::ts_engine::absorb_sort(&mut pipeline, &fields);
+        }
     }
     // A `$geoNear` over a time-series collection must name its `key`:
     // mongod refuses it while it optimizes, 5892921 (RM-1045).

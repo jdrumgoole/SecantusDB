@@ -37,8 +37,9 @@ use bson::{doc, Bson, Document};
 
 use crate::fallback::Fallback;
 use crate::group::{
-    const_add, finalize, gkey, merging_acc, nelem_result, topn_kept, update_extreme, Acc, Capped,
-    ConstSum, NElemKind, Num, TopNKind, Width,
+    check_n_memory, const_add, count_n_memory, finalize, gkey, merging_acc, nelem_result,
+    nelem_take, topn_kept, topn_take, update_extreme, Acc, Capped, ConstSum, NElemKind, NHost, Num,
+    TopNKind, Welford, Width,
 };
 use crate::summation::DoubleDoubleSum;
 use crate::{decimal, memlimit, order, spill_file};
@@ -355,9 +356,8 @@ fn merge_state(acc: Acc) -> R<Option<Bson>> {
         }
         Acc::MergeObjects(d) => Bson::Document(d),
         // Welford's running state, as `AccumulatorStdDev` keeps it.
-        Acc::StdDev { values, .. } => {
-            let (count, mean, m2) = welford(&values);
-            Bson::Document(doc! { "m2": m2, "mean": mean, "count": count })
+        Acc::StdDev { state, .. } => {
+            Bson::Document(doc! { "m2": state.m2, "mean": state.mean, "count": state.count })
         }
         // mongod's t-digest, serialized (RM-613).
         Acc::Percentile { mut digest, .. } => doubles(digest.serialize()),
@@ -391,29 +391,13 @@ fn merge_state(acc: Acc) -> R<Option<Bson>> {
     }))
 }
 
-/// `AccumulatorStdDev::processInternal` over `values`: (count, mean, m2).
-fn welford(values: &[f64]) -> (i64, f64, f64) {
-    let (mut count, mut mean, mut m2) = (0i64, 0.0f64, 0.0f64);
-    for &x in values {
-        count += 1;
-        let delta = x - mean;
-        if delta != 0.0 {
-            mean += delta / count as f64;
-            m2 += delta * (x - mean);
-        }
-    }
-    (count, mean, m2)
-}
-
 /// An accumulator merging spilled states.
 enum Merging {
     Acc(Acc),
     /// `$stdDevPop` / `$stdDevSamp`'s Welford state.
     StdDev {
         pop: bool,
-        count: i64,
-        mean: f64,
-        m2: f64,
+        state: Welford,
     },
 }
 
@@ -424,9 +408,7 @@ impl Merging {
             "$sum" | "$count" => Merging::Acc(Acc::Sum(Num::zero())),
             "$stdDevPop" | "$stdDevSamp" => Merging::StdDev {
                 pop: op == "$stdDevPop",
-                count: 0,
-                mean: 0.0,
-                m2: 0.0,
+                state: Welford::default(),
             },
             _ => Merging::Acc(merging_acc(op, arg, vars)?),
         })
@@ -440,29 +422,16 @@ impl Merging {
             _ => Err(bad()),
         };
         match self {
-            Merging::StdDev {
-                count, mean, m2, ..
-            } => {
+            Merging::StdDev { state: held, .. } => {
                 let Some(Bson::Document(d)) = state else {
                     return Err(bad());
                 };
-                let (Ok(m2_in), Ok(mean_in), Ok(count_in)) =
+                let (Ok(m2), Ok(mean), Ok(count)) =
                     (d.get_f64("m2"), d.get_f64("mean"), d.get_i64("count"))
                 else {
                     return Err(bad());
                 };
-                if count_in == 0 {
-                    return Ok(());
-                }
-                let delta = mean_in - *mean;
-                let new_count = count_in + *count;
-                if delta != 0.0 {
-                    *mean =
-                        ((*count as f64 * *mean) + (count_in as f64 * mean_in)) / new_count as f64;
-                    *m2 += delta * delta * (*count as f64 * count_in as f64 / new_count as f64);
-                }
-                *m2 += m2_in;
-                *count = new_count;
+                held.merge(Welford { count, mean, m2 });
             }
             Merging::Acc(acc) => match acc {
                 Acc::Sum(n) => apply_partial_sum(n, &array(state)?)?,
@@ -522,8 +491,18 @@ impl Merging {
                         .ok_or_else(bad)?;
                     digest.combine(&f).ok_or_else(bad)?
                 }
-                Acc::NElem { vals, .. } => vals.extend(array(state)?),
-                Acc::TopN { dirs, items, .. } => {
+                Acc::NElem { kind, n, vals, mem } => {
+                    for v in array(state)? {
+                        nelem_take(*kind, n.unwrap_or(0), vals, mem, v)?;
+                    }
+                }
+                Acc::TopN {
+                    kind,
+                    n,
+                    dirs,
+                    items,
+                    mem,
+                } => {
                     let single = dirs.len() == 1;
                     for item in array(state)? {
                         let Bson::Document(mut d) = item else {
@@ -539,7 +518,7 @@ impl Merging {
                             key if single => vec![key],
                             _ => return Err(bad()),
                         };
-                        items.push((keys, output));
+                        topn_take(*kind, n.unwrap_or(1), dirs, items, mem, (keys, output))?;
                     }
                 }
                 Acc::Count(_) | Acc::StdDev { .. } | Acc::Script => return Err(bad()),
@@ -554,21 +533,7 @@ impl Merging {
         match self {
             Merging::Acc(Acc::Avg(Some((_, 0)))) => (Acc::Avg(None), None),
             Merging::Acc(acc) => (acc, None),
-            Merging::StdDev { pop, count, m2, .. } => {
-                let adjusted = if pop { count } else { count - 1 };
-                let answer = if adjusted <= 0 {
-                    Bson::Null
-                } else {
-                    Bson::Double((m2 / adjusted as f64).sqrt())
-                };
-                (
-                    Acc::StdDev {
-                        values: Vec::new(),
-                        pop,
-                    },
-                    Some(answer),
-                )
-            }
+            Merging::StdDev { pop, state } => (Acc::StdDev { state, pop }, None),
         }
     }
 }
@@ -748,6 +713,9 @@ impl ClassicMerge {
             for (m, s) in merging.iter_mut().zip(states) {
                 crate::deadline::check_memory()?;
                 m.merge(s)?;
+                if let Merging::Acc(acc) = m {
+                    check_n_memory(acc, NHost::Group)?;
+                }
             }
             reader.advance(&self.shape, self.accs.len())?;
         }
@@ -841,7 +809,7 @@ fn spill_sbe(ids: Vec<Bson>, states: Vec<Vec<Acc>>, spills: &mut Spills, held: u
         return Err(io_error("create the directory for", &dir, e));
     }
     let path = spill_path(&dir);
-    let file = File::create(&path).map_err(|e| io_error("create", &path, e))?;
+    let file = memlimit::create_spill_file(&path).map_err(|e| io_error("create", &path, e))?;
     // Registered before anything is written, so a failure below removes it.
     spills.runs.push(Run {
         path: path.clone(),
@@ -1072,6 +1040,7 @@ impl SbeMerge {
                     for (acc, other) in into.iter_mut().zip(accs) {
                         crate::deadline::check_memory()?;
                         merge_acc(acc, other)?;
+                        check_n_memory(acc, NHost::Group)?;
                     }
                     (kept, into)
                 }
@@ -1266,14 +1235,18 @@ fn acc_to_doc(acc: Acc) -> R<Document> {
         Acc::ConcatArrays(c) => capped_to_doc("concatArrays", c),
         Acc::SetUnion(c) => capped_to_doc("setUnion", c),
         Acc::MergeObjects(d) => doc! { "t": "mergeObjects", "v": d },
-        Acc::StdDev { values, pop } => doc! { "t": "stdDev", "v": doubles(values), "p": pop },
+        Acc::StdDev { state, pop } => doc! {
+            "t": "stdDev", "c": state.count, "a": state.mean, "s": state.m2, "p": pop,
+        },
         Acc::Percentile {
             is_median,
             ps,
-            values,
+            mut digest,
             ..
         } => {
-            let mut d = doc! { "t": "percentile", "m": is_median, "v": doubles(values) };
+            let mut d = doc! {
+                "t": "percentile", "m": is_median, "v": doubles(digest.serialize()),
+            };
             if let Some(ps) = ps {
                 d.insert("ps", doubles(ps));
             }
@@ -1301,6 +1274,12 @@ fn acc_to_doc(acc: Acc) -> R<Document> {
 }
 
 fn acc_from_doc(d: &Document) -> R<Acc> {
+    let mut acc = acc_state_from_doc(d)?;
+    count_n_memory(&mut acc);
+    Ok(acc)
+}
+
+fn acc_state_from_doc(d: &Document) -> R<Acc> {
     let t = d.get_str("t").map_err(|_| Fallback::Defer)?;
     let n = || d.get_document("n").map_err(|_| Fallback::Defer);
     let v = || d.get("v").cloned();
@@ -1326,7 +1305,11 @@ fn acc_from_doc(d: &Document) -> R<Acc> {
             Acc::MergeObjects(d.get_document("v").map_err(|_| Fallback::Defer)?.clone())
         }
         "stdDev" => Acc::StdDev {
-            values: doubles_of(d, "v")?,
+            state: Welford {
+                count: d.get_i64("c").map_err(|_| Fallback::Defer)?,
+                mean: d.get_f64("a").map_err(|_| Fallback::Defer)?,
+                m2: d.get_f64("s").map_err(|_| Fallback::Defer)?,
+            },
             pop: d.get_bool("p").map_err(|_| Fallback::Defer)?,
         },
         "percentile" => Acc::Percentile {
@@ -1335,14 +1318,12 @@ fn acc_from_doc(d: &Document) -> R<Acc> {
                 Some(_) => Some(doubles_of(d, "ps")?),
                 None => None,
             },
-            values: doubles_of(d, "v")?,
+            values: None,
             digest: {
-                // This server's own SBE record keeps the values: the digest is
-                // fed them again in the order they were written.
                 let mut digest = crate::tdigest::TDigest::new();
-                for v in doubles_of(d, "v")? {
-                    digest.incorporate(v);
-                }
+                digest
+                    .combine(&doubles_of(d, "v")?)
+                    .ok_or(Fallback::Defer)?;
                 digest
             },
         },
@@ -1434,14 +1415,11 @@ fn merge_acc(into: &mut Acc, other: Acc) -> R<()> {
                 a.insert(k, v);
             }
         }
-        (Acc::StdDev { values: a, .. }, Acc::StdDev { values: b, .. }) => a.extend(b),
+        (Acc::StdDev { state: a, .. }, Acc::StdDev { state: b, .. }) => a.merge(b),
         (
-            Acc::Percentile {
-                ps, values, digest, ..
-            },
+            Acc::Percentile { ps, digest, .. },
             Acc::Percentile {
                 ps: ps2,
-                values: v2,
                 digest: mut d2,
                 ..
             },
@@ -1449,12 +1427,11 @@ fn merge_acc(into: &mut Acc, other: Acc) -> R<()> {
             if ps.is_none() {
                 *ps = ps2;
             }
-            values.extend(v2);
             d2.serialize();
             digest.merge_digest(&d2);
         }
         (
-            Acc::NElem { n, vals, .. },
+            Acc::NElem { kind, n, vals, mem },
             Acc::NElem {
                 n: n2, vals: v2, ..
             },
@@ -1462,10 +1439,18 @@ fn merge_acc(into: &mut Acc, other: Acc) -> R<()> {
             if n.is_none() {
                 *n = n2;
             }
-            vals.extend(v2);
+            for v in v2 {
+                nelem_take(*kind, n.unwrap_or(0), vals, mem, v)?;
+            }
         }
         (
-            Acc::TopN { n, dirs, items, .. },
+            Acc::TopN {
+                kind,
+                n,
+                dirs,
+                items,
+                mem,
+            },
             Acc::TopN {
                 n: n2,
                 dirs: d2,
@@ -1479,7 +1464,9 @@ fn merge_acc(into: &mut Acc, other: Acc) -> R<()> {
             if dirs.is_empty() {
                 *dirs = d2;
             }
-            items.extend(i2);
+            for item in i2 {
+                topn_take(*kind, n.unwrap_or(1), dirs, items, mem, item)?;
+            }
         }
         _ => return Err(Fallback::Defer),
     }
@@ -1582,17 +1569,15 @@ mod tests {
             let report = memlimit::report();
             assert!(report.used_disk && report.group_spills > 1, "{report:?}");
             // Same groups, every accumulator merged to the same answer --
-            // but a classic `$stdDevPop`, which mongod merges by the parallel
-            // algorithm from each run's Welford state, to its last digits.
+            // but `$stdDevPop`, which mongod merges by the parallel algorithm
+            // from each run's Welford state, to its last digits.
             let mut whole = by_key(whole);
             let mut merged = spilled.clone();
-            if !sbe {
-                for (w, m) in whole.iter_mut().zip(merged.iter_mut()) {
-                    let (a, b) = (w.get_f64("sd").unwrap(), m.get_f64("sd").unwrap());
-                    assert!((a - b).abs() <= a.abs() * 1e-13, "{a} {b}");
-                    w.insert("sd", 0.0);
-                    m.insert("sd", 0.0);
-                }
+            for (w, m) in whole.iter_mut().zip(merged.iter_mut()) {
+                let (a, b) = (w.get_f64("sd").unwrap(), m.get_f64("sd").unwrap());
+                assert!((a - b).abs() <= a.abs() * 1e-13, "{a} {b}");
+                w.insert("sd", 0.0);
+                m.insert("sd", 0.0);
             }
             assert_eq!(whole, merged, "sbe: {sbe}");
             // In key order, as mongod returns a spilled group.

@@ -294,6 +294,55 @@ impl Storage {
         self.rebuild_indexes_of(db, coll, false).map(|_| ())
     }
 
+    /// Write `entries` to the emptied `_id` index `table`, in one
+    /// transaction. The first document with an `_id` keeps it; the number of
+    /// later ones is returned.
+    fn write_id_entries(
+        &self,
+        session: &Session,
+        table: &str,
+        db: &str,
+        coll: &str,
+        entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<u64> {
+        begin_untimestamped(session, self.timestamped)?;
+        let written = (|| -> Result<u64> {
+            let cur = session.open_cursor(table, None)?;
+            let mut duplicates = 0u64;
+            for (key, value) in entries {
+                cur.set_key_u(key);
+                match cur.search() {
+                    Ok(()) => {
+                        duplicates += 1;
+                        continue;
+                    }
+                    Err(e) if e.is_not_found() => {}
+                    Err(e) => return Err(e.into()),
+                }
+                cur.set_key_u(key);
+                cur.set_value_u(value);
+                cur.insert()?;
+                self.sizes.adjust(
+                    session,
+                    db,
+                    coll,
+                    Delta::entries(ID_INDEX_NAME, key.len() as i64),
+                );
+            }
+            Ok(duplicates)
+        })();
+        match written {
+            Ok(duplicates) => {
+                commit_untimestamped(session)?;
+                Ok(duplicates)
+            }
+            Err(e) => {
+                session.rollback_transaction(None)?;
+                Err(e)
+            }
+        }
+    }
+
     fn rebuild_indexes_of(&self, db: &str, coll: &str, with_id: bool) -> Result<u64> {
         let _planner = PlannerScope::new();
         note_planner_write();
@@ -356,59 +405,31 @@ impl Storage {
                 }
             }
         }
-        let mut rows: Vec<(RecordId, Document)> = Vec::new();
-        if id_table.is_some() {
-            self.visit_docs(&session, db, coll, |recordid, blob| {
-                rows.push((recordid.clone(), decode_doc(blob)?));
+        // The documents are read in one session and their entries written in
+        // another, a chunk at a time: a collection larger than memory must
+        // still be repairable (#2921).
+        let mut duplicates = 0u64;
+        if let Some(table) = &id_table {
+            let shape = self.id_shape(&session, db, coll)?;
+            let reader = self.conn.open_session()?;
+            let mut chunk: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            self.visit_docs(&reader, db, coll, |recordid, blob| {
+                let doc = decode_doc(blob)?;
+                // A clustered collection has no `_id_` table to rebuild.
+                let Some(long) = recordid.as_long() else {
+                    return Ok(());
+                };
+                let entry = shape
+                    .id_entry(doc.get("_id").unwrap_or(&Bson::Null), long)
+                    .map_err(|_| StorageError::UnsupportedId)?;
+                chunk.push((entry.key, entry.value));
+                if chunk.len() >= PURGE_CHUNK_MAX_ROWS {
+                    duplicates += self.write_id_entries(&session, table, db, coll, &chunk)?;
+                    chunk.clear();
+                }
                 Ok(())
             })?;
-        }
-        let shape = self.id_shape(&session, db, coll)?;
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
-        let mut duplicates = 0u64;
-        for chunk in rows.chunks(PURGE_CHUNK_MAX_ROWS) {
-            begin_untimestamped(&session, self.timestamped)?;
-            let written = (|| -> Result<u64> {
-                let Some(table) = &id_table else {
-                    return Ok(0);
-                };
-                let cur = session.open_cursor(table, None)?;
-                let mut dup = 0u64;
-                for (recordid, doc) in chunk {
-                    let id = doc.get("_id").unwrap_or(&Bson::Null);
-                    // A clustered collection has no `_id_` table to rebuild.
-                    let Some(long) = recordid.as_long() else {
-                        continue;
-                    };
-                    let entry = shape
-                        .id_entry(id, long)
-                        .map_err(|_| StorageError::UnsupportedId)?;
-                    if !seen.insert(entry.key.clone()) {
-                        dup += 1;
-                        continue;
-                    }
-                    cur.set_key_u(&entry.key);
-                    cur.set_value_u(&entry.value);
-                    cur.insert()?;
-                    self.sizes.adjust(
-                        &session,
-                        db,
-                        coll,
-                        Delta::entries(ID_INDEX_NAME, entry.key.len() as i64),
-                    );
-                }
-                Ok(dup)
-            })();
-            match written {
-                Ok(dup) => {
-                    commit_untimestamped(&session)?;
-                    duplicates += dup;
-                }
-                Err(e) => {
-                    session.rollback_transaction(None)?;
-                    return Err(e);
-                }
-            }
+            duplicates += self.write_id_entries(&session, table, db, coll, &chunk)?;
         }
 
         // Every other index, as a build makes one:

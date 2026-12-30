@@ -225,6 +225,7 @@ command-line only.
 | `--host HOST`, `--bind_ip HOST` | `[server] host` | `127.0.0.1` | Bind address. A comma list binds each IPv4 address, as `mongod` does without `--ipv6`. |
 | `--bind_ip_all` | — | off | Bind every IPv4 address (`--bind_ip '*'`), as `mongod`'s does. It wins over `--bind_ip`. |
 | `--port N` | `[server] port` | `27017` | TCP port. `0` picks a free port and prints it on the ready line. |
+| `--maxConns N` | `[server] max_conns` | 80% of half the open-file limit, or of one per 64 KiB of memory if that is less | Connections open at once, at least 5. One more is closed without an answer, and `serverStatus().connections.rejected` counts it. The default is also the most it can be. |
 | `--storage-path PATH`, `--dbpath PATH` | `[server] storage_path` | `./secantus-data` | The data directory. Created if missing. |
 | `--auth` | `[server] auth` | off | Require authentication. See [Authentication](authentication.md). |
 | `--standalone` | `[server] standalone` | off | Answer `hello` as a standalone, not as the single-node `secantus` replica set. Change streams and transactions need the default. |

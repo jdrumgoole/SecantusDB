@@ -8,7 +8,7 @@
 
 use bson::{doc, Bson, Document};
 
-use crate::CommandContext;
+use crate::{CommandContext, CommandError};
 
 use super::shape;
 
@@ -23,15 +23,19 @@ pub(super) fn fill(
     stage: &Document,
     listed: &mut Document,
     behind: Option<&Behind>,
-) {
+) -> Result<(), CommandError> {
     let db = ctx.db_name.clone();
     if let Ok(facets) = stage.get_document("$facet") {
         facet(ctx, target, input, options, facets, listed, &db);
     } else if let Ok(spec) = stage.get_document("$unionWith") {
         union_with(ctx, options, spec, listed, &db);
     } else if let Ok(spec) = stage.get_document("$lookup") {
-        lookup(ctx, target, input, options, spec, listed, behind);
+        lookup(ctx, target, input, options, spec, listed, behind)?;
     }
+    // The runs above answer with what they counted: one that `killOp` or
+    // `maxTimeMS` stopped is the explain's own failure (#3069).
+    secantus_core::deadline::poll_now()?;
+    Ok(())
 }
 
 /// What the stages behind a `$lookup` whose matches an `$unwind` takes one by
@@ -296,13 +300,13 @@ fn lookup(
     spec: &Document,
     listed: &mut Document,
     behind: Option<&Behind>,
-) {
+) -> Result<(), CommandError> {
     // The equality form has no pipeline: the join's `$match` is all it runs.
     let no_pipeline = Vec::new();
     let pipeline = match spec.get_array("pipeline") {
         Ok(p) => p,
         Err(_) if spec.contains_key("localField") => &no_pipeline,
-        Err(_) => return,
+        Err(_) => return Ok(()),
     };
     let documents = pipeline
         .first()
@@ -313,10 +317,10 @@ fn lookup(
         listed.insert("totalKeysExamined", Bson::Int64(0));
         listed.insert("collectionScans", Bson::Int64(0));
         listed.insert("indexesUsed", Bson::Array(Vec::new()));
-        return;
+        return Ok(());
     }
     let Ok(from) = spec.get_str("from") else {
-        return;
+        return Ok(());
     };
     let let_spec = spec.get_document("let").ok();
     let join = match (spec.get_str("localField"), spec.get_str("foreignField")) {
@@ -349,6 +353,8 @@ fn lookup(
     let mut examined = Examined::default();
     let (mut nth, all) = (0, runs.len());
     for run in runs {
+        // One run for each outer document, and a nested `$lookup` multiplies.
+        secantus_core::deadline::poll_now()?;
         let mut stages = pipeline.clone();
         let mut lets = Document::new();
         if let Some(doc) = &run {
@@ -385,7 +391,7 @@ fn lookup(
         }
         let cmd = doc! { "explain": inner, "verbosity": "executionStats" };
         let Ok(reply) = super::explain_reply(&cmd, ctx) else {
-            return;
+            return Ok(());
         };
         let stats = reply
             .get_array("stages")
@@ -396,7 +402,7 @@ fn lookup(
             .and_then(|c| c.get_document("executionStats").ok())
             .or_else(|| reply.get_document("executionStats").ok());
         let Some(stats) = stats else {
-            return;
+            return Ok(());
         };
         let last = reply.get_array("stages").ok().and_then(|s| s.last());
         let found = last
@@ -431,6 +437,7 @@ fn lookup(
         "indexesUsed",
         Bson::Array(examined.indexes.into_iter().map(Bson::String).collect()),
     );
+    Ok(())
 }
 
 /// Whether what `pipeline` finds in `from` first is small enough to be kept

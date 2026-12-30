@@ -105,10 +105,16 @@ class Tab:
     page: Any
     #: `(method, path, status)` of every request that was not a GET.
     writes: list[tuple[str, str, int]] = field(default_factory=list)
-    #: Request headers of those, in the same order.
-    write_headers: list[dict[str, str]] = field(default_factory=list)
+    #: Those requests, in the same order.
+    requests: list[Any] = field(default_factory=list)
     #: Uncaught script errors and dialogs: any one fails the test.
     faults: list[str] = field(default_factory=list)
+
+    def write_headers(self, i: int) -> dict[str, str]:
+        """The headers of the write `writes[i]`. Read here and not as its
+        response arrives: Playwright asks the browser for them, and the test
+        ran on meanwhile, past a write whose headers were not there yet."""
+        return self.requests[i].all_headers()
 
 
 @pytest.fixture
@@ -125,7 +131,7 @@ def tab(chromium: Any) -> Iterator[Tab]:
         if request.method != "GET":
             path = "/" + request.url.split("/", 3)[3]
             this.writes.append((request.method, path, response.status))
-            this.write_headers.append(request.all_headers())
+            this.requests.append(request)
 
     def on_dialog(dialog: Any) -> None:
         this.faults.append(f"dialog: {dialog.message}")
@@ -186,8 +192,8 @@ def test_a_form_creates_a_collection(tab: Tab, console: Server) -> None:
     assert "made-in-a-browser" in tab.page.locator("table").first.inner_text()
     # What the write check has to accept, pinned so a browser that changes it
     # is seen here: the origin is hidden on a no-referrer page.
-    assert tab.write_headers[0].get("sec-fetch-site") == "same-origin"
-    assert tab.write_headers[0].get("origin") in ("null", console.base)
+    assert tab.write_headers(0).get("sec-fetch-site") == "same-origin"
+    assert tab.write_headers(0).get("origin") in ("null", console.base)
 
 
 def test_the_insert_page_inserts_documents(tab: Tab, console: Server) -> None:
@@ -221,7 +227,7 @@ def test_the_edit_modal_saves_a_document(tab: Tab, console: Server) -> None:
     row(tab, "edited in a browser").wait_for()
 
     assert [(m, s) for m, _, s in tab.writes] == [("POST", 200)], tab.writes
-    assert tab.write_headers[0].get("x-admin-token") == console.token
+    assert tab.write_headers(0).get("x-admin-token") == console.token
     assert console.client["shop"]["orders"].find_one({"_id": 1}) == {
         "_id": 1,
         "item": "edited in a browser",
@@ -270,7 +276,7 @@ def test_the_delete_modal_wants_the_id_typed(tab: Tab, console: Server) -> None:
     row(tab, "quotes in the id").wait_for(state="detached")
 
     assert [(m, s) for m, _, s in tab.writes] == [("DELETE", 200)], tab.writes
-    assert tab.write_headers[0].get("x-admin-token") == console.token
+    assert tab.write_headers(0).get("x-admin-token") == console.token
     assert console.client["shop"]["orders"].count_documents({"_id": QUOTED_ID}) == 0
     assert console.client["shop"]["orders"].count_documents({}) == 5
 
@@ -381,7 +387,7 @@ def test_the_index_form_creates_indexes_and_the_table_follows(tab: Tab, console:
     form.get_by_role("button", name="Create index").click()
     assert index_rows(tab, 2) == ["_id_", "by name"]
     assert tab.writes == [("POST", "/db/shop/indexed/indexes", 200)], tab.writes
-    assert tab.write_headers[0].get("x-admin-token") == console.token
+    assert tab.write_headers(0).get("x-admin-token") == console.token
     assert tab.page.evaluate("window.__same_page === true"), "the page was loaded again"
     assert form.locator("[name=key]").input_value() == "", "the form was not reset"
     stored = made.index_information()["by name"]
@@ -459,7 +465,7 @@ def test_an_index_is_dropped_behind_its_typed_name(tab: Tab, console: Server) ->
     drop.click()
     assert "by qty" not in index_rows(tab, 2)
     assert tab.writes == [("DELETE", "/db/shop/dropping/indexes/by%20qty", 200)], tab.writes
-    assert tab.write_headers[0].get("x-admin-token") == console.token
+    assert tab.write_headers(0).get("x-admin-token") == console.token
     assert "by qty" not in made.index_information()
 
     drop = open_drop_modal(tab, HOSTILE_INDEX)
@@ -588,7 +594,7 @@ def test_the_query_page_runs_find_aggregate_and_a_command(tab: Tab, console: Ser
     find.locator("[name=limit]").fill("3")
     run_query(tab, "find")
     assert tab.writes == [("POST", "/query/find", 200)], tab.writes
-    assert tab.write_headers[0].get("sec-fetch-site") == "same-origin"
+    assert tab.write_headers(0).get("sec-fetch-site") == "same-origin"
     # Canonical Extended JSON: every value names its type.
     assert results(tab) == [
         {"_id": {"$numberInt": str(i)}, "qty": {"$numberInt": "3"}} for i in (297, 290, 283)
@@ -1042,7 +1048,7 @@ def test_the_connections_page_kills_an_operation(tab: Tab, console: Server) -> N
         its.wait_for(state="detached")
         assert page.locator("#modal .confirm-input").count() == 0, "the modal stayed open"
         assert tab.writes == [("DELETE", f"/connections/{opid}", 200)], tab.writes
-        assert tab.write_headers[0].get("x-admin-token") == console.token
+        assert tab.write_headers(0).get("x-admin-token") == console.token
         assert waiting.ended(20), "the killed getMore did not end"
         (outcome,) = waiting.outcome
         assert isinstance(outcome, pymongo.errors.OperationFailure), outcome
@@ -1077,7 +1083,7 @@ def test_the_cursors_page_kills_a_cursor(tab: Tab, console: Server) -> None:
         its.wait_for(state="detached")
         assert [(m, s) for m, _, s in tab.writes] == [("DELETE", 200)], tab.writes
         assert tab.writes[0][1].startswith(f"/cursors/{cursor.cursor_id}?ns=ops.")
-        assert tab.write_headers[0].get("x-admin-token") == console.token
+        assert tab.write_headers(0).get("x-admin-token") == console.token
         with pytest.raises(pymongo.errors.CursorNotFound):
             list(cursor)
         # The other cursor is still listed, and still reads.
@@ -1303,7 +1309,7 @@ def test_a_user_is_created_changed_and_dropped(tab: Tab, console: Server) -> Non
     page.locator("#modal").get_by_role("button", name="Save").click()
     new.wait_for(state="detached")
     assert [(m, s) for m, _, s in tab.writes[2:]] == [("POST", 400), ("POST", 200)], tab.writes
-    assert tab.write_headers[3].get("x-admin-token") == console.token
+    assert tab.write_headers(3).get("x-admin-token") == console.token
     assert can_log_in(console, "browserusers", name, second)
     assert not can_log_in(console, "browserusers", name, first)
     assert second not in page.content()
@@ -1344,7 +1350,7 @@ def test_a_user_is_created_changed_and_dropped(tab: Tab, console: Server) -> Non
         drop.click()
     assert tab.writes[5][0::2] == ("DELETE", 200), tab.writes
     assert len(tab.writes) == 6, tab.writes
-    assert tab.write_headers[5].get("x-admin-token") == console.token
+    assert tab.write_headers(5).get("x-admin-token") == console.token
     assert client["browserusers"].command("usersInfo", 1)["users"] == []
     assert page.locator("#users-table").get_by_text("No users on this database.").count() == 1
     assert page.url == f"{console.base}/users?db=browserusers"
@@ -1411,7 +1417,7 @@ def test_a_role_is_created_changed_and_dropped(tab: Tab, console: Server) -> Non
     with page.expect_navigation():
         page.locator("#modal").get_by_role("button", name="Save").click()
     assert [(m, s) for m, _, s in tab.writes[1:]] == [("POST", 400), ("POST", 200)], tab.writes
-    assert tab.write_headers[2].get("x-admin-token") == console.token
+    assert tab.write_headers(2).get("x-admin-token") == console.token
     changed = the_role()
     assert changed["roles"] == [{"role": "readWrite", "db": "browserroles"}]
     assert changed["privileges"] == privileges
@@ -1448,7 +1454,7 @@ def test_under_auth_the_operations_pages_are_refused_and_a_user_drops_itself(
     page.locator("form[action='/logout'] button").click()
     page.wait_for_url(f"{secured.base}/login")
     del tab.writes[:]
-    del tab.write_headers[:]
+    del tab.requests[:]
 
     with pymongo.MongoClient(
         f"mongodb://root:root-pw@{secured.address}/", serverSelectionTimeoutMS=10_000
@@ -1531,7 +1537,10 @@ def test_the_maintenance_buttons_run_their_commands(tab: Tab, console: Server) -
         assert page.url.startswith(f"{console.base}/maintenance?notice=")
         assert tab.writes[-1] == ("POST", path, 303), tab.writes
     # The token went in the form, where the page put it.
-    assert all("x-admin-token" not in headers for headers in tab.write_headers)
+    assert all(
+        "x-admin-token" not in headers
+        for headers in map(tab.write_headers, range(len(tab.requests)))
+    )
 
     # A collection of this test's own: others in this file change `shop`.
     things = console.client["upkeep-tools"]["things"]
@@ -1585,7 +1594,7 @@ def test_a_database_is_dropped_behind_its_typed_name(tab: Tab, console: Server) 
         drop.click()
     assert notice(tab) == f"dropDatabase run on {HOSTILE_DB}: the server answered ok."
     assert len(tab.writes) == 1 and tab.writes[0][0] == "DELETE" and tab.writes[0][2] == 200
-    assert tab.write_headers[0].get("x-admin-token") == console.token
+    assert tab.write_headers(0).get("x-admin-token") == console.token
     assert HOSTILE_DB not in console.client.list_database_names()
     assert page.locator("#maintenance-databases tbody tr", has_text=HOSTILE_DB).count() == 0
     assert "shop" in console.client.list_database_names()

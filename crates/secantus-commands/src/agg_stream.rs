@@ -1075,6 +1075,54 @@ fn maps_one_to_one(stage: &Bson) -> bool {
     )
 }
 
+/// `stages`, which open with stages that map each document to one and leave
+/// its `time` alone, then sort by it: the same with the sort first. mongod
+/// keeps its bounded sort behind such stages, and documents of equal times
+/// come out in that sort's order (measured 8.2.12, 2026-12-30). `None` where
+/// they do not open so, and where the sort keeps only its first few: a stage
+/// that can fail must still see every document.
+fn maps_behind_time_sort(stages: &[Bson], time: &str) -> Option<Vec<Bson>> {
+    let names_time = |path: &str| root(path) == time;
+    let maps = stages
+        .iter()
+        .take_while(|s| {
+            let Some((name, spec)) = s.as_document().and_then(|d| d.iter().next()) else {
+                return false;
+            };
+            match (name.as_str(), spec) {
+                ("$set" | "$addFields", Bson::Document(set)) => !set.keys().any(|k| names_time(k)),
+                ("$unset", Bson::String(path)) => !names_time(path),
+                ("$unset", Bson::Array(paths)) => {
+                    !paths.iter().any(|p| p.as_str().is_none_or(names_time))
+                }
+                ("$project", Bson::Document(p)) if secantus_core::sbe::is_exclusion(p) => {
+                    !p.keys().any(|k| names_time(k))
+                }
+                ("$project", Bson::Document(p)) => {
+                    matches!(
+                        p.get(time),
+                        Some(Bson::Int32(1) | Bson::Int64(1) | Bson::Boolean(true))
+                    ) || p.get(time) == Some(&Bson::Double(1.0))
+                }
+                _ => false,
+            }
+        })
+        .count();
+    let (maps, rest) = stages.split_at(maps);
+    let (sort, rest) = rest.split_first()?;
+    time_sort_direction(sort, time)?;
+    if maps.is_empty() || rest.first().is_some_and(|s| stage_name(s) == "$limit") {
+        return None;
+    }
+    Some(
+        std::iter::once(sort)
+            .chain(maps)
+            .chain(rest)
+            .cloned()
+            .collect(),
+    )
+}
+
 /// A sub-pipeline split where the classic engine blocks: the stages before
 /// the first `$group`, `$count` or `$sort` that follows a stage of the
 /// classic engine (the query layer takes a `$sort` that follows only
@@ -3151,11 +3199,16 @@ fn time_series_read_in(
         // the default index's, whose order the sort on time is no bounded
         // sort of: `[$sort {m}, $match {v}, $sort {t}]` reads 300 keys and
         // 300 buckets of 300, measured 8.2.11, 2026-12-16.)
-        if !by_meta && lead > 0 && lead < hoisted.len() && hoisted[..lead].iter().all(named) {
+        let sorted = maps_behind_time_sort(&hoisted[lead..], &time);
+        if !by_meta
+            && (lead > 0 || sorted.is_some())
+            && lead < hoisted.len()
+            && hoisted[..lead].iter().all(named)
+        {
             if let Some(bounded) = bounded_sort_read(
                 storage,
                 &Ask {
-                    pipeline: &hoisted[lead..],
+                    pipeline: sorted.as_deref().unwrap_or(&hoisted[lead..]),
                     ..*ask
                 },
                 &time,
@@ -4017,11 +4070,17 @@ fn bounded_sort_read(
         }
         None => None,
     };
-    if !rest.iter().all(|s| {
-        maps_one_to_one(s)
-            || (limit.is_none() && stage_name(s) == "$skip")
-            || (limit.is_some() && (stage_name(s) == "$group" || counts_stage(s)))
-    }) {
+    // A `$group` or `$count` takes in all the sort returns, so what comes
+    // after it does not bear on the sort.
+    let blocking = rest
+        .iter()
+        .position(|s| stage_name(s) == "$group" || counts_stage(s));
+    let (rest, after) = rest.split_at(blocking.unwrap_or(rest.len()));
+    if !rest
+        .iter()
+        .all(|s| maps_one_to_one(s) || (limit.is_none() && stage_name(s) == "$skip"))
+        || !counts_blocking(after)
+    {
         return Ok(None);
     }
     // A `$natural` hint that agrees with the sort is the traversal the
@@ -4066,14 +4125,19 @@ fn bounded_sort_read(
     };
     scan.read_backward(direction < 0);
     let span_ms = scan.span_ms();
+    // The `$match`es ahead of it read theirs once the bucket is unpacked.
+    let mut filtered = Vec::new();
+    let kept = secantus_core::bounded_sort::kept_fields(&ask.pipeline[1..], time)
+        .filter(|_| rows.iter().all(|m| filter_paths(m, &mut filtered)))
+        .map(|mut kept| {
+            kept.extend(filtered.iter().map(|p| root(p).to_string()));
+            kept
+        });
+    scan.keep(kept.clone());
     // A `$group` or `$count` after the limited sort pulls every document
     // the sort emits on its first `getNext`: the sort and what maps its
     // documents one to one are a cursor of their own, which the rest reads
     // whole, as for a `$limit` ahead of a `$group` (RM-363).
-    let blocking = rest
-        .iter()
-        .position(|s| stage_name(s) == "$group" || counts_stage(s));
-    let (rest, after) = rest.split_at(blocking.unwrap_or(rest.len()));
     let stages: Vec<Bson> = std::iter::once(stage.clone())
         .chain(rest.iter().cloned())
         .collect();
@@ -4095,10 +4159,10 @@ fn bounded_sort_read(
         time: time.to_string(),
         ascending: direction > 0,
         span_ms,
-        heap: std::collections::BinaryHeap::new(),
+        held: secantus_core::bounded_sort::BoundedSorter::new(direction < 0, limit),
+        kept,
         min: None,
         done: false,
-        added: 0,
     });
     cursor.bounded_rows = rows;
     if after.is_empty() {
@@ -4114,32 +4178,6 @@ fn bounded_sort_read(
     Ok(Some(outer))
 }
 
-/// One document the bounded sorter holds.
-struct Held {
-    /// The document's time, as the sort orders it (negated when
-    /// descending), then the order it arrived in.
-    key: (i64, u64),
-    blob: Vec<u8>,
-}
-
-impl PartialEq for Held {
-    fn eq(&self, other: &Held) -> bool {
-        self.key == other.key
-    }
-}
-impl Eq for Held {}
-impl PartialOrd for Held {
-    fn partial_cmp(&self, other: &Held) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Held {
-    /// A min-heap: `BinaryHeap` pops the greatest.
-    fn cmp(&self, other: &Held) -> std::cmp::Ordering {
-        other.key.cmp(&self.key)
-    }
-}
-
 /// mongod's `BoundedSorter` (`sorter_template_defs.h`) behind
 /// `$_internalBoundedSort`: each document added gives a bound on those still
 /// to arrive, and the smallest document held is returned once it is below the
@@ -4153,11 +4191,13 @@ struct BoundedSort {
     ascending: bool,
     /// The span a bucket covers, in milliseconds.
     span_ms: i64,
-    heap: std::collections::BinaryHeap<Held>,
+    /// The fields the pipeline keeps of a document, which are what the sort
+    /// counts of it; `None`: all of them.
+    kept: Option<std::collections::BTreeSet<String>>,
+    held: secantus_core::bounded_sort::BoundedSorter,
     /// The tightest bound, in the sort's order.
     min: Option<i64>,
     done: bool,
-    added: u64,
 }
 
 impl BoundedSort {
@@ -4172,7 +4212,18 @@ impl BoundedSort {
 
     /// `BoundedSorter::add`: the bound is the bucket's minimum time, plus
     /// the span when the buckets were read backward.
-    fn add(&mut self, key: i64, bucket_min: i64, blob: Vec<u8>) {
+    /// `fields` is how many the bucket has beside its meta field, of those
+    /// the pipeline keeps.
+    fn add(
+        &mut self,
+        mut doc: Document,
+        mut blob: Vec<u8>,
+        (bucket_min, fields): (i64, usize),
+    ) -> Result<(), CommandError> {
+        let key = match doc.get(&self.time) {
+            Some(Bson::DateTime(t)) => t.timestamp_millis(),
+            _ => 0,
+        };
         let bound = if self.ascending {
             bucket_min
         } else {
@@ -4182,9 +4233,18 @@ impl BoundedSort {
         if self.min.is_none_or(|m| m < bound) {
             self.min = Some(bound);
         }
-        let key = (self.ordered(key), self.added);
-        self.added += 1;
-        self.heap.push(Held { key, blob });
+        if let Some(kept) = &self.kept {
+            let whole = doc.len();
+            doc = doc.into_iter().filter(|(k, _)| kept.contains(k)).collect();
+            if doc.len() < whole {
+                blob = crate::bsondoc::to_vec(&doc)
+                    .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
+            }
+        }
+        let size = secantus_core::bounded_sort::unpacked_size(&doc, fields);
+        self.held
+            .add(self.ordered(key), blob, size, bucket_min)
+            .map_err(crate::aggregate::budget_error)
     }
 
     /// `BoundedSorter::getState`: a document is ready, or the sorter waits
@@ -4194,16 +4254,16 @@ impl BoundedSort {
             return SorterState::Done;
         }
         if self.done {
-            return if self.heap.is_empty() {
+            return if self.held.least().is_none() {
                 SorterState::Done
             } else {
                 SorterState::Ready
             };
         }
-        let Some(top) = self.heap.peek() else {
+        let Some(least) = self.held.least() else {
             return SorterState::Wait;
         };
-        if self.min.is_some_and(|m| top.key.0 < m) {
+        if self.min.is_some_and(|m| least < m) {
             SorterState::Ready
         } else {
             SorterState::Wait
@@ -4894,14 +4954,15 @@ struct AggStream {
     bounded: Option<BoundedSort>,
     /// The `$match`es the unpacking stage runs ahead of the bounded sort.
     bounded_rows: Vec<Document>,
-    /// Each document's bucket's `control.min` time, for the buffer just read.
-    fresh_bound: Vec<i64>,
+    /// Each document's bucket's `control.min` time and how many fields it
+    /// has, for the buffer just read.
+    fresh_bound: Vec<(i64, usize)>,
     /// What the bounded sort has been given and not yet taken in: the
     /// documents, the calls behind each beyond the unpacking stage's, and
-    /// the `control.min` of the bucket each is from.
+    /// what `fresh_bound` says of the bucket each is from.
     sort_in: VecDeque<Vec<u8>>,
     sort_in_extra: VecDeque<u64>,
-    sort_in_bound: VecDeque<i64>,
+    sort_in_bound: VecDeque<(i64, usize)>,
     /// The cursor stage has handed over its last buffer.
     sort_in_done: bool,
 }
@@ -6228,8 +6289,9 @@ impl AggStream {
                     }
                 }
                 if self.bounded.is_some() {
-                    for (size, min) in read.sizes.iter().zip(&read.mins) {
-                        self.fresh_bound.extend(std::iter::repeat_n(*min, *size));
+                    let buckets = read.mins.into_iter().zip(read.fields);
+                    for (size, bucket) in read.sizes.iter().zip(buckets) {
+                        self.fresh_bound.extend(std::iter::repeat_n(bucket, *size));
                     }
                 }
                 Ok(StreamedBatch {
@@ -6266,6 +6328,8 @@ impl AggStream {
                 } else {
                     left
                 };
+                // It is part of this command, under the same limits.
+                inner.budgets = self.budgets;
                 let read = inner.next_batch(storage, left, max_bytes);
                 secantus_core::deadline::resume_ticks(outer);
                 read
@@ -6517,6 +6581,12 @@ impl AggStream {
         keys: &mut i64,
         examined: &mut i64,
     ) -> Result<bool, CommandError> {
+        let _command = crate::aggregate::InCommand::enter(&self.ns);
+        let _disk_use = secantus_core::memlimit::allow_disk_use(
+            self.command.get_bool("allowDiskUse").unwrap_or(true),
+        );
+        let _budgets = secantus_core::memlimit::with_budgets(self.budgets);
+        let _spill = secantus_core::spill_table::with_tables(storage.spill_tables());
         let mut ticks = 1u64;
         loop {
             let Some(sorter) = self.bounded.as_mut() else {
@@ -6524,7 +6594,9 @@ impl AggStream {
             };
             match sorter.state() {
                 SorterState::Ready => {
-                    let held = sorter.heap.pop().map(|h| h.blob).unwrap_or_default();
+                    let held = sorter.held.pop().map_err(crate::aggregate::budget_error)?;
+                    sorter.held.report(false);
+                    let held = held.unwrap_or_default();
                     sorter.sorted += 1;
                     // The sort's own call is the one the stages after it
                     // count; what it pulled from its source goes with it.
@@ -6559,7 +6631,7 @@ impl AggStream {
             }
             let blob = self.sort_in.pop_front().unwrap_or_default();
             let extra = self.sort_in_extra.pop_front().unwrap_or(0);
-            let bucket_min = self.sort_in_bound.pop_front().unwrap_or(0);
+            let bucket = self.sort_in_bound.pop_front().unwrap_or((0, 0));
             let doc = secantus_core::bsondoc::from_bytes(&blob[..])
                 .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
             if !self.bounded_rows.is_empty()
@@ -6567,12 +6639,8 @@ impl AggStream {
             {
                 continue;
             }
-            let at = match doc.get(&sorter.time) {
-                Some(Bson::DateTime(t)) => t.timestamp_millis(),
-                _ => 0,
-            };
             ticks += 1 + extra;
-            sorter.add(at, bucket_min, blob);
+            sorter.add(doc, blob, bucket)?;
         }
     }
 
@@ -6940,6 +7008,9 @@ impl StreamCursor for AggStream {
                 if self.bounded.is_some() {
                     if self.bounded_next(storage, max_bytes, &mut keys, &mut examined)? {
                         continue;
+                    }
+                    if let Some(sorter) = self.bounded.as_mut() {
+                        sorter.held.report(true);
                     }
                     self.source_done = true;
                 }

@@ -21,7 +21,7 @@ use crate::s2legacy::{
     cell_union_difference, latlng_point, normalize, point_from_radians, Cap, Cell, CellId, Region,
     AVG_EDGE, MIN_WIDTH,
 };
-use bson::{Bson, Document};
+use bson::{doc, Bson, Document};
 
 use std::collections::HashSet;
 use std::f64::consts::PI;
@@ -66,6 +66,9 @@ pub struct Candidate<P> {
     /// The near stage's own filter and, in the plane, the whole-search
     /// annulus: what the ring scans' fetch tests.
     fetched: bool,
+    /// Its entries pass the filter the ring scans put on them
+    /// ([`Measure::filtering`]).
+    listed: bool,
     /// `computeGeoNearDistance`; -1 when it holds nothing to measure.
     distance: f64,
     pub payload: P,
@@ -88,6 +91,9 @@ pub struct Measure {
     near: Near,
     full: Annulus,
     flat: bool,
+    /// Predicates on the index's other fields a `2d` ring scan tests its
+    /// entries by: a field and what is asked of it.
+    on_entries: Vec<(String, Document)>,
 }
 
 impl Measure {
@@ -123,6 +129,24 @@ impl Measure {
             near: near.clone(),
             full,
             flat: matches!(index.kind, Kind::Flat(_)) && !spherical,
+            on_entries: Vec::new(),
+        })
+    }
+
+    /// The search with `predicates` as the filter of its ring scans: those
+    /// the values a `2d` index holds of its other fields decide.
+    pub fn filtering(mut self, predicates: Vec<(String, Document)>) -> Measure {
+        self.on_entries = predicates;
+        self
+    }
+
+    /// Whether the entries of `doc`, all of which hold the same values of
+    /// the other fields, pass the scans' filter.
+    fn lists(&self, doc: &Document) -> bool {
+        self.on_entries.iter().all(|(field, asked)| {
+            let entry = doc! { "v": GeoIndex::flat_value(doc, field) };
+            let query = doc! { "v": asked.clone() };
+            crate::query::matches(&entry, &query, &Default::default(), None).unwrap_or(false)
         })
     }
 
@@ -142,6 +166,7 @@ impl Measure {
             rid,
             keys: self.index.keys(doc),
             fetched: passes && in_annulus,
+            listed: self.lists(doc),
             distance: values
                 .iter()
                 .filter_map(|v| distance(&self.near, self.flat, v))
@@ -385,10 +410,10 @@ impl<P: Clone> NearSearch<P> {
             let sphere = self.measure.index.is_sphere();
             let bounds = self.bounds(&ring.geo, sphere);
             self.counts.multikey = is_multikey(docs);
+            let listed = |owner: usize| docs[owner].listed;
             let mut scan = IndexScan::new(&entries, &bounds, &self.measure.index.descending);
-            if !sphere && self.measure.index.fields.len() > 1 {
-                let filter = self.bounds(&FieldBounds::Full, true);
-                scan = scan.with_filter(filter);
+            if !self.measure.on_entries.is_empty() {
+                scan = scan.with_filter(&listed);
             }
             let (mut fetched, mut passed, mut buffered) = (0_i64, 0_i64, 0_i64);
             loop {
@@ -469,8 +494,8 @@ impl<P> Source<P> for Fixed<P> {
 
 /// The order mongod returns the documents of a `$near` in, read at once
 /// from a collection that does not change, as indexes into `docs` (the
-/// collection, in insertion order). `passes[i]` is whether the near stage's
-/// own filter lets document `i` through; `base` holds the bounds of the
+/// collection, in insertion order). `on_entries` is what a `2d` index's ring
+/// scans filter their entries by ([`Measure::filtering`]); `base` holds the bounds of the
 /// index's other fields (the geo field's entry is ignored). The rest of a
 /// query is a filter mongod runs over what the stage returns, so it does
 /// not change the order. `None` when the query is one this does not replay.
@@ -479,14 +504,13 @@ pub fn near_order(
     base: &[FieldBounds],
     near: &Near,
     docs: &[Document],
-    passes: &[bool],
+    on_entries: Vec<(String, Document)>,
 ) -> Option<Vec<usize>> {
-    let measure = Measure::new(index, near)?;
+    let measure = Measure::new(index, near)?.filtering(on_entries);
     let mut source = Fixed(
         docs.iter()
-            .zip(passes)
             .enumerate()
-            .map(|(i, (doc, &passes))| measure.candidate(i as i64, doc, passes, ()))
+            .map(|(i, doc)| measure.candidate(i as i64, doc, true, ()))
             .collect(),
     );
     let mut search = NearSearch::new(measure, base.to_vec());

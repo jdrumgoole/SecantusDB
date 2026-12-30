@@ -79,8 +79,53 @@ struct Collection {
     entries: Vec<Entry>,
     /// The entry each sub-pipeline query of a `$lookup` keeps, whose plan
     /// cache is forced on (`forced_active`): whether it is active, and its
-    /// works.
-    forced: HashMap<String, (bool, i64)>,
+    /// works. By the hash of its key, which holds the query's text and can
+    /// be megabytes long; the latest used `MAX_ENTRIES`, as `entries` is.
+    forced: HashMap<u128, ForcedEntry>,
+    /// When the collection's cache was last used ([`MAX_COLLECTIONS`]).
+    used: u64,
+}
+
+/// One entry of [`Collection::forced`].
+#[derive(Clone, Copy)]
+struct ForcedEntry {
+    active: bool,
+    works: i64,
+    used: u64,
+}
+
+/// How many collections keep a cache; past it the one used longest ago loses
+/// its own and its next queries are planned again. A dropped collection's
+/// cache goes this way.
+const MAX_COLLECTIONS: usize = 10_000;
+
+/// A count that says which of two uses came later.
+fn next_use() -> u64 {
+    static USES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    USES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Remove the entry of `map` used longest ago.
+fn evict_oldest<K: Clone + Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    used: impl Fn(&V) -> u64,
+) {
+    let oldest = map
+        .iter()
+        .min_by_key(|(_, v)| used(v))
+        .map(|(k, _)| k.clone());
+    if let Some(k) = oldest {
+        map.remove(&k);
+    }
+}
+
+/// The key of `shape` in [`Collection::forced`]: 128 bits of hash, seeded for
+/// this process, so that no client can choose two shapes that share one.
+fn forced_key(shape: &str) -> u128 {
+    use std::hash::{BuildHasher, RandomState};
+    static SEEDS: std::sync::LazyLock<(RandomState, RandomState)> =
+        std::sync::LazyLock::new(|| (RandomState::new(), RandomState::new()));
+    u128::from(SEEDS.0.hash_one(shape)) << 64 | u128::from(SEEDS.1.hash_one(shape))
 }
 
 /// Each store's collections, by the store's address, database and name.
@@ -103,12 +148,17 @@ fn with<T>(place: &Place, f: impl FnOnce(&mut Collection) -> T) -> T {
     let mut guard = CACHES.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     let key = (place.store, place.db.to_string(), place.coll.to_string());
+    if map.len() >= MAX_COLLECTIONS && !map.contains_key(&key) {
+        evict_oldest(map, |c| c.used);
+    }
     let cache = map.entry(key).or_insert_with(|| Collection {
         uuid: place.uuid.clone(),
         catalog: place.catalog.clone(),
         entries: Vec::new(),
         forced: HashMap::new(),
+        used: 0,
     });
+    cache.used = next_use();
     if cache.uuid != place.uuid || cache.catalog != place.catalog {
         cache.uuid = place.uuid.clone();
         cache.catalog = place.catalog.clone();
@@ -213,8 +263,11 @@ pub(crate) fn forced_run(
     let Ok(Some(place)) = place_of(storage, db, coll) else {
         return Forced::Unplaced;
     };
-    with(&place, |c| match c.forced.get(shape) {
-        Some((true, works)) => Forced::Cached(*works),
+    with(&place, |c| match c.forced.get_mut(&forced_key(shape)) {
+        Some(entry) if entry.active => {
+            entry.used = next_use();
+            Forced::Cached(entry.works)
+        }
         _ => Forced::Trial,
     })
 }
@@ -247,7 +300,10 @@ pub(crate) fn forced_entry(
     shape: &str,
 ) -> Option<(bool, i64)> {
     let place = place_of(storage, db, coll).ok()??;
-    with(&place, |c| c.forced.get(shape).copied())
+    with(&place, |c| {
+        let entry = c.forced.get(&forced_key(shape))?;
+        Some((entry.active, entry.works))
+    })
 }
 
 /// Puts back the entry a trial that failed found: it writes none.
@@ -258,9 +314,20 @@ pub(crate) fn forced_restore(
     entry: Option<(bool, i64)>,
 ) {
     if let Ok(Some(place)) = place_of(storage, db, coll) {
+        let key = forced_key(shape);
         with(&place, |c| match entry {
-            Some(entry) => drop(c.forced.insert(shape.to_string(), entry)),
-            None => drop(c.forced.remove(shape)),
+            Some((active, works)) => {
+                let used = next_use();
+                let entry = ForcedEntry {
+                    active,
+                    works,
+                    used,
+                };
+                c.forced.insert(key, entry);
+            }
+            None => {
+                c.forced.remove(&key);
+            }
         });
     }
 }
@@ -288,9 +355,21 @@ pub(crate) fn forced_set(
         return;
     };
     with(&place, |c| {
-        let old = c.forced.get(shape).copied();
-        if let Some(new) = next_entry(old, works) {
-            c.forced.insert(shape.to_string(), new);
+        let key = forced_key(shape);
+        let old = c.forced.get(&key).map(|e| (e.active, e.works));
+        if let Some((active, works)) = next_entry(old, works) {
+            if old.is_none() && c.forced.len() >= MAX_ENTRIES {
+                evict_oldest(&mut c.forced, |e| e.used);
+            }
+            let used = next_use();
+            c.forced.insert(
+                key,
+                ForcedEntry {
+                    active,
+                    works,
+                    used,
+                },
+            );
         }
     });
 }
@@ -307,8 +386,8 @@ pub(crate) fn forced_deactivate(
         return;
     };
     with(&place, |c| {
-        if let Some(entry) = c.forced.get_mut(shape) {
-            entry.0 = false;
+        if let Some(entry) = c.forced.get_mut(&forced_key(shape)) {
+            entry.active = false;
         }
     });
 }

@@ -1041,6 +1041,17 @@ fn rewrite_reads(stages: &mut Vec<Bson>, mut query_sort: Option<Document>, reach
         {
             keyless = false;
         }
+        // So does the one a `$setWindowFields` (or a `$fill` in an order)
+        // runs behind, over documents that had no key: those of a `$group`,
+        // or all of them where no key was asked for (mongod 8.2.12,
+        // 2026-12-30: `[{$redact}, {$setWindowFields: {sortBy: {b: 1}}},
+        // {$project: {k: {$meta: "sortKey"}}}]` gives `[b]`).
+        let key = |field: &str| stage.as_document().and_then(|d| d.get(field));
+        if key("$setWindowFields").and_then(window_sort_key).is_some()
+            || key("$fill").and_then(fill_sort_key).is_some()
+        {
+            keyless = false;
+        }
         // The key an outer rewrite gave a `$unionWith`'s documents
         // ([`key_union_documents`]) is in place behind it, for a reader
         // mongod moved into the sub-pipeline (RM-1007).

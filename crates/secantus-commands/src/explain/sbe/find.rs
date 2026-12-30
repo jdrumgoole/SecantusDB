@@ -32,7 +32,7 @@ use super::group::{arg_of, index_seeks, interval_slots, scan, Arg, Front, Scanne
 use super::stage::Stage;
 use super::Plan;
 use bson::{doc, Bson, Document};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// The dotted paths of the leaves of a spec tree, each level's own below
 /// the levels under it first, as `buildMakeObjSpecImpl` numbers a spec's
@@ -89,30 +89,50 @@ fn truth(v: &Bson) -> Option<bool> {
     })
 }
 
-/// Puts `parts` into `tree`, a path's levels under its first component;
-/// `None` for a path collision (`{d: 1, "d.e": 1}`), which mongod refuses
-/// before it plans.
-fn insert(tree: &mut Vec<SpecField>, parts: &[&str]) -> Option<()> {
-    let (first, rest) = parts.split_first()?;
-    match tree.iter_mut().find(|f| f.name == *first) {
-        // A field already projected: only a path's level takes more.
-        Some(f) => match (&mut f.sub, rest.is_empty()) {
-            (Some(sub), false) => insert(sub, rest),
-            _ => None,
-        },
-        None => {
-            let mut sub = None;
-            if !rest.is_empty() {
-                let mut inner = Vec::new();
-                insert(&mut inner, rest)?;
-                sub = Some(inner);
-            }
-            tree.push(SpecField {
-                name: first.to_string(),
-                sub,
-            });
-            Some(())
+/// The slot of each of a scan's fields, by its name.
+fn slots_by_name(fields: &[(String, Slot)]) -> HashMap<&str, Slot> {
+    fields.iter().rev().map(|(n, s)| (n.as_str(), *s)).collect()
+}
+
+/// A projection's fields as they are put in, each level found by name.
+#[derive(Default)]
+struct Tree {
+    fields: Vec<(String, Option<Tree>)>,
+    at: HashMap<String, usize>,
+}
+
+impl Tree {
+    /// Puts `parts` in, a path's levels under its first component; `None`
+    /// for a path collision (`{d: 1, "d.e": 1}`), which mongod refuses
+    /// before it plans.
+    fn insert(&mut self, parts: &[&str]) -> Option<()> {
+        let (first, rest) = parts.split_first()?;
+        if let Some(&at) = self.at.get(*first) {
+            // A field already projected: only a path's level takes more.
+            return match (&mut self.fields[at].1, rest.is_empty()) {
+                (Some(sub), false) => sub.insert(rest),
+                _ => None,
+            };
         }
+        let mut sub = None;
+        if !rest.is_empty() {
+            sub.insert(Tree::default()).insert(rest)?;
+        }
+        self.at.insert(first.to_string(), self.fields.len());
+        self.fields.push((first.to_string(), sub));
+        Some(())
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.at.contains_key(name)
+    }
+
+    fn into_fields(self) -> Vec<SpecField> {
+        let field = |(name, sub): (String, Option<Tree>)| SpecField {
+            name,
+            sub: sub.map(Tree::into_fields),
+        };
+        self.fields.into_iter().map(field).collect()
     }
 }
 
@@ -161,18 +181,20 @@ fn projection(spec: &Document) -> Option<Projection> {
     }
     // `_id` dropped from an inclusion: it is in `transformBy`, not in the
     // spec's fields.
-    let mut fields = Vec::new();
+    let mut fields = Tree::default();
     let mut transform_by = Document::new();
     for (parts, b) in &named {
         if *b == inclusion {
-            insert(&mut fields, parts)?;
+            fields.insert(parts)?;
         }
     }
+    let mut fields = fields.into_fields();
     // `transformBy` in the projection's order, `_id` with its own value.
-    let mut by_order = Vec::new();
+    let mut by_order = Tree::default();
     for (parts, _) in &named {
-        insert(&mut by_order, parts)?;
+        by_order.insert(parts)?;
     }
+    let by_order = by_order.into_fields();
     for f in &by_order {
         let v = match &f.sub {
             Some(sub) => Bson::Document(transform(sub, inclusion)),
@@ -363,21 +385,21 @@ fn described(arg: &Arg) -> Option<Bson> {
 /// differently: not built.
 fn computed(spec: &Document) -> Option<ComputedProjection> {
     let mut fields = Vec::new();
-    let mut kept = Vec::new();
-    let mut order = Vec::new();
+    let mut kept = Tree::default();
+    let mut order = Tree::default();
     let mut texts = Document::new();
     // The order of `transformBy`, where a dropped `_id` keeps its place.
-    let mut by_order = Vec::new();
+    let mut by_order = Tree::default();
     for (name, v) in spec {
         let parts: Vec<&str> = name.split('.').collect();
         if parts.iter().any(|p| p.is_empty() || p.starts_with('$')) {
             return None;
         }
-        insert(&mut by_order, &parts)?;
+        by_order.insert(&parts)?;
         match truth(v) {
             Some(true) => {
-                insert(&mut kept, &parts)?;
-                insert(&mut order, &parts)?;
+                kept.insert(&parts)?;
+                order.insert(&parts)?;
                 continue;
             }
             Some(false) if name == "_id" => {
@@ -389,18 +411,20 @@ fn computed(spec: &Document) -> Option<ComputedProjection> {
             None => {}
         }
         let (value, text) = computed_value(v)?;
-        insert(&mut order, &parts)?;
+        order.insert(&parts)?;
         texts.insert(name.clone(), text);
         fields.push((name.clone(), value));
     }
     if fields.is_empty() {
         return None;
     }
-    if by_order.iter().all(|f| f.name != "_id") {
+    if !by_order.has("_id") {
         for tree in [&mut kept, &mut order, &mut by_order] {
-            insert(tree, &["_id"])?;
+            tree.insert(&["_id"])?;
         }
     }
+    let (kept, order) = (kept.into_fields(), order.into_fields());
+    let by_order = by_order.into_fields();
     let transform_by = by_order
         .iter()
         .map(|f| {
@@ -630,7 +654,8 @@ impl ComputedProjection {
         input: Stage,
         plan: Document,
     ) -> Option<(Stage, Slot, Document)> {
-        let slot = |f: &str| fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s);
+        let by_name = slots_by_name(fields);
+        let slot = |f: &str| by_name.get(f).copied();
         let project = |binds: Vec<(Slot, Expr)>, input: Stage| Stage::Project {
             node,
             binds,
@@ -932,7 +957,7 @@ fn covered(uuid: &str, front: &Front, spec: &Document, nothing: bool) -> Option<
     let mut slots = Slots(0);
     let several = interval_slots(seek, &mut slots);
     let record_id = slots.next();
-    let mut fields: Vec<SpecField> = Vec::new();
+    let mut fields = Tree::default();
     let mut columns = Vec::new();
     let mut by_key: Vec<(&str, Slot)> = Vec::new();
     let mut kept_keys = 0;
@@ -953,7 +978,7 @@ fn covered(uuid: &str, front: &Front, spec: &Document, nothing: bool) -> Option<
                 // The spec's fields are in the index's key order, a path's
                 // levels under its first component.
                 let parts: Vec<&str> = name.split('.').collect();
-                insert(&mut fields, &parts)?;
+                fields.insert(&parts)?;
                 kept_keys += 1;
             }
         }
@@ -961,6 +986,7 @@ fn covered(uuid: &str, front: &Front, spec: &Document, nothing: bool) -> Option<
     if kept_keys != kept.len() {
         return None;
     }
+    let fields = fields.into_fields();
     let slot_of = |f: &str| by_key.iter().find(|(n, _)| *n == f).map(|(_, s)| *s);
     let mut made_slots = Vec::new();
     for (name, f) in &made {
@@ -1479,10 +1505,11 @@ pub(super) fn sorted_for(
         }
         (limit, _) => (limit, None),
     };
+    let by_name = slots_by_name(&fields);
     let outputs: Vec<Slot> = match (group, &cp) {
         (Some(reads), _) => reads
             .iter()
-            .map(|f| fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s))
+            .map(|f| by_name.get(f.as_str()).copied())
             .collect::<Option<_>>()?,
         // What the computing projection reads after the sort: the record,
         // or the one field it keeps, and each field it computes from, in
@@ -1499,7 +1526,7 @@ pub(super) fn sorted_for(
                 }
             }
             for name in cp.reads() {
-                out.insert(fields.iter().find(|(n, _)| *n == name)?.1);
+                out.insert(*by_name.get(&*name)?);
             }
             out.into_iter().collect()
         }
@@ -2431,7 +2458,8 @@ pub(super) fn build_added(uuid: &str, front: &Front, adds: &[Document]) -> Optio
         mut query_plan,
         ..
     } = scan(front, uuid, fields, &mut slots)?;
-    let slot = |f: &str| scan_fields.iter().find(|(n, _)| n == f).map(|(_, s)| *s);
+    let by_name = slots_by_name(&scan_fields);
+    let slot = |f: &str| by_name.get(f).copied();
     let mut node = front.nodes();
     let mut values = Vec::new();
     for args in &stages {

@@ -82,6 +82,22 @@ pub(crate) fn write_document(d: &Document, out: &mut Vec<u8>) -> R<()> {
     document_from_bson(&mut at, out)
 }
 
+/// [`write_document`] of a document held as its BSON, with one 8-byte piece
+/// of metadata: its field's number, the value, and the zero that ends them.
+pub(crate) fn write_document_with(
+    bson: &[u8],
+    field: u8,
+    value: [u8; 8],
+    out: &mut Vec<u8>,
+) -> R<()> {
+    document_from_bson(&mut Cursor::new(bson), out)?;
+    out.pop();
+    out.push(field);
+    out.extend(value);
+    out.push(0);
+    Ok(())
+}
+
 /// `BSONObj::serializeForSorter` of `d`: its BSON.
 pub(crate) fn write_bson(d: &Document, out: &mut Vec<u8>) -> R<()> {
     crate::bsondoc::write(d, out).map_err(|e| err("encode a record for", e))
@@ -290,6 +306,25 @@ pub(crate) fn read_document(at: &mut Cursor) -> R<Document> {
     let mut bson = Vec::new();
     document_to_bson(at, &mut bson)?;
     crate::bsondoc::from_bytes(&bson).map_err(corrupt)
+}
+
+/// The document and the value a [`write_document_with`] wrote.
+pub(crate) fn read_document_with(at: &mut Cursor, field: u8) -> R<(Vec<u8>, [u8; 8])> {
+    let mut bson = Vec::new();
+    fields_to_bson(at, &mut bson)?;
+    let found = at.byte()?;
+    let value = at.take(8)?;
+    if found != field || at.byte()? != 0 {
+        return Err(corrupt("a document with other metadata"));
+    }
+    let value = value.try_into().map_err(corrupt)?;
+    Ok((bson, value))
+}
+
+/// The next 8 bytes, as a number.
+pub(crate) fn read_i64(at: &mut Cursor) -> R<i64> {
+    let bytes = at.take(8)?.try_into().map_err(corrupt)?;
+    Ok(i64::from_le_bytes(bytes))
 }
 
 /// The document a [`write_bson`] wrote.
@@ -915,6 +950,15 @@ fn value_to_bson(t: u8, at: &mut Cursor, out: &mut Vec<u8>) -> R<()> {
 
 /// One `Document` at `at`, written as BSON.
 fn document_to_bson(at: &mut Cursor, out: &mut Vec<u8>) -> R<()> {
+    fields_to_bson(at, out)?;
+    if at.byte()? != 0 {
+        return Err(corrupt("a document with metadata"));
+    }
+    Ok(())
+}
+
+/// The document `at` stands at, up to its metadata.
+fn fields_to_bson(at: &mut Cursor, out: &mut Vec<u8>) -> R<()> {
     let n = at.len()?;
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
@@ -924,9 +968,6 @@ fn document_to_bson(at: &mut Cursor, out: &mut Vec<u8>) -> R<()> {
         out.push(t);
         out.extend_from_slice(name);
         value_to_bson(t, at, out)?;
-    }
-    if at.byte()? != 0 {
-        return Err(corrupt("a document with metadata"));
     }
     out.push(0);
     finish_doc(out, start)
@@ -954,7 +995,7 @@ pub(crate) struct Writer {
 
 impl Writer {
     pub(crate) fn create(path: &Path) -> R<Writer> {
-        let file = File::create(path).map_err(|e| err("create", e))?;
+        let file = crate::memlimit::create_spill_file(path).map_err(|e| err("create", e))?;
         Ok(Writer {
             path: path.to_path_buf(),
             out: BufWriter::new(file),
@@ -1208,6 +1249,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("run");
         let mut w = Writer::create(&path).unwrap();
+        // Another user's documents are in it: only the server's may read it,
+        // and nothing already at the path (a planted link) is written to.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(Writer::create(&path).is_err());
         let d = doc! { "s": "x".repeat(1000) };
         for _ in 0..100 {
             write_bson(&d, w.buffer()).unwrap();

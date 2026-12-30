@@ -184,11 +184,7 @@ impl Pages {
                     std::process::id(),
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ));
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
+                let file = crate::memlimit::create_spill_file(&path)
                     .map_err(|e| failed("create", &path, &e))?;
                 none.insert(File { path, file, len: 0 })
             }

@@ -19,7 +19,9 @@ def _without_times(value: Any) -> Any:
     """The answer less each stage's time, which is the machine's."""
     if isinstance(value, dict):
         return {
-            k: _without_times(v) for k, v in value.items() if k != "executionTimeMillisEstimate"
+            k: _without_times(v)
+            for k, v in value.items()
+            if k not in ("executionTimeMillisEstimate", "optimizationTimeMillis")
         }
     if isinstance(value, list):
         return [_without_times(v) for v in value]

@@ -13,6 +13,7 @@
 //! | a `$group`'s groups | `internalDocumentSourceGroupMaxMemoryBytes` | spill, or 292 |
 //! | one `$push` / `$addToSet` / `$concatArrays` / `$setUnion` | `internalQueryMaxPushBytes`, `internalQueryMaxAddToSetBytes`, ... | 146 |
 //! | a `$setWindowFields` partition's documents | `internalDocumentSourceSetWindowFieldsMaxMemoryBytes` | spill, or 5643011 |
+//! | one `$firstN` / `$lastN` / `$maxN` / `$minN` / `$top` / `$bottom` (N) | `internalQueryTopNAccumulatorBytes` | 146 |
 //! | one `$lookup` result | `internalLookupStageIntermediateDocumentMaxSizeBytes` | 4568 |
 //! | one `$facet` document | `internalQueryFacetMaxOutputDocSizeBytes` | 4031700 |
 //!
@@ -62,6 +63,9 @@ const RC_DECIMAL: usize = 32;
 const SHORT_STR: usize = 12;
 /// An SBE value's tag and word.
 pub(crate) const SBE_VALUE: usize = 9;
+/// An SBE `Array` value before its elements: its tag, word and `value::Array`
+/// (measured 8.2.12 from a compound `sortBy`'s least limit).
+pub(crate) const SBE_ARRAY: usize = 33;
 /// The longest string SBE keeps in the word (`StringSmall`).
 pub(crate) const SBE_SMALL_STR: usize = 7;
 /// What a classic accumulator starts at (`sizeof(*this)`; measured for
@@ -125,6 +129,11 @@ pub(crate) struct Layout {
     /// groups of one 1000-byte string, CI 2026-11-13, which the libstdc++
     /// deque's 80 bytes and tree's 48 account for).
     pub first_last_n: usize,
+    /// The `$firstN` / `$lastN` of a `$bucketAuto`, which orders its values
+    /// by place: the platforms differ by a tree, not a deque (measured
+    /// 8.2.12 from the least `internalQueryTopNAccumulatorBytes`, macOS and
+    /// Linux, 2026-12-30).
+    pub first_last_n_by_place: usize,
     pub min_max_n: usize,
     pub top_bottom_n: usize,
     /// The classic accumulators whose size is Linux's and macOS's alike and
@@ -185,6 +194,7 @@ pub(crate) const LIBSTDCXX: Layout = Layout {
     dense_rank: 368,
     document_number: 368,
     first_last_n: 200,
+    first_last_n_by_place: 192,
     min_max_n: 168,
     top_bottom_n: 544,
     avg: 152,
@@ -228,6 +238,7 @@ pub(crate) const LIBCXX_ARM64: Layout = Layout {
     dense_rank: 336,
     document_number: 336,
     first_last_n: 168,
+    first_last_n_by_place: 168,
     min_max_n: 152,
     top_bottom_n: 472,
     avg: 152,
@@ -270,6 +281,8 @@ pub(crate) const MSVC_X86_64: Layout = Layout {
     dense_rank: 368,
     document_number: 368,
     first_last_n: 192,
+    // Not measured.
+    first_last_n_by_place: 192,
     min_max_n: 176,
     top_bottom_n: 520,
     avg: 184,
@@ -312,6 +325,8 @@ pub struct Budgets {
     pub push: usize,
     /// `internalQueryMaxAddToSetBytes`
     pub add_to_set: usize,
+    /// `internalQueryTopNAccumulatorBytes`
+    pub top_n: usize,
     /// `internalQueryMaxConcatArraysBytes`
     pub concat_arrays: usize,
     /// `internalQueryMaxSetUnionBytes`
@@ -344,6 +359,7 @@ impl Default for Budgets {
             sbe_group: MAX_BYTES,
             push: MAX_BYTES,
             add_to_set: MAX_BYTES,
+            top_n: MAX_BYTES,
             concat_arrays: MAX_BYTES,
             set_union: MAX_BYTES,
             window_fields: MAX_BYTES,
@@ -360,7 +376,7 @@ impl Default for Budgets {
 
 impl Budgets {
     /// The parameter names, each with the field it sets.
-    pub const PARAMETERS: [&'static str; 14] = [
+    pub const PARAMETERS: [&'static str; 15] = [
         "internalDocumentSourceGraphLookupMaxMemoryBytes",
         "internalGraphLookupStageIntermediateDocumentMaxSizeBytes",
         "internalQuerySpillingMinAvailableDiskSpaceBytes",
@@ -369,6 +385,7 @@ impl Budgets {
         "internalDocumentSourceGroupMaxMemoryBytes",
         "internalQueryMaxPushBytes",
         "internalQueryMaxAddToSetBytes",
+        "internalQueryTopNAccumulatorBytes",
         "internalQueryMaxConcatArraysBytes",
         "internalQueryMaxSetUnionBytes",
         "internalDocumentSourceSetWindowFieldsMaxMemoryBytes",
@@ -386,6 +403,7 @@ impl Budgets {
             }
             "internalQueryMaxPushBytes" => &mut self.push,
             "internalQueryMaxAddToSetBytes" => &mut self.add_to_set,
+            "internalQueryTopNAccumulatorBytes" => &mut self.top_n,
             "internalQueryMaxConcatArraysBytes" => &mut self.concat_arrays,
             "internalQueryMaxSetUnionBytes" => &mut self.set_union,
             "internalDocumentSourceSetWindowFieldsMaxMemoryBytes" => &mut self.window_fields,
@@ -428,6 +446,7 @@ thread_local! {
         sbe_group: MAX_BYTES,
         push: MAX_BYTES,
         add_to_set: MAX_BYTES,
+        top_n: MAX_BYTES,
         concat_arrays: MAX_BYTES,
         set_union: MAX_BYTES,
         window_fields: MAX_BYTES,
@@ -937,8 +956,65 @@ pub(crate) fn record_group_spill(records: i64, bytes: i64, storage: i64) {
     }
 }
 
-/// Where spill files go (mongod: `<dbpath>/_tmp`). Unset: the system's
-/// temporary directory.
+/// What a bounded sort counted ([`crate::bounded_sort`]), until the
+/// operation that ends it reports it.
+#[derive(Default)]
+pub(crate) struct BoundedSortCounts {
+    /// The size of every document added, and how many were returned.
+    pub bytes: i64,
+    pub returned: i64,
+    spills: i64,
+    records: i64,
+    spilled_bytes: i64,
+    storage: i64,
+    reported: bool,
+}
+
+impl BoundedSortCounts {
+    pub(crate) fn spilled(&mut self, records: i64, written: crate::spill_file::Written) {
+        self.spills += 1;
+        self.records += records;
+        self.spilled_bytes += written.bytes;
+        self.storage += written.stored;
+        SORT_METRICS.spill_to_disk.add(written.chunks);
+        SORT_METRICS.spill_to_disk_bytes.add(written.stored);
+    }
+}
+
+/// A bounded sort ran in this operation: that it used disk, once it has,
+/// and when it is `over` its counts, once.
+pub(crate) fn record_bounded_sort(counts: &mut BoundedSortCounts, over: bool) {
+    REPORT.with(|r| {
+        let mut r = r.borrow_mut();
+        r.used_disk |= counts.spills > 0;
+        if over && !std::mem::replace(&mut counts.reported, true) {
+            r.sort_total_data_size += counts.bytes;
+            r.keys_sorted += counts.returned;
+            r.sort_spills += counts.spills;
+            r.sort_spilled_records += counts.records;
+            r.sort_spilled_bytes += counts.spilled_bytes;
+            r.sort_spilled_data_storage_size += counts.storage;
+        }
+    });
+}
+
+/// A new spill file, which only this process's user can read: it holds the
+/// documents of whoever ran the operation.
+pub fn create_spill_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Send this thread's spill files to `dir`, or with `None` where they go by
+/// default: the store's own directory
+/// ([`crate::spill_table::SpillTables::directory`]), or the system's
+/// temporary one for a store that has none.
 pub fn set_spill_dir(dir: Option<PathBuf>) {
     SPILL_DIR.with(|d| *d.borrow_mut() = dir);
 }
@@ -946,6 +1022,7 @@ pub fn set_spill_dir(dir: Option<PathBuf>) {
 pub(crate) fn spill_dir() -> PathBuf {
     SPILL_DIR
         .with(|d| d.borrow().clone())
+        .or_else(crate::spill_table::directory)
         .unwrap_or_else(std::env::temp_dir)
 }
 

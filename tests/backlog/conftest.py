@@ -303,8 +303,15 @@ def rust_mongo_server(store: Any, *extra_args: str, direct: bool = False) -> Ite
             "0",
             "--storage-path",
             str(store),
-            "--setParameter",
-            f"delinquentAcquisitionIntervalMillis={NO_DELINQUENCY_MILLIS}",
+            *(
+                ()
+                # Refused given twice, as by mongod.
+                if any(a.startswith("delinquentAcquisitionIntervalMillis=") for a in extra_args)
+                else (
+                    "--setParameter",
+                    f"delinquentAcquisitionIntervalMillis={NO_DELINQUENCY_MILLIS}",
+                )
+            ),
             *extra_args,
         ],
         stdout=subprocess.PIPE,

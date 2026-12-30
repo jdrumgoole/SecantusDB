@@ -796,6 +796,36 @@ pub fn check() -> Result<(), MaxTimeMsExpired> {
     yield_point().map(|_| ())
 }
 
+/// Fail if the operation was killed or its budget is spent, in work where
+/// mongod neither yields nor counts a check, such as parsing a geometry or
+/// planning a query: no yield, no count. The clock is read every
+/// [`POLL_EVERY`] calls.
+pub fn poll() -> Result<(), MaxTimeMsExpired> {
+    let tick = POLLS.with(|t| {
+        let n = t.get().wrapping_add(1);
+        t.set(n);
+        n
+    });
+    if tick.is_multiple_of(POLL_EVERY) {
+        poll_now()
+    } else {
+        Ok(())
+    }
+}
+
+/// [`poll`], reading the clock on this call: between steps that each take
+/// long themselves.
+pub fn poll_now() -> Result<(), MaxTimeMsExpired> {
+    if interrupted() || expired() {
+        return Err(trip());
+    }
+    Ok(())
+}
+
+thread_local! {
+    static POLLS: Cell<u32> = const { Cell::new(0) };
+}
+
 /// [`check`] at one of a plan executor's own work boundaries, where mongod
 /// asks `shouldYieldOrInterrupt` before every `work()` call: the clock is
 /// read on every call, not every [`POLL_EVERY`]th. True when the statement

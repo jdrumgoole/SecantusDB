@@ -2892,12 +2892,16 @@ pub fn stage_spec_error(pipeline: &[Bson]) -> Option<(i32, String)> {
                 // exactly its case list. Decimal128 IS a number here (mongod
                 // accepts `$skip: Decimal128("2")` -- probed).
                 let code = if name == "$limit" { 5107201 } else { 5107200 };
-                let n = match spec {
-                    Bson::Int32(v) => f64::from(*v),
-                    Bson::Int64(v) => *v as f64,
-                    Bson::Double(v) => *v,
-                    Bson::Decimal128(d) => d.to_string().parse::<f64>().unwrap_or(f64::NAN),
-                    _ => {
+                let n = match secantus_core::query::coerce_int64_argument(spec, name) {
+                    Some(Ok(n)) => n,
+                    Some(Err(why)) => {
+                        let why = match why {
+                            secantus_core::fallback::Fallback::Mongo { message, .. } => message,
+                            _ => String::new(),
+                        };
+                        return Some((code, format!("invalid argument to {name} stage: {why}")));
+                    }
+                    None => {
                         if let Some(e) = secantus_core::depth::unprintable(spec) {
                             return Some(e);
                         }
@@ -2911,40 +2915,12 @@ pub fn stage_spec_error(pipeline: &[Bson]) -> Option<(i32, String)> {
                         ));
                     }
                 };
-                if n.is_nan() {
-                    // mongod names NaN rather than calling it a non-integer,
-                    // and renders it lower-case -- the same shape the rest of
-                    // the integer-argument family uses.
-                    return Some((
-                        code,
-                        format!(
-                            "invalid argument to {name} stage: Expected an integer, \
-                             but found NaN in: {name}: nan"
-                        ),
-                    ));
-                }
-                if n.fract() != 0.0 {
-                    // A decimal gets its own wording here (probed 6.0.16):
-                    // 1.5 is "Expected an integer", Decimal128("1.5") is
-                    // "Cannot represent as a 64-bit integer".
-                    let reason = if matches!(spec, Bson::Decimal128(_)) {
-                        "Cannot represent as a 64-bit integer"
-                    } else {
-                        "Expected an integer"
-                    };
-                    Some((
-                        code,
-                        format!(
-                            "invalid argument to {name} stage: {reason}: {name}: {}",
-                            render_stage_value(spec)
-                        ),
-                    ))
-                } else if name == "$limit" && n == 0.0 {
+                if name == "$limit" && n == 0 {
                     // The engine defers this with a comment reading "Python
                     // raises 15958" -- true on that server, meaningless here,
                     // where the deferral became a generic BadValue. Name it.
                     Some((15958, "the limit must be positive".to_string()))
-                } else if n < 0.0 {
+                } else if n < 0 {
                     Some((
                         code,
                         format!(

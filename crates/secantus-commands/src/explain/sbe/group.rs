@@ -30,7 +30,7 @@ use super::gen_expression::{finalize, operator_of, Cmp, Gen, Node, Val};
 use super::stage::{Agg, AggFn, IndexKeys, Stage};
 use super::Plan;
 use bson::{doc, Bson, Document};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// `internalQueryMaxPushBytes` / `internalQueryMaxAddToSetBytes`.
 const CAPPED_BYTES: i32 = 104_857_600;
@@ -1179,17 +1179,13 @@ pub(super) fn build_with(
     let taken: u32 = args.iter().map(|a| builder_frames(a)).sum();
     // A switch reads what its cases compare.
     let args: Vec<&Arg> = args.into_iter().flat_map(operands).collect();
-    let paths: Vec<&Vec<String>> = {
-        let mut seen: Vec<&Vec<String>> = Vec::new();
-        for a in &args {
-            if let Arg::Path(p) = a {
-                if !seen.contains(&p) {
-                    seen.push(p);
-                }
-            }
-        }
-        seen
-    };
+    let paths: HashSet<&Vec<String>> = args
+        .iter()
+        .filter_map(|a| match a {
+            Arg::Path(p) => Some(p),
+            _ => None,
+        })
+        .collect();
     if paths.len() > 1 {
         return None;
     }
@@ -1312,18 +1308,17 @@ pub(super) fn build_with(
         query_plan,
         ..
     } = scanned;
-    let field_slot = |f: &str| {
-        scan_fields
-            .iter()
-            .find(|(n, _)| n == f)
-            .map(|(_, s)| *s)
-            .or(dropped)
-    };
+    let slot_of: HashMap<&str, Slot> = scan_fields
+        .iter()
+        .rev()
+        .map(|(n, s)| (n.as_str(), *s))
+        .collect();
+    let field_slot = |f: &str| slot_of.get(f).copied().or(dropped);
 
     // The dotted path: `traverseP` over its top-level field, one lambda per
     // level, framed from 1 + (levels - 1) since generating it took those.
     let mut path_slot = None;
-    if let Some(path) = paths.first() {
+    if let Some(path) = paths.iter().next() {
         let top = field_slot(&path[0])?;
         let first_frame = path.len() as u32 + front.filter.as_ref().map_or(0, Filter::frames);
         let traversal = traverse(Expr::Slot(top), &path[1..], first_frame);
@@ -1510,12 +1505,10 @@ pub(super) fn after(plan: Plan, group: &Document, last: bool) -> Option<Plan> {
             input: Box::new(root),
         };
     }
+    let by_name: HashMap<&str, Slot> = read.iter().rev().map(|(n, s)| (n.as_str(), *s)).collect();
     let gen = |a: &Arg| -> Option<Expr> {
         match a {
-            Arg::Field(f) => read
-                .iter()
-                .find(|(n, _)| n == f)
-                .map(|(_, s)| Expr::Slot(*s)),
+            Arg::Field(f) => by_name.get(f.as_str()).map(|s| Expr::Slot(*s)),
             Arg::Const(c) => Some(Expr::Const(Some(c.clone()))),
             _ => None,
         }
@@ -1699,6 +1692,7 @@ fn finish(
         }
         Id::Object(children) => {
             let mut out = Vec::new();
+            let mut taken = HashSet::new();
             for (name, a) in children {
                 let s = match gen(a)? {
                     Expr::Slot(s) => s,
@@ -1708,7 +1702,7 @@ fn finish(
                         s
                     }
                 };
-                if !keys.contains(&s) {
+                if taken.insert(s) {
                     keys.push(s);
                 }
                 out.push((name.clone(), s));
