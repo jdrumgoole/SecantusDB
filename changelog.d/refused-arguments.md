@@ -29,3 +29,6 @@ the server remembers has a limit.
   5,000 shapes of a collection, not for all of them.
 - A time-series insert costs in step with its length. 50,000 measurements of
   different series took 105 s, and one measurement of 80,000 fields 21 s.
+- Of the commands sent as a legacy `OP_QUERY`, only a driver's handshake runs
+  (`hello`, `buildInfo`, a login). Any command did; the others, and a query of
+  a collection, now get mongod's refusal.

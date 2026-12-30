@@ -2022,12 +2022,55 @@ fn parse_explained(name: &str, inner: &Document, db: &str) -> Result<(), Command
     }
 }
 
+/// mongod 8.2.12 runs only a driver's handshake sent as a legacy `OP_QUERY`,
+/// the names spelled as here; anything else is refused before it is looked
+/// at, a login's place in the order included.
+fn legacy_refusal(doc: &Document, name: &str) -> Option<CommandError> {
+    if doc.contains_key("$db") {
+        return Some(CommandError::new(
+            40621,
+            "Location40621",
+            "$db is not allowed in OP_QUERY requests",
+        ));
+    }
+    let runs = matches!(
+        name,
+        "hello"
+            | "isMaster"
+            | "ismaster"
+            | "_isSelf"
+            | "buildInfo"
+            | "buildinfo"
+            | "saslStart"
+            | "saslContinue"
+            | "authenticate"
+    );
+    // An empty command is named by the `$db` it is given.
+    let name = if doc.is_empty() { "$db" } else { name };
+    (!runs).then(|| {
+        CommandError::new(
+            352,
+            "UnsupportedOpQueryCommand",
+            format!(
+                "Unsupported OP_QUERY command: {name}. The client driver may require an \
+                 upgrade. For more details see \
+                 https://dochub.mongodb.org/core/legacy-opcode-removal"
+            ),
+        )
+    })
+}
+
 fn dispatch_inner(
     doc: &Document,
     ctx: &mut CommandContext,
     received: std::time::Instant,
 ) -> Document {
     let name = command_name(doc);
+    if ctx.op_query {
+        if let Some(e) = legacy_refusal(doc, name) {
+            return e.into_reply();
+        }
+    }
 
     // Database-name length limit: mongod rejects any namespace whose database
     // component exceeds 63 bytes with InvalidNamespace before the command runs

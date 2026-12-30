@@ -11,12 +11,14 @@ from __future__ import annotations
 import contextlib
 import datetime
 import json
+import socket
+import struct
 import time
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from bson import Decimal128, Int64, Regex
+from bson import Decimal128, Int64, Regex, decode, encode
 from pymongo.errors import OperationFailure
 
 from tests.backlog.conftest import rust_mongo_server
@@ -284,6 +286,53 @@ def test_an_error_longer_than_a_message(rust_mongo_direct: Any, mongod_rs: Any, 
             {"aggregate": 1, "pipeline": [{"$documents": [{"a": 1}]}, stage], "cursor": {}},
         )
         return [code, name, len(message), message[:200], message[-60:]]
+
+    same(run(rust_mongo_direct), run(mongod_rs))
+
+
+LEGACY = [
+    *(
+        ("t.$cmd", {name: 1})
+        for name in (
+            "hello isMaster ismaster buildInfo buildinfo Hello ISMASTER ping find insert "
+            'saslStart saslContinue authenticate listDatabases explain a\n"b'
+        ).split(" ")
+    ),
+    ("t.$cmd", {}),
+    ("t.$cmd", {"$query": {"hello": 1}}),
+    ("t.$cmd", {"hello": 1, "$db": "a"}),
+    ("t.$cmd", {"ping": 1, "$db": "a"}),
+    ("t.$cmd", {"explain": {"hello": 1}}),
+    *(
+        (ns, {"hello": 1})
+        for ns in ("t.c", "t.cmd", "x.y.$cmd", "$cmd", ".$cmd", "", "admin.$cmd.sys.inprog")
+    ),
+]
+
+
+@pytest.mark.parametrize(("ns", "query"), LEGACY, ids=repr)
+def test_a_legacy_query(
+    rust_mongo_direct: Any, mongod_rs: Any, ns: str, query: dict[str, Any]
+) -> None:
+    """Only a driver's handshake runs as an OP_QUERY: any command did here."""
+
+    def run(client: Any) -> Any:
+        out = []
+        with socket.create_connection(client.address, 10) as s:
+            for q in (query, {"hello": 1}):
+                name = ns if q is query else "t.$cmd"
+                body = struct.pack("<i", 0) + name.encode() + b"\0" + struct.pack("<ii", 0, -1)
+                body += encode(q)
+                s.sendall(struct.pack("<iiii", 16 + len(body), 1, 0, 2004) + body)
+                with s.makefile("rb") as f:
+                    size, _, _, op = struct.unpack("<iiii", f.read(16))
+                    flags = struct.unpack("<i", f.read(4))[0]
+                    reply = decode(f.read(size - 20)[16:])
+                kept = ("$err", "ok", "code", "codeName", "errmsg", "isWritablePrimary")
+                error = not reply.get("ok")
+                shown = [k for k in reply if error or k in kept]
+                out.append([op, flags, shown, *(reply.get(k) for k in kept)])
+        return out
 
     same(run(rust_mongo_direct), run(mongod_rs))
 
