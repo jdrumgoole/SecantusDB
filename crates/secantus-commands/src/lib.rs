@@ -762,8 +762,12 @@ pub fn command_name(doc: &Document) -> &str {
 pub struct ConnStats {
     /// Connections currently open.
     pub current: i64,
+    /// How many more may be opened (`--maxConns`).
+    pub available: i64,
     /// Connections created over the server's lifetime.
     pub total_created: i64,
+    /// Connections closed for being over the limit.
+    pub rejected: i64,
 }
 
 /// Test hook: whether a command name resolves to a handler at all. A name that
