@@ -88,23 +88,9 @@ impl PlannerCatalog for ServerCatalog<'_> {
     }
 
     fn actual_range(&self, table: &str, field: &str) -> Option<(Vec<u8>, Vec<u8>)> {
-        // The column's least and greatest stats keys among the rows now, as
-        // the old planner reads them (the caller asks only for a column a
-        // B-tree leads with, whose keys order as its comparison does).
-        let h = self.handler;
-        let def = h.lookup(table)?;
+        let def = self.handler.lookup(table)?;
         let c = def.columns.iter().find(|c| c.field() == field)?;
-        let base = c.pg_type.trim_start_matches("pg_catalog.");
-        let mut keys: Vec<Vec<u8>> = h
-            .table_docs(table)
-            .ok()?
-            .iter()
-            .filter_map(|d| PgHandler::stats_key(base, d.get(field)?))
-            .collect();
-        // Under a locale collation the B-tree's ends are its least and
-        // greatest in the collation's order (RP-1806).
-        PgHandler::sort_keys_under(h.column_locale_collation(c).as_deref(), &mut keys)?;
-        Some((keys.first()?.clone(), keys.last()?.clone()))
+        self.handler.actual_range(table, c)
     }
 
     fn stats_key(&self, pg_type: &str, value: &bson::Bson) -> Option<Vec<u8>> {
@@ -178,7 +164,7 @@ impl ServerCatalog<'_> {
             // stored over its sort key (`__coll_key`), which the storage
             // index compares; PostgreSQL's is the column's, read under its
             // collation (RP-1838).
-            let collated = (ix.keys == [0])
+            let collated = (ix.keys.len() == 1)
                 .then(|| crate::collated_key_column(&pt.def, &expressions_of(&ix.name)))
                 .flatten()
                 .map(|c| c.field());
@@ -243,5 +229,40 @@ impl ServerCatalog<'_> {
             }
         }
         Ok(out)
+    }
+}
+
+impl PgHandler {
+    /// `c`'s least and greatest stats keys among `table`'s rows now
+    /// (`get_actual_variable_range`; the caller asks only for a column a
+    /// B-tree leads with, whose keys order as its comparison does).
+    pub(crate) fn actual_range(
+        &self,
+        table: &str,
+        c: &secantus_pgcatalog::Column,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let base = c.pg_type.trim_start_matches("pg_catalog.");
+        if let Some(ends) = self.column_ends(table, c) {
+            let (low, high) = ends?;
+            return Some((Self::stats_key(base, &low)?, Self::stats_key(base, &high)?));
+        }
+        // No index tells (a NaN, a `numeric` past Decimal128): a small
+        // table's rows do. For a large one the statistics' own ends stand,
+        // as they do where PostgreSQL's look at the index gives up.
+        const SMALL: usize = 10_000;
+        self.storage
+            .collection_count_at_most(self.db(), table, SMALL)
+            .ok()??;
+        let field = c.field();
+        let mut keys: Vec<Vec<u8>> = self
+            .table_docs(table)
+            .ok()?
+            .iter()
+            .filter_map(|d| Self::stats_key(base, d.get(&field)?))
+            .collect();
+        // Under a locale collation the B-tree's ends are its least and
+        // greatest in the collation's order (RP-1806).
+        Self::sort_keys_under(self.column_locale_collation(c).as_deref(), &mut keys)?;
+        Some((keys.first()?.clone(), keys.last()?.clone()))
     }
 }

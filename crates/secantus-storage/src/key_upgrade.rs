@@ -1,4 +1,5 @@
 //! The one-time re-keying of the indexes of a store a format-15 build wrote.
+//! (One in format 16 has these keys already, and is walked all the same.)
 //!
 //! That format keyed a compound index over fields of one array
 //! (`{"items.sku": 1, "items.qty": 1}`) with every value of each field
@@ -21,7 +22,7 @@
 //! at most [`CHUNK`], so no cursor or snapshot lives as long as the walk.
 //! Running it again on a store it has already corrected, or one a crash left
 //! part-way, changes only what is still wrong. The store keeps its format
-//! number (15) until the corrected entries are checkpointed, so a crash at any
+//! number until the corrected entries are checkpointed, so a crash at any
 //! point runs it again; only then is
 //! [`crate::store_format::STORE_FORMAT_VERSION`] written.
 //!
@@ -93,6 +94,25 @@ fn may_differ(key_spec: &Document, options: &Document) -> bool {
 }
 
 impl Storage {
+    /// Refuse a store of an earlier format that holds SQL tables: a
+    /// timestamp's key in it, a row's `_id` among them, lacks its microseconds.
+    pub(crate) fn refuse_earlier_sql_tables(&self) -> Result<()> {
+        for db in self.list_databases()? {
+            let sql = self.list_collections(&db)?;
+            if sql.iter().any(|c| c == "__sql_catalog__") {
+                return Err(StorageError::Internal(format!(
+                    "the store at {} holds SQL tables (database {db}) in an earlier \
+                     SecantusDB store format; this build reads those in format {} only. \
+                     Dump it with the build that wrote it, then restore into a new store \
+                     with this one.",
+                    self.home,
+                    crate::store_format::STORE_FORMAT_VERSION,
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Correct every index of the store that [`may_differ`].
     pub(crate) fn upgrade_index_keys(&self) -> Result<()> {
         // Which indexes, from the registry: names only.
@@ -603,6 +623,33 @@ mod tests {
         let storage = Storage::open(home).unwrap();
         assert_eq!(entries(&storage), correct);
         assert_eq!(format_of(dir.path()), STORE_FORMAT_VERSION);
+    }
+
+    /// A row's key is not an index entry to correct: a store with SQL tables is
+    /// left as it was for the build that wrote it.
+    #[test]
+    fn an_earlier_store_with_sql_tables_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        {
+            let storage = Storage::open(home).unwrap();
+            let table = bson::to_vec(&doc! {"_id": "t"}).unwrap();
+            storage.insert_one("pg", "__sql_catalog__", &table).unwrap();
+        }
+        for earlier in REKEYED_FORMAT_VERSION..STORE_FORMAT_VERSION {
+            std::fs::write(dir.path().join(FORMAT_FILE), format!("{earlier}\n")).unwrap();
+            for _ in 0..2 {
+                let refused = Storage::open(home).err().unwrap().to_string();
+                assert!(refused.contains("holds SQL tables"), "{refused}");
+                assert_eq!(format_of(dir.path()), earlier);
+            }
+        }
+        std::fs::write(
+            dir.path().join(FORMAT_FILE),
+            format!("{STORE_FORMAT_VERSION}\n"),
+        )
+        .unwrap();
+        assert!(Storage::open(home).is_ok());
     }
 
     /// A unique index of an earlier store can hold two documents with one of

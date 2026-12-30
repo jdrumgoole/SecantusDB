@@ -1251,8 +1251,12 @@ fn an_insert_types_a_parameter_from_its_column_by_name_or_position() {
     let column_type = |table: &str, column: ColumnRef<'_>| {
         assert_eq!(table, "mr");
         match column {
-            ColumnRef::Name("id") | ColumnRef::Position(0) => Some("int4".to_string()),
-            ColumnRef::Name("m") | ColumnRef::Position(1) => Some("int4multirange".to_string()),
+            ColumnRef::Name("id") | ColumnRef::Target("id") | ColumnRef::Position(0) => {
+                Some("int4".to_string())
+            }
+            ColumnRef::Name("m") | ColumnRef::Target("m") | ColumnRef::Position(1) => {
+                Some("int4multirange".to_string())
+            }
             _ => None,
         }
     };
@@ -4426,10 +4430,10 @@ fn left_join_reduced_by_a_strict_where_on_its_nullable_side() {
 }
 
 /// The narrow join path reads each WHERE constant as its column's type, as
-/// a one-table filter does: an untyped `'1'` against an `int4` column is
-/// the integer, `'{ab}'` against a `text[]` the array, and a `char(n)`
-/// constant loses the blanks its cast added. Compared as written, each
-/// matched nothing (RP-723, RP-724).
+/// a one-table filter does: an untyped `'1'` against an `int4` column is the
+/// integer. A type it does not compare as PostgreSQL does (`char(n)`, an
+/// array) goes to the general join, whose filters resolve the operator
+/// (RP-723, RP-724; the rows are in `pg_corpora/join_constants.sql`).
 #[test]
 fn a_narrow_join_reads_its_where_constants_as_the_columns_type() {
     let two = |name: &str| -> Option<TableDef> {
@@ -4444,29 +4448,25 @@ fn a_narrow_join_reads_its_where_constants_as_the_columns_type() {
             )
         })
     };
-    let value_of = |sql: &str| match plan(sql, &two) {
+    let narrow = |sql: &str| match plan(sql, &two) {
         Ok(Statement::Select(s)) => s
             .join
-            .and_then(|j| j.filter.first().map(|p| p.value.clone())),
+            .map(|j| j.filter.iter().map(|p| p.value.clone()).collect::<Vec<_>>()),
         other => panic!("{sql}: {other:?}"),
     };
     assert_eq!(
-        value_of("select e.a from e join k on e.a = k.a where e.a = '1'"),
-        Some(Bson::Int32(1))
+        narrow("select e.a from e join k on e.a = k.a where e.a = '1'"),
+        Some(vec![Bson::Int32(1)])
     );
-    assert_eq!(
-        value_of("select e.a from e join k on e.a = k.a where k.c = 'ab '::char(3)"),
-        Some(Bson::String("ab".into()))
-    );
-    assert_eq!(
-        value_of("select e.a from e join k on e.a = k.a where e.t = '{ab}'"),
-        Some(Bson::Array(vec![Bson::String("ab".into())]))
-    );
-    // A text constant is compared as text, blanks and all.
-    assert_eq!(
-        value_of("select e.a from e join k on e.a = k.a where k.c = 'ab '::text"),
-        Some(Bson::String("ab ".into()))
-    );
+    for predicate in ["k.c = 'ab '::char(3)", "e.t = '{ab}'"] {
+        assert_eq!(
+            narrow(&format!(
+                "select e.a from e join k on e.a = k.a where {predicate}"
+            )),
+            None,
+            "{predicate}"
+        );
+    }
 }
 
 /// A join qual over two aliases of the same column name: each reference

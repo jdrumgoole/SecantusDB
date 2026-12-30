@@ -632,6 +632,33 @@ fn function_arg_names(s: &pg_query::protobuf::SelectStmt) -> Vec<String> {
     out
 }
 
+/// The bare column names a subscript reads (`a.x[s]`), at the subquery's own
+/// level. The plan of `$1[s]` over the NULL that stands for an outer array
+/// folds to NULL without `s` being looked for, so nothing would report it.
+fn subscript_names(s: &pg_query::protobuf::SelectStmt) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut probe = s.clone();
+    // The walk's callback raises nothing.
+    let _ = walk_select(&mut probe, &mut |n| {
+        let Some(N::AIndirection(ind)) = n.node.as_ref() else {
+            return Ok(());
+        };
+        for sub in &ind.indirection {
+            for (inner, _, _, _) in sub.node.iter().flat_map(|n| n.nodes()) {
+                if let pg_query::NodeRef::ColumnRef(c) = inner {
+                    if let Some([name]) = parts_of(c).as_deref() {
+                        if !out.contains(name) {
+                            out.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    out
+}
+
 /// The bare names in FROM functions' arguments -- at this level or inside a
 /// FROM subquery -- that no relation beside the function has: a function
 /// has no columns of its own, so such a name is the row to the LEFT of a
@@ -697,6 +724,31 @@ fn inner_column(
                 pg_query::NodeRef::RangeVar(r) => {
                     lookup(&r.relname).is_some_and(|d| d.columns.iter().any(|c| c.name == name))
                 }
+                _ => false,
+            })
+        })
+}
+
+/// May the subquery's FROM have `name` where [`inner_column`] cannot see it:
+/// a function's own name or alias, a derived table's column, a CTE's?
+fn may_bind_name(
+    s: &pg_query::protobuf::SelectStmt,
+    name: &str,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+) -> bool {
+    s.from_clause
+        .iter()
+        .filter_map(|item| item.node.as_ref())
+        .any(|item| {
+            item.nodes().iter().any(|(n, _, _, _)| match n {
+                pg_query::NodeRef::RangeVar(r) => lookup(&r.relname).is_none(),
+                pg_query::NodeRef::RangeSubselect(_) => true,
+                pg_query::NodeRef::RangeFunction(f) => f.alias.as_ref().is_none_or(|a| {
+                    a.aliasname == name
+                        || a.colnames.iter().any(
+                            |c| matches!(c.node.as_ref(), Some(N::String(s)) if s.sval == name),
+                        )
+                }),
                 _ => false,
             })
         })
@@ -967,6 +1019,16 @@ pub(crate) fn correlate(
         }
         Ok(())
     })?;
+    for name in subscript_names(inner) {
+        let read = vec![name];
+        if outer.contains(&read[0])
+            && !outer_refs.contains(&read)
+            && !inner_column(inner, &read[0], lookup)
+            && !may_bind_name(inner, &read[0], lookup)
+        {
+            outer_refs.push(read);
+        }
+    }
     set_operation_order_by_outer(inner, outer, &outer_refs)?;
     // Unqualified ones, found by planning: a name the subquery cannot resolve
     // that the outer query has is a correlation; anything else is a typo.
@@ -2713,6 +2775,10 @@ pub(crate) const SEQUENCE_FUNCTIONS: &[&str] = &[
     "pg_describe_object",
     // So does printing a system view's definition (RP-798).
     "pg_get_viewdef",
+    // A trigger's and a rule's, whose names follow the search path of the
+    // statement that asks.
+    "pg_get_triggerdef",
+    "pg_get_ruledef",
     "pg_identify_object",
     "pg_identify_object_as_address",
     "pg_get_object_address",
@@ -2807,7 +2873,11 @@ pub fn executor_function_type(name: &str) -> Option<&'static str> {
         "set_limit" => "float4",
         "set_config" => "text",
         "pg_my_temp_schema" => "oid",
-        "pg_get_serial_sequence" | "pg_describe_object" | "pg_get_viewdef" => "text",
+        "pg_get_serial_sequence"
+        | "pg_describe_object"
+        | "pg_get_viewdef"
+        | "pg_get_triggerdef"
+        | "pg_get_ruledef" => "text",
         "pg_identify_object" | "pg_identify_object_as_address" | "pg_get_object_address" => {
             "record"
         }
@@ -2847,8 +2917,13 @@ pub(crate) fn call_sequence(name: &str, args: &[Bson]) -> Result<Bson> {
     // `oid`, to which every object-identifier type is binary coercible
     // (`pg_stat_get_numscans('pg_class'::regclass)`), so it keeps the
     // value and its oid: a name resolves only a user relation (RP-1143).
-    // `pg_get_viewdef` has a form of its own for a name.
-    let by_oid = name.starts_with("pg_stat_") || name == "pg_get_viewdef";
+    // `pg_get_viewdef` has a form of its own for a name, and a trigger's or
+    // a rule's definition is asked for by oid alone.
+    let by_oid = name.starts_with("pg_stat_")
+        || matches!(
+            name,
+            "pg_get_viewdef" | "pg_get_triggerdef" | "pg_get_ruledef"
+        );
     let args: Vec<Bson> = args
         .iter()
         .map(|a| match crate::regclass_oid(a) {
@@ -2906,6 +2981,8 @@ pub struct UserFn {
     pub name: String,
     /// Declared `VOLATILE` (PostgreSQL's default for a function).
     pub volatile: bool,
+    /// Declared `IMMUTABLE`: an index or a generated column may call it.
+    pub immutable: bool,
     /// The schema it lives in (`public` unless created in another).
     pub schema: String,
     pub arg_types: Vec<String>,
@@ -3372,6 +3449,7 @@ mod tests {
         let u = UserFn {
             name: "uvar".into(),
             volatile: true,
+            immutable: false,
             schema: "public".into(),
             arg_types: vec!["text[]".into()],
             arg_names: Vec::new(),

@@ -247,6 +247,7 @@ const SCALAR_NAMES: &[&str] = &[
     "now",
     // The planner's own: an inet / cidr value's order key (`enum_order`).
     "__net_sortkey",
+    "__interval_key",
     "__range_sortkey",
     "__typmod_coerce",
     "__alias_check",
@@ -1040,6 +1041,18 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
         "__range_sortkey" => {
             need(2)?;
             crate::range_ops::sort_key(&arg(0), &s(1))
+        }
+        "__interval_key" => {
+            // `interval_cmp_value`: a month of 30 days, a day of 24 hours,
+            // in digits that order as the count does.
+            need(1)?;
+            Ok(match crate::Interval::from_bson(&arg(0)) {
+                Some(iv) => Bson::String(format!(
+                    "{:032x}",
+                    iv.comparable_micros().cast_unsigned() ^ (1 << 127)
+                )),
+                None => Bson::Null,
+            })
         }
         "__net_sortkey" => {
             need(1)?;
@@ -2169,7 +2182,22 @@ fn eval(name: &str, args: &[Bson]) -> Result<Bson> {
         // server keeps `adbin` as the rendered TEXT already (see the
         // `pg_attrdef` rows), so it hands the first argument straight back.
         "pg_get_expr" => Ok(match args.first() {
-            Some(Bson::String(sql)) => Bson::String(regclass_constants_visible(sql)),
+            Some(Bson::String(sql)) => {
+                // `pg_get_expr(tree, relid, true)`: printed anew, without
+                // the parentheses precedence makes needless.
+                let pretty = match args.get(2) {
+                    Some(Bson::Boolean(true)) => args
+                        .get(1)
+                        .and_then(oid_argument)
+                        .and_then(crate::user_relation_key)
+                        .and_then(|key| crate::schemas::table_def(&key))
+                        .and_then(|def| crate::ruleutils::expr_def_pretty(sql, &def)),
+                    _ => None,
+                };
+                Bson::String(crate::stored_names::printed(
+                    pretty.as_deref().unwrap_or(sql),
+                ))
+            }
             Some(other) => other.clone(),
             None => Bson::Null,
         }),
@@ -2415,7 +2443,8 @@ pub(crate) fn format_type_text(name: &str, typmod: Option<i32>) -> String {
             _ => {}
         }
     }
-    let display = crate::display_type(name);
+    // A user's type, qualified where the search path does not find it.
+    let display = crate::format_type_be(name);
     let Some(typmod) = typmod.filter(|m| *m >= 0) else {
         return display;
     };
@@ -3381,11 +3410,19 @@ pub(crate) const PG_ENCODINGS: &[&str] = &[
     "SHIFT_JIS_2004",
 ];
 
+fn oid_argument(v: &Bson) -> Option<i64> {
+    match v {
+        Bson::Int32(i) => Some(i64::from(*i)),
+        Bson::Int64(i) => Some(*i),
+        other => crate::regclass_oid(other),
+    }
+}
+
 /// An expression's `'name'::regclass` constants and casts to user types as
 /// ruleutils prints them: the relation or type qualified while its schema is
 /// off the search path, as pg_dump sets it (`nextval('public.c_id_seq'::
 /// regclass)`, `'ok'::public.mood`); a `pg_catalog` relation always bare.
-fn regclass_constants_visible(sql: &str) -> String {
+pub(crate) fn regclass_constants_visible(sql: &str) -> String {
     use pg_query::protobuf::Token;
     if !sql.contains("::") {
         return sql.to_string();
@@ -3411,6 +3448,13 @@ fn regclass_constants_visible(sql: &str) -> String {
                 out.push_str(&sql[cursor..t[i].start as usize]);
                 out.push_str(&crate::schemas::visible_name(name));
                 cursor = t[i].end as usize;
+            } else if qualified && t[i + 2].token == Token::Ident as i32 {
+                let key = format!("{name}.{}", text(i + 2));
+                if crate::user_type_or_array_oid(&key).is_some() {
+                    out.push_str(&sql[cursor..t[i].start as usize]);
+                    out.push_str(&crate::schemas::visible_name(&key));
+                    cursor = t[i + 2].end as usize;
+                }
             }
             continue;
         }
