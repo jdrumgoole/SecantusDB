@@ -814,6 +814,7 @@ fn window_fields_each(
                         Some((l, h, v)) if *l == low && *h == high => v.clone(),
                         _ => {
                             let mut acc = group::new_acc(c.op)?;
+                            group::keep_values(&mut acc);
                             if high >= low {
                                 for &s in &slots[low as usize..=high as usize] {
                                     group::apply_acc(&mut acc, c.arg, &docs[s], vars)?;
@@ -1098,6 +1099,10 @@ enum FunctionMemory {
         std_dev: Option<StdDevCount>,
         /// What the values in that window count.
         values: usize,
+        /// `$top` / `$bottom` (N): the items its accumulator keeps, one for
+        /// every document in the window, which
+        /// `internalQueryTopNAccumulatorBytes` limits.
+        items: usize,
     },
     /// A function that only grows: the accumulator `$group` runs, counted
     /// as `$group` counts it, measured when a value is added
@@ -1346,6 +1351,7 @@ impl FunctionMemory {
                     summed: false,
                 }),
                 values: 0,
+                items: 0,
             });
         }
         Ok(FunctionMemory::Growing {
@@ -1405,7 +1411,9 @@ impl FunctionMemory {
                 last,
                 std_dev,
                 values,
+                items,
             } => {
+                let tops = matches!(c.op, "$top" | "$bottom" | "$topN" | "$bottomN");
                 if sizes.is_empty() {
                     sizes.resize(slots.len(), None);
                 }
@@ -1452,9 +1460,19 @@ impl FunctionMemory {
                         );
                     }
                 };
+                let item_size = |i: usize| {
+                    group::window_top_bottom_item(c.arg, &docs[slots[i]], vars).unwrap_or(0)
+                };
                 for &i in &entering {
                     own(&mut *std_dev, i, 1);
                     *values += value_size(i);
+                    if tops {
+                        *items += item_size(i);
+                        group::n_memory_refusal(
+                            c.op,
+                            crate::memlimit::LAYOUT.top_bottom_n + *items,
+                        )?;
+                    }
                 }
                 let base = *base;
                 let size_of = |count: &Option<StdDevCount>| match count {
@@ -1467,6 +1485,9 @@ impl FunctionMemory {
                 for &i in &leaving {
                     own(&mut *std_dev, i, -1);
                     *values -= value_size(i);
+                    if tops {
+                        *items -= item_size(i);
+                    }
                 }
                 *last = now;
                 let held = size_of(&*std_dev) + *values;
@@ -1481,6 +1502,10 @@ impl FunctionMemory {
                 if !empty {
                     while *fed <= upto && *fed < slots.len() {
                         group::apply_acc(acc, c.arg, &docs[slots[*fed]], vars)?;
+                        {
+                            let _classic = crate::sbe::enter(false);
+                            group::check_n_memory(acc, group::NHost::AsWritten)?;
+                        }
                         *fed += 1;
                     }
                 }
@@ -1583,7 +1608,8 @@ impl CacheSpill {
                         std::process::id(),
                         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     ));
-                    let file = std::fs::File::create(&path).map_err(|e| io("create", &e))?;
+                    let file =
+                        crate::memlimit::create_spill_file(&path).map_err(|e| io("create", &e))?;
                     SpillTo::File(path, std::io::BufWriter::new(file))
                 }
             });
@@ -3919,8 +3945,12 @@ fn scaler_type_name(v: &Option<Bson>) -> &'static str {
 /// forward, so a monotonic queue of each stands for the set.
 #[derive(Default)]
 struct ScalerState {
-    values: Vec<Option<Bson>>,
-    /// How many of `values` the window has taken in.
+    /// The values read and still to be asked for, from the document at
+    /// `from` on: one behind both the window and the current document is
+    /// let go of, so what is held follows the window, not the partition.
+    values: std::collections::VecDeque<Option<Bson>>,
+    from: usize,
+    /// How many values the window has taken in.
     entered: usize,
     /// Left unbounded: the least and greatest so far.
     seen: Option<(Bson, Bson)>,
@@ -3958,15 +3988,16 @@ impl ScalerState {
             return Err(Fallback::Defer);
         }
         let removes = window_removes(c.window);
-        while self.values.len() <= high {
-            let doc = &docs[slots[self.values.len()]];
+        while self.from + self.values.len() <= high {
+            let doc = &docs[slots[self.from + self.values.len()]];
             self.values
-                .push(expressions::evaluate_field(doc, input, vars)?.into_value());
+                .push_back(expressions::evaluate_field(doc, input, vars)?.into_value());
         }
+        let from = self.from;
         while self.entered <= high {
             let i = self.entered;
             self.entered += 1;
-            let v = &self.values[i];
+            let v = &self.values[i - from];
             if !removes {
                 let Some(n) = v.as_ref().filter(|v| is_numeric(v)) else {
                     return Err(Fallback::mongo(
@@ -4004,7 +4035,7 @@ impl ScalerState {
                 continue;
             };
             while self.least.back().is_some_and(|&b| {
-                self.values[b]
+                self.values[b - from]
                     .as_ref()
                     .is_some_and(|b| order::cmp(b, n) == Ordering::Greater)
             }) {
@@ -4012,7 +4043,7 @@ impl ScalerState {
             }
             self.least.push_back(i);
             while self.greatest.back().is_some_and(|&b| {
-                self.values[b]
+                self.values[b - from]
                     .as_ref()
                     .is_some_and(|b| order::cmp(b, n) != Ordering::Greater)
             }) {
@@ -4020,13 +4051,13 @@ impl ScalerState {
             }
             self.greatest.push_back(i);
         }
-        let current = &self.values[pos];
+        let current = self.values[pos - from].clone();
         let Some(current) = current.as_ref().filter(|v| is_numeric(v)) else {
             return Err(Fallback::mongo(
                 if removes { 10487000 } else { 10487003 },
                 format!(
                     "'input' argument to $minMaxScaler must evaluate to a numeric type, got: {}",
-                    scaler_type_name(current)
+                    scaler_type_name(&current)
                 ),
             )
             .exec());
@@ -4048,13 +4079,18 @@ impl ScalerState {
             let at = |queue: &std::collections::VecDeque<usize>| {
                 queue
                     .front()
-                    .and_then(|&i| self.values[i].clone())
+                    .and_then(|&i| self.values[i - from].clone())
                     .ok_or(Fallback::Defer)
             };
             (at(&self.least)?, at(&self.greatest)?)
         } else {
             self.seen.clone().ok_or(Fallback::Defer)?
         };
+        // The next answer's window starts no earlier than this one's.
+        let needed = if removes { low.min(pos + 1) } else { pos + 1 };
+        while self.from < needed && self.values.pop_front().is_some() {
+            self.from += 1;
+        }
         // The current document is always in its window, so it lies between
         // the window's ends; when they are equal there is no range to scale
         // into, and the answer is the domain's least (`computeResult`).

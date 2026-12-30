@@ -916,6 +916,11 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             true,
             Bson::Int64(104_857_600),
         ),
+        (
+            "internalQueryTopNAccumulatorBytes",
+            true,
+            Bson::Int32(104_857_600),
+        ),
         // How many queries a second the query stats store records for
         // `$queryStats` (RM-215): its default, 0, records none.
         ("internalQueryStatsRateLimit", true, Bson::Int32(0)),

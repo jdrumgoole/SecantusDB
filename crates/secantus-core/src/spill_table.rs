@@ -22,6 +22,13 @@ use std::sync::Arc;
 pub trait SpillTables: Send + Sync {
     /// A new, empty table.
     fn create(&self) -> Result<Box<dyn SpillTable>, String>;
+
+    /// Where the operation's other spill files go: mongod's `<dbpath>/_tmp`,
+    /// which no other user can read and startup empties. `None`: the store
+    /// has no directory.
+    fn directory(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// One spill table, dropped when the value is.
@@ -50,6 +57,11 @@ pub trait SpillTable {
 
 thread_local! {
     static TABLES: RefCell<Option<Arc<dyn SpillTables>>> = const { RefCell::new(None) };
+}
+
+/// [`SpillTables::directory`] of the operation running on this thread.
+pub(crate) fn directory() -> Option<std::path::PathBuf> {
+    TABLES.with(|t| t.borrow().as_ref().and_then(|t| t.directory()))
 }
 
 /// Puts back the spill tables in force before [`with_tables`].

@@ -40,6 +40,13 @@ impl<T: HeapOrder> Heap<T> {
         Heap { c: Vec::new() }
     }
 
+    /// Let go of all but the first `n` to come out, which stay laid out in
+    /// that order.
+    pub fn keep_first(&mut self, n: usize) {
+        let first = std::iter::from_fn(|| self.pop()).take(n).collect();
+        self.c = first;
+    }
+
     pub fn len(&self) -> usize {
         self.c.len()
     }

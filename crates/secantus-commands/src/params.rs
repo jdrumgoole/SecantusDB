@@ -374,6 +374,12 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         ParamKind::Int32AtLeast(0),
     ),
     ("internalQueryMaxPushBytes", ParamKind::IntAbove(0, true)),
+    // `$firstN`, `$topN` and their kin: an int, and settable at startup and
+    // at runtime (mongod 8.2.12, 2026-12-29).
+    (
+        "internalQueryTopNAccumulatorBytes",
+        ParamKind::IntAbove(0, true),
+    ),
     // The SBE `$group`'s budget, settable at runtime and at startup on
     // mongod 8.2.11 (measured 2026-11-18, RM-612).
     (
