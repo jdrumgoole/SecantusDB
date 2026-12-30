@@ -94,7 +94,10 @@ jobs:
           # Allow the tools the procedure needs: shell (git/gh/node), file
           # read/write for the report, web access for advisory lookups, and
           # Task for the security-audit skill's hunter and verifier agents.
-          claude_args: '--allowed-tools "Bash,Read,Grep,Glob,Write,Edit,WebSearch,WebFetch,Task"'
+          # The model is pinned: with none named, the default moved from Sonnet 5
+          # to Sonnet 5.5 on 2026-12-20, and from that night the review took two
+          # minutes, ran no agent and called every day clean.
+          claude_args: '--model claude-sonnet-5 --allowed-tools "Bash,Read,Grep,Glob,Write,Edit,WebSearch,WebFetch,Task"'
 
       # The action writes a full execution log to the runner temp dir and then
       # never surfaces it, so a failed review shows only `is_error: true` with
@@ -121,6 +124,14 @@ jobs:
               | { model, subtype, is_error, num_turns, duration_ms, total_cost_usd, error, error_status, api_error_status }
               | with_entries(select(.value != null)) ]
           ' "$f" 2>/dev/null || echo "could not parse $f (structured summary unavailable)"
+
+      # A report on main is not proof of a review either: eleven nights'
+      # reports came from runs that hunted and validated nothing.
+      - name: Assert the review did its work
+        if: always()
+        run: |
+          python3 scripts/check_security_review.py \
+            /home/runner/work/_temp/claude-execution-output.json .security-audit/run-1
 
       # The action exits 0 whenever its result envelope says
       # subtype == "success", even when the same envelope carries
