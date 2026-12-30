@@ -252,7 +252,7 @@ impl crate::PgHandler {
             // (RP-1455).
             Err(e)
         } else if Self::computed_unique(ix) {
-            let rows = self.table_docs(&def.name)?;
+            let rows = self.docs_to_index(&def.name)?;
             match self.computed_unique_clash(def, ix, &[], &rows)? {
                 Some((_, columns, value)) => Err(Self::build_duplicate(
                     shown,
@@ -269,6 +269,12 @@ impl crate::PgHandler {
         let mut built_options = options.clone();
         if concurrent {
             built_options.insert("sqlOid", self.mint_index_oid()?);
+        }
+        if expression {
+            self.fill_unseen_rows_of(
+                def,
+                &Self::expression_index_doc(&name, &key_spec, &built_options),
+            )?;
         }
         self.storage
             .drop_index(self.db(), &def.name, &name)
