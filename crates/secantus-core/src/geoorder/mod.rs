@@ -29,12 +29,11 @@ use crate::s2legacy::{CellId, LatLngRect, Region, RegionCoverer};
 use std::collections::BTreeSet;
 
 use bson::{Bson, Document};
-use std::cmp::Ordering;
 
 pub use parse::{flat_pair, query_region, stored as stored_sphere, stored_all, Shape};
 
 /// One field of an index key.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeyPart {
     /// A `2dsphere` cell, as the signed integer the index stores.
     Cell(i64),
@@ -325,9 +324,10 @@ impl GeoIndex {
     /// value, a legacy coordinate pair), distinct and in the order found.
     pub fn geo_key_parts(&self, doc: &Document) -> Vec<KeyPart> {
         let mut out: Vec<KeyPart> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for value in elements_along_path(doc, self.geo_field(), false) {
             for part in self.geo_keys(&value) {
-                if !out.contains(&part) {
+                if seen.insert(part.clone()) {
                     out.push(part);
                 }
             }
@@ -335,27 +335,43 @@ impl GeoIndex {
         out
     }
 
+    /// What a `2d` index holds of `doc` for a field other than the geo one
+    /// (`get2DKeys`): the value; a null where there is none; or, where there
+    /// are several (an array's elements, or the elements along a path
+    /// through arrays), the array of those, distinct and in BSON order.
+    pub fn flat_value(doc: &Document, field: &str) -> Bson {
+        let mut found = elements_along_path(doc, field, true);
+        found.sort_by(crate::order::cmp);
+        found.dedup_by(|a, b| crate::order::cmp(a, b).is_eq());
+        match found.len() {
+            0 => Bson::Null,
+            1 => found.remove(0),
+            _ => Bson::Array(found),
+        }
+    }
+
     /// Every key a document holds in the index: its geo keys, each with the
-    /// values of the other fields (one key per value of a field holding an
-    /// array). None when the geo field holds nothing the index keys.
+    /// values of the other fields. A `2dsphere` index has one key per value
+    /// of a field holding an array; a `2d` index, which is never multikey,
+    /// holds the values of such a field as one array (`get2DKeys`). None when
+    /// the geo field holds nothing the index keys.
     pub fn keys(&self, doc: &Document) -> Vec<Key> {
         let mut keys: Vec<Key> = vec![Vec::new()];
         for (at, field) in self.fields.iter().enumerate() {
+            let part = |v: &Bson| {
+                KeyPart::Value(crate::sortkey::encode_value(v, None).unwrap_or_default())
+            };
             let parts: Vec<KeyPart> = if at == self.geo_at {
                 self.geo_key_parts(doc)
-            } else {
-                let sphere = self.is_sphere();
-                let mut values = extract_elements_along_path(doc, field, true, sphere).0;
+            } else if self.is_sphere() {
+                let mut values = extract_elements_along_path(doc, field, true, true).0;
                 if values.is_empty() {
                     static NULL: Bson = Bson::Null;
                     values.push(&NULL);
                 }
-                values
-                    .iter()
-                    .map(|v| {
-                        KeyPart::Value(crate::sortkey::encode_value(v, None).unwrap_or_default())
-                    })
-                    .collect()
+                values.into_iter().map(part).collect()
+            } else {
+                vec![part(&Self::flat_value(doc, field))]
             };
             if parts.is_empty() {
                 return Vec::new();
@@ -509,7 +525,8 @@ fn flat_region(arg: &Bson) -> Option<R2Region> {
 /// document's keys (document `i` in insertion order), `bounds` one per key
 /// field. A document comes where its first key inside the bounds falls,
 /// equal keys in insertion order. Documents with no key inside are left out.
-pub fn scan_order(entries: &[Vec<Key>], bounds: &[FieldBounds]) -> Vec<usize> {
+/// `descending`: the direction of each field, as [`descending_fields`].
+pub fn scan_order(entries: &[Vec<Key>], bounds: &[FieldBounds], descending: &[bool]) -> Vec<usize> {
     let mut inside: Vec<(&Key, usize)> = Vec::new();
     for (doc, keys) in entries.iter().enumerate() {
         for key in keys {
@@ -518,10 +535,7 @@ pub fn scan_order(entries: &[Vec<Key>], bounds: &[FieldBounds]) -> Vec<usize> {
             }
         }
     }
-    inside.sort_by(|a, b| match a.0.cmp(b.0) {
-        Ordering::Equal => a.1.cmp(&b.1),
-        other => other,
-    });
+    inside.sort_by(|a, b| scan::cmp_keys(a.0, b.0, descending).then(a.1.cmp(&b.1)));
     let mut seen = vec![false; entries.len()];
     inside
         .into_iter()
@@ -638,7 +652,7 @@ mod tests {
         let bounds = [FieldBounds::Cells(vec![(2, 6)])];
         // Document 0's key 1 is outside: it comes at 5. Document 3 is not
         // reached.
-        assert_eq!(scan_order(&keys, &bounds), [1, 2, 0]);
+        assert_eq!(scan_order(&keys, &bounds, &[]), [1, 2, 0]);
     }
 
     #[test]
@@ -657,7 +671,7 @@ mod tests {
             .unwrap();
         let ix = flat_index();
         let base = vec![FieldBounds::Full];
-        let order = near::near_order(&ix, &base, &near, &docs, &[true; 4]).unwrap();
+        let order = near::near_order(&ix, &base, &near, &docs, vec![]).unwrap();
         let want = if crate::stl::LIBCXX {
             [2, 3, 0, 1]
         } else {

@@ -607,7 +607,7 @@ def test_a_partial_filter_is_implied_by_an_in_and_an_all_of_values_it_takes(
 def test_partial_filter_implication_matches_mongod_on_more_shapes(
     rust_mongo: Any, mongod: Any
 ) -> None:
-    """`expression::isSubsetOf` over `$in`, `$all`, `$or` and `$and` of a
+    """A partial filter is decided over `$in`, `$all`, `$or` and `$and` of a
     query and of a partial filter, each pair's winning plan compared with
     mongod 8.2.11's (a 1,200-pair sweep, 2026-12-11, was identical)."""
     partials = [

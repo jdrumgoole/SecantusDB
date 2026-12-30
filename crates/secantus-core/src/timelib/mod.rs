@@ -132,19 +132,62 @@ pub(crate) struct Parsed {
 /// caller's zone handling and `update_ts`.
 #[cfg(test)]
 pub(crate) fn mongo_parse(text: &str) -> Result<Time, String> {
-    mongo_parse_bytes(text.as_bytes())
+    mongo_parse_bytes(text.as_bytes()).map_err(String::from)
+}
+
+/// Why `fromString` refused a string.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    Message(String),
+    /// The message itself passed the 125 MB a buffer of mongod's may hold,
+    /// at this many bytes.
+    TooLong(usize),
+}
+
+#[cfg(test)]
+impl From<Refusal> for String {
+    fn from(refusal: Refusal) -> String {
+        match refusal {
+            Refusal::Message(m) => m,
+            Refusal::TooLong(n) => format!("too long: {n}"),
+        }
+    }
+}
+
+/// The most a buffer of mongod's grows to. A date string's message names
+/// every character it could not read, some 30 bytes each, so a 16 MB string
+/// asks for half a gigabyte.
+const MAX_MESSAGE: usize = 125 * 1024 * 1024;
+
+/// A message under construction, its length counted in the bytes mongod
+/// writes (`message_escape` takes more for those that are not UTF-8).
+struct Builder {
+    text: String,
+    length: usize,
+}
+
+impl Builder {
+    /// Append `text`, which mongod writes in `length` bytes.
+    fn push(&mut self, text: &str, length: usize) -> Result<(), Refusal> {
+        self.length += length;
+        if self.length > MAX_MESSAGE {
+            return Err(Refusal::TooLong(self.length));
+        }
+        self.text.push_str(text);
+        Ok(())
+    }
 }
 
 /// [`mongo_parse`] over a string's bytes, which may not be UTF-8 (RM-222):
 /// timelib reads bytes, and mongod's message quotes them.
-pub(crate) fn mongo_parse_bytes(text: &[u8]) -> Result<Time, String> {
+pub(crate) fn mongo_parse_bytes(text: &[u8]) -> Result<Time, Refusal> {
     from_string(text, strtotime(text))
 }
 
 /// The same with a `format`: `timelib_parse_from_format_with_map` under
 /// mongod's map, then the same wrapper. The caller has already validated the
 /// format with [`validate_format`].
-pub(crate) fn mongo_parse_format(text: &[u8], format: &str) -> Result<Time, String> {
+pub(crate) fn mongo_parse_format(text: &[u8], format: &str) -> Result<Time, Refusal> {
     from_string(text, format::parse_from_format(format.as_bytes(), text))
 }
 
@@ -154,7 +197,7 @@ pub(crate) fn mongo_parse_format(text: &[u8], format: &str) -> Result<Time, Stri
 /// does, byte for byte: when the string is not UTF-8, its bytes and every
 /// byte above ASCII are written escaped (`bsondoc::message_escape`), which the
 /// reply turns back into those bytes (RM-222).
-fn from_string(bytes: &[u8], parsed: Parsed) -> Result<Time, String> {
+fn from_string(bytes: &[u8], parsed: Parsed) -> Result<Time, Refusal> {
     if !parsed.errors.is_empty() || !parsed.warnings.is_empty() {
         let valid = std::str::from_utf8(bytes).is_ok();
         let text = crate::bsondoc::message_escape(bytes);
@@ -165,27 +208,31 @@ fn from_string(bytes: &[u8], parsed: Parsed) -> Result<Time, String> {
                 crate::bsondoc::message_escape(&[c])
             }
         };
-        let mut sb = format!("Error parsing date string '{text}'");
-        for e in &parsed.errors {
-            sb.push_str(&format!("; {}: ", e.position));
+        let mut sb = Builder {
+            text: String::new(),
+            length: 0,
+        };
+        sb.push("Error parsing date string '", 27)?;
+        sb.push(&text, bytes.len())?;
+        sb.push("'", 1)?;
+        for e in parsed.errors.iter().chain(&parsed.warnings) {
             // mongod never makes zone identifiers available, so it rewrites
             // this one message.
-            if e.code == ERR_TZID_NOT_FOUND {
-                sb.push_str("passing a time zone identifier as part of the string is not allowed");
+            let message = if e.code == ERR_TZID_NOT_FOUND {
+                "passing a time zone identifier as part of the string is not allowed"
             } else {
-                sb.push_str(e.message);
-            }
-            sb.push_str(&format!(" '{}'", character(e.character)));
+                e.message
+            };
+            let position = e.position.to_string();
+            sb.push("; ", 2)?;
+            sb.push(&position, position.len())?;
+            sb.push(": ", 2)?;
+            sb.push(message, message.len())?;
+            sb.push(" '", 2)?;
+            sb.push(&character(e.character), 1)?;
+            sb.push("'", 1)?;
         }
-        for w in &parsed.warnings {
-            sb.push_str(&format!(
-                "; {}: {} '{}'",
-                w.position,
-                w.message,
-                character(w.character)
-            ));
-        }
-        return Err(sb);
+        return Err(Refusal::Message(sb.text));
     }
     let mut t = parsed.time;
     // A fully missing time of day is midnight, which lets `%Y-%m-%d` through.
@@ -196,10 +243,10 @@ fn from_string(bytes: &[u8], parsed: Parsed) -> Result<Time, String> {
         t.us = 0;
     }
     if [t.y, t.m, t.d, t.h, t.i, t.s].contains(&UNSET) {
-        return Err(format!(
+        return Err(Refusal::Message(format!(
             r#"an incomplete date/time string has been found, with elements missing: "{}""#,
             crate::bsondoc::message_escape(bytes)
-        ));
+        )));
     }
     Ok(t)
 }

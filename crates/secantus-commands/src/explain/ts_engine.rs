@@ -150,6 +150,105 @@ fn takes_sort(group: &Document) -> bool {
         })
 }
 
+/// Take the `$sort` a time-series pipeline starts with into the `$group`
+/// right behind it where mongod does ([`takes_sort`]): a `$first` becomes a
+/// `$top` by that sort and a `$last` a `$bottom`, and nothing is sorted
+/// (measured 8.2.12, 2026-12-30). Only a `$match` or a `$project` that
+/// [`unpacks`] may stand ahead of the sort, and a `$match` behind it, which
+/// mongod moves ahead. A sort on the meta field sorts the buckets, and one
+/// that asks for each series' last point has a plan of its own.
+pub(crate) fn absorb_sort(pipeline: &mut Vec<Bson>, fields: &Fields) {
+    let ahead = pipeline
+        .iter()
+        .take_while(|s| matches!(stage_name(s), "$match" | "$project"))
+        .count();
+    let Some(Bson::Document(sort)) = pipeline
+        .get(ahead)
+        .filter(|s| stage_name(s) == "$sort")
+        .and_then(spec)
+        .cloned()
+    else {
+        return;
+    };
+    // (`{$meta: ...}` is no field's order.)
+    if sort.values().any(|d| d.as_document().is_some())
+        || sort.keys().all(|k| Some(root(k)) == fields.meta.as_deref())
+    {
+        return;
+    }
+    let (before, behind) = pipeline.split_at_mut(ahead + 1);
+    let Some(group) = behind
+        .iter_mut()
+        .find(|s| stage_name(s) != "$match")
+        .and_then(Bson::as_document_mut)
+        .and_then(|d| d.get_document_mut("$group").ok())
+        .filter(|g| {
+            let projects: Vec<&Document> = before
+                .iter()
+                .filter(|s| stage_name(s) == "$project")
+                .filter_map(|s| spec(s)?.as_document())
+                .collect();
+            // (The last point's own plan is not one behind a projection,
+            // but of the meta field away.)
+            let keeps_meta = |p: &&Document| p.keys().any(|k| Some(k) != fields.meta.as_ref());
+            takes_sort(g)
+                && projects.iter().all(|p| unpacks(p, &sort, g, fields))
+                && (projects.iter().any(keeps_meta) || !last_point(&sort, g, fields))
+        })
+    else {
+        return;
+    };
+    for (_, acc) in group.iter_mut().filter(|(name, _)| *name != "_id") {
+        let Some(acc) = acc.as_document_mut() else {
+            continue;
+        };
+        for (from, to) in [("$first", "$top"), ("$last", "$bottom")] {
+            if let Some(output) = acc.remove(from) {
+                acc.insert(to, doc! { "sortBy": sort.clone(), "output": output });
+            }
+        }
+    }
+    pipeline.remove(ahead);
+}
+
+/// Whether mongod's unpacking of the buckets does what the `$project` `p`
+/// ahead of a `$sort` and a `$group` asks, so that the two still meet
+/// (measured 8.2.12, 2026-12-30, over 1650 pipelines). An inclusion does,
+/// a rename of the meta field too, but nothing computed; of a group by the
+/// time field behind a sort that leads with it, it makes a streaming group
+/// instead, which wants the sort. An exclusion does when it only drops the
+/// meta field, or when the group reads whole documents.
+fn unpacks(p: &Document, sort: &Document, group: &Document, fields: &Fields) -> bool {
+    let on = |v: &Bson| match v {
+        Bson::Boolean(b) => *b,
+        Bson::Int32(n) => *n != 0,
+        Bson::Int64(n) => *n != 0,
+        Bson::Double(n) => *n != 0.0,
+        _ => false,
+    };
+    let meta = fields.meta.as_deref();
+    let streams = sort.keys().next() == Some(&fields.time)
+        && matches!(group.get("_id"), Some(Bson::String(id))
+            if id.strip_prefix('$') == Some(fields.time.as_str()));
+    if secantus_core::sbe::is_exclusion(p) {
+        return p.keys().all(|k| Some(k.as_str()) == meta)
+            || (!streams && group.values().any(reads_root));
+    }
+    let included = p.iter().all(|(k, v)| {
+        on(v)
+            || k == "_id"
+            || matches!(v, Bson::String(s) if s.strip_prefix('$').is_some_and(|s| Some(s) == meta))
+    });
+    let renames = p.values().any(|v| v.as_str().is_some());
+    included && !(streams && !renames && p.get(&fields.time).is_some_and(on))
+}
+
+/// Whether an accumulator reads the whole document.
+fn reads_root(acc: &Bson) -> bool {
+    acc.as_document()
+        .is_some_and(|d| d.values().any(|v| v.as_str() == Some("$$ROOT")))
+}
+
 /// Whether `group` behind `sort` asks for each series' last measurement,
 /// which mongod reads from the last bucket of each: every accumulator is
 /// `$last` by ascending time or `$first` by descending, and the sort is the

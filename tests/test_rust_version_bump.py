@@ -153,6 +153,7 @@ def test_doc_bump_touches_only_the_install_pin(tmp_path: Path) -> None:
         "cargo install secantus-mdb --version 1.0.0-beta.16\n"
         "wrapped: `cargo install secantus-mdb\n> --version 1.0.0-beta.16`.\n"
         'secantus-mdb = "1.0.0-beta.16"\n'
+        'secantus-mdb = { version = "1.0.0-beta.16", default-features = false }\n'
         "cargo install secantus-mdb --version 1.0.0-beta.165\n"
         "cargo install secantus-pg --version 1.0.0-beta.16\n"
         "Fixed in 1.0.0-beta.16.\n"
@@ -162,6 +163,7 @@ def test_doc_bump_touches_only_the_install_pin(tmp_path: Path) -> None:
         "cargo install secantus-mdb --version 1.0.0-beta.17\n"
         "wrapped: `cargo install secantus-mdb\n> --version 1.0.0-beta.17`.\n"
         'secantus-mdb = "1.0.0-beta.17"\n'
+        'secantus-mdb = { version = "1.0.0-beta.17", default-features = false }\n'
         "cargo install secantus-mdb --version 1.0.0-beta.165\n"  # a longer version
         "cargo install secantus-pg --version 1.0.0-beta.16\n"  # the other line's crate
         "Fixed in 1.0.0-beta.16.\n"  # history, not an install command

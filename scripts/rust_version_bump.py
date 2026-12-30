@@ -119,7 +119,8 @@ def doc_files(repo: Path = REPO) -> list[Path]:
 
 
 def _install_pin(crate: str, version: str | None = None) -> re.Pattern[str]:
-    """`<crate> --version <ver>` or `<crate> = "<ver>"`; the version is group 2.
+    """`<crate> --version <ver>`, `<crate> = "<ver>"` or `<crate> = { version =
+    "<ver>"`; the version is group 2.
 
     The gap may be a line break (prose wraps) and, at the start of the next
     line, the `>` of a Markdown quote. A longer crate name that merely starts
@@ -127,7 +128,9 @@ def _install_pin(crate: str, version: str | None = None) -> re.Pattern[str]:
     """
     ver = re.escape(version) if version else r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]*[0-9A-Za-z])?"
     return re.compile(
-        r"((?<![\w-])" + re.escape(crate) + r'(?:\s+(?:>\s*)?--version\s+|\s*=\s*"))'
+        r"((?<![\w-])"
+        + re.escape(crate)
+        + r'(?:\s+(?:>\s*)?--version\s+|\s*=\s*(?:\{\s*version\s*=\s*)?"))'
         r"(" + ver + r")(?![0-9A-Za-z-]|\.[0-9A-Za-z])"
     )
 

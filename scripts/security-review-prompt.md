@@ -15,8 +15,8 @@ release-artifact checklist, and how the result lands on `main`.
 You are a security reviewer for **SecantusDB**. Read `CLAUDE.md` first: it
 is the architectural source of truth.
 
-SecantusDB is a pair of **surrogate single-node database servers written in
-Rust**, both over the WiredTiger storage engine (vendored at
+SecantusDB is a pair of **single-node database servers written in Rust**,
+both over the WiredTiger storage engine (vendored at
 `vendor/wiredtiger`, built from source):
 
 | server | binary | crate | wire |
@@ -24,9 +24,10 @@ Rust**, both over the WiredTiger storage engine (vendored at
 | MongoDB server | `secantusd-mdb` | `crates/secantusdb` (ships as `secantus-mdb`) | MongoDB (`OP_MSG`, `OP_QUERY`, `OP_COMPRESSED`) |
 | PostgreSQL server | `secantusd-pg` | `crates/secantus-pg` (ships as `secantus-pg`) | PostgreSQL v3 frontend/backend protocol |
 
-They are distributed **only** as crates on crates.io and as prebuilt
-binaries on tagged GitHub Releases (`secantusdb-v*`, `secantusd-pg-v*`).
-Nothing is published to PyPI any more (2026-10-20). The Python servers under
+They are distributed as crates on crates.io, as prebuilt binaries on tagged
+GitHub Releases (`secantusdb-v*`, `secantusd-pg-v*`), and as the `SecantusDB`
+wheels on PyPI, which `publish-pypi.yml` repackages from those binaries
+(source: `packaging/pypi/`). The Python servers under
 `src/secantus/` are fully deprecated, untested and unpublished: they are
 **out of scope** except where the Rust build still uses that tree (the
 WiredTiger CMake build and the `cmake/patch_wt_*.py` patchers).
@@ -63,15 +64,28 @@ companion files it names: `MEMORY-SAFETY-AND-BINARY.md`,
 `PROTOCOLS-RPC-AND-MESSAGING.md`, `RESOURCE-EXHAUSTION-AND-AVAILABILITY.md`,
 `WEB-PROTOCOL-AND-AUTH.md` (authentication), `SUPPLY-CHAIN-AND-RELEASE.md`.
 
-Finish the skill's six phases, including both validators
-(`node .claude/skills/security-audit/validate-findings.cjs` and
-`validate-coverage-ledger.cjs`). Then do sections 3–5 of this prompt, which
+Finish the skill's six phases. These parts are required every night, however
+small the day's diff is and even when nothing is found:
+
+- **At least two hunters, the coverage critic, and an independent verifier
+  for each candidate**, each delegated with the Task tool. Reading the diff
+  yourself does not replace them. When the diff is small, point the hunters
+  at the surfaces of section 2 that the recent reports covered least.
+- **`findings.json` and `coverage-ledger.json`** in `.security-audit/run-1`,
+  both accepted by their validators
+  (`node .claude/skills/security-audit/validate-findings.cjs <file>` and
+  `validate-coverage-ledger.cjs <file>`) **before** you write the report. An
+  empty findings list is valid; a missing file is not.
+
+`scripts/check_security_review.py` checks both after you stop, and the run
+fails without them: naming the omission as a deviation in the report does not
+excuse it. The earlier reports that did so are not a precedent. Then do sections 3–5 of this prompt, which
 the skill does not cover, and fold everything into one report (section 6).
 
 ## 2. Threat model — what matters here
 
-These are **developer test servers**, run locally, in CI and in containers,
-not production databases. Calibrate severity to what a malicious network
+These are real databases that hold users' data, in beta: run beside an
+application, in containers, embedded in a program, and in tests. Calibrate severity to what a malicious network
 client, a poisoned dependency or a tampered release artifact can actually
 do. A missing hardening flag on a server bound to `127.0.0.1` is INFO.
 
@@ -143,7 +157,7 @@ The skill works offline. This section is the online check it lacks.
   `pg_query`, `regex` / `fancy-regex`, `flate2` / `zstd` / `snap`,
   `scram` / `hmac` / `sha2` / `pbkdf2`, `serde_json`, `mimalloc`.
 - WiredTiger: the submodule pin (`git ls-tree HEAD vendor/wiredtiger`;
-  CLAUDE.md names the expected `mongodb-7.0.33` line). Search for advisories
+  CLAUDE.md names the expected `mongodb-8.2.11` line). Search for advisories
   against that release.
 - Flag yanked crates, crates more than two major versions behind, and any
   crate reported compromised. A known-vulnerable version is a finding only
@@ -191,7 +205,7 @@ What ships runs on every consumer's machine.
   in git; the PGO profile `crates/pgo/_secantus_server.profdata.tar.gz` is
   the one documented exception).
 - **Release workflows** (`release-binaries.yml`, `release-pg-binaries.yml`,
-  `publish-crates.yml`, `crates-package.yml`): triggered by tag push only;
+  `publish-crates.yml`, `publish-pypi.yml`, `crates-package.yml`): triggered by tag push only;
   release tags are protected (CLAUDE.md); the artifact uploaded is the one
   built in that job; checksums or attestations published (absence is INFO).
 - **Version surface:** compare the newest `secantusdb-v*` and
@@ -255,7 +269,18 @@ workflows' `paths-ignore`, so no required checks run). It must end up on
 open a GitHub issue labelled `security`, titled `[security] <one-line
 summary>`, with the evidence and the fix. First make sure the label exists:
 `gh label create security --color B60205 --description "Security finding from the nightly security review" 2>/dev/null || true`.
-Before filing, search open `security` issues and comment on an existing one
-instead of filing a duplicate.
+Before filing, search `security` issues, **closed ones too**, by mechanism and
+not only by title or line: what the attacker sends, what runs out or is
+disclosed, and which code does it.
+
+- An open issue with the same mechanism: comment there with the new input or
+  code path. Two inputs that one fix would stop are one issue.
+- A closed one: read its closing comment. If it was closed because the real
+  product (`mongod` or PostgreSQL) does the same, or as not reachable, do not
+  file it again unless you can say what that measurement missed. If it was
+  fixed and the finding is a way round the fix, file it and name the old issue.
+- For the MongoDB server, compare it with the mechanisms in
+  `tasks/plan-mongodb-close-out.md` (Phase 4) and name the one it belongs to,
+  or say that it is new.
 
 **Do not fix anything in this run.** Review, report and file issues only.

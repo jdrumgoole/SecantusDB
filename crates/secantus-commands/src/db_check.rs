@@ -24,8 +24,10 @@ use std::time::{Duration, Instant};
 
 use bson::{doc, oid::ObjectId, spec::BinarySubtype, Binary, Bson, Document, Timestamp};
 use md5::{Digest, Md5};
-use secantus_core::keystring::{Builder, Ordering, Version};
+use secantus_core::engine_text::EngineText;
+use secantus_core::index_key::{Directions, KeyVersion, KeyWriter};
 
+use crate::index_bytes::Edge;
 use crate::lock_manager::{self, LockManager, Mode, Owner, Resource};
 use crate::ops::{BuildOpGuard, OpRegistry, RunningOp};
 use crate::params::ServerParams;
@@ -89,7 +91,48 @@ struct HealthLogShared {
 #[derive(Default)]
 struct HealthLogState {
     stopping: bool,
-    queue: VecDeque<(Arc<dyn Storage>, Document)>,
+    queue: VecDeque<Buffered>,
+    /// The bytes of the records in `queue`.
+    bytes: usize,
+}
+
+/// A record waiting for the writer, with its size.
+struct Buffered {
+    storage: Arc<dyn Storage>,
+    record: Document,
+    size: usize,
+}
+
+/// How much may wait for the health log's writer. A check that finds this
+/// much waiting writes the oldest records itself after it adds its own, so
+/// checks that log faster than one thread writes are slowed to its pace
+/// instead of filling the memory (#3795). No record is dropped.
+const HEALTH_LOG_BUFFER_RECORDS: usize = 1_000;
+const HEALTH_LOG_BUFFER_BYTES: usize = 10 * 1024 * 1024;
+
+impl HealthLogState {
+    fn push(&mut self, next: Buffered) {
+        self.bytes += next.size;
+        self.queue.push_back(next);
+    }
+
+    fn pop(&mut self) -> Option<Buffered> {
+        let next = self.queue.pop_front()?;
+        self.bytes -= next.size;
+        Some(next)
+    }
+
+    /// The oldest records, taken out until what is left is within bounds.
+    fn overflow(&mut self) -> Vec<Buffered> {
+        let mut out = Vec::new();
+        while self.queue.len() > HEALTH_LOG_BUFFER_RECORDS || self.bytes > HEALTH_LOG_BUFFER_BYTES {
+            match self.pop() {
+                Some(oldest) => out.push(oldest),
+                None => break,
+            }
+        }
+        out
+    }
 }
 
 impl HealthLogWriter {
@@ -111,9 +154,19 @@ impl HealthLogWriter {
                     }
                 }
                 if thread.is_some() {
-                    state.queue.push_back((storage.clone(), record));
+                    let size = crate::bsondoc::to_vec(&record).map_or(0, |bytes| bytes.len());
+                    state.push(Buffered {
+                        storage: storage.clone(),
+                        record,
+                        size,
+                    });
+                    let overflow = state.overflow();
                     drop(state);
+                    drop(thread);
                     self.shared.wake.notify_one();
+                    for oldest in overflow {
+                        write_buffered(oldest);
+                    }
                     return Ok(());
                 }
             }
@@ -123,10 +176,10 @@ impl HealthLogWriter {
 
     fn run(shared: &HealthLogShared) {
         loop {
-            let (storage, record) = {
+            let next = {
                 let mut state = lock(&shared.state);
                 loop {
-                    if let Some(next) = state.queue.pop_front() {
+                    if let Some(next) = state.pop() {
                         break next;
                     }
                     // What is buffered is written before the thread ends.
@@ -136,9 +189,7 @@ impl HealthLogWriter {
                     state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            if let Err(e) = insert_healthlog(storage.as_ref(), record) {
-                eprintln!("secantus: dbCheck could not write its health log: {e:?}");
-            }
+            write_buffered(next);
         }
     }
 
@@ -1030,7 +1081,7 @@ enum Position {
     Index(Vec<u8>),
     /// Past this record of a clustered collection.
     Record(RecordId),
-    /// Past this `_id`'s KeyString.
+    /// Past this `_id`'s index key.
     Key(Vec<u8>),
 }
 
@@ -1578,29 +1629,40 @@ impl Scan {
     }
 }
 
-/// A value's KeyString, for an order or a digest.
+/// The index key of some values, for an order or a digest.
 fn key_bytes(
     values: &[(&Bson, bool)],
     collation: Option<&secantus_core::collation::Collation>,
 ) -> Result<Vec<u8>, CommandError> {
-    crate::key_string::encode_key(values, collation).map_err(|u| {
-        error(
-            115,
-            format!("dbCheck of a key holding {} is not supported", u.0),
-        )
-    })
+    crate::index_bytes::key(values, Edge::Exact, collation)
+        .map_err(|e| error(115, format!("dbCheck of a key is not supported: {e}")))
 }
 
-/// A `start` or `end` as a KeyString prefix: its first field's value,
+/// The key fields of `values` in an index's own form, without an end byte.
+fn key_prefix<'v>(
+    version: KeyVersion,
+    directions: Directions,
+    values: impl IntoIterator<Item = &'v Bson>,
+    text: &EngineText<'_>,
+) -> Result<Vec<u8>, CommandError> {
+    let mut writer = KeyWriter::new(version, directions);
+    for v in values {
+        writer
+            .field(v, text)
+            .map_err(|e| error(1, format!("a dbCheck bound has no key: {e}")))?;
+    }
+    Ok(writer.fields().to_vec())
+}
+
+/// A `start` or `end` as a key prefix: its first field's value,
 /// whatever the field is called, with no collation. `{}` is the empty
 /// prefix, which every key begins with.
 fn bound(d: &Document) -> Result<Vec<u8>, CommandError> {
     let Some(v) = d.values().next() else {
         return Ok(Vec::new());
     };
-    let mut b = key_bytes(&[(v, false)], None)?;
-    b.pop(); // the bound is a prefix: no kEnd
-    Ok(b)
+    crate::index_bytes::prefix(&[(v, false)], None)
+        .map_err(|e| error(115, format!("dbCheck of a key is not supported: {e}")))
 }
 
 /// A value as its index key holds it: a collated string is the collator's
@@ -1675,6 +1737,14 @@ fn healthlog(
     runs.health_log.log(storage, record)
 }
 
+/// Write a record that had been buffered. The check it is from may be over,
+/// so a failure is the server's to report.
+fn write_buffered(next: Buffered) {
+    if let Err(e) = insert_healthlog(next.storage.as_ref(), next.record) {
+        eprintln!("secantus: dbCheck could not write its health log: {e:?}");
+    }
+}
+
 fn insert_healthlog(storage: &dyn crate::Storage, record: Document) -> Result<(), CommandError> {
     if !storage
         .collection_exists("local", HEALTHLOG)
@@ -1695,8 +1765,7 @@ fn insert_healthlog(storage: &dyn crate::Storage, record: Document) -> Result<()
     Ok(())
 }
 
-/// How many bytes a RecordId adds to the index key it ends (mongod's
-/// `KeyString::appendRecordId`).
+/// How many bytes a RecordId adds to the index key it ends.
 fn record_id_size(rid: &RecordId) -> i64 {
     match rid {
         // Ten bits in the two end bytes, eight in each byte between them.
@@ -1719,7 +1788,7 @@ const THROTTLE_OVERHEAD: usize = 32;
 const EXTRA_KEYS_COLLECTION_GONE: &str =
     "abandoning dbCheck extra index keys check because collection no longer exists";
 
-/// A key's KeyString with its RecordId: its size in mongod.
+/// An index key with its RecordId: its size in mongod.
 fn key_size(k: &IndexKeyRow) -> usize {
     k.key.len() + record_id_size(&k.rid) as usize
 }
@@ -1740,10 +1809,10 @@ struct CheckedIndex {
     /// As mongod shows it, with no field that is this server's own.
     spec: Document,
     fields: Vec<String>,
-    ordering: Ordering,
-    /// The KeyString version its keys are in (V0 for a `v: 1` index).
-    version: Version,
-    /// Where the check starts and ends, as KeyString prefixes and as
+    directions: Directions,
+    /// How its keys hold numbers (the index's `v`).
+    version: KeyVersion,
+    /// Where the check starts and ends, as key prefixes and as
     /// documents.
     low: Vec<u8>,
     high: Vec<u8>,
@@ -1760,17 +1829,17 @@ impl CheckedIndex {
     }
 
     /// The bound the hash read makes of a key: its decoded values written
-    /// again, as a KeyString prefix. As in mongod 8.2.11 this is not always
-    /// the key read: a `Decimal128` between 2**53 and 2**55 with a fraction
-    /// can decode as another number (RM-892). A collated string is the
+    /// again, as a key prefix. As in mongod 8.2.11 this is not always
+    /// the key read: 2**53 + 1 with a fraction is read back one lower
+    /// (RM-892). A collated string is the
     /// collator's sort key already.
     fn decoded_bound(&self, key: &IndexKeyRow) -> Result<Vec<u8>, CommandError> {
-        let mut b = Builder::new(self.version, self.ordering);
-        for v in &key.values {
-            b.append_bson_element(v)
-                .map_err(|e| error(1, format!("a dbCheck bound has no key: {e:?}")))?;
-        }
-        Ok(b.buffer().to_vec())
+        key_prefix(
+            self.version,
+            self.directions,
+            &key.values,
+            &EngineText::PLAIN,
+        )
     }
 }
 
@@ -1919,7 +1988,7 @@ impl Checker<'_> {
     ///   `skipLookupForExtraKeys`) and to find where the batch ends
     ///   ([`Self::look_up`]);
     /// - then on one new snapshot, whose timestamp its oplog entry carries,
-    ///   to hash the keys' KeyStrings ([`Self::hash_keys`]), between bounds
+    ///   to hash the index keys ([`Self::hash_keys`]), between bounds
     ///   made of the batch's decoded keys
     ///   ([`CheckedIndex::decoded_bound`]).
     ///
@@ -2117,30 +2186,15 @@ impl Checker<'_> {
             .get_document("collation")
             .ok()
             .and_then(secantus_core::collation::parse);
-        let ordering = Ordering::from_directions(&directions);
+        let directions = Directions::new(&directions);
         let version = match spec.get("v").and_then(crate::util::as_i64) {
-            Some(1) => Version::V0,
-            _ => Version::V1,
+            Some(1) => KeyVersion::One,
+            _ => KeyVersion::Two,
         };
         // A prefix: no end byte.
-        let bound = |d: &Document| {
-            let mut b = Builder::new(version, ordering);
-            let sort_key = |s: &str| {
-                collation
-                    .as_ref()
-                    .map(|c| secantus_core::collation::sort_key(s, c))
-            };
-            let transform = |s: &str| sort_key(s).unwrap_or_default();
-            for v in d.values().take(fields.len()) {
-                let appended = if collation.is_some() {
-                    b.append_bson_element_with(v, Some(&transform))
-                } else {
-                    b.append_bson_element(v)
-                };
-                appended.map_err(|e| error(1, format!("a dbCheck bound has no key: {e:?}")))?;
-            }
-            Ok::<_, CommandError>(b.buffer().to_vec())
-        };
+        let text = EngineText::collated(collation.as_ref());
+        let bound =
+            |d: &Document| key_prefix(version, directions, d.values().take(fields.len()), &text);
         let (low, high) = (bound(&start)?, bound(&end)?);
         let mut shown_spec = spec.clone();
         for field in crate::admin::INDEX_CATALOG_ONLY {
@@ -2150,7 +2204,7 @@ impl Checker<'_> {
             name: name.to_string(),
             spec: shown_spec,
             fields,
-            ordering,
+            directions,
             version,
             low,
             high,

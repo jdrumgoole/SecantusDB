@@ -121,6 +121,10 @@ pub struct ServerConfig {
     /// mongod's is, an embedded server's included (Joe, 2026-12-01).
     /// `None` (`--nounixsocket`) listens on none. Ignored off Unix.
     pub unix_socket: Option<UnixSocketOptions>,
+    /// `--maxConns` (mongod's `net.maxIncomingConnections`): how many
+    /// connections may be open at once. `None`, a negative number and one
+    /// past what the open-file limit allows all mean that allowance.
+    pub max_conns: Option<i32>,
 }
 
 impl Default for ServerConfig {
@@ -136,6 +140,7 @@ impl Default for ServerConfig {
             tls: None,
             message_read_timeout: Some(DEFAULT_MESSAGE_READ_TIMEOUT),
             unix_socket: Some(UnixSocketOptions::default()),
+            max_conns: None,
         }
     }
 }
@@ -172,6 +177,10 @@ struct Shared {
     /// removes it.
     socket_file: Mutex<Option<SocketFile>>,
     next_conn_id: AtomicI64,
+    /// How many connections may be open at once (`config::max_connections`).
+    max_conns: usize,
+    /// The connections closed for being over `max_conns`.
+    rejected_conns: AtomicI64,
     next_reply_id: AtomicI64,
     stop: AtomicBool,
     /// Wakes the accept loop from its wait in the listeners when `stop` is
@@ -318,6 +327,21 @@ impl RunningServer {
         // A `dbCheck` in progress reads and writes the store: each ends
         // between two documents, and none starts after this.
         self.shared.server_params.db_checks().shutdown();
+        // Every connection is closed, as mongod closes them: a thread writing
+        // a reply to a client that does not read waits in the write, where
+        // the flag cannot reach it, and held up the store's close for the
+        // whole wait below (#1743). One that registers after this sees the
+        // flag before it reads.
+        for conn in self
+            .shared
+            .conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            // It fails only for a socket that is already closed.
+            let _ = conn.shutdown(Shutdown::Both);
+        }
         // Connection threads notice the flag within READ_POLL (plain reads) or
         // wake from a tailable getMore's ~1s oplog wait, then drop their storage
         // ref. Poll until none remain; bounded so a wedged thread can't hang stop.
@@ -720,6 +744,7 @@ pub fn bind(
     // pools each global lock takes from (RM-355).
     locks.set_execution(server_params.start_execution_control(Some(logs.clone())));
     transactions.set_locks(locks.clone());
+    let max_conns = config::max_connections(config.max_conns);
     let shared = Arc::new(Shared {
         config,
         storage,
@@ -738,6 +763,8 @@ pub fn bind(
         advertised_host,
         socket_file: Mutex::new(socket_file),
         next_conn_id: AtomicI64::new(1),
+        max_conns,
+        rejected_conns: AtomicI64::new(0),
         next_reply_id: AtomicI64::new(1),
         stop: AtomicBool::new(false),
         accept_wake: transport::Waker::new()?,
@@ -1549,13 +1576,18 @@ fn handle_connection(tcp: Conn, shared: Arc<Shared>) -> io::Result<()> {
     // isn't killable (better than refusing it). The clone shares the OS socket,
     // so a `shutdown` on it tears down this connection (TLS included, since the
     // underlying TCP is what closes).
-    if let Ok(kill_handle) = tcp.try_clone() {
-        shared
-            .conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(conn_id, kill_handle);
-    }
+    let over = {
+        let mut conns = shared.conns.lock().unwrap_or_else(|e| e.into_inner());
+        let open = conns.len();
+        if open < shared.max_conns {
+            if let Ok(kill_handle) = tcp.try_clone() {
+                conns.insert(conn_id, kill_handle);
+            }
+            None
+        } else {
+            Some(open)
+        }
+    };
     // The accept, and on the way out the end, as mongod logs them (measured
     // 8.2.11, 2026-10-24): the peer, a UUID for the connection, its id and
     // how many are open.
@@ -1569,6 +1601,25 @@ fn handle_connection(tcp: Conn, shared: Arc<Shared>) -> io::Result<()> {
         }},
         "connectionId": conn_id,
     };
+    // mongod closes a connection over its limit unanswered (measured 8.2.12,
+    // 2026-12-30): it uses up an id, and counts as rejected, not created.
+    if let Some(open) = over {
+        shared.rejected_conns.fetch_add(1, Ordering::SeqCst);
+        let mut refused = connection;
+        refused.insert("connectionCount", open as i64);
+        shared.logs.log(
+            LogEntry::new(
+                "I",
+                "NETWORK",
+                22942,
+                "listener",
+                "Connection refused because there are too many open connections",
+            )
+            .attr(refused),
+        );
+        refuse_unanswered(tcp);
+        return Ok(());
+    }
     let open =
         |conns: &Mutex<HashMap<i64, Conn>>| conns.lock().map(|c| c.len() as i64).unwrap_or(0);
     let mut accepted = connection.clone();
@@ -1837,7 +1888,12 @@ fn serve<S: Read + Write>(
             }
             Ok(Op::Query(query)) => {
                 // Legacy OP_QUERY — the pymongo handshake. Decode the query doc,
-                // dispatch, reply with OP_REPLY.
+                // dispatch, reply with OP_REPLY. One that is not on a
+                // database's `$cmd` is the query mongod no longer runs.
+                let Some(db_name) = legacy_command_db(query.full_collection_name) else {
+                    write_removed_op(stream, &req, shared, secantus_wire::OP_QUERY_REMOVED_ERRMSG)?;
+                    continue;
+                };
                 let request = match secantus_commands::bsondoc::from_bytes(query.query) {
                     Ok(d) => d,
                     Err(e) => {
@@ -1851,7 +1907,7 @@ fn serve<S: Read + Write>(
                     }
                 };
                 let mut ctx = make_context(conn_id, shared, conn_auth, &peer_cert_dn);
-                ctx.db_name = db_from_namespace(query.full_collection_name);
+                ctx.db_name = db_name.to_string();
                 ctx.op_query = true;
                 let reply = guarded_dispatch(&request, &mut ctx);
                 // A `closeConnection` failpoint drops the socket without
@@ -1865,19 +1921,11 @@ fn serve<S: Read + Write>(
                 write_op_reply(stream, &req, shared, &reply)?;
             }
             Ok(Op::LegacyGetMore) => {
-                // mongod 8.2.11 refuses the removed opcode with an OP_REPLY
-                // (QueryFailure, cursor 0) and keeps the connection.
-                let refusal = doc! {
-                    "$err": secantus_wire::OP_GET_MORE_REMOVED_ERRMSG,
-                    "code": secantus_wire::OP_GET_MORE_REMOVED_CODE,
-                    "ok": 0.0,
-                };
-                write_op_reply_flags(
+                write_removed_op(
                     stream,
                     &req,
                     shared,
-                    &refusal,
-                    secantus_wire::OP_REPLY_FLAG_QUERY_FAILURE,
+                    secantus_wire::OP_GET_MORE_REMOVED_ERRMSG,
                 )?;
             }
             // An opcode the server does not serve: mongod 8.2.11 sends nothing
@@ -2249,9 +2297,16 @@ fn make_context(
         .with_cluster_params(shared.cluster_params.clone())
         // `next_conn_id` starts at 1 and is bumped per accepted connection, so
         // it is the lifetime total plus one; `conns` holds the live sockets.
-        .with_conn_stats(secantus_commands::ConnStats {
-            current: shared.conns.lock().map(|c| c.len() as i64).unwrap_or(0),
-            total_created: shared.next_conn_id.load(Ordering::SeqCst) - 1,
+        // A refused connection took an id and is not among the created.
+        .with_conn_stats({
+            let current = shared.conns.lock().map(|c| c.len() as i64).unwrap_or(0);
+            let rejected = shared.rejected_conns.load(Ordering::SeqCst);
+            secantus_commands::ConnStats {
+                current,
+                available: shared.max_conns as i64 - current,
+                total_created: shared.next_conn_id.load(Ordering::SeqCst) - 1 - rejected,
+                rejected,
+            }
         });
     ctx.server_address = Some((shared.advertised_host.clone(), shared.address.port()));
     ctx.listen_host = Some(shared.address.ip().to_string());
@@ -2261,13 +2316,32 @@ fn make_context(
     ctx
 }
 
-fn db_from_namespace(ns: &str) -> String {
-    let db = ns.split('.').next().unwrap_or("");
-    if db.is_empty() {
-        "admin".to_string()
-    } else {
-        db.to_string()
-    }
+/// The database a legacy `OP_QUERY` runs a command on, from its
+/// `<database>.$cmd`; `None` for any other namespace.
+fn legacy_command_db(ns: &str) -> Option<&str> {
+    ns.strip_suffix(".$cmd").filter(|db| !db.contains('.'))
+}
+
+/// mongod 8.2 refuses a legacy operation it no longer runs with an OP_REPLY
+/// (QueryFailure, cursor 0) and keeps the connection.
+fn write_removed_op<S: Write>(
+    stream: &mut S,
+    req: &Inbound,
+    shared: &Arc<Shared>,
+    message: &str,
+) -> io::Result<()> {
+    let refusal = doc! {
+        "$err": message,
+        "code": secantus_wire::OP_GET_MORE_REMOVED_CODE,
+        "ok": 0.0,
+    };
+    write_op_reply_flags(
+        stream,
+        req,
+        shared,
+        &refusal,
+        secantus_wire::OP_REPLY_FLAG_QUERY_FAILURE,
+    )
 }
 
 /// The request a reply answers: its id, and the compressor it arrived under.
@@ -2335,7 +2409,37 @@ fn write_op_msg<S: Write>(
 ) -> io::Result<()> {
     let body_bytes = cursor_or_plain_body(reply, batch)?;
     let frame = build_op_msg_reply(req.request_id, next_reply_id(shared), &body_bytes, 0);
+    if frame.len() > MAX_REPLY_MESSAGE {
+        let refused = oversized_reply(reply, frame.len());
+        let body_bytes = cursor_or_plain_body(&refused, None)?;
+        let frame = build_op_msg_reply(req.request_id, next_reply_id(shared), &body_bytes, 0);
+        return send_frame(stream, req, shared, &frame);
+    }
     send_frame(stream, req, shared, &frame)
+}
+
+/// The largest message mongod answers with. Past 48,000,000 bytes a driver
+/// drops the connection.
+const MAX_REPLY_MESSAGE: usize = 33_619_968;
+
+/// What mongod answers in place of a `reply` whose message would be `size`
+/// bytes: `top` and an error's text have no bound of their own (measured
+/// 8.2.12, 2026-12-30).
+fn oversized_reply(reply: &Document, size: usize) -> Document {
+    let mut refused = doc! {
+        "ok": 0.0,
+        "errmsg": format!(
+            "Building Message failed. Size {size} exceeds maximum {MAX_REPLY_MESSAGE}"
+        ),
+        "code": 10334,
+        "codeName": "BSONObjectTooLarge",
+    };
+    for time in ["$clusterTime", "operationTime"] {
+        if let Some(v) = reply.get(time) {
+            refused.insert(time, v.clone());
+        }
+    }
+    refused
 }
 
 /// The reply body bytes: when a `PendingBatch` is present the batch blobs are
@@ -2631,7 +2735,13 @@ fn write_op_reply<S: Write>(
     shared: &Arc<Shared>,
     reply: &Document,
 ) -> io::Result<()> {
-    write_op_reply_flags(stream, req, shared, reply, 0)
+    write_op_reply_flags(
+        stream,
+        req,
+        shared,
+        reply,
+        secantus_wire::OP_REPLY_FLAG_AWAIT_CAPABLE,
+    )
 }
 
 /// Write one OP_REPLY holding `reply`, with the given response flags.

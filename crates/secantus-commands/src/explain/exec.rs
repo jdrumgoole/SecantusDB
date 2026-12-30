@@ -10,9 +10,10 @@
 
 use super::bounds::{sort_key, Interval};
 use super::geo::{trailing_intervals, trailing_keys, Trailing};
-use super::node::{num, IndexInfo, IxScan, Node, Stats, WorkCounts};
+use super::node::{num, Filter, IndexInfo, IxScan, Node, Stats, WorkCounts};
 use crate::storage::RecordId;
 use bson::{Bson, Document};
+use secantus_core::array_keys;
 use secantus_core::collation::Collation;
 use secantus_core::fallback::Fallback;
 use secantus_core::geoorder::near::{Candidate, IntervalCounts, NearSearch, Source};
@@ -58,21 +59,21 @@ pub(crate) struct Env<'a> {
 }
 
 impl Env<'_> {
-    pub(crate) fn matches(&self, row: usize, filter: &Option<Document>) -> bool {
+    pub(crate) fn matches(&self, row: usize, filter: &Filter) -> bool {
         if let (Some(known), Some(_)) = (self.known, filter) {
             return known[row];
         }
-        self.evaluate(row, filter)
+        self.evaluate(row, filter.as_deref())
     }
 
     /// An index scan's filter over the keys: only part of the query (the
     /// rest is its FETCH's), so `known` does not answer it. Its fields are
     /// the index's, which the documents hold (RM-440).
     pub(crate) fn key_matches(&self, row: usize, filter: &Option<Document>) -> bool {
-        self.evaluate(row, filter)
+        self.evaluate(row, filter.as_ref())
     }
 
-    fn evaluate(&self, row: usize, filter: &Option<Document>) -> bool {
+    fn evaluate(&self, row: usize, filter: Option<&Document>) -> bool {
         match filter {
             None => true,
             Some(f) => {
@@ -175,12 +176,12 @@ pub(crate) fn multikey_paths(docs: &[Document], key: &Document) -> Vec<Vec<Strin
     let mut found: Vec<Vec<String>> = vec![Vec::new(); fields.len()];
     for doc in docs {
         // mongod's: a position read in an array expands nothing
-        // (`secantus_core::btree_keys`). A document it refuses (two arrays,
+        // (`secantus_core::array_keys`). A document it refuses (two arrays,
         // which only a geo or hashed index holds): each path on its own.
-        let per_field: Vec<Vec<String>> = match secantus_core::btree_keys(doc, &fields, false) {
+        let per_field: Vec<Vec<String>> = match array_keys::keys(doc, &fields, false) {
             Ok(keys) => fields
                 .iter()
-                .zip(keys.multikey)
+                .zip(keys.spread)
                 .map(|(field, at)| {
                     let parts: Vec<&str> = field.split('.').collect();
                     at.into_iter()
@@ -285,7 +286,7 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
     let mut out: Vec<Entry> = Vec::with_capacity(env.docs.len());
     let reversed = |dir: i64| (dir < 0) != backward;
     for (row, doc) in env.docs.iter().enumerate() {
-        if partial.is_some() && !env.matches(row, &partial) {
+        if partial.is_some() && !env.key_matches(row, &partial) {
             continue;
         }
         // A wildcard index's entries (an entry of it for one path reads them all): `$_path`, then the value
@@ -397,7 +398,7 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
         }
         // mongod's keys: fields that share an array are keyed element by
         // element, and a sparse index keys nothing where no field reaches a
-        // value (`secantus_core::btree_keys`).
+        // value (`secantus_core::array_keys`).
         let paths: Vec<&str> = fields.iter().map(|(field, _)| &**field).collect();
         let tuples = secantus_core::index_keys::key_tuples(doc, &paths, index.sparse);
         let mut keys: Vec<Vec<Vec<u8>>> = tuples
@@ -1229,7 +1230,8 @@ fn near_search(
         _ => trailing_intervals(geo, env.query.unwrap_or(clause), &multikey)?,
     };
     let base = trailing_keys(&others)?;
-    let measure = secantus_core::geoorder::near::Measure::new(geo, &found.near)?;
+    let measure = secantus_core::geoorder::near::Measure::new(geo, &found.near)?
+        .filtering(super::geo::on_entries(geo, env.query.unwrap_or(clause)));
     let docs = env
         .docs
         .iter()
@@ -1946,21 +1948,12 @@ pub(crate) fn is_clustered(storage: &dyn crate::storage::Storage, db: &str, coll
 }
 
 /// The RecordId row `row` of `env` stands for: its place, or for a clustered
-/// collection the KeyString of its `_id` as mongod's `keyForObj` makes it.
+/// collection the index key of its `_id`.
 fn record_id_of(env: &Env, row: usize) -> RecordId {
-    use secantus_core::keystring::{Builder, Ordering, Version};
     if env.clustered {
-        let id = env.docs[row].get("_id").cloned().unwrap_or(Bson::Null);
-        let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-        let appended = match env.collation {
-            Some(c) => b.append_bson_element_with(
-                &id,
-                Some(&|s: &str| secantus_core::collation::sort_key(s, c)),
-            ),
-            None => b.append_bson_element(&id),
-        };
-        if appended.is_ok() {
-            return RecordId::Bytes(b.buffer().to_vec());
+        let id = env.docs[row].get("_id").unwrap_or(&Bson::Null);
+        if let Ok(key) = crate::index_bytes::prefix(&[(id, false)], env.collation) {
+            return RecordId::Bytes(key);
         }
     }
     RecordId::Long(row as i64 + 1)

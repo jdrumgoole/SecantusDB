@@ -402,13 +402,13 @@ enum SideOp<'a> {
     Skipped(&'a RecordId),
 }
 
-/// An entry as a side write or a sorter holds it: its key, its TypeBits,
-/// and the TypeBits' length (so the two can be told apart).
+/// An entry as a side write or a sorter holds it: its key, its type note,
+/// and the note's length (so the two can be told apart).
 fn encode_entry(e: &EntryKey) -> Vec<u8> {
-    let mut out = Vec::with_capacity(e.key.len() + e.type_bits.len() + 4);
+    let mut out = Vec::with_capacity(e.key.len() + e.note.len() + 4);
     out.extend_from_slice(&e.key);
-    out.extend_from_slice(&e.type_bits);
-    out.extend_from_slice(&(e.type_bits.len() as u32).to_be_bytes());
+    out.extend_from_slice(&e.note);
+    out.extend_from_slice(&(e.note.len() as u32).to_be_bytes());
     out
 }
 
@@ -419,7 +419,7 @@ fn decode_entry(bytes: &[u8]) -> Result<EntryKey> {
     let key_len = split.checked_sub(tb_len).ok_or_else(bad)?;
     Ok(EntryKey {
         key: bytes[..key_len].to_vec(),
-        type_bits: bytes[key_len..split].to_vec(),
+        note: bytes[key_len..split].to_vec(),
     })
 }
 
@@ -514,7 +514,9 @@ impl ExtSorter {
         let path = self
             .dir
             .join(format!("extsort-index.{}-{}", self.prefix, self.runs.len()));
-        let file = std::fs::File::create(&path).map_err(io_error)?;
+        let file = secantus_core::memlimit::create_spill_file(&path).map_err(io_error)?;
+        // Before it is written, so that one cut short is removed too.
+        self.runs.push(path);
         let mut w = BufWriter::new(file);
         for k in self.buf.drain(..) {
             w.write_all(&(k.len() as u32).to_be_bytes())
@@ -522,7 +524,6 @@ impl ExtSorter {
             w.write_all(&k).map_err(io_error)?;
         }
         w.flush().map_err(io_error)?;
-        self.runs.push(path);
         self.bytes = 0;
         Ok(())
     }
@@ -1315,7 +1316,7 @@ impl Storage {
                         }
                     }
                 }
-                bytes += entry.key.len() + entry.type_bits.len();
+                bytes += entry.key.len() + entry.note.len();
                 chunk.push(entry.clone());
                 prev = Some(entry);
                 if chunk.len() >= INDEX_BUILD_CHUNK_MAX_ENTRIES
@@ -1463,7 +1464,7 @@ impl Storage {
     }
 
     /// Whether an entry of `ix` other than RecordId `rid`'s holds the key
-    /// whose KeyString (with its end byte, no RecordId) is `prefix`.
+    /// whose index key (with its end byte, no RecordId) is `prefix`.
     fn key_held_by_another(
         &self,
         session: &Session,
@@ -1478,7 +1479,7 @@ impl Storage {
     }
 
     /// Up to `max` RecordIds whose entries of `ix` hold the key whose
-    /// KeyString is `prefix`.
+    /// index key is `prefix`.
     fn rids_holding(
         &self,
         session: &Session,
@@ -1962,6 +1963,13 @@ mod tests {
             s.push(k.clone()).unwrap();
         }
         assert!(s.spilled() > 10, "{} runs", s.spilled());
+        // They hold the collection's values: only the server's user reads them.
+        #[cfg(unix)]
+        for run in &s.runs {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(run).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let mut keys = s.finish().unwrap();
         let mut got = Vec::new();
         while let Some(k) = keys.next_key().unwrap() {

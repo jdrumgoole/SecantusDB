@@ -46,6 +46,7 @@ mod trial;
 pub(crate) mod ts_engine;
 mod union;
 
+use crate::index_bytes::Edge;
 use crate::util::{as_i64, command_error, decode_docs};
 use crate::{CommandContext, CommandError, HandlerResult, SERVER_VERSION};
 use bson::{doc, Bson, Document};
@@ -505,23 +506,23 @@ pub(crate) fn bucket_access(
 /// an ascending, bounded scan of a plain index whose keys are its values.
 fn union_of(node: &Node) -> Option<Vec<crate::ts_buckets::UnionScan>> {
     let (top, or) = match node {
-        Node::Fetch { filter, input } => (filter.clone(), &**input),
+        Node::Fetch { filter, input } => (filter.as_deref(), &**input),
         other => (None, other),
     };
     let Node::Or(children) = or else { return None };
     children
         .iter()
-        .map(|child| bounded_scan(child, top.clone()))
+        .map(|child| bounded_scan(child, top))
         .collect()
 }
 
 /// One ascending, bounded scan of a plain index whose keys are its values
 /// (under a FETCH that may recheck), as a bucket read goes through it, with
 /// `top` rechecked on what it returns too.
-fn bounded_scan(child: &Node, top: Option<Document>) -> Option<crate::ts_buckets::UnionScan> {
+fn bounded_scan(child: &Node, top: Option<&Document>) -> Option<crate::ts_buckets::UnionScan> {
     use crate::ts_buckets::{EncodedInterval, UnionScan};
     let (own, scan) = match child {
-        Node::Fetch { filter, input } => (filter.clone(), &**input),
+        Node::Fetch { filter, input } => (filter.as_deref(), &**input),
         other => (None, other),
     };
     let Node::IxScan(ix) = scan else { return None };
@@ -555,7 +556,7 @@ fn bounded_scan(child: &Node, top: Option<Document>) -> Option<crate::ts_buckets
         contiguous: exec::contiguous(&ix.bounds),
         seeks: seeked_apart(&ix.bounds),
         key_filter: ix.filter.clone(),
-        filters: [own, top].into_iter().flatten().collect(),
+        filters: [own, top].into_iter().flatten().cloned().collect(),
     })
 }
 
@@ -3303,7 +3304,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     range: Some(r),
                     filter,
                     ..
-                } if front.lookups.is_empty() => Some((r.clone(), filter.clone())),
+                } if front.lookups.is_empty() => Some((r.clone(), filter.as_deref().cloned())),
                 _ => None,
             };
             let parsed = match &range {
@@ -4080,7 +4081,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 }
                 if let Some(n) = stage_counts.get(i) {
                     let input = &r.pipeline[..taken + i];
-                    sub_stages::fill(ctx, &source, input, &s.options, stage, &mut listed);
+                    sub_stages::fill(ctx, &source, input, &s.options, stage, &mut listed)?;
                     counted(&mut listed, *n);
                 }
                 stages.push(Bson::Document(listed));
@@ -4337,8 +4338,8 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    index_seek(ix, described.clone(), Some(filter.clone()), true)
-        .or_else(|| generic_seek(ix, described, Some(filter.clone()), true))
+    index_seek(ix, described.clone(), Some(Document::clone(filter)), true)
+        .or_else(|| generic_seek(ix, described, Some(Document::clone(filter)), true))
 }
 
 /// The `ixscan_generic` mongod 8.2.11 builds when the intervals are not
@@ -4606,8 +4607,8 @@ fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     described.remove("stage");
     // Bounds that cannot be seeked one by one (`$ne`, a range on two
     // fields) are an `ixscan_generic` under the `FETCH` too (RM-543).
-    let mut seek = index_seek(ix, described.clone(), filter.clone(), true)
-        .or_else(|| generic_seek(ix, described, filter.clone(), true))?;
+    let mut seek = index_seek(ix, described.clone(), filter.as_deref().cloned(), true)
+        .or_else(|| generic_seek(ix, described, filter.as_deref().cloned(), true))?;
     seek.skip_under = Some(skip_under);
     Some(seek)
 }
@@ -4807,9 +4808,8 @@ fn index_seek(
             })
             .collect();
     }
-    // A seek key is the KeyString of its values with a discriminator for
-    // its `kEnd`: `kExclusiveBefore` (1) sorts ahead of every entry with
-    // that key, `kExclusiveAfter` (254) behind them. A field with no
+    // A seek key is the index key of its values with an end byte that sorts
+    // it before (1) or after (254) every entry with that key. A field with no
     // bounds takes its end on the same side (measured 8.2.11, RM-827:
     // `(1, inf]` over `{a: 1, b: 1}` starts at 1 and MaxKey).
     let seek_key = |values: &[&Bson], before: bool| -> Option<Vec<u8>> {
@@ -4823,10 +4823,8 @@ fn index_seek(
             };
             parts.push((value, descending));
         }
-        let mut key = crate::key_string::encode_key(&parts, index.collation.as_ref()).ok()?;
-        key.pop();
-        key.push(if before { 1 } else { 254 });
-        Some(key)
+        let edge = if before { Edge::Before } else { Edge::After };
+        crate::index_bytes::key(&parts, edge, index.collation.as_ref()).ok()
     };
     let mut intervals = Vec::with_capacity(prefixes.len());
     for prefix in &prefixes {
@@ -5642,7 +5640,7 @@ fn sbe_reply(
             }
             if let Some(n) = p.stage_counts.get(i) {
                 let input = &r.pipeline[..taken + i];
-                sub_stages::fill(ctx, &source, input, &s.options, stage, &mut listed);
+                sub_stages::fill(ctx, &source, input, &s.options, stage, &mut listed)?;
                 counted(&mut listed, *n);
             }
             stages.push(Bson::Document(listed));
@@ -6606,7 +6604,7 @@ fn own_source_reply(
             }
             if let Some(n) = counts.get(offset + i) {
                 let input = &run[..run_head.len() + i];
-                sub_stages::fill(ctx, target, input, &Document::new(), stage, &mut listed);
+                sub_stages::fill(ctx, target, input, &Document::new(), stage, &mut listed)?;
                 counted(&mut listed, *n);
             }
             stages.push(Bson::Document(listed));

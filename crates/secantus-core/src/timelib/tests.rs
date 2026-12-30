@@ -23,12 +23,24 @@ fn at(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> i128 {
     ((days * 86_400 + h * 3600 + mi * 60 + s) as i128) * 1000
 }
 
+/// mongod's buffer refuses the message past 125 MB, at the byte count of the
+/// piece that passed it (measured 8.2.12, 2026-12-30).
+#[test]
+fn a_message_past_a_buffer_is_refused_at_its_size() {
+    for (length, size) in [(3_800_000, 131_072_007), (3_850_000, 131_072_014)] {
+        match super::mongo_parse_bytes(&vec![1; length]) {
+            Err(super::Refusal::TooLong(n)) => assert_eq!(n, size),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+}
+
 /// RM-222: a date string that is not UTF-8 is parsed as bytes, and the
 /// message quotes them -- escaped here, written back as bytes by the reply
 /// -- one entry per byte, as mongod 8.2.11 does.
 #[test]
 fn a_date_string_that_is_not_utf8_is_parsed_as_bytes() {
-    let err = super::mongo_parse_bytes(b"\xff\xfe").unwrap_err();
+    let err = String::from(super::mongo_parse_bytes(b"\xff\xfe").unwrap_err());
     assert_eq!(
         err,
         "Error parsing date string '\u{0}\u{0}ff\u{0}\u{0}fe'; 0: Unexpected character \

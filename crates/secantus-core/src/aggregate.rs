@@ -398,10 +398,11 @@ pub fn apply_pipeline(
             let sbe_beside = (source == Some(crate::sorter::SortSource::Sbe) && sbe_row.is_none())
                 .then(|| group::fields_beside_root(&pipeline[i + 1..]))
                 .flatten();
+            let stored_row = fields_behind(before, scanned.as_ref());
             let kept_fields = |source: crate::sorter::SortSource| match source {
                 crate::sorter::SortSource::QueryLayer => None,
                 crate::sorter::SortSource::Sbe => sbe_row.as_ref(),
-                _ => scanned.as_ref(),
+                _ => stored_row.as_ref(),
             };
             // The `$sort` a `$setWindowFields` runs behind attaches each
             // document's sort key as metadata, which it counts and the window
@@ -1239,9 +1240,7 @@ fn window_storage(
     let mut st = stores.unwrap_or_else(|| read_stores(docs));
     for (s, d) in st.iter_mut().zip(docs) {
         if let (true, Some(by)) = (computed, by) {
-            let mut read = Vec::new();
-            docstore::paths_read(by, &mut read);
-            for f in &read {
+            for f in docstore::paths_read([by]) {
                 s.read_path(d, f);
             }
             let key = match expressions::evaluate(d, by, vars) {
@@ -1498,8 +1497,7 @@ fn unfolded_constants(expr: &Bson) -> Bson {
 /// into the cache of its storage `s`; the hidden fields that stand for
 /// metadata are no field.
 fn read_by_metadata(s: &mut docstore::Stored, doc: &Document, expr: &Bson) {
-    let mut paths = Vec::new();
-    docstore::paths_read(expr, &mut paths);
+    let paths = docstore::paths_read([expr]);
     for path in paths.iter().filter(|p| !p.starts_with("__secantus_")) {
         s.read_path(doc, path);
     }
@@ -1659,9 +1657,7 @@ fn added_storage(
     let root =
         holds_root("$addFields", &Bson::Document(spec.clone())).then(|| docstore::root_handle(&s));
     for (n, (k, expr)) in spec.iter().enumerate() {
-        let mut read = Vec::new();
-        docstore::paths_read(expr, &mut read);
-        for path in &read {
+        for path in docstore::paths_read([expr]) {
             if n == 0 {
                 s.read_path(input, path);
             } else if let Some((top, rest)) = path.split_once('.') {
@@ -2864,17 +2860,9 @@ pub fn sort_key_values(d: &Document, fields: &[(String, bool)]) -> R<Vec<Bson>> 
     // or name an array index that an element also carries as a key -- per
     // document, at execution time, so it belongs under the executor wrapper.
     let refusal_paths: Vec<&str> = fields.iter().map(|(p, _)| p.as_str()).collect();
-    match paths::sort_key_refusal(d, &refusal_paths) {
-        None => {}
-        Some(paths::SortKeyRefusal::ParallelArrays) => {
-            return Err(Fallback::mongo(2, paths::PARALLEL_ARRAYS_MESSAGE).with_folded(false));
-        }
-        Some(paths::SortKeyRefusal::Ambiguous(part, items)) => {
-            return Err(
-                Fallback::mongo(16746, paths::ambiguous_sort_message(part, items))
-                    .with_folded(false),
-            );
-        }
+    if let Some(refusal) = crate::array_keys::refusal(d, &refusal_paths) {
+        let (code, message) = crate::index_keys::sort_refusal(&refusal);
+        return Err(Fallback::mongo(code, message).with_folded(false));
     }
     let mut keys = Vec::with_capacity(fields.len());
     for (path, rev) in fields {
@@ -3200,6 +3188,43 @@ fn record_backed(group: &Bson) -> std::collections::BTreeMap<String, docstore::B
         }
     }
     out
+}
+
+/// The top-level fields a `$sort` behind `before` keeps of its documents,
+/// given the ones the whole pipeline reads of what it was handed (`None`:
+/// all of them). That names the documents' fields only while the stages in
+/// front pass on the same documents: one that writes a field adds it, and
+/// behind one that makes documents of its own (a `$group`, a `$project`, a
+/// `$lookup`) every field is kept. A sort that spilled there lost the ones
+/// not read of the first documents, and returned the rest: `{}` behind a
+/// `$group`.
+fn fields_behind(
+    before: &[Bson],
+    scanned: Option<&std::collections::BTreeSet<String>>,
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut fields = scanned?.clone();
+    let top = |path: &str| path.split('.').next().unwrap_or(path).to_string();
+    for stage in before {
+        let spec = stage.as_document().and_then(|d| d.values().next());
+        match (stage_name_of(stage), spec) {
+            ("$match" | "$sort" | "$limit" | "$skip" | "$unset" | "$sample", _)
+            | (crate::sbe::ENGINE_STAGE, _) => {}
+            ("$_secantusSortKey", _) => {
+                fields.insert(windowfields::SORT_KEY_FIELD.to_string());
+            }
+            ("$addFields" | "$set", Some(Bson::Document(set))) => {
+                fields.extend(set.keys().map(|k| top(k)));
+            }
+            ("$unwind", Some(Bson::String(_))) => {}
+            ("$unwind", Some(Bson::Document(spec))) => {
+                if let Some(Bson::String(index)) = spec.get("includeArrayIndex") {
+                    fields.insert(top(index));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(fields)
 }
 
 /// Which of mongod's sorts a `$sort` after `before` is, for what each
@@ -3976,6 +4001,12 @@ fn expression_field_paths(expr: &Bson, out: &mut Vec<String>) -> Option<()> {
         Bson::Document(d) => {
             if d.len() == 1 && d.contains_key("$literal") {
                 return Some(());
+            }
+            // A `$getField` of no `input` reads the document itself.
+            if let Some(arg) = d.get("$getField") {
+                if !matches!(arg, Bson::Document(a) if a.contains_key("input")) {
+                    return None;
+                }
             }
             for (_, value) in d {
                 expression_field_paths(value, out)?;

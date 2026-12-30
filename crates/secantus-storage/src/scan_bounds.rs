@@ -32,7 +32,7 @@ use bson::{Bson, Document};
 use secantus_core::sortkey::encode_value;
 
 /// A value as a bound: its ascending sort key (what stretches are compared
-/// and intersected by) and the value itself (what an index's KeyString
+/// and intersected by) and the value itself (what an index key
 /// bounds are made from, [`to_key_spans`]). Equal when their sort keys are.
 #[derive(Clone, Debug)]
 pub(crate) struct EndKey {
@@ -753,49 +753,49 @@ pub(crate) fn for_filter(filter: &Document, field: &str, desc: bool) -> Option<B
 }
 
 /// One stretch of an index's entries as stored: from `lo` (inclusive) to
-/// `hi` (exclusive), on the KeyString bytes of the field.
+/// `hi` (exclusive), on the key bytes of the field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Span {
     pub lo: Option<Vec<u8>>,
     pub hi: Option<Vec<u8>>,
 }
 
-/// The KeyString byte that starts the keys of sort-key type rank `rank`
-/// (`ctype` in `secantus_core::keystring`), or `0xFF` past the last rank:
-/// the edge of the rank's bracket in an index's KeyString order.
+/// The byte that starts the index keys of sort-key type rank `rank`
+/// ([`secantus_core::index_key::class`]), or `0xFF` past the last rank: the
+/// edge of the rank's bracket in an index's order.
 pub(crate) fn ks_floor_byte(rank: u8) -> u8 {
-    use secantus_core::keystring::ctype;
+    use secantus_core::index_key::class;
     match rank {
-        0 | 1 => ctype::MIN_KEY,
-        2 => ctype::NULLISH,
-        3 => ctype::NUMERIC,
-        4 => ctype::STRING_LIKE,
-        5 => ctype::OBJECT,
-        6 => ctype::ARRAY,
-        7 => ctype::BIN_DATA,
-        8 => ctype::OID,
-        9 => ctype::BOOL,
-        10 => ctype::DATE,
-        11 => ctype::TIMESTAMP,
-        12 => ctype::REGEX,
-        13 => ctype::CODE,
-        14 => ctype::CODE_WITH_SCOPE,
-        15 => ctype::MAX_KEY,
+        0 | 1 => class::MIN_KEY,
+        2 => class::NULL,
+        3 => class::NAN,
+        4 => class::TEXT,
+        5 => class::DOCUMENT,
+        6 => class::ARRAY,
+        7 => class::BINARY,
+        8 => class::OBJECT_ID,
+        9 => class::FALSE,
+        10 => class::DATE,
+        11 => class::TIMESTAMP,
+        12 => class::REGEX,
+        13 => class::CODE,
+        14 => class::SCOPED_CODE,
+        15 => class::MAX_KEY,
         _ => 0xFF,
     }
 }
 
-/// Whether a KeyString type byte starts a key with no terminator of its own
+/// Whether a class byte starts a key with no terminator of its own
 /// in this store's order -- the ranks [`open_ended_rank`] names.
-pub(crate) fn open_ended_ks(ctype_byte: u8) -> bool {
-    use secantus_core::keystring::ctype;
-    matches!(ctype_byte, ctype::STRING_LIKE | ctype::CODE | ctype::REGEX)
+pub(crate) fn open_ended_ks(class_byte: u8) -> bool {
+    use secantus_core::index_key::class;
+    matches!(class_byte, class::TEXT | class::CODE | class::REGEX)
 }
 
 /// The spans of `bounds` on the field at `pos` of an index whose entries are
-/// KeyStrings (`shape`), low to high in the order the entries are stored,
+/// index keys (`shape`), low to high in the order the entries are stored,
 /// overlaps merged. Each span's bytes are the field's own: the caller puts
-/// the KeyString of the equality columns before it (`KeyShape::prefix`).
+/// the index key of the equality columns before it (`KeyShape::prefix`).
 /// A value end is the field's bytes (inverted when it is descending);
 /// a high end takes its extensions too (`+ 0xFF`: no entry holds `0xFF`
 /// after a value's own bytes, whose type byte, escapes and terminators are
@@ -979,7 +979,7 @@ mod tests {
     }
 
     /// The values (of the entries written for `values`, one each) whose
-    /// KeyString falls inside any of `spans`.
+    /// index key falls inside any of `spans`.
     fn inside(shape: &crate::ixkeys::KeyShape, spans: &[Span], values: &[Bson]) -> Vec<Bson> {
         values
             .iter()

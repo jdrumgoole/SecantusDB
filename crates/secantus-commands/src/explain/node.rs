@@ -307,11 +307,16 @@ pub(crate) struct OplogScan {
     pub waits: bool,
 }
 
+/// What a stage tests each document by. Shared, since a query is planned as
+/// up to 64 candidates that are each copied on their way to a trial, and the
+/// filter can be most of a 16 MB message.
+pub(crate) type Filter = Option<Arc<Document>>;
+
 /// A stage of the plan.
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
     CollScan {
-        filter: Option<Document>,
+        filter: Filter,
         backward: bool,
         /// A scan of the oplog.
         oplog: Option<OplogScan>,
@@ -321,7 +326,7 @@ pub(crate) enum Node {
     },
     IxScan(IxScan),
     Fetch {
-        filter: Option<Document>,
+        filter: Filter,
         input: Box<Node>,
     },
     Or(Vec<Node>),
@@ -470,7 +475,7 @@ impl Node {
         }
     }
 
-    pub fn fetch(filter: Option<Document>, input: Node) -> Node {
+    pub fn fetch(filter: Filter, input: Node) -> Node {
         Node::Fetch {
             filter,
             input: Box::new(input),
@@ -538,7 +543,7 @@ impl Node {
                     },
                 );
                 if let Some(f) = filter {
-                    out.insert("filter", f.clone());
+                    out.insert("filter", Document::clone(f));
                 }
                 counted(&mut out);
                 out.insert("direction", if *backward { "backward" } else { "forward" });
@@ -591,7 +596,7 @@ impl Node {
             Node::Fetch { filter, input } => {
                 out.insert("stage", "FETCH");
                 if let Some(f) = filter {
-                    out.insert("filter", f.clone());
+                    out.insert("filter", Document::clone(f));
                 }
                 counted(&mut out);
                 if let Some(s) = stats {

@@ -1,8 +1,8 @@
 ### The `_id` index is a table of its own, and uniqueness lives in the index tables
 
 The `_id_` index is now a WiredTiger table of its own, `index-<UUID>`, made as
-mongod 8.2.11 makes it (`formatVersion=8`): an entry's key is the KeyString of
-`_id` alone and its value is the document's RecordId followed by the TypeBits,
+mongod 8.2.11 makes it (`formatVersion=8`): an entry's key is the index key of
+`_id` alone and its value is the document's RecordId followed by the note of its type,
 byte for byte what mongod wrote in the phase 0 fixture. It replaces the
 `_id -> RecordId` table every collection shared. A collection with a default
 collation keys its `_id` by it, so an `_id` the collation calls equal to
@@ -10,7 +10,7 @@ another is a duplicate, and a document `_id` is compared by value (`{a: 1}`
 and `{a: 1.0}` are one key), with no claim of any kind beside the index.
 
 A unique index checks for a duplicate as mongod does for an index with the
-RecordId in its key: it inserts the KeyString of the value alone with
+RecordId in its key: it inserts the index key of the value alone with
 `overwrite=false` (so WiredTiger itself refuses it to a concurrent writer of
 the value), removes it again in the same transaction, and looks for an entry
 that starts with it under another RecordId. The table of unique-key claims is

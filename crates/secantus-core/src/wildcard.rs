@@ -23,16 +23,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bson::{Bson, Document};
 
-/// The RecordId every multikey metadata key of a wildcard index ends in
-/// (`RecordId::reservedIdFor(kWildcardMultikeyMetadataId)`), as
-/// `Builder::append_record_id_long` writes it: measured on mongod 8.2.11.
+/// The RecordId every multikey metadata key of a wildcard index ends in,
+/// as the key holds it: measured on mongod 8.2.11.
 pub const METADATA_RID_BYTES: [u8; 9] = [0xe3, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff];
 
 /// The RecordId value of [`METADATA_RID_BYTES`].
 pub fn metadata_rid() -> i64 {
     static RID: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *RID.get_or_init(|| {
-        crate::keystring::decode_record_id_long(&METADATA_RID_BYTES)
+        crate::index_key::read_number_id(&METADATA_RID_BYTES)
             .map(|(rid, _)| rid)
             .unwrap_or(i64::MAX)
     })
@@ -243,15 +242,14 @@ fn walk_value(v: &Bson, scope: Scope<'_>, path: &mut Vec<String>, out: &mut Leav
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keystring::{Builder, Ordering, Version};
+    use crate::index_key::{Directions, KeyVersion, KeyWriter};
     use bson::doc;
 
     #[test]
     fn the_metadata_rid_is_the_one_mongod_wrote() {
-        let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-        b.append_record_id_long(metadata_rid()).unwrap();
-        let (key, _) = b.finish().unwrap();
-        assert_eq!(key, METADATA_RID_BYTES);
+        let w = KeyWriter::new(KeyVersion::Two, Directions::ASCENDING);
+        let (key, _) = w.finish_with_number(metadata_rid()).unwrap();
+        assert_eq!(key[1..], METADATA_RID_BYTES);
     }
 
     fn found(

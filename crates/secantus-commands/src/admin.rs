@@ -5996,8 +5996,9 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     // as Int32, so it never hit this.
     let mut connections = doc! {
         "current": conns.current as i32,
-        "available": 0i32,
+        "available": conns.available as i32,
         "totalCreated": conns.total_created as i32,
+        "rejected": conns.rejected as i32,
     };
     // The connection establishment rate limiter's counts (RM-355).
     if let Some(params) = ctx.server_params.as_ref() {
@@ -7216,12 +7217,16 @@ mod parity_tests {
             .with_cursors(std::sync::Arc::new(crate::CursorRegistry::new()))
             .with_conn_stats(crate::ConnStats {
                 current: 3,
+                available: 97,
                 total_created: 7,
+                rejected: 2,
             });
         let reply2 = server_status(&doc! {"serverStatus": 1}, &mut c2).unwrap();
         let conns2 = reply2.get_document("connections").unwrap();
         assert_eq!(conns2.get_i32("totalCreated").unwrap(), 7);
         assert_eq!(conns2.get_i32("current").unwrap(), 3);
+        assert_eq!(conns2.get_i32("available").unwrap(), 97);
+        assert_eq!(conns2.get_i32("rejected").unwrap(), 2);
         assert!(reply.get_document("opcounters").is_ok());
         assert!(reply.get_document("network").is_ok());
     }

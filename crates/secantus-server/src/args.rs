@@ -134,6 +134,8 @@ pub struct CliArgs {
     pub startup_parameters: Vec<(String, bson::Bson)>,
     /// The Unix domain socket; `None` is `--nounixsocket`.
     pub unix_socket: Option<crate::UnixSocketOptions>,
+    /// `--maxConns`: how many connections may be open at once.
+    pub max_conns: Option<i32>,
 }
 
 /// An integer as mongod reads `--filePermissions`, with C's prefixes: a
@@ -157,6 +159,34 @@ fn parse_c_int(text: &str) -> Option<i32> {
         return None;
     }
     i32::from_str_radix(&format!("{sign}{digits}"), radix).ok()
+}
+
+/// `--maxConns`' value, with mongod's messages (measured 8.2.12,
+/// 2026-12-30). A negative one is taken, and is no limit of its own.
+pub(crate) fn parse_max_conns(text: &str) -> Result<i32, String> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let why = if digits.is_empty() {
+        "No digits"
+    } else if parse_c_int(text).is_none() {
+        if digits.bytes().all(|b| b.is_ascii_digit()) {
+            "Overflow"
+        } else {
+            "Did not consume whole string."
+        }
+    } else {
+        ""
+    };
+    match parse_c_int(text) {
+        None => Err(format!("Error parsing option \"maxConns\" as int: {why}")),
+        Some(n) => check_max_conns(n),
+    }
+}
+
+pub(crate) fn check_max_conns(n: i32) -> Result<i32, String> {
+    if (0..5).contains(&n) {
+        return Err("BadValue: maxConns has to be at least 5".to_string());
+    }
+    Ok(n)
 }
 
 /// The `--setParameter`s, each parsed as mongod parses it in the order
@@ -229,6 +259,7 @@ impl CliArgs {
             block_compressor: cfg.block_compressor.clone(),
             startup_parameters: startup_parameters(cfg)?,
             unix_socket: cfg.unix_socket.clone(),
+            max_conns: cfg.max_conns,
         })
     }
 
@@ -248,6 +279,7 @@ impl CliArgs {
             }),
             startup_parameters: self.startup_parameters.clone(),
             unix_socket: self.unix_socket.clone(),
+            max_conns: self.max_conns,
             ..ServerConfig::default()
         }
     }
@@ -431,6 +463,15 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 // `chmod` takes the mode's low twelve bits: -1 is 07777.
                 unix_socket.permissions = mode as u32 & 0o7777;
             }
+            "--maxConns" => {
+                let max = parse_max_conns(&take_value(flag)?)?;
+                set_option(
+                    &mut cmd_line,
+                    &["net", "maxIncomingConnections"],
+                    max.into(),
+                );
+                o.max_conns = Some(max);
+            }
             "--port" => {
                 let raw = take_value("--port")?;
                 o.port =
@@ -605,6 +646,18 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--setParameter" => {
                 let v = take_value("--setParameter")?;
                 if let Some((name, value)) = v.split_once('=') {
+                    // Given twice, a parameter has one value or is refused
+                    // (mongod 8.2.12, 2026-12-30).
+                    let twice = o.set_parameters.iter().flatten().any(|p| {
+                        p.split_once('=')
+                            .is_some_and(|(n, held)| n == name && held != value)
+                    });
+                    if twice {
+                        return Err(format!(
+                            "Key Value Option: setParameter has a duplicate key from the same \
+                             source: {name}"
+                        ));
+                    }
                     set_option(&mut cmd_line, &["setParameter", name], value.into());
                 }
                 o.set_parameters.get_or_insert_with(Vec::new).push(v);
@@ -761,6 +814,10 @@ OPTIONS:
                                  mongodb-<port>.sock (default: /tmp)
     --filePermissions MODE       The socket file's mode; octal with a
                                  leading 0 (default: 0700)
+    --maxConns N                 Connections open at once, at least 5; one
+                                 more is closed unanswered (default, and the
+                                 most: 0.8 of half the open-file limit, or of
+                                 one per 64 KiB of memory if that is less)
     --port PORT                  Bind port; 0 picks an ephemeral port and
                                  prints it on startup (default: 27017)
     --storage-path PATH          WiredTiger home directory; created if missing,

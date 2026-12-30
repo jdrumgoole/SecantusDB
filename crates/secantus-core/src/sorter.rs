@@ -187,7 +187,7 @@ fn sized_key(keys: &[Bson], source: SortSource) -> usize {
     }
 }
 
-fn refused(budget: usize) -> Fallback {
+pub(crate) fn refused(budget: usize) -> Fallback {
     Fallback::mongo(
         292,
         format!(

@@ -38,6 +38,7 @@
 
 use crate::vars::Vars;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use bson::{Bson, Document};
@@ -894,31 +895,38 @@ pub fn produced_size(expr: &Bson, v: &Bson) -> usize {
     memlimit::VALUE + produced_held(expr, v)
 }
 
-/// The field paths `expr` reads, in the order it reads them: each `$path`
-/// whole (variables, `$$...`, read none).
-pub fn paths_read(expr: &Bson, out: &mut Vec<String>) {
-    match expr {
-        Bson::String(s) if s.starts_with('$') && !s.starts_with("$$") => {
-            let path = &s[1..];
-            if !path.is_empty() && !out.iter().any(|f| f == path) {
-                out.push(path.to_string());
+/// The field paths `exprs` read, each once and in the order they read them:
+/// each `$path` whole (variables, `$$...`, read none).
+pub fn paths_read<'a>(exprs: impl IntoIterator<Item = &'a Bson>) -> Vec<&'a str> {
+    fn walk<'a>(expr: &'a Bson, seen: &mut HashSet<&'a str>, out: &mut Vec<&'a str>) {
+        match expr {
+            Bson::String(s) if s.starts_with('$') && !s.starts_with("$$") => {
+                let path = &s[1..];
+                if !path.is_empty() && seen.insert(path) {
+                    out.push(path);
+                }
             }
+            Bson::Document(d) => {
+                if d.contains_key("$literal") {
+                    return;
+                }
+                for v in d.values() {
+                    walk(v, seen, out);
+                }
+            }
+            Bson::Array(a) => {
+                for v in a {
+                    walk(v, seen, out);
+                }
+            }
+            _ => {}
         }
-        Bson::Document(d) => {
-            if d.contains_key("$literal") {
-                return;
-            }
-            for v in d.values() {
-                paths_read(v, out);
-            }
-        }
-        Bson::Array(a) => {
-            for v in a {
-                paths_read(v, out);
-            }
-        }
-        _ => {}
     }
+    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    for expr in exprs {
+        walk(expr, &mut seen, &mut out);
+    }
+    out
 }
 
 /// One level of an inclusion `$project` (`InclusionNode`,
@@ -1099,9 +1107,7 @@ impl Inclusion {
     /// storage is `s`.
     fn read_paths(&self, root: &Document, s: &mut Stored) {
         for (_, expr) in &self.expressions {
-            let mut read = Vec::new();
-            paths_read(expr, &mut read);
-            for path in &read {
+            for path in paths_read([expr]) {
                 s.read_path(root, path);
             }
         }
