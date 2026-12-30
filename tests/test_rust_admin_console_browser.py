@@ -425,7 +425,7 @@ def test_a_refused_index_is_said_in_the_form(tab: Tab, console: Server) -> None:
     refusal.wait_for()
     assert refusal.inner_text() == told.value.details["errmsg"]
     assert tab.writes == [("POST", "/db/shop/unindexable/indexes", 400)], tab.writes
-    assert form.locator("[name=key]").input_value() == '{"body": "text"}'
+    assert form.locator("[name=key]").input_value() == '{"body": "columnar"}'
     assert list(made.index_information()) == ["_id_"]
 
     # The refusal goes when the next index is made.

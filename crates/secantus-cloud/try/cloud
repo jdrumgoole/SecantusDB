@@ -20,6 +20,7 @@ import json
 import os
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -40,13 +41,37 @@ def can_confine() -> bool:
     return sys.platform == "linux" and libc.syscall(444, None, 0, 1) >= 3
 
 
-def running() -> dict:
+def ended(pid: int) -> bool:
+    """Whether the process is gone, or is dead and only waited for."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rpartition(")")[2].split()[0] == "Z"
+
+
+def server() -> dict | None:
+    """The running server. One that was killed leaves its file behind, and its
+    process number may since be another program's: it has to answer too."""
     try:
         found = json.loads(RUNNING.read_text())
-        os.kill(found["pid"], 0)
-    except (OSError, ValueError):
-        fail("it is not running; ./cloud start")
+        host, port = found["api"].rsplit(":", 1)
+        if ended(found["pid"]):
+            return None
+        socket.create_connection((host, int(port)), timeout=10).close()
+    except (OSError, ValueError, KeyError):
+        return None
     return found
+
+
+def running() -> dict:
+    return server() or fail("it is not running; ./cloud start")
 
 
 def ask(method: str, path: str, body: dict | None = None) -> dict:
@@ -62,12 +87,8 @@ def ask(method: str, path: str, body: dict | None = None) -> dict:
 
 
 def start(options: list[str]) -> None:
-    if RUNNING.exists():
-        try:
-            os.kill(json.loads(RUNNING.read_text())["pid"], 0)
-            fail("it is already running")
-        except (OSError, ValueError):
-            pass
+    if server():
+        fail("it is already running")
     HOME.mkdir(mode=0o700, exist_ok=True)
     token = HOME / "token"
     if not token.exists():
@@ -109,11 +130,7 @@ def start(options: list[str]) -> None:
 def stop() -> None:
     pid = running()["pid"]
     os.kill(pid, signal.SIGTERM)
-    while True:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
+    while not ended(pid):
         time.sleep(0.05)
     RUNNING.unlink()
     print("Every database is asleep, and the server has stopped.")
