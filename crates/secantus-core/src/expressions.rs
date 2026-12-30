@@ -5599,7 +5599,13 @@ fn resolve_date_string(
         None => timelib::mongo_parse_bytes(text),
         Some(f) => timelib::mongo_parse_format(text, f),
     }
-    .map_err(FreeFormError::Conversion)?;
+    .map_err(|e| match e {
+        timelib::Refusal::Message(m) => FreeFormError::Conversion(m),
+        timelib::Refusal::TooLong(n) => FreeFormError::Other(Fallback::mongo(
+            13548,
+            format!("BufBuilder attempted to grow() to {n} bytes, past the 125MB limit."),
+        )),
+    })?;
     if !matches!(tz, MongoTz::Utc) {
         let refuse = |m: String| Err(FreeFormError::Conversion(m));
         match t.zone_type {

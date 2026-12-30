@@ -204,6 +204,8 @@ pub fn command(
             }
         }
         "create" if exists() => return None,
+        // Nor do these of a collection that is not there.
+        "dropIndexes" | "deleteIndexes" | "collMod" if !exists() => return None,
         // mongod parses its query before it takes the collection, where
         // `count` and `distinct` parse theirs after.
         "findAndModify" | "findandmodify"

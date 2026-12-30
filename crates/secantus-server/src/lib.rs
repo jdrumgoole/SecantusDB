@@ -1837,7 +1837,12 @@ fn serve<S: Read + Write>(
             }
             Ok(Op::Query(query)) => {
                 // Legacy OP_QUERY — the pymongo handshake. Decode the query doc,
-                // dispatch, reply with OP_REPLY.
+                // dispatch, reply with OP_REPLY. One that is not on a
+                // database's `$cmd` is the query mongod no longer runs.
+                let Some(db_name) = legacy_command_db(query.full_collection_name) else {
+                    write_removed_op(stream, &req, shared, secantus_wire::OP_QUERY_REMOVED_ERRMSG)?;
+                    continue;
+                };
                 let request = match secantus_commands::bsondoc::from_bytes(query.query) {
                     Ok(d) => d,
                     Err(e) => {
@@ -1851,7 +1856,7 @@ fn serve<S: Read + Write>(
                     }
                 };
                 let mut ctx = make_context(conn_id, shared, conn_auth, &peer_cert_dn);
-                ctx.db_name = db_from_namespace(query.full_collection_name);
+                ctx.db_name = db_name.to_string();
                 ctx.op_query = true;
                 let reply = guarded_dispatch(&request, &mut ctx);
                 // A `closeConnection` failpoint drops the socket without
@@ -1865,19 +1870,11 @@ fn serve<S: Read + Write>(
                 write_op_reply(stream, &req, shared, &reply)?;
             }
             Ok(Op::LegacyGetMore) => {
-                // mongod 8.2.11 refuses the removed opcode with an OP_REPLY
-                // (QueryFailure, cursor 0) and keeps the connection.
-                let refusal = doc! {
-                    "$err": secantus_wire::OP_GET_MORE_REMOVED_ERRMSG,
-                    "code": secantus_wire::OP_GET_MORE_REMOVED_CODE,
-                    "ok": 0.0,
-                };
-                write_op_reply_flags(
+                write_removed_op(
                     stream,
                     &req,
                     shared,
-                    &refusal,
-                    secantus_wire::OP_REPLY_FLAG_QUERY_FAILURE,
+                    secantus_wire::OP_GET_MORE_REMOVED_ERRMSG,
                 )?;
             }
             // An opcode the server does not serve: mongod 8.2.11 sends nothing
@@ -2261,13 +2258,32 @@ fn make_context(
     ctx
 }
 
-fn db_from_namespace(ns: &str) -> String {
-    let db = ns.split('.').next().unwrap_or("");
-    if db.is_empty() {
-        "admin".to_string()
-    } else {
-        db.to_string()
-    }
+/// The database a legacy `OP_QUERY` runs a command on, from its
+/// `<database>.$cmd`; `None` for any other namespace.
+fn legacy_command_db(ns: &str) -> Option<&str> {
+    ns.strip_suffix(".$cmd").filter(|db| !db.contains('.'))
+}
+
+/// mongod 8.2 refuses a legacy operation it no longer runs with an OP_REPLY
+/// (QueryFailure, cursor 0) and keeps the connection.
+fn write_removed_op<S: Write>(
+    stream: &mut S,
+    req: &Inbound,
+    shared: &Arc<Shared>,
+    message: &str,
+) -> io::Result<()> {
+    let refusal = doc! {
+        "$err": message,
+        "code": secantus_wire::OP_GET_MORE_REMOVED_CODE,
+        "ok": 0.0,
+    };
+    write_op_reply_flags(
+        stream,
+        req,
+        shared,
+        &refusal,
+        secantus_wire::OP_REPLY_FLAG_QUERY_FAILURE,
+    )
 }
 
 /// The request a reply answers: its id, and the compressor it arrived under.
@@ -2335,7 +2351,37 @@ fn write_op_msg<S: Write>(
 ) -> io::Result<()> {
     let body_bytes = cursor_or_plain_body(reply, batch)?;
     let frame = build_op_msg_reply(req.request_id, next_reply_id(shared), &body_bytes, 0);
+    if frame.len() > MAX_REPLY_MESSAGE {
+        let refused = oversized_reply(reply, frame.len());
+        let body_bytes = cursor_or_plain_body(&refused, None)?;
+        let frame = build_op_msg_reply(req.request_id, next_reply_id(shared), &body_bytes, 0);
+        return send_frame(stream, req, shared, &frame);
+    }
     send_frame(stream, req, shared, &frame)
+}
+
+/// The largest message mongod answers with. Past 48,000,000 bytes a driver
+/// drops the connection.
+const MAX_REPLY_MESSAGE: usize = 33_619_968;
+
+/// What mongod answers in place of a `reply` whose message would be `size`
+/// bytes: `top` and an error's text have no bound of their own (measured
+/// 8.2.12, 2026-12-30).
+fn oversized_reply(reply: &Document, size: usize) -> Document {
+    let mut refused = doc! {
+        "ok": 0.0,
+        "errmsg": format!(
+            "Building Message failed. Size {size} exceeds maximum {MAX_REPLY_MESSAGE}"
+        ),
+        "code": 10334,
+        "codeName": "BSONObjectTooLarge",
+    };
+    for time in ["$clusterTime", "operationTime"] {
+        if let Some(v) = reply.get(time) {
+            refused.insert(time, v.clone());
+        }
+    }
+    refused
 }
 
 /// The reply body bytes: when a `PendingBatch` is present the batch blobs are
@@ -2631,7 +2677,13 @@ fn write_op_reply<S: Write>(
     shared: &Arc<Shared>,
     reply: &Document,
 ) -> io::Result<()> {
-    write_op_reply_flags(stream, req, shared, reply, 0)
+    write_op_reply_flags(
+        stream,
+        req,
+        shared,
+        reply,
+        secantus_wire::OP_REPLY_FLAG_AWAIT_CAPABLE,
+    )
 }
 
 /// Write one OP_REPLY holding `reply`, with the given response flags.

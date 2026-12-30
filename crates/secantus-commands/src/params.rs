@@ -141,6 +141,9 @@ pub enum ParamKind {
     Enum(&'static [&'static str]),
 }
 
+/// How much of one attribute a log line shows, in KB: mongod's
+/// `maxLogSizeKB`.
+pub(crate) const MAX_LOG_SIZE_KB: &str = "maxLogSizeKB";
 /// Whether `buildInfo` answers before a login (`--auth`): mongod's
 /// `buildInfoAuthMode`, `requiresAuth` by default.
 pub(crate) const BUILD_INFO_AUTH_MODE: &str = "buildInfoAuthMode";
@@ -150,6 +153,9 @@ const BUILD_INFO_AUTH_MODES: &[&str] = &["requiresAuth", "allowedPreAuth"];
 /// `(name, kind)` for every runtime-settable parameter.
 const SETTABLE: &[(&str, ParamKind)] = &[
     ("logLevel", ParamKind::LogLevel),
+    // How much of an attribute a log line shows (`crate::logbuf`), read for
+    // every line, so it is also kept in an atomic beside the stored value.
+    (MAX_LOG_SIZE_KB, ParamKind::Int32AtLeast(0)),
     // Read by the `--auth` gate for every `buildInfo` before a login.
     (BUILD_INFO_AUTH_MODE, ParamKind::Enum(BUILD_INFO_AUTH_MODES)),
     // mongod's FTDC sampling (`crate::ftdc`), read by the collector on
@@ -575,6 +581,9 @@ impl ServerParams {
         if let (YIELD_ITERATIONS, Bson::Int32(n)) = (name, &value) {
             secantus_core::deadline::set_yield_iterations(*n);
         }
+        if let (MAX_LOG_SIZE_KB, Bson::Int32(kb)) = (name, &value) {
+            crate::logbuf::set_max_attr_kb(*kb);
+        }
         self.set(name, value);
     }
 
@@ -948,6 +957,7 @@ pub fn parse_startup_parameter(
         || name == crate::ftdc_file::CAPTURE_FREQUENCY
         || name == YIELD_PERIOD_MS
         || name == YIELD_ITERATIONS
+        || name == MAX_LOG_SIZE_KB
     {
         // An int of at least its runtime minimum (mongod 8.2.11, 2026-11-30;
         // the yield period 2026-12-01).
@@ -1476,6 +1486,7 @@ pub fn set_parameter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
                         s.query_stats.set_sample_rate(*rate);
                     }
                 }
+                (MAX_LOG_SIZE_KB, Bson::Int32(kb)) => crate::logbuf::set_max_attr_kb(*kb),
                 ("notablescan", Bson::Boolean(on)) => {
                     if let Some(s) = store.as_ref() {
                         s.notablescan

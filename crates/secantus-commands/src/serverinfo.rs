@@ -953,6 +953,11 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             Bson::Double(200.0),
         ),
         (
+            crate::params::MAX_LOG_SIZE_KB,
+            true,
+            Bson::Int32(crate::logbuf::DEFAULT_MAX_ATTR_KB),
+        ),
+        (
             "maxTransactionLockRequestTimeoutMillis",
             true,
             Bson::Int32(5),

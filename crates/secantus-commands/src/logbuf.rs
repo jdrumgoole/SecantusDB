@@ -14,12 +14,30 @@ use std::sync::Mutex;
 use bson::spec::BinarySubtype;
 use bson::{Bson, Document};
 
-/// Default retained-entry cap. Older entries drop when full.
-const DEFAULT_CAPACITY: usize = 5000;
-
-/// How many of the latest lines `getLog` returns: mongod's ring holds 1024
-/// and answers with 1023 of them (measured 8.2.11, 2026-10-24).
+/// How many of the latest lines the log keeps and `getLog` returns: mongod's
+/// ring holds 1024 and answers with 1023 of them (measured 8.2.11,
+/// 2026-10-24).
 pub const GET_LOG_LINES: usize = 1023;
+
+/// How many bytes of lines, their newlines included, the log keeps: 168
+/// lines of 6233 bytes, 10 of 101,233 (measured 8.2.12, 2026-12-30).
+const MAX_LOG_BYTES: usize = 1024 * 1024;
+
+/// The latest lines the log keeps whatever their size: two of 3 MB stay.
+const MIN_LOG_LINES: usize = 2;
+
+/// `maxLogSizeKB`: how much of one attribute a line shows, in KB of its
+/// text; 0 is all of it. Read for every line, so it is an atomic of the
+/// process, as the log itself is on mongod.
+static MAX_ATTR_KB: AtomicU64 = AtomicU64::new(DEFAULT_MAX_ATTR_KB as u64);
+
+/// mongod's `maxLogSizeKB` when nobody has set it.
+pub const DEFAULT_MAX_ATTR_KB: i32 = 10;
+
+/// Set `maxLogSizeKB`.
+pub fn set_max_attr_kb(kb: i32) {
+    MAX_ATTR_KB.store(u64::try_from(kb).unwrap_or(0), Ordering::Relaxed);
+}
 
 /// The tag of a startup warning, and the name of the log that keeps them.
 pub const STARTUP_WARNINGS: &str = "startupWarnings";
@@ -45,6 +63,16 @@ pub struct LogEntry {
     pub attr: Option<Document>,
     /// The logs the line also belongs to (`startupWarnings`).
     pub tags: Vec<&'static str>,
+    /// What the line leaves out of its attributes, and their whole sizes,
+    /// when one was too long to show (`maxLogSizeKB`).
+    pub cut: Option<Cut>,
+}
+
+/// The `truncated` and `size` of a line with an attribute cut short.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cut {
+    pub truncated: Document,
+    pub size: Document,
 }
 
 impl LogEntry {
@@ -65,12 +93,16 @@ impl LogEntry {
             msg: msg.into(),
             attr: None,
             tags: Vec::new(),
+            cut: None,
         }
     }
 
-    /// The line with its attributes.
+    /// The line with its attributes, each cut to `maxLogSizeKB`.
     pub fn attr(mut self, attr: Document) -> Self {
+        let limit = MAX_ATTR_KB.load(Ordering::Relaxed) as usize * 1024;
+        let (attr, cut) = cut_attributes(attr, limit);
         self.attr = Some(attr);
+        self.cut = cut;
         self
     }
 
@@ -111,9 +143,143 @@ impl LogEntry {
             let tags: Vec<String> = self.tags.iter().map(|t| quoted(t)).collect();
             line.push_str(&format!(",\"tags\":[{}]", tags.join(",")));
         }
+        if let Some(cut) = &self.cut {
+            line.push_str(&format!(
+                ",\"truncated\":{},\"size\":{}",
+                log_json(&cut.truncated),
+                log_json(&cut.size)
+            ));
+        }
         line.push('}');
         line
     }
+}
+
+/// `attr` with each attribute cut to `limit` bytes of its text, and what was
+/// cut. As mongod 8.2.12 does it (measured 2026-12-30): a document or an
+/// array is written until a value would take its text past the limit; that
+/// value and all after it are left out, the documents around it closed. The
+/// line's `truncated` names the value with its type and BSON size, and how
+/// many values each level left out (`omitted`); `size` has the attribute's
+/// BSON size. A string attribute is cut to the limit, and nothing says so.
+fn cut_attributes(attr: Document, limit: usize) -> (Document, Option<Cut>) {
+    // No value's text is eight times its BSON, so most lines end here.
+    let is_short = |size: usize| size.saturating_mul(8) <= limit;
+    if limit == 0 || crate::bsondoc::to_vec(&attr).map_or(true, |b| is_short(b.len())) {
+        return (attr, None);
+    }
+    let (mut truncated, mut size) = (Document::new(), Document::new());
+    let attr = attr
+        .into_iter()
+        .map(|(name, value)| {
+            let value = match value {
+                Bson::String(mut s) if s.len() > limit => {
+                    let mut at = limit;
+                    while !s.is_char_boundary(at) {
+                        at -= 1;
+                    }
+                    truncated.insert(
+                        name.clone(),
+                        bson::doc! { "type": "string", "size": s.len() as i32 },
+                    );
+                    s.truncate(at);
+                    Bson::String(s)
+                }
+                whole @ (Bson::Document(_) | Bson::Array(_)) => {
+                    let whole_size = value_size(&whole);
+                    let (shown, cut) = cut_value(whole, &mut 1, limit);
+                    if let Some(cut) = cut {
+                        truncated.insert(name.clone(), cut);
+                        size.insert(name.clone(), whole_size);
+                    }
+                    shown
+                }
+                other => other,
+            };
+            (name, value)
+        })
+        .collect();
+    let cut = (!size.is_empty()).then_some(Cut { truncated, size });
+    (attr, cut)
+}
+
+/// The BSON size of a value, without its type and name.
+fn value_size(value: &Bson) -> i32 {
+    let mut doc = Document::new();
+    doc.insert("", value.clone());
+    // The document's length and end, the value's type and its empty name.
+    crate::bsondoc::to_vec(&doc).map_or(0, |b| b.len() as i32 - 7)
+}
+
+/// The length of a value's text in the log.
+fn text_len(value: &Bson) -> usize {
+    let mut doc = Document::new();
+    doc.insert("", value.clone());
+    log_json(&doc).len() - "{\"\":}".len()
+}
+
+/// [`cut_attributes`] for one document or array, whose opening brace is
+/// already counted in `written`: what is shown of it, and its part of
+/// `truncated`.
+fn cut_value(value: Bson, written: &mut usize, limit: usize) -> (Bson, Option<Document>) {
+    let is_array = matches!(value, Bson::Array(_));
+    let fields: Vec<(String, Bson)> = match value {
+        Bson::Document(d) => d.into_iter().collect(),
+        Bson::Array(a) => a
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        other => return (other, None),
+    };
+    let count = fields.len();
+    let mut shown: Vec<(String, Bson)> = Vec::new();
+    let mut cut = None;
+    for (at, (name, value)) in fields.into_iter().enumerate() {
+        let before = *written;
+        *written += usize::from(at > 0);
+        if !is_array {
+            *written += text_len(&Bson::String(name.clone())) + 1;
+        }
+        let nested = matches!(value, Bson::Document(_) | Bson::Array(_));
+        let (part, inner, left_out) = if nested {
+            *written += 1;
+            let (part, inner) = cut_value(value, written, limit);
+            (Some(part), inner, count - at - 1)
+        } else {
+            *written += text_len(&value);
+            if *written <= limit {
+                (Some(value), None, 0)
+            } else {
+                *written = before;
+                let what = bson::doc! {
+                    "type": secantus_core::query::bson_type_name(&value),
+                    "size": value_size(&value),
+                };
+                (None, Some(what), count - at)
+            }
+        };
+        if let Some(part) = part {
+            shown.push((name.clone(), part));
+        }
+        if let Some(inner) = inner {
+            let mut truncated = Document::new();
+            truncated.insert(name, inner);
+            let mut here = bson::doc! {"truncated": truncated};
+            if left_out > 0 {
+                here.insert("omitted", left_out as i64);
+            }
+            cut = Some(here);
+            break;
+        }
+    }
+    *written += 1;
+    let shown = if is_array {
+        Bson::Array(shown.into_iter().map(|(_, v)| v).collect())
+    } else {
+        Bson::Document(shown.into_iter().collect())
+    };
+    (shown, cut)
 }
 
 /// A document as mongod's log writes it: relaxed Extended JSON, except that
@@ -150,14 +316,38 @@ pub fn log_json(doc: &Document) -> String {
         .to_string()
 }
 
+/// The latest lines, within a number of lines and of bytes.
+#[derive(Default)]
+struct Ring {
+    /// Each line with the length of its text, its newline included.
+    lines: VecDeque<(usize, LogEntry)>,
+    bytes: usize,
+}
+
+impl Ring {
+    fn push(&mut self, entry: LogEntry, capacity: usize) {
+        let len = entry.render().len() + 1;
+        self.bytes += len;
+        self.lines.push_back((len, entry));
+        while self.lines.len() > capacity
+            || (self.bytes > MAX_LOG_BYTES && self.lines.len() > MIN_LOG_LINES)
+        {
+            let Some((len, _)) = self.lines.pop_front() else {
+                break;
+            };
+            self.bytes -= len;
+        }
+    }
+}
+
 /// Thread-safe bounded ring buffer of [`LogEntry`]; older entries are dropped
 /// when the buffer is full. Poison-tolerant so a panicked writer can't wedge it.
 pub struct LogBuffer {
-    entries: Mutex<VecDeque<LogEntry>>,
+    entries: Mutex<Ring>,
     /// The lines tagged [`STARTUP_WARNINGS`]. mongod keeps them in a log of
     /// their own, so later lines never push them out (measured 8.2.11,
     /// 2026-11-30: both were still there after 7214 lines).
-    startup_warnings: Mutex<VecDeque<LogEntry>>,
+    startup_warnings: Mutex<Ring>,
     capacity: usize,
     /// Every line ever written: `getLog`'s `totalLinesWritten`.
     written: AtomicU64,
@@ -166,16 +356,15 @@ pub struct LogBuffer {
 impl LogBuffer {
     /// A buffer with the default capacity.
     pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_CAPACITY)
+        Self::with_capacity(GET_LOG_LINES)
     }
 
     /// A buffer retaining at most `capacity` entries (clamped to `>= 1`).
     pub fn with_capacity(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
         LogBuffer {
-            entries: Mutex::new(VecDeque::with_capacity(capacity.min(1024))),
-            startup_warnings: Mutex::new(VecDeque::new()),
-            capacity,
+            entries: Mutex::default(),
+            startup_warnings: Mutex::default(),
+            capacity: capacity.max(1),
             written: AtomicU64::new(0),
         }
     }
@@ -183,20 +372,15 @@ impl LogBuffer {
     /// Append one line.
     pub fn log(&self, entry: LogEntry) {
         if entry.tags.contains(&STARTUP_WARNINGS) {
-            let mut w = self
-                .startup_warnings
+            self.startup_warnings
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if w.len() == self.capacity {
-                w.pop_front();
-            }
-            w.push_back(entry.clone());
+                .unwrap_or_else(|e| e.into_inner())
+                .push(entry.clone(), self.capacity);
         }
-        let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() == self.capacity {
-            q.pop_front();
-        }
-        q.push_back(entry);
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(entry, self.capacity);
         self.written.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -208,10 +392,8 @@ impl LogBuffer {
     /// The most recent `n` entries (oldest-first); `None` = all.
     pub fn tail(&self, n: Option<usize>) -> Vec<LogEntry> {
         let q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        match n {
-            Some(n) if n < q.len() => q.iter().skip(q.len() - n).cloned().collect(),
-            _ => q.iter().cloned().collect(),
-        }
+        let skip = n.map_or(0, |n| q.lines.len().saturating_sub(n));
+        q.lines.iter().skip(skip).map(|(_, e)| e.clone()).collect()
     }
 
     /// The startup warnings (oldest-first), however many lines followed them.
@@ -220,12 +402,16 @@ impl LogBuffer {
             .startup_warnings
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        w.iter().cloned().collect()
+        w.lines.iter().map(|(_, e)| e.clone()).collect()
     }
 
     /// Number of retained entries.
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lines
+            .len()
     }
 
     /// Whether the buffer holds no entries.
@@ -268,6 +454,55 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].msg, "b");
         assert_eq!(all[1].msg, "c");
+    }
+
+    /// mongod 8.2.12's lines for these commands, measured 2026-12-30.
+    #[test]
+    fn a_long_attribute_is_cut_where_mongod_cuts_it() {
+        use bson::doc;
+        let cut = |command: Document| {
+            let (attr, cut) = cut_attributes(doc! {"command": command}, 10 * 1024);
+            (log_json(&attr).len() - r#"{"command":}"#.len(), cut)
+        };
+        let find = |n: usize| doc! {"find": "c", "filter": {"x": "g".repeat(n)}, "limit": 1};
+        assert_eq!(cut(find(10_201)), (10_241, None));
+        let (len, cut_at_limit) = cut(find(10_202));
+        assert_eq!(len, 10_232);
+        assert_eq!(
+            cut_at_limit.unwrap().truncated,
+            doc! {"command": {"truncated": {"limit": {"type": "int", "size": 4_i32}}, "omitted": 1_i64}}
+        );
+        let ints: Vec<i32> = (0..5000).collect();
+        let (_, c) = cut(doc! {"find": "c", "filter": {"x": {"$in": ints}}, "limit": 1});
+        assert_eq!(
+            c.unwrap().truncated,
+            doc! {"command": {"truncated": {"filter": {"truncated": {"x": {"truncated": {
+                "$in": {"truncated": {"2263": {"type": "int", "size": 4_i32}}, "omitted": 2737_i64}
+            }}}}}, "omitted": 1_i64}}
+        );
+        let (attr, none) = cut_attributes(doc! {"errMsg": "é".repeat(9000)}, 10 * 1024);
+        assert_eq!(attr.get_str("errMsg").unwrap().len(), 10 * 1024);
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn the_ring_keeps_a_megabyte_and_at_least_two_lines() {
+        let buf = LogBuffer::new();
+        let line = |n: usize| LogEntry::new("I", "COMMAND", 1, "conn1", "m".repeat(n));
+        for _ in 0..300 {
+            buf.log(line(6000));
+        }
+        let kept = buf.tail(None);
+        let bytes: usize = kept.iter().map(|e| e.render().len() + 1).sum();
+        assert!(
+            bytes <= MAX_LOG_BYTES && bytes + 7000 > MAX_LOG_BYTES,
+            "{bytes}"
+        );
+        for _ in 0..3 {
+            buf.log(line(3_000_000));
+        }
+        assert_eq!(buf.len(), 2);
+        assert_eq!(buf.total_written(), 303);
     }
 
     /// RM-305: mongod keeps its startup warnings apart from the global log.
