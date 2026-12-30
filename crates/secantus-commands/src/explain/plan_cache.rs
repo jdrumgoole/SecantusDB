@@ -38,7 +38,27 @@ use std::sync::{Arc, Mutex};
 use super::cache_key::CacheKey;
 
 /// `internalQueryCacheMaxEntriesPerCollection`.
-const MAX_ENTRIES: usize = 5000;
+static MAX_ENTRIES: AtomicU64 = AtomicU64::new(5000);
+
+fn max_entries() -> usize {
+    MAX_ENTRIES.load(Ordering::Relaxed) as usize
+}
+
+/// Set how many entries a cache made from now on keeps. A cache here is made
+/// by its first query, so those of `storage`'s collections are made first,
+/// at the size they had.
+pub(crate) fn set_max_entries(n: i32, storage: Option<&dyn crate::storage::Storage>) {
+    if let Some(storage) = storage {
+        for db in storage.list_databases().unwrap_or_default() {
+            for coll in storage.list_collections(&db).unwrap_or_default() {
+                if let Ok(Some(place)) = place_of(storage, &db, &coll) {
+                    with(&place, |_| ());
+                }
+            }
+        }
+    }
+    MAX_ENTRIES.store(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
+}
 /// `internalQueryCacheWorksGrowthCoefficient`.
 const GROWTH: f64 = 2.0;
 
@@ -147,6 +167,10 @@ struct Collection {
     entries: Vec<Entry>,
     /// What `entries` count towards [`DEBUG_INFO_LIMIT`].
     counted: u64,
+    /// [`max_entries`] when the cache was made: mongod sizes a collection's
+    /// cache once, when the collection is made or its indexes change
+    /// (measured 8.2.12, 2026-12-30).
+    limit: usize,
     /// The entry each sub-pipeline query of a `$lookup` keeps, whose plan
     /// cache is forced on (`forced_active`): whether it is active, and its
     /// works. By the hash of its key, which holds the query's text and can
@@ -226,6 +250,7 @@ fn with<T>(place: &Place, f: impl FnOnce(&mut Collection) -> T) -> T {
         catalog: place.catalog.clone(),
         entries: Vec::new(),
         counted: 0,
+        limit: max_entries(),
         forced: HashMap::new(),
         used: 0,
     });
@@ -235,6 +260,7 @@ fn with<T>(place: &Place, f: impl FnOnce(&mut Collection) -> T) -> T {
         cache.catalog = place.catalog.clone();
         cache.entries.clear();
         cache.counted = 0;
+        cache.limit = max_entries();
         cache.forced.clear();
     }
     f(cache)
@@ -287,7 +313,7 @@ pub(crate) fn set(place: &Place, mut new: Entry) {
             Some(_) => new.active = true,
         }
         c.entries.insert(0, new);
-        c.entries.truncate(MAX_ENTRIES);
+        c.entries.truncate(c.limit);
         c.counted = c.entries.iter().map(Entry::counted).sum();
     });
 }
@@ -395,7 +421,7 @@ pub(crate) fn forced_set(
         let key = forced_key(shape);
         let old = c.forced.get(&key).map(|e| (e.active, e.works));
         if let Some((active, works)) = next_entry(old, works) {
-            if old.is_none() && c.forced.len() >= MAX_ENTRIES {
+            if old.is_none() && c.forced.len() >= c.limit {
                 evict_oldest(&mut c.forced, |e| e.used);
             }
             let used = next_use();

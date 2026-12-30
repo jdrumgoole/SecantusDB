@@ -4632,6 +4632,16 @@ fn tried_by(
         })
         .collect();
     ranked.swap(0, at);
+    // Behind a blocking winner that returned nothing comes its backup, the
+    // first plan that does not block (measured 8.2.12, 2026-12-30: three
+    // `$or`s side by side, sorted by `a` over `a_1` and `b_1`, list the walk
+    // of `a_1` first among the rejected plans and its place takes the
+    // second `$or`).
+    if super::order::has_sort(&ranked[0].plan) && ranked[0].stats.n_returned == 0 {
+        if let Some(backup) = ranked.iter().position(|r| !super::order::has_sort(&r.plan)) {
+            ranked.swap(1, backup);
+        }
+    }
     *trial.ranked.borrow_mut() = ranked;
     Some((at, outcome))
 }
