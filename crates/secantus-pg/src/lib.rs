@@ -7477,82 +7477,6 @@ impl PgHandler {
                 )
                 .collect(),
         );
-        // A function outside `public` is named `schema.name`, as a relation is.
-        let function_schemas: HashMap<String, String> = self
-            .type_catalog_docs(Self::FUNCTION_COLLECTION)
-            .or_incomplete(&complete)
-            .iter()
-            .filter_map(|d| {
-                Some((
-                    d.get_str("_id").ok()?.to_string(),
-                    d.get_str("schema").ok()?.to_string(),
-                ))
-            })
-            .collect();
-        secantus_pgplan::regobj::set_procs(
-            self.functions()
-                .or_incomplete(&complete)
-                .iter()
-                .map(|f| {
-                    let args: Vec<String> = f
-                        .param_types
-                        .iter()
-                        .map(|t| self.display_type_name(t))
-                        .collect();
-                    let name = match function_schemas.get(&f.key) {
-                        Some(schema) if !f.name.contains('.') => {
-                            secantus_pgplan::schemas::relation_key(schema, &f.name)
-                        }
-                        _ => f.name.clone(),
-                    };
-                    (
-                        name,
-                        self.function_oid(&f.key),
-                        // `regprocedure` prints `f(integer,text)`, no spaces.
-                        args.join(","),
-                    )
-                })
-                // An aggregate is a `pg_proc` row too, in its schema.
-                .chain(
-                    self.user_aggregates()
-                        .or_incomplete(&complete)
-                        .iter()
-                        .map(|a| {
-                            let name = match &a.schema {
-                                Some(schema) => {
-                                    secantus_pgplan::schemas::relation_key(schema, &a.name)
-                                }
-                                None => a.name.clone(),
-                            };
-                            let args: Vec<String> = a
-                                .arg_types
-                                .iter()
-                                .map(|t| self.display_type_name(t))
-                                .collect();
-                            (
-                                name,
-                                Self::index_oid(&format!("agg:{}", Self::aggregate_key(a))),
-                                args.join(","),
-                            )
-                        }),
-                )
-                // An extension's functions (RP-105).
-                .chain(self.extension_procs())
-                // A range's constructors are functions too.
-                .chain(self.range_constructors().into_iter().map(
-                    |(oid, name, args, _, _, _, _)| {
-                        (
-                            name,
-                            oid,
-                            args.iter()
-                                .map(|a| self.range_constructor_type_name(*a))
-                                .collect::<Vec<_>>()
-                                .join(","),
-                        )
-                    },
-                ))
-                .collect(),
-        );
         secantus_pgplan::instead_of::set_instead_of_triggers(
             self.trigger_docs()
                 .or_incomplete(&complete)
@@ -8025,6 +7949,84 @@ impl PgHandler {
         secantus_pgplan::misc_alter::install_opclasses(system_catalogs::builtin_opclasses);
         secantus_pgplan::pgtypes::install_catalog_composites(system_catalogs::builtin_composites);
         self.publish_extension_operators();
+        // Once every type is published: an argument's type is printed as the
+        // session sees it.
+        // A function outside `public` is named `schema.name`, as a relation is.
+        let function_schemas: HashMap<String, String> = self
+            .type_catalog_docs(Self::FUNCTION_COLLECTION)
+            .or_incomplete(&complete)
+            .iter()
+            .filter_map(|d| {
+                Some((
+                    d.get_str("_id").ok()?.to_string(),
+                    d.get_str("schema").ok()?.to_string(),
+                ))
+            })
+            .collect();
+        secantus_pgplan::regobj::set_procs(
+            self.functions()
+                .or_incomplete(&complete)
+                .iter()
+                .map(|f| {
+                    let args: Vec<String> = f
+                        .param_types
+                        .iter()
+                        .map(|t| self.display_type_name(t))
+                        .collect();
+                    let name = match function_schemas.get(&f.key) {
+                        Some(schema) if !f.name.contains('.') => {
+                            secantus_pgplan::schemas::relation_key(schema, &f.name)
+                        }
+                        _ => f.name.clone(),
+                    };
+                    (
+                        name,
+                        self.function_oid(&f.key),
+                        // `regprocedure` prints `f(integer,text)`, no spaces.
+                        args.join(","),
+                    )
+                })
+                // An aggregate is a `pg_proc` row too, in its schema.
+                .chain(
+                    self.user_aggregates()
+                        .or_incomplete(&complete)
+                        .iter()
+                        .map(|a| {
+                            let name = match &a.schema {
+                                Some(schema) => {
+                                    secantus_pgplan::schemas::relation_key(schema, &a.name)
+                                }
+                                None => a.name.clone(),
+                            };
+                            let args: Vec<String> = a
+                                .arg_types
+                                .iter()
+                                .map(|t| self.display_type_name(t))
+                                .collect();
+                            (
+                                name,
+                                Self::index_oid(&format!("agg:{}", Self::aggregate_key(a))),
+                                args.join(","),
+                            )
+                        }),
+                )
+                // An extension's functions (RP-105).
+                .chain(self.extension_procs())
+                // A range's constructors are functions too.
+                .chain(self.range_constructors().into_iter().map(
+                    |(oid, name, args, _, _, _, _)| {
+                        (
+                            name,
+                            oid,
+                            args.iter()
+                                .map(|a| self.range_constructor_type_name(*a))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        )
+                    },
+                ))
+                .collect(),
+        );
         secantus_pgplan::misc_alter::set_user_access_methods(
             self.user_access_methods()
                 .into_iter()
@@ -40853,6 +40855,21 @@ impl PgHandler {
                     }
                     Ok(())
                 };
+                // A stored generated column is computed for every row
+                // already there, by a rewrite (`ATRewriteTable`).
+                if column.extra.get_str("generated").is_ok() {
+                    let mut with = def.clone();
+                    if with.column(&column.name).is_none() {
+                        with.columns.push(column.clone());
+                    }
+                    return self.rewrite_rows_heap(table, def, |d| {
+                        let mut one = [std::mem::take(d)];
+                        self.apply_generated(&with, &mut one)?;
+                        let [row] = one;
+                        *d = row;
+                        check(d.get(column.field()).unwrap_or(&Bson::Null))
+                    });
+                }
                 if let Some(expr) = column.default_expr() {
                     let sql = format!("SELECT ({expr})::{}", column.pg_type);
                     let field = column.field();
@@ -40862,18 +40879,6 @@ impl PgHandler {
                         let stored = secantus_pgplan::carry_subms(d, &field, value);
                         d.insert(field.clone(), stored);
                         Ok(())
-                    });
-                }
-                // A stored generated column is computed for every row
-                // already there, by a rewrite (`ATRewriteTable`).
-                if column.extra.get_str("generated").is_ok() {
-                    let mut with = def.clone();
-                    if with.column(&column.name).is_none() {
-                        with.columns.push(column.clone());
-                    }
-                    return self.rewrite_rows_heap(table, def, |d| {
-                        self.apply_generated(&with, std::slice::from_mut(d))?;
-                        check(d.get(column.field()).unwrap_or(&Bson::Null))
                     });
                 }
                 let value = typed_default(column)?.unwrap_or(Bson::Null);

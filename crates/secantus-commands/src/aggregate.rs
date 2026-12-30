@@ -6108,7 +6108,9 @@ impl Same {
     fn of(spec: &Document) -> Same {
         // Inside another's pipeline, a variable of that one can differ.
         let nested = SUB_PIPELINE.with(|s| !s.borrow().is_empty());
-        let key = bson::to_vec(spec).ok().filter(|_| !nested);
+        let key = secantus_core::bsondoc::to_vec(spec)
+            .ok()
+            .filter(|_| !nested);
         let result = key
             .as_ref()
             .and_then(|key| POOLS.with(|p| p.borrow().as_ref()?.same.get(key).cloned()));

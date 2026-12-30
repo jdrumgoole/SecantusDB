@@ -2008,7 +2008,7 @@ def test_an_index_the_server_refuses_is_said_in_its_words(console: Server) -> No
             {"key": {"dup": 1}, "name": "dup_1", "unique": True},
         ),
         # A kind of index this server does not have.
-        ({"key": '{"body": "text"}'}, {"key": {"body": "text"}, "name": "body_text"}),
+        ({"key": '{"body": "columnar"}'}, {"key": {"body": "columnar"}, "name": "body_columnar"}),
         # Options the server will not take, alone or together.
         (
             {"key": '{"a": 1}', "collation": '{"strength": 2}'},

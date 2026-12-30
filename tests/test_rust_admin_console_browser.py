@@ -413,17 +413,19 @@ def test_a_refused_index_is_said_in_the_form(tab: Tab, console: Server) -> None:
     made = console.client["shop"]["unindexable"]
     made.insert_one({"_id": 1})
     with pytest.raises(pymongo.errors.OperationFailure) as told:
-        made.create_index([("body", "text")])
+        # As the console sends it: the message quotes the fields in their order.
+        index = {"key": {"body": "columnar"}, "name": "body_columnar"}
+        console.client["shop"].command("createIndexes", "unindexable", indexes=[index])
     open_console(tab, console, "/db/shop/unindexable/indexes")
     form = tab.page.locator("form[hx-post$='/indexes']")
-    form.locator("[name=key]").fill('{"body": "text"}')
+    form.locator("[name=key]").fill('{"body": "columnar"}')
     with tab.page.expect_response(lambda reply: reply.request.method == "POST"):
         form.get_by_role("button", name="Create index").click()
     refusal = form.locator(".error")
     refusal.wait_for()
     assert refusal.inner_text() == told.value.details["errmsg"]
     assert tab.writes == [("POST", "/db/shop/unindexable/indexes", 400)], tab.writes
-    assert form.locator("[name=key]").input_value() == '{"body": "text"}'
+    assert form.locator("[name=key]").input_value() == '{"body": "columnar"}'
     assert list(made.index_information()) == ["_id_"]
 
     # The refusal goes when the next index is made.

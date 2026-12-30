@@ -286,6 +286,18 @@ fn open_on(files: Arc<dyn FileSystem>, mode: Mode) -> (Storage, Home) {
         },
     )
     .unwrap();
+    // A store is a member's once it holds a configuration, as mongod's is.
+    if mode.member == Some(true)
+        && !storage
+            .collection_exists("local", "system.replset")
+            .unwrap()
+    {
+        let config = bson::to_vec(&doc! {"_id": "rs0", "version": 1}).unwrap();
+        storage
+            .insert_one("local", "system.replset", &config)
+            .unwrap();
+        storage.checkpoint_now().unwrap();
+    }
     (storage, home)
 }
 
@@ -467,6 +479,43 @@ fn many_rows_are_added_up() {
         );
         check(&copied, "added up");
         assert_eq!(copied.size_recounts(), 0);
+    }
+}
+
+/// The rows are added up at a timestamp and taken away at it. A write with none,
+/// as each start makes, does not meet one of their keys at a later open.
+#[test]
+fn a_store_whose_rows_were_added_up_takes_a_write_with_no_timestamp() {
+    for mode in MODES {
+        let files = Memory::default();
+        let (st, _home) = open(&files, mode);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 0..2 {
+                let (st, stop) = (&st, &stop);
+                s.spawn(move || {
+                    let mut n = t;
+                    while !stop.load(Ordering::Relaxed) {
+                        let doc = bson::to_vec(&doc! {"_id": n}).unwrap();
+                        st.insert_one("app", "n", &doc).unwrap();
+                        n += 2;
+                    }
+                });
+            }
+            let _stop = Stop(&stop);
+            for copy in 0..8 {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let (copied, _home) = open(&files.copy(), mode);
+                for start in 0..3 {
+                    let doc = bson::to_vec(&doc! {"_id": start}).unwrap();
+                    copied
+                        .insert_one("local", "startup_log", &doc)
+                        .unwrap_or_else(|e| panic!("{mode:?}, copy {copy}, start {start}: {e:?}"));
+                }
+                check(&copied, &format!("{mode:?}, copy {copy}"));
+                assert_eq!(copied.size_recounts(), 0);
+            }
+        });
     }
 }
 

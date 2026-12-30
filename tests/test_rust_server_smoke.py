@@ -918,8 +918,8 @@ def test_aggregate_stage_name_validation_against_rust_server(tmp_path) -> None:
             ([{"$match": {"a": 1}}, {"$nope": 1}], 40324),
             ([{"$search": {}}], 31082),
             ([{"$searchMeta": {}}], 31082),
-            # It runs, and this one has no `limit`.
-            ([{"$vectorSearch": {}}], 8575100),
+            # It runs, and the search itself refuses this one: no `index`.
+            ([{"$vectorSearch": {}}], 8),
             ([{"$search": {}}, {"$nope": 1}], 40324),
         ]:
             with pytest.raises(pymongo.errors.OperationFailure) as exc:

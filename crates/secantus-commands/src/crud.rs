@@ -2941,6 +2941,10 @@ pub(crate) fn update_in(
             sort_given,
             spec.get_bool("upsert").unwrap_or(false),
         ) {
+            // The collection an upsert makes first is left behind.
+            if bool_field(spec, "upsert", false) {
+                create_for_upsert(storage, db_name, &coll)?;
+            }
             write_errors.push(Bson::Document(doc! {
                 "index": index as i32, "code": code, "errmsg": errmsg,
             }));
