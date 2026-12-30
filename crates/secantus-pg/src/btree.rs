@@ -713,11 +713,10 @@ impl PgHandler {
         table: &str,
         shape: &IndexShape,
     ) -> PgWireResult<Vec<(Vec<Bson>, i64)>> {
-        Ok(self
-            .table_docs(table)?
-            .iter()
-            .filter_map(|d| Some((shape.key_of(d)?, crate::heap::ctid_of(d)?)))
-            .collect())
+        self.prune_pages(table, None)?;
+        self.map_rows(table, |_, _, d| {
+            Some((shape.key_of(d)?, crate::heap::ctid_of(d)?))
+        })
     }
 
     /// An index scan of `table` through `shape` for `filter` (an
@@ -1089,9 +1088,9 @@ impl PgHandler {
         for (name, index) in self.vector_indexes(table) {
             self.record_vector_size(table, &name, &index)?;
         }
-        let docs = self.table_docs(table)?;
         for shape in self.btree_shapes(table) {
-            let rows = docs.iter().filter(|d| shape.key_of(d).is_some()).count();
+            let rows = self.map_rows(table, |_, _, d| shape.key_of(d).map(|_| ()))?;
+            let rows = rows.len();
             let pages = self.with_btree(table, &shape, |t| t.pages())?;
             self.record_index_size(table, &shape.name, pages, rows as f64)?;
         }
@@ -1273,6 +1272,7 @@ pub(crate) fn flush_store(storage: &Arc<secantus_storage::Storage>, force: bool)
     for ((s, db, oid), docs, ids) in changed {
         // The checkpointer's write, which no snapshot reads: not a commit
         // a REPEATABLE READ transaction must see (`without_commit_count`).
+        let _all = secantus_core::process_memory::unrefused();
         let written = secantus_storage::without_commit_count(|| {
             storage.outside_user_transaction(|| -> Result<(), String> {
                 let encoded = docs

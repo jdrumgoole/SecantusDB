@@ -1763,7 +1763,15 @@ mod cte_rows {
     }
 }
 
-/// An integer sequence field, whichever BSON width it was written at.
+/// [`decode_doc`] of one of a statement's many rows, which may be more than
+/// there is memory for.
+fn decode_row(bytes: &[u8]) -> Result<Document, String> {
+    if secantus_core::process_memory::exhausted_often() {
+        return Err("out of memory".into());
+    }
+    decode_doc(bytes).map_err(|e| e.to_string())
+}
+
 /// Decode a stored document, FLATTENING a subdocument `_id` into
 /// `_id.<name>` keys at the same position -- a composite primary key's
 /// layout (see `Column::field_override`). Every other document, catalog rows
@@ -7027,7 +7035,7 @@ impl PgHandler {
         })));
     }
 
-    fn install_user_types(&self) {
+    pub(crate) fn install_user_types(&self) {
         self.install_session_state();
         self.install_temp_namespace();
     }
@@ -9172,7 +9180,7 @@ impl PgHandler {
             .map_err(|e| Self::storage_err("could not read", e))?;
         self.in_scan_order(table, &Document::new(), raw)?
             .iter()
-            .map(|b| decode_doc(b).map_err(|e| Self::storage_err("could not decode a row", e)))
+            .map(|b| decode_row(b).map_err(|e| Self::storage_err("could not decode a row", e)))
             .collect()
     }
 
@@ -9646,7 +9654,7 @@ impl PgHandler {
                             None => self.scan_table(&agg.table, &agg.filter, true)?,
                         };
                         raw.iter()
-                            .map(|b| decode_doc(b))
+                            .map(|b| decode_row(b))
                             .collect::<Result<_, _>>()
                             .map_err(|e| Self::storage_err("could not decode a row", e))?
                     }
@@ -9661,7 +9669,7 @@ impl PgHandler {
                     None => {
                         let raw = self.scan_table(&agg.table, &agg.filter, true)?;
                         raw.iter()
-                            .map(|b| decode_doc(b))
+                            .map(|b| decode_row(b))
                             .collect::<Result<_, _>>()
                             .map_err(|e| Self::storage_err("could not decode a row", e))?
                     }
@@ -9678,7 +9686,7 @@ impl PgHandler {
                 None => {
                     let raw = self.scan_table(&agg.table, &agg.filter, true)?;
                     raw.iter()
-                        .map(|b| decode_doc(b))
+                        .map(|b| decode_row(b))
                         .collect::<Result<_, _>>()
                         .map_err(|e| Self::storage_err("could not decode a row", e))?
                 }
@@ -12253,10 +12261,12 @@ impl PgHandler {
         let Some(def) = self.lookup(table) else {
             return Ok(());
         };
-        // A partition's rows are read from its tree's root.
-        let rows = match self.partition_rows(&def)? {
-            Some((_, rows)) => rows.len(),
-            None => self.table_docs(table)?.len(),
+        let rows = match self.virtual_rows_checked(table, &Document::new())? {
+            Some(rows) => rows.len(),
+            None => {
+                self.prune_pages(table, None)?;
+                self.map_rows(table, |_, _, _| Some(()))?.len()
+            }
         };
         let previous = self.relstats(table);
         // A modelled heap (`heap.rs`) keeps its pages' visibility-map bits
@@ -13543,7 +13553,7 @@ impl PgHandler {
         let mut ids = Vec::new();
         for bytes in raw {
             let d: Document =
-                decode_doc(&bytes).map_err(|e| Self::storage_err("could not decode a row", e))?;
+                decode_row(&bytes).map_err(|e| Self::storage_err("could not decode a row", e))?;
             if matches!(
                 secantus_pgplan::apply_row_expr(&residual, &d).map_err(|e| Self::err(&e))?,
                 Bson::Boolean(true)
@@ -24648,11 +24658,6 @@ impl PgHandler {
         let Some(def) = self.lookup(table) else {
             return Ok(());
         };
-        // A partition's rows are read from its tree's root.
-        let docs = match self.partition_rows(&def)? {
-            Some((_, rows)) => rows,
-            None => self.table_docs(table)?,
-        };
         let target = self
             .settings
             .lock()
@@ -24660,9 +24665,14 @@ impl PgHandler {
             .get("default_statistics_target")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(100);
-        // The extended statistics on the table (RP-099), over ANALYZE's
-        // sample of it, whatever its columns' types.
-        self.build_extended_statistics(table, &def, &docs, columns, target as usize)?;
+        // ANALYZE's sample of the table, and the rows it estimates the table
+        // holds: the whole table while it fits the sample.
+        let whole = self.sample_is_read_whole(&def);
+        let sample = self.acquire_sample_rows(table, 300 * target as usize, whole)?;
+        // The extended statistics on the table (RP-099), whatever its
+        // columns' types.
+        self.build_extended_statistics(table, &def, &sample, columns, target as usize)?;
+        let (docs, totalrows) = sample;
         // `update_attstats` writes a `pg_statistic` row for each column of
         // a table with rows; `pg_class` is updated in place, which takes no
         // xid.
@@ -24680,11 +24690,6 @@ impl PgHandler {
         let Some(pages) = self.measured_pages(table, &def) else {
             return self.record_relstats(table, true);
         };
-        // ANALYZE's sample of the table (`acquire_sample_rows`), and the
-        // rows it estimates the table holds: the whole table while it
-        // fits the sample.
-        let (sample, totalrows) = self.acquire_sample_rows(table, &docs, 300 * target as usize);
-        let docs = sample;
         let previous = self.relstats(table);
         let mut stats = previous
             .as_ref()
@@ -25036,6 +25041,7 @@ impl PgHandler {
     ) -> Option<secantus_pgplan::hashagg::Sampled> {
         let v = match v {
             None | Some(Bson::Null) => return Some(None),
+            Some(v) if extstats::width_only(v).is_some() => return None,
             Some(v) => v,
         };
         let varlena = |bytes: &[u8], len: usize| {
@@ -34850,7 +34856,7 @@ impl PgHandler {
                         // different constraint: PostgreSQL raises it.
                         return Err(self.write_error(table, def, err, Some(&row)));
                     };
-                    decode_doc(bytes).map_err(|e| Self::storage_err("could not decode a row", e))?
+                    decode_row(bytes).map_err(|e| Self::storage_err("could not decode a row", e))?
                 }
             };
             let secantus_pgplan::ConflictAction::Update {
@@ -34998,7 +35004,7 @@ impl PgHandler {
                 .map_err(|e| Self::storage_err("could not read", e))?;
             if let Some(bytes) = found.first() {
                 return Ok(Some(
-                    decode_doc(bytes)
+                    decode_row(bytes)
                         .map_err(|e| Self::storage_err("could not decode a row", e))?,
                 ));
             }
@@ -35557,7 +35563,7 @@ impl PgHandler {
         let Some(raw) = found.first() else {
             return Ok("Key conflicts with existing key.".to_string());
         };
-        let holder = decode_doc(raw).map_err(|e| Self::storage_err("could not decode a row", e))?;
+        let holder = decode_row(raw).map_err(|e| Self::storage_err("could not decode a row", e))?;
         let existing = self.shown_key(def, key_pattern, &holder, Some(&holder))?;
         Ok(format!(
             "Key ({cols})=({shown}) conflicts with existing key ({cols})=({existing})."
@@ -35920,6 +35926,10 @@ impl PgHandler {
         // A row's vector and its index's.
         if text.starts_with("different vector dimensions") {
             return Self::user_error("22000", text);
+        }
+        // A read that stopped because the process has no memory left for it.
+        if secantus_core::process_memory::take_refused() {
+            return Self::user_error("53200", "out of memory".into());
         }
         // A storage failure is never dressed up as a SQL-level error: this is a
         // database, and an internal error must read as one.
@@ -41156,9 +41166,23 @@ impl PgHandler {
         let mut out = Vec::with_capacity(docs.len());
         for mut d in docs {
             f(&mut d)?;
-            out.push(encode_doc(&d).map_err(|e| Self::storage_err("could not encode a row", e))?);
+            out.push(Self::encode_row(d)?);
         }
         self.replace_table_rows(table, out)
+    }
+
+    /// One of the many rows of a rewrite, which may be more than there is
+    /// memory for, encoded in place of `d`.
+    fn encode_row(d: Document) -> PgWireResult<Vec<u8>> {
+        Self::room_for_a_row()?;
+        encode_doc(&d).map_err(|e| Self::storage_err("could not encode a row", e))
+    }
+
+    fn room_for_a_row() -> PgWireResult<()> {
+        if secantus_core::process_memory::exhausted_often() {
+            return Err(Self::user_error("53200", "out of memory".into()));
+        }
+        Ok(())
     }
 
     /// `VACUUM FULL table`: its rows copied, in scan (ctid) order, to a new
@@ -41177,10 +41201,9 @@ impl PgHandler {
         docs.sort_by_key(|d| heap::ctid_of(d).unwrap_or(i64::MAX));
         self.rewrite_heap(table, &def, &mut docs)?;
         let out = docs
-            .iter()
-            .map(encode_doc)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| Self::storage_err("could not encode a row", e))?;
+            .into_iter()
+            .map(Self::encode_row)
+            .collect::<PgWireResult<Vec<_>>>()?;
         self.replace_table_rows(table, out)
     }
 
@@ -41208,6 +41231,7 @@ impl PgHandler {
         }
         docs.sort_by_key(|d| heap::ctid_of(d).unwrap_or(i64::MAX));
         for d in docs.iter_mut() {
+            Self::room_for_a_row()?;
             f(d)?;
         }
         self.reset_heap(table)?;
@@ -41218,10 +41242,9 @@ impl PgHandler {
         }
         btree::rewriting(|| self.stamp_inserted(table, def, &mut docs))?;
         let out = docs
-            .iter()
-            .map(encode_doc)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| Self::storage_err("could not encode a row", e))?;
+            .into_iter()
+            .map(Self::encode_row)
+            .collect::<PgWireResult<Vec<_>>>()?;
         self.replace_table_rows(table, out)?;
         self.btree_rebuild_models(table)
     }
@@ -41247,7 +41270,7 @@ impl PgHandler {
             })
             .map_err(|e| Self::storage_err("could not clear the table", e))?;
             if !rows.is_empty() {
-                self.insert_checked(table, rows.clone(), "could not rewrite the table")?;
+                self.insert_checked(table, rows, "could not rewrite the table")?;
             }
             if let Some(def) = self.lookup(table).filter(|_| !vectors.is_empty()) {
                 self.put_back_vector_indexes(&def, vectors, None)?;
@@ -49857,6 +49880,8 @@ impl PgHandler {
         let mut presorted = 0usize;
         // The rows came from a vector index, in the ORDER BY's order.
         let mut by_distance = false;
+        // The rows as read are those the WHERE keeps.
+        let mut tested = false;
         let (mut docs, mut def): (Vec<Document>, TableDef) = match (&sel.series, &sel.join) {
             // `LIMIT 0`: PostgreSQL's Limit node returns before it asks its
             // subplan for a row (`ExecLimit`, a count of zero), so nothing
@@ -50041,7 +50066,15 @@ impl PgHandler {
             }
             (None, _) => {
                 let nearest = self.chosen_nearest(sel);
-                let raw = if let Some(scan) = &nearest {
+                let first = match &nearest {
+                    None if sel.lock.is_none() => self.first_by_expression(sel)?,
+                    _ => None,
+                };
+                by_distance = first.is_some();
+                tested = first.is_some();
+                let raw = if first.is_some() {
+                    Vec::new()
+                } else if let Some(scan) = &nearest {
                     self.ssi_scan(&sel.table, &sel.filter)?;
                     by_distance = true;
                     self.nearest_rows(sel, scan)?
@@ -50068,11 +50101,14 @@ impl PgHandler {
                 }
                 // Decode once: ORDER BY, OFFSET and LIMIT all need the
                 // values, and re-decoding per comparison is quadratic.
-                let mut docs: Vec<Document> = raw
-                    .iter()
-                    .map(|b| decode_doc(b))
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| Self::storage_err("could not decode a row", e))?;
+                let mut docs: Vec<Document> = match first {
+                    Some(docs) => docs,
+                    None => raw
+                        .iter()
+                        .map(|b| decode_row(b))
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| Self::storage_err("could not decode a row", e))?,
+                };
                 if let Some(lock) = sel.lock.filter(|_| self.storage.in_user_txn()) {
                     row_lock = Some(lock);
                     if lock.wait == secantus_pgplan::RowLockWait::SkipLocked {
@@ -50110,7 +50146,7 @@ impl PgHandler {
         // behind them: a volatile call there is not made, and an error
         // there is not raised (`where 10 / (5 - a) > 0 limit 2` returns two
         // rows; RP-2112).
-        if let Some(residual) = sel.residual.as_ref() {
+        if let Some(residual) = sel.residual.as_ref().filter(|_| !tested) {
             let wanted = sel.limit.filter(|_| limit_stops_scan).map(|l| {
                 usize::try_from(sel.offset.max(0).saturating_add(l.max(0))).unwrap_or(usize::MAX)
             });
@@ -50270,9 +50306,11 @@ impl PgHandler {
             && presorted < sel.order.len()
             && !(!sel.windows.is_empty() && window_order::presorted(&sel.order, &window_sorted))
         {
-            self.materialise_sort_input(&mut docs, sel, &def)?;
+            // The index has compared the distances: no Sort, and no keys.
+            let keys = if by_distance { &[] } else { &*sel.order };
+            self.materialise_sort_input(&mut docs, sel, keys, &def)?;
             if by_distance {
-                // No Sort: the keys alone.
+                // In order as they were read.
             } else
             // A LIMIT directly over the Sort bounds it (`ExecSetTupleBound`,
             // OFFSET + LIMIT), which changes where ties land; a Unique (any
@@ -50516,6 +50554,7 @@ impl PgHandler {
         &self,
         docs: &mut [Document],
         sel: &secantus_pgplan::Select,
+        order: &[secantus_pgplan::OrderKey],
         def: &TableDef,
     ) -> PgWireResult<()> {
         let cols: Vec<usize> = (0..sel.columns.len())
@@ -50525,7 +50564,7 @@ impl PgHandler {
             })
             .collect();
         if cols.is_empty() {
-            return materialise_order_exprs(docs, &sel.order).map_err(|e| Self::err(&e));
+            return materialise_order_exprs(docs, order).map_err(|e| Self::err(&e));
         }
         let schema = self.row_schema(def, &sel.columns, &sel.casts);
         let tz = self.session_timezone();
@@ -50548,7 +50587,7 @@ impl PgHandler {
                     )?;
                     values.push((key.clone(), v.unwrap_or(Bson::Null)));
                 }
-                for k in &sel.order {
+                for k in order {
                     if let Some(expr) = k.expr.as_ref() {
                         let v =
                             secantus_pgplan::sort_key_value(expr, d).map_err(|e| Self::err(&e))?;
@@ -50783,7 +50822,7 @@ impl PgHandler {
             .find_matching(self.db(), &t.table, &filter)
             .map_err(|e| Self::storage_err("could not read", e))?
             .iter()
-            .map(|b| decode_doc(b).map_err(|e| Self::storage_err("could not decode a row", e)))
+            .map(|b| decode_row(b).map_err(|e| Self::storage_err("could not decode a row", e)))
             .collect()
     }
 
@@ -61053,7 +61092,7 @@ impl PgHandler {
                                     .find_matching(self.db(), &ct.table, &Document::new())
                                     .map_err(|e| Self::storage_err("could not read", e))?
                                     .iter()
-                                    .map(|b| decode_doc(b))
+                                    .map(|b| decode_row(b))
                                     .collect::<Result<_, _>>()
                                     .map_err(|e| Self::storage_err("could not decode a row", e))?,
                             };
@@ -63191,7 +63230,7 @@ impl PgHandler {
                     // Rows whose PRIMARY KEY changes: (old row, new row).
                     let mut rekeys: Vec<(Document, Document)> = Vec::new();
                     for bytes in &raw {
-                        let row: Document = decode_doc(bytes)
+                        let row: Document = decode_row(bytes)
                             .map_err(|e| Self::storage_err("could not decode a row", e))?;
                         let (mut set, mut unset) = if !per_row {
                             (upd.set.clone(), upd.unset.clone())
@@ -63514,7 +63553,7 @@ impl PgHandler {
                         .find_matching(self.db(), &del.table, &del.filter)
                         .map_err(|e| Self::storage_err("could not read", e))?
                     {
-                        let row: Document = decode_doc(&bytes)
+                        let row: Document = decode_row(&bytes)
                             .map_err(|e| Self::storage_err("could not decode a row", e))?;
                         // The joined row is the plan's, read before the
                         // row's BEFORE trigger runs.
@@ -63570,7 +63609,7 @@ impl PgHandler {
                         .find_matching(self.db(), &del.table, &del.filter)
                         .map_err(|e| Self::storage_err("could not read", e))?
                         .iter()
-                        .map(|b| decode_doc(b))
+                        .map(|b| decode_row(b))
                         .collect::<Result<_, _>>()
                         .map_err(|e| Self::storage_err("could not decode a row", e))?,
                 };
@@ -65353,7 +65392,7 @@ impl PgHandler {
             let mut after = Vec::new();
             for b in &dependants {
                 let mut r: Document =
-                    decode_doc(b).map_err(|e| Self::storage_err("could not decode a row", e))?;
+                    decode_row(b).map_err(|e| Self::storage_err("could not decode a row", e))?;
                 for (k, v) in &set {
                     set_row_field(&mut r, k, v.clone());
                 }
@@ -65393,7 +65432,7 @@ impl PgHandler {
             let mut pairs = Vec::with_capacity(after.len());
             for (b, r) in dependants.iter().zip(after) {
                 let old: Document =
-                    decode_doc(b).map_err(|e| Self::storage_err("could not decode a row", e))?;
+                    decode_row(b).map_err(|e| Self::storage_err("could not decode a row", e))?;
                 pairs.push((old, r));
             }
             self.check_rekeys(&child.name, child, &pairs)?;
@@ -73724,6 +73763,8 @@ impl PgHandler {
     fn copy_flush(&self, state: &mut CopyInState, last: bool) -> PgWireResult<()> {
         let rows = std::mem::take(&mut state.pending);
         state.pending_bytes = 0;
+        // `CopyFrom` can be cancelled at each row.
+        self.check_cancel()?;
         if rows.is_empty() && !last {
             return Ok(());
         }

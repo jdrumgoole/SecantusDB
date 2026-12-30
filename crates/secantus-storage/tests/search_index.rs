@@ -125,7 +125,7 @@ fn nearest(st: &Storage, coll: &str, q: &[f32], ef: usize) -> Vec<i64> {
     let q: Vec<u8> = q.iter().flat_map(|x| x.to_le_bytes()).collect();
     let mut out = Vec::new();
     st.vector_search("d", coll, &graph_name(st, coll), &q, ef, &mut |b| {
-        let d: Document = bson::from_slice(b).unwrap();
+        let d: Document = bson::from_slice(&b).unwrap();
         out.push(d.get_i64("_id").unwrap());
         true
     })
@@ -323,7 +323,7 @@ fn a_document_is_in_the_graph_of_its_kind_of_vector() {
     {
         let mut got = Vec::new();
         st.vector_search("d", "c", &g.name, q, 400, &mut |b| {
-            let d: Document = bson::from_slice(b).unwrap();
+            let d: Document = bson::from_slice(&b).unwrap();
             got.push(d.get_i64("_id").unwrap());
             true
         })

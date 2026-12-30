@@ -306,13 +306,13 @@ fn the_cache_grows_for_a_large_transaction_and_is_given_back() {
         })
     };
     assert_eq!(size(), 64 << 20);
-    // 64 MB takes 19 such documents.
+    // 64 MB takes 19 such documents as it was opened.
     let mut one = st.begin_user_transaction().unwrap();
     let mut two = st.begin_user_transaction().unwrap();
     write(&mut one, 0, 60).unwrap();
     write(&mut two, 100, 30).unwrap();
     let grown = size();
-    assert!(grown > 190 << 20 && grown <= 512 << 20, "{grown}");
+    assert!(grown > 160 << 20 && grown < 260 << 20, "{grown}");
     st.commit_user_transaction(&mut one).unwrap();
     assert_eq!(size(), grown, "the other still needs it");
     st.rollback_user_transaction(&mut two).unwrap();
@@ -327,6 +327,11 @@ fn the_cache_grows_for_a_large_transaction_and_is_given_back() {
     assert!(size() > 64 << 20);
     drop(left);
     assert_eq!(size(), 64 << 20);
+    // One that fits a cache of this size does not make it larger.
+    let mut small = st.begin_user_transaction().unwrap();
+    write(&mut small, 250, 22).unwrap();
+    assert_eq!(size(), 64 << 20);
+    st.commit_user_transaction(&mut small).unwrap();
     let mut large = st.begin_user_transaction().unwrap();
     assert!(matches!(
         write(&mut large, 300, 140),

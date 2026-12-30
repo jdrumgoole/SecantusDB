@@ -10,6 +10,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::distance::{hamming, int8, norm, to_bytes, Kernels};
 
@@ -535,7 +536,25 @@ pub(crate) fn select<E>(
 struct Vectors {
     width: usize,
     bytes: Vec<u8>,
-    at: std::collections::HashMap<NodeId, (usize, bool)>,
+    at: std::collections::HashMap<NodeId, (usize, bool), BuildHasherDefault<ByNumber>>,
+}
+
+/// A hash of one node's id, which nobody chose.
+#[derive(Default)]
+struct ByNumber(u64);
+
+impl Hasher for ByNumber {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|b| self.write_u64((*b).into()));
+    }
+    fn write_u64(&mut self, n: u64) {
+        // The table looks at both ends of a hash.
+        let h = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ h >> 32;
+    }
 }
 
 impl Vectors {

@@ -197,6 +197,7 @@ pub fn run(
             return ExitCode::FAILURE;
         }
     }
+    allocator::give_back_soon();
     // Everything still works without it, only not as fast.
     //
     // On a thread that ends: what it leaves in its thread-locals, a random
@@ -235,7 +236,7 @@ pub fn run(
                 let started = Instant::now();
                 let options = Options {
                     cache_dir,
-                    cache_bytes: DISK_CACHE.min(u64::from(disk_mb) << 19),
+                    cache_bytes: disk_cache(disk_mb),
                     head,
                 };
                 let most = Most {
@@ -367,6 +368,12 @@ struct Most {
     disk_mb: u32,
 }
 
+/// What the volume keeps on the host's disk; the rest of `disk_mb` is what one
+/// file of the database's own may take.
+fn disk_cache(disk_mb: u32) -> u64 {
+    DISK_CACHE.min(u64::from(disk_mb) << 19)
+}
+
 /// A write past `bytes` of a file fails from here on, which is an error of the
 /// statement that made it; unasked, the kernel ends the process as well.
 fn limit_files(bytes: u64) -> std::io::Result<()> {
@@ -390,21 +397,25 @@ fn limit_files(bytes: u64) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 const MEMORY_LEFT: u32 = 96;
 
-/// What the allocators keep for later goes back to the host.
+/// What the allocators keep for later goes back to the host, and if that is
+/// little, so does what is kept of vector indexes.
 #[cfg(target_os = "linux")]
 fn give_memory_back() {
+    give_freed_memory_back();
+    if !secantus_core::process_memory::spare(8) {
+        secantus_storage::vector_index::give_back();
+        give_freed_memory_back();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn give_freed_memory_back() {
     extern "C" {
         /// mimalloc's, which both workers' programs allocate with.
         fn mi_collect(force: bool);
     }
-    use mimalloc as _;
-    // SAFETY: either may be called on any thread at any time.
-    unsafe {
-        mi_collect(true);
-        // WiredTiger's.
-        #[cfg(target_env = "gnu")]
-        libc::malloc_trim(0);
-    }
+    // SAFETY: it may be called on any thread at any time.
+    unsafe { mi_collect(true) };
 }
 
 /// Set to 1, a worker serves without giving up what it does not need.
@@ -434,7 +445,7 @@ fn open(
         give_memory_back,
     )
     .map_err(|e| refusal(format!("its own memory: {e}"), false))?;
-    limit_files(u64::from(most.disk_mb) << 20)
+    limit_files((u64::from(most.disk_mb) << 20) - disk_cache(most.disk_mb))
         .map_err(|e| refusal(format!("the size of its files: {e}"), false))?;
     confine(address, own, &options.cache_dir).map_err(|e| refusal(e, false))?;
     if address.starts_with("unix://") {

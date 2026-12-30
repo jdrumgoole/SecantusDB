@@ -382,6 +382,42 @@ fn the_extension_and_its_vectors_survive_a_restart() {
     });
 }
 
+/// An autovacuum worker, which no client has told what types the database has,
+/// vacuums and analyzes a table with an index on an expression over vectors.
+#[test]
+fn autovacuum_takes_a_table_indexed_by_an_expression_over_vectors() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let rt = Runtime::new().expect("runtime");
+    let server = PgServer::builder()
+        .storage_path(dir.path())
+        .start()
+        .expect("start");
+    rt.block_on(async {
+        let c = connect(&server.dsn()).await;
+        for sql in [
+            "create extension vector",
+            "create table t (id int primary key, v vector(2), w vector(2))",
+            "create index on t using hnsw (((v + w)::vector(2)) vector_l2_ops)",
+            "insert into t select i, array[i, 1]::vector, array[1, i]::vector \
+             from generate_series(1, 500) i",
+            "delete from t where id > 100",
+            "alter system set autovacuum_naptime = '1s'",
+            "select pg_reload_conf()",
+        ] {
+            c.batch_execute(sql).await.expect(sql);
+        }
+        let done = "select autovacuum_count > 0 and autoanalyze_count > 0 \
+                    from pg_stat_user_tables where relname = 't'";
+        for _ in 0..300 {
+            if c.query_one(done, &[]).await.expect("statistics").get(0) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        panic!("no autovacuum in a minute");
+    });
+}
+
 /// One prepared search, its plan kept between runs (`plan_cache`), run for
 /// other vectors and limits, by its index and after the index has gone.
 #[test]

@@ -358,7 +358,7 @@ impl PgHandler {
             && !sel.with_ties
             && !sel.table.is_empty()
             && Self::virtual_table(&sel.table).is_none();
-        if !plain {
+        if !plain || self.choose_nearest(sel) {
             return None;
         }
         let def = self.lookup(&sel.table)?;
@@ -373,9 +373,6 @@ impl PgHandler {
             return None;
         }
         self.stream_order(sel, &def)?;
-        if self.choose_nearest(sel) {
-            return None;
-        }
         Some(def)
     }
 
@@ -543,7 +540,7 @@ impl PgHandler {
             if let Some(first) = first {
                 let mut docs = first
                     .iter()
-                    .map(|b| crate::decode_doc(b))
+                    .map(|b| crate::decode_row(b))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| Self::storage_err("could not decode a row", e))?;
                 crate::sort_rows(&mut docs, &order);
@@ -892,7 +889,7 @@ impl PgHandler {
                         skip -= 1;
                         continue;
                     }
-                    match decode_doc(&blob) {
+                    match decode_row(&blob) {
                         Ok(d) => docs.push(d),
                         Err(e) => {
                             let _sent = tx.blocking_send(Err(PgHandler::storage_err(
@@ -979,6 +976,10 @@ pub(crate) struct BlockScan {
     /// LIMIT (RP-224).
     scanned: i64,
     stopped_at: Option<i64>,
+    /// A WHERE that did not lower to `filter`, tested by an ordered scan
+    /// before it sorts, and how many rows it kept.
+    residual: Option<secantus_pgplan::ColumnExpr>,
+    kept: usize,
 }
 
 /// Whether `order` is only a heap's ctid order (`ctid_order_key`), which a
@@ -1012,6 +1013,23 @@ fn fts_text_key(i: usize, field: &str) -> OrderKey {
 
 /// See [`fts_text_key`].
 const FTS_TEXT: &str = "\u{0}fts_text";
+
+/// The rows that `residual` is true of.
+fn kept_by(
+    residual: &secantus_pgplan::ColumnExpr,
+    blobs: Vec<Vec<u8>>,
+) -> PgWireResult<Vec<Vec<u8>>> {
+    let mut kept = Vec::with_capacity(blobs.len());
+    for blob in blobs {
+        let row =
+            decode_row(&blob).map_err(|e| PgHandler::storage_err("could not decode a row", e))?;
+        let held = secantus_pgplan::apply_row_expr(residual, &row);
+        if held.map_err(|e| PgHandler::err(&e))? == Bson::Boolean(true) {
+            kept.push(blob);
+        }
+    }
+    Ok(kept)
+}
 
 pub(crate) fn compute_order_keys(
     order: &[OrderKey],
@@ -1086,7 +1104,7 @@ impl BlockScan {
                     continue;
                 }
                 docs.push(
-                    decode_doc(&blob)
+                    decode_row(&blob)
                         .map_err(|e| PgHandler::storage_err("could not decode a row", e))?,
                 );
                 if let Some(n) = self.left.as_mut() {
@@ -1161,10 +1179,18 @@ impl BlockScan {
                                 stopped = Some(e);
                                 return Ok(());
                             }
-                            let (blobs, next) = storage
+                            let (mut blobs, next) = storage
                                 .scan_batch_after(&self.db, &self.table, &self.filter, after, BATCH)
                                 .map_err(|e| e.to_string())?;
                             self.scanned += blobs.len() as i64;
+                            if let Some(residual) = &self.residual {
+                                blobs = kept_by(residual, blobs).map_err(|e| {
+                                    let text = e.to_string();
+                                    stopped.get_or_insert(e);
+                                    text
+                                })?;
+                                self.kept += blobs.len();
+                            }
                             if !sink(blobs) || next.is_none() {
                                 return Ok(());
                             }
@@ -1222,6 +1248,8 @@ impl BlockScan {
             stat: None,
             scanned: 0,
             stopped_at: None,
+            residual: None,
+            kept: 0,
         }
     }
 
@@ -2626,6 +2654,57 @@ impl PgHandler {
                 return Ok(());
             }
         }
+    }
+
+    /// The rows of a `sel` ordered by an expression that its LIMIT keeps, in
+    /// order, for one that is not streamed: the others are not held, as they
+    /// may be more than there is memory for. `None`: read the table.
+    pub(crate) fn first_by_expression(
+        &self,
+        sel: &secantus_pgplan::Select,
+    ) -> PgWireResult<Option<Vec<Document>>> {
+        let Some(limit) = sel.limit else {
+            return Ok(None);
+        };
+        let mut wanted = sel.clone();
+        wanted.limit = Some(limit.max(0).saturating_add(sel.offset));
+        wanted.offset = 0;
+        // What the select list computes, it computes of the rows kept.
+        wanted.casts.fill(None);
+        if sel.order.iter().all(|k| k.expr.is_none())
+            || sel.distinct != secantus_pgplan::Distinct::None
+            || self.streamable_with(&wanted, true, true).is_none()
+        {
+            return Ok(None);
+        }
+        if self.collection_scan(&sel.table, &sel.filter) {
+            self.prune_pages(&sel.table, None)?;
+        }
+        let mut scan = BlockScan::of(self.db(), &wanted, sel.order.clone(), None);
+        scan.heap_order = self.heap_scan_disordered(&sel.table);
+        scan.residual.clone_from(&sel.residual);
+        if !scan.done {
+            scan.stat = self.scan_stat(&sel.table, &sel.filter);
+            self.ssi_scan(&sel.table, &sel.filter)?;
+        }
+        let mut rows = Vec::new();
+        loop {
+            let batch = scan.read_batch(&self.storage, &|| self.check_cancel())?;
+            if batch.is_empty() {
+                break;
+            }
+            rows.extend(batch);
+        }
+        if let Some(residual) = &sel.residual {
+            crate::join_analyze::record_scan_run(crate::join_analyze::ScanRun {
+                table: sel.table.clone(),
+                residual: residual.clone(),
+                evaluated: usize::try_from(scan.scanned).unwrap_or(0),
+                kept: scan.kept,
+                stopped: false,
+            });
+        }
+        Ok(Some(rows))
     }
 
     /// The rows of `sel` streamed through the block's transaction (see

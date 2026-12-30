@@ -74,6 +74,7 @@ pub mod spill;
 
 mod adopt;
 pub mod first_rows;
+mod graph_cache;
 mod implication;
 mod index_build;
 mod ixkeys;
@@ -1026,10 +1027,22 @@ fn open_doc_cursor(
     coll: &str,
     config: Option<&str>,
 ) -> std::result::Result<DocCursor, WtError> {
-    let Some((ident, clustered)) = placement_ident(session, db, coll)? else {
+    let Some(placement) = placement_ident(session, db, coll)? else {
         return Err(no_collection_table());
     };
-    let cur = match session.open_cursor(&mdb_catalog::table_uri(&ident), config) {
+    open_placed_cursor(session, db, coll, &placement, config)
+}
+
+/// [`open_doc_cursor`] where [`placement_ident`] says the documents are.
+fn open_placed_cursor(
+    session: &Session,
+    db: &str,
+    coll: &str,
+    (ident, clustered): &(String, bool),
+    config: Option<&str>,
+) -> std::result::Result<DocCursor, WtError> {
+    let clustered = *clustered;
+    let cur = match session.open_cursor(&mdb_catalog::table_uri(ident), config) {
         Ok(c) => c,
         // The placement is in this reader's snapshot but its table is gone:
         // the collection was dropped after the snapshot was taken. Reading
@@ -1051,7 +1064,7 @@ fn open_doc_cursor(
         db: db.to_string(),
         coll: coll.to_string(),
         clustered,
-        headers: tuple_headers::Headers::open(session, coll, &ident, clustered)?,
+        headers: tuple_headers::Headers::open(session, coll, ident, clustered)?,
     })
 }
 
@@ -2269,12 +2282,59 @@ fn oplog_entry_size(e: &OplogEntry) -> u64 {
 /// what cannot be evicted, `eviction_dirty_trigger` (20% unless `config` says)
 /// and `eviction_updates_trigger` (half the dirty one unless it says).
 fn dirty_trigger(config: &str) -> f64 {
-    let percent = |key: &str| -> Option<f64> {
-        let rest = &config[config.rfind(key)? + key.len()..];
-        rest.split([',', ')']).next()?.trim().parse().ok()
-    };
-    let dirty = percent("eviction_dirty_trigger=").unwrap_or(20.0);
-    dirty.min(percent("eviction_updates_trigger=").unwrap_or(dirty / 2.0)) / 100.0
+    let e = Eviction::of(config);
+    f64::from(e.dirty_trigger.min(e.updates_trigger)) / 100.0
+}
+
+/// What makes WiredTiger evict changed pages, in percents of its cache.
+#[derive(Clone, Copy, PartialEq)]
+struct Eviction {
+    dirty_target: u32,
+    dirty_trigger: u32,
+    updates_target: u32,
+    updates_trigger: u32,
+}
+
+impl Eviction {
+    /// Those a connection's `config` gives it, or WiredTiger's own.
+    fn of(config: &str) -> Eviction {
+        let percent = |key: &str, default: u32| -> u32 {
+            let at = config.rfind(key).map(|at| at + key.len());
+            let set = at.and_then(|at| {
+                let value = config[at..].split([',', ')']).next()?;
+                value.trim().parse().ok()
+            });
+            set.unwrap_or(default)
+        };
+        let dirty_target = percent("eviction_dirty_target=", 5);
+        let dirty_trigger = percent("eviction_dirty_trigger=", 20);
+        Eviction {
+            dirty_target,
+            dirty_trigger,
+            updates_target: percent("eviction_updates_target=", (dirty_target / 2).max(1)),
+            updates_trigger: percent("eviction_updates_trigger=", dirty_trigger / 2),
+        }
+    }
+
+    /// These, but none comes in before a cache is `trigger` percent changes
+    /// that cannot be evicted, and none looks for some to evict much earlier.
+    fn at_least(self, trigger: u32) -> Eviction {
+        let target = trigger - trigger / 8;
+        Eviction {
+            dirty_target: self.dirty_target.max(target),
+            dirty_trigger: self.dirty_trigger.max(trigger),
+            updates_target: self.updates_target.max(target),
+            updates_trigger: self.updates_trigger.max(trigger),
+        }
+    }
+
+    fn config(self) -> String {
+        format!(
+            "eviction_dirty_target={},eviction_dirty_trigger={},\
+             eviction_updates_target={},eviction_updates_trigger={}",
+            self.dirty_target, self.dirty_trigger, self.updates_target, self.updates_trigger
+        )
+    }
 }
 
 /// What a transaction has written, as its log entries.
@@ -2310,25 +2370,42 @@ impl Written {
     fn in_memory(self) -> u64 {
         4 * self.bytes + 2000 * self.entries
     }
+
+    /// What its commit takes on top of what it holds by then: its log entries
+    /// go into the cache, and into the record of its writes, which then has
+    /// each row twice and may be copied as it grows. Measured 2026-12-29,
+    /// `COPY` of 98 MB: 340 MB.
+    fn at_commit(self) -> u64 {
+        self.bytes * 7 / 2
+    }
 }
+
+/// A commit of a transaction that wrote less than this is not worth a look at
+/// what memory there is.
+const AT_COMMIT_FROM: u64 = 8 << 20;
 
 /// Cache for transactions larger than the store's own
 /// (`StorageOptions::transaction_memory`): PostgreSQL has no limit on what one
 /// transaction writes, and WiredTiger keeps all of it in its cache until the
-/// commit. The cache grows as the open transactions do, and is what it was
-/// again once they have ended.
+/// commit. The share of the cache that may be such writes grows as the open
+/// transactions do, and then the cache, and both are what they were again
+/// once they have ended. Grown to keep its share, the cache of a small
+/// process fills with everything else: 256 MB became 615 for a transaction of
+/// 30 MB.
 struct CacheRoom {
     conn: std::sync::Weak<Connection>,
     base: u64,
     most: u64,
-    /// The share of the cache that may be writes that cannot be evicted.
-    share: f64,
+    eviction: Eviction,
+    /// What may be writes that cannot be evicted now, and with the cache as it
+    /// was opened.
+    allowed: AtomicU64,
+    base_allowed: u64,
     /// [`Written::in_cache`] and [`Written::in_memory`] of the open
     /// transactions together.
     in_cache: AtomicU64,
     in_memory: AtomicU64,
-    /// The cache's size now. `resizing` is held to change it.
-    size: AtomicU64,
+    /// Held to change `allowed`, and the engine with it.
     resizing: Mutex<()>,
 }
 
@@ -2339,40 +2416,50 @@ struct CachePart {
 }
 
 impl CacheRoom {
-    fn new(conn: &Arc<Connection>, base: u64, most: u64, share: f64) -> Self {
+    fn new(conn: &Arc<Connection>, base: u64, most: u64, config: &str) -> Self {
+        let base_allowed = (base as f64 * dirty_trigger(config) * 0.75) as u64;
         CacheRoom {
             conn: Arc::downgrade(conn),
             base,
             most,
-            share,
+            eviction: Eviction::of(config),
+            allowed: AtomicU64::new(base_allowed),
+            base_allowed,
             in_cache: AtomicU64::new(0),
             in_memory: AtomicU64::new(0),
-            size: AtomicU64::new(base),
             resizing: Mutex::new(()),
         }
     }
 
-    /// The size the open transactions need: with a quarter to spare, so that
-    /// one of many statements does not reconfigure at each.
-    fn needed(&self) -> u64 {
-        let need = (self.in_cache.load(Ordering::SeqCst) as f64 / self.share) as u64;
-        if need <= self.base {
-            self.base
-        } else {
-            need.saturating_add(need / 4).min(self.most)
-        }
+    /// The cache that `writes` that cannot be evicted need, with what everything
+    /// else does beside them.
+    fn size_for(&self, writes: u64) -> u64 {
+        self.base
+            .max(writes.saturating_add(writes / 2 + self.base / 4))
     }
 
-    /// Give the cache the size that is needed: a larger one when `grow`, else
-    /// its own, once that is enough.
+    /// Make the cache what the open transactions need: more when `grow`, with
+    /// a quarter to spare, so that one of many statements does not
+    /// reconfigure at each; else what it was opened as, once that is enough.
     fn resize(&self, grow: bool) -> Result<()> {
         let _one = self.resizing.lock().unwrap_or_else(|e| e.into_inner());
-        let (now, size) = (self.size.load(Ordering::SeqCst), self.needed());
-        if (grow && size > now) || (!grow && size == self.base && now != size) {
+        let writes = self.in_cache.load(Ordering::SeqCst);
+        let now = self.allowed.load(Ordering::SeqCst);
+        let (allowed, size, eviction) = if writes <= self.base_allowed {
+            (self.base_allowed, self.base, self.eviction)
+        } else {
+            let allowed = writes + writes / 4;
+            let size = self.size_for(allowed).min(self.most);
+            // Past 95 WiredTiger holds up everyone for a full cache.
+            let trigger = (allowed as f64 / size as f64 * 125.0).ceil() as u32;
+            let eviction = self.eviction.at_least(trigger.clamp(8, 90));
+            (allowed, size, eviction)
+        };
+        if (grow && allowed > now) || (!grow && allowed == self.base_allowed && now != allowed) {
             if let Some(conn) = self.conn.upgrade() {
-                conn.reconfigure(&format!("cache_size={size}"))?;
+                conn.reconfigure(&format!("cache_size={size},{}", eviction.config()))?;
             }
-            self.size.store(size, Ordering::SeqCst);
+            self.allowed.store(allowed, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -2391,10 +2478,10 @@ impl CachePart {
         };
         let in_memory = turn(&room.in_memory, written.in_memory(), was.in_memory());
         let in_cache = turn(&room.in_cache, written.in_cache(), was.in_cache());
-        if in_memory > room.most {
+        if in_memory > room.most || room.size_for(in_cache) > room.most {
             return Err(StorageError::TransactionTooLargeForCache);
         }
-        if in_cache as f64 > room.share * room.size.load(Ordering::SeqCst) as f64 {
+        if in_cache > room.allowed.load(Ordering::SeqCst) {
             room.resize(true)?;
         }
         Ok(())
@@ -2408,7 +2495,7 @@ impl Drop for CachePart {
             .fetch_sub(self.written.in_memory(), Ordering::SeqCst);
         room.in_cache
             .fetch_sub(self.written.in_cache(), Ordering::SeqCst);
-        if room.size.load(Ordering::SeqCst) != room.base {
+        if room.allowed.load(Ordering::SeqCst) != room.base_allowed {
             // Too large a cache is no fault in the data: it stays so until the
             // next transaction ends.
             if let Err(e) = room.resize(false) {
@@ -6971,6 +7058,9 @@ pub struct Storage {
     index_names: Mutex<Option<IndexNameIndex>>,
     /// What is kept about the vector indexes in use, by table ident.
     vector_states: Mutex<HashMap<String, Arc<vector_index::State>>>,
+    vector_names: vector_index::VectorNames,
+    /// What those may keep outside WiredTiger's cache.
+    graph_budget: Arc<graph_cache::Budget>,
     /// Held by whoever builds a search index's graphs.
     search_build: Mutex<()>,
     /// The search index it is building the graph of.
@@ -10100,10 +10190,7 @@ impl Storage {
         let cache_room = opts
             .transaction_memory
             .filter(|most| *most > base)
-            .map(|most| {
-                let share = dirty_trigger(config) * 0.75;
-                Arc::new(CacheRoom::new(&conn, base, most, share))
-            });
+            .map(|most| Arc::new(CacheRoom::new(&conn, base, most, config)));
         let wt_open = wt_started.elapsed();
         let wt_messages = conn.take_messages();
         // mongod reads the checkpoint's stable timestamp back right after
@@ -10388,6 +10475,8 @@ impl Storage {
             drop_pending: Arc::new(DropPending::new(in_memory)),
             index_names: Mutex::new(None),
             vector_states: Mutex::default(),
+            vector_names: Mutex::default(),
+            graph_budget: graph_cache::Budget::new(parse_cache_bytes(config)),
             search_build: Mutex::default(),
             search_building: Mutex::default(),
             search_unbuilt: AtomicBool::new(!unbuilt_graphs.is_empty()),
@@ -11751,6 +11840,11 @@ impl Storage {
                 first_ts: ts[0],
                 wall_millis,
                 term,
+                limit: if self.sql_rows {
+                    SQL_APPLY_OPS_ENTRY_LIMIT
+                } else {
+                    APPLY_OPS_ENTRY_LIMIT
+                },
             };
             entry.write(ops, &mut put)?;
         } else if entries
@@ -15490,13 +15584,11 @@ impl Storage {
         // catalog checks read beside the transaction, on a session it never
         // rolls back, and waited in eviction for the transaction's lifetime
         // (`with_user_transaction_checks`).
-        let most = self
-            .cache_room
-            .as_ref()
-            .map_or(self.cache_bytes, |r| r.most);
-        if self
-            .txn_dirty_share
-            .is_some_and(|share| Self::cache_needed(handle.written, share) > most)
+        // Where the cache makes room (`CacheRoom`), it has refused already.
+        if self.cache_room.is_none()
+            && self
+                .txn_dirty_share
+                .is_some_and(|share| Self::cache_needed(handle.written, share) > self.cache_bytes)
         {
             return Err(match handle.session.as_ref() {
                 Some(session) => cache_pressure_error_for(session),
@@ -15557,6 +15649,14 @@ impl Storage {
         if handle.doomed {
             self.rollback_user_transaction(handle)?;
             return Err(StorageError::WriteConflict);
+        }
+        // Refused while it still can be: the engine asks for memory in the
+        // middle of a commit without a way back.
+        if handle.written.bytes > AT_COMMIT_FROM
+            && !secantus_core::process_memory::room_for(handle.written.at_commit() as usize)
+        {
+            self.rollback_user_transaction(handle)?;
+            return Err(StorageError::TransactionTooLargeForCache);
         }
         // Whatever the outcome, the registry others see may change here --
         // moved on AFTER the commit call (the guard drops last).
@@ -17128,6 +17228,11 @@ impl Storage {
         let mut decoded = decoded.map(Vec::into_iter);
         let mut start = 0usize;
         while start < n {
+            // Each chunk holds its rows several times over.
+            if self.sql_rows && !secantus_core::process_memory::room_for(8 * INSERT_CHUNK_MAX_BYTES)
+            {
+                return Err(StorageError::MaxTimeExpired);
+            }
             let mut end = start + 1;
             let mut chunk_bytes = docs[start].len();
             while end < n
@@ -21405,7 +21510,7 @@ impl Storage {
             // so it is where a `maxTimeMS` budget has to be noticed. Polled
             // every 64 documents (see `deadline::POLL_EVERY`), which bounds the
             // overrun to 64 rows rather than the whole table.
-            if deadline::check().is_err() {
+            if self.sql_out_of_memory() || deadline::check().is_err() {
                 return Err(StorageError::MaxTimeExpired);
             }
             let (d, c, recordid) = cur.get_key_ssq()?;
@@ -21746,6 +21851,56 @@ impl Storage {
     }
 
     fn scan_blobs_natural(&self, session: &Session, db: &str, coll: &str) -> Result<Vec<Vec<u8>>> {
+        self.map_blobs_natural(session, db, coll, Some)
+    }
+
+    /// Whether an SQL statement must end for want of memory: it has no
+    /// operation for `deadline::check` to end, and what it keeps grows in the
+    /// loops that ask.
+    fn sql_out_of_memory(&self) -> bool {
+        // Those loops call `check` too, which may have been the one to look.
+        self.sql_rows
+            && (secantus_core::process_memory::refused()
+                || secantus_core::process_memory::exhausted_often())
+    }
+
+    /// The documents that `test` holds true for, in natural order.
+    fn scan_matching(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        test: impl Fn(
+            &bson::RawDocument,
+        ) -> std::result::Result<bool, secantus_core::fallback::Fallback>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut failed = None;
+        let out = self.map_blobs_natural(session, db, coll, |blob| {
+            if failed.is_some() {
+                return None;
+            }
+            let held = bson::RawDocument::from_bytes(&blob)
+                .map_err(|_| StorageError::QueryUnsupported)
+                .and_then(|raw| test(raw).map_err(query_fault));
+            match held {
+                Ok(held) => held.then_some(blob),
+                Err(e) => {
+                    failed = Some(e);
+                    None
+                }
+            }
+        })?;
+        failed.map_or(Ok(out), Err)
+    }
+
+    /// What `f` makes of each document, in natural order.
+    fn map_blobs_natural<T>(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        mut f: impl FnMut(Vec<u8>) -> Option<T>,
+    ) -> Result<Vec<T>> {
         // The read path only needs the document blobs, so walk the doc table
         // directly.
         // A collection's table is made lazily: an absent table (empty or
@@ -21759,14 +21914,14 @@ impl Storage {
         let mut more = cur.first()?;
         while more {
             // Data-sized loop: honour a `maxTimeMS` budget (see `scan_docs`).
-            if deadline::check().is_err() {
+            if self.sql_out_of_memory() || deadline::check().is_err() {
                 return Err(StorageError::MaxTimeExpired);
             }
             let (d, c, _recordid) = cur.get_key_ssq()?;
             if d != db || c != coll {
                 break;
             }
-            out.push(cur.get_value_u()?);
+            out.extend(f(cur.get_value_u()?));
             more = cur.next()?;
         }
         Ok(out)
@@ -24262,6 +24417,30 @@ impl Storage {
         self.find_matching_with(db, coll, filter, None, None, None, &Vars::new())
     }
 
+    /// What `f` makes of each document of `db.coll`, as
+    /// [`Self::find_matching`] without a filter reads them, and in its order:
+    /// for a reader that needs little of each, since the documents may be
+    /// more than there is memory for. `f` is given each one's number with it,
+    /// from 0, as it can see them more than once.
+    pub fn map_documents<T>(
+        &self,
+        db: &str,
+        coll: &str,
+        mut f: impl FnMut(usize, Vec<u8>) -> Option<T>,
+    ) -> Result<Vec<T>> {
+        if self.is_oplog_rs(db, coll) || overlay_for(db, coll).is_some() {
+            let docs = self.find_matching(db, coll, &Document::new())?;
+            let numbered = docs.into_iter().enumerate();
+            return Ok(numbered.filter_map(|(i, d)| f(i, d)).collect());
+        }
+        read_fault(db, coll)?;
+        self.with_ddl_generation_check(|| {
+            let session = self.op_session()?;
+            let mut numbers = 0..;
+            self.map_blobs_natural(&session, db, coll, |d| f(numbers.next()?, d))
+        })
+    }
+
     /// Documents matching `filter`, as BSON bytes, ordered per `sort` and routed
     /// per `hint`. Routes the filter through an index (single-field / compound
     /// equality / `$in` / range, or the `_id` point lookup) else a collection
@@ -24326,6 +24505,7 @@ impl Storage {
         // under a collation is still answered by a scan.
         let _routing = route_under(coll_opt);
         let force_collscan = coll_opt.is_some() && hint.is_some();
+        let mut filtered = false;
 
         // A block's own rows laid over this snapshot (`with_read_overlay`):
         // no index can be trusted for them, so the overlaid table is scanned
@@ -24424,7 +24604,12 @@ impl Storage {
                 self.scan_blobs_natural(&session, db, coll)?
             }
         } else {
-            self.scan_blobs_natural(&session, db, coll)?
+            // Tested as they are read: all of them may be more than there is
+            // memory for.
+            filtered = true;
+            self.scan_matching(&session, db, coll, |raw| {
+                secantus_core::query::matches_raw(raw, filter, vars, coll_opt)
+            })?
         };
 
         // Filter over RAW BSON: `matches_raw` decodes only the fields the filter
@@ -24437,7 +24622,7 @@ impl Storage {
         // raw-match entirely — the whole `blobs` vector is the result set (a full
         // scan of N documents would otherwise pay N `RawDocument::from_bytes` +
         // `matches_raw` calls for a foregone `true`).
-        let out: Vec<Vec<u8>> = if filter.is_empty() {
+        let out: Vec<Vec<u8>> = if filtered || filter.is_empty() {
             blobs
         } else {
             let mut out = Vec::new();
@@ -25805,20 +25990,27 @@ impl Storage {
             }
             let vars = Vars::new();
             let mut n = 0usize;
-            for (_rid, blob) in self.candidate_docs(&session, db, coll, filter, false)? {
+            // Match over raw BSON — count never returns the documents, so a
+            // selective filter over wide documents decodes only the filter's
+            // fields, nothing else (matches `find_matching_with`).
+            let mut count = |blob: &[u8]| -> Result<()> {
+                let raw = bson::RawDocument::from_bytes(blob)
+                    .map_err(|_| StorageError::QueryUnsupported)?;
+                let held = secantus_core::query::matches_raw(raw, filter, &vars, coll_opt)
+                    .map_err(query_fault)?;
+                n += usize::from(held);
+                Ok(())
+            };
+            let pages = self.candidate_pages(&session, db, coll, filter, false)?;
+            if matches!(pages, CandidatePages::Scan { .. }) {
+                self.visit_docs(&session, db, coll, |_, blob| count(blob))?;
+                return Ok(n);
+            }
+            for (_rid, blob) in self.read_whole(&session, db, coll, pages)? {
                 if deadline::check().is_err() {
                     return Err(StorageError::MaxTimeExpired);
                 }
-                // Match over raw BSON — count never returns the documents, so a
-                // selective filter over wide documents decodes only the filter's
-                // fields, nothing else (matches `find_matching_with`).
-                let raw = bson::RawDocument::from_bytes(&blob)
-                    .map_err(|_| StorageError::QueryUnsupported)?;
-                if secantus_core::query::matches_raw(raw, filter, &vars, coll_opt)
-                    .map_err(query_fault)?
-                {
-                    n += 1;
-                }
+                count(&blob)?;
             }
             Ok(n)
         })
@@ -26740,6 +26932,9 @@ impl Storage {
 
                 let candidates = self.candidate_docs(&session, db, coll, filter, false)?;
                 for (recordid, blob) in candidates {
+                    if self.sql_out_of_memory() {
+                        return Err(StorageError::MaxTimeExpired);
+                    }
                     // Match over raw BSON first (decodes only the filter's fields);
                     // a rejected candidate skips the full document decode. A
                     // matched candidate is then decoded for the update transform.
@@ -27664,6 +27859,9 @@ impl Storage {
                 let mut pre_images: Vec<Option<Vec<u8>>> = Vec::new();
                 let candidates = self.delete_candidates(&session, db, coll, filter, false, hint)?;
                 for (recordid, blob) in candidates {
+                    if self.sql_out_of_memory() {
+                        return Err(StorageError::MaxTimeExpired);
+                    }
                     // Match over raw BSON first (decodes only the filter's fields);
                     // a rejected candidate skips the full decode. A matched
                     // candidate is decoded for the delete's oplog `o2` / pre-image.
@@ -29827,6 +30025,9 @@ impl Storage {
             if !seen.insert(recordid.clone()) {
                 continue;
             }
+            if self.sql_out_of_memory() {
+                return Err(StorageError::MaxTimeExpired);
+            }
             cur.reset()?;
             cur.set_key_ssq(db, coll, recordid);
             match cur.search() {
@@ -31034,6 +31235,12 @@ static RW_STAMPED: AtomicBool = AtomicBool::new(false);
 /// header.
 const APPLY_OPS_ENTRY_LIMIT: usize = 16 * 1024 * 1024 - 16 * 1024;
 
+/// The same in the PostgreSQL server's store, whose clients see no oplog.
+/// WiredTiger evicts and prunes a page several times its value in memory, on
+/// as many threads as it has: with entries of 16 MB, that took a server held
+/// to 1 GB past it after a `COPY`, while nobody asked it for anything.
+const SQL_APPLY_OPS_ENTRY_LIMIT: usize = 1024 * 1024;
+
 /// The size of `op` as an element of an array.
 fn element_size(op: &Bson) -> Result<usize> {
     Ok(encode_doc(&bson::doc! {"": op.clone()})?.len() - 5)
@@ -31622,6 +31829,8 @@ struct TransactionEntry<'a> {
     first_ts: bson::Timestamp,
     wall_millis: i64,
     term: i64,
+    /// The size an entry is held to.
+    limit: usize,
 }
 
 impl TransactionEntry<'_> {
@@ -31641,7 +31850,7 @@ impl TransactionEntry<'_> {
             + ops_size
             + (0..ops.len()).map(digits).sum::<usize>();
         let overhead = whole.saturating_sub(ops_size) + 256;
-        let single = whole <= APPLY_OPS_ENTRY_LIMIT;
+        let single = whole <= self.limit;
         let (count, mut next, mut k) = (ops.len(), 0, 0);
         let mut prev = None;
         while next < count {
@@ -31649,7 +31858,7 @@ impl TransactionEntry<'_> {
             let mut size = overhead;
             while next < count {
                 let n = ops[next].len() + 2;
-                if !single && size + n > APPLY_OPS_ENTRY_LIMIT && next > first {
+                if !single && size + n > self.limit && next > first {
                     break;
                 }
                 size += n;
@@ -32155,6 +32364,12 @@ fn stamp_oplog_session(entry: OplogEntry, lsid: &Document, txn: i64) -> Result<O
                 .is_ok_and(|op| matches!(op, "i" | "u" | "d" | "c"))
             {
                 let lsid_raw = secantus_core::bsondoc::to_raw(lsid)
+                    .map_err(|e| StorageError::Bson(e.to_string()))?;
+                // Held until the commit, so with no more room than it takes:
+                // grown by an append it would have as much again.
+                let mut bytes = buf.into_bytes();
+                bytes.reserve_exact(lsid_raw.as_bytes().len() + 32);
+                buf = bson::RawDocumentBuf::from_bytes(bytes)
                     .map_err(|e| StorageError::Bson(e.to_string()))?;
                 buf.append("lsid", bson::RawBson::Document(lsid_raw));
                 buf.append("txnNumber", bson::RawBsonRef::Int64(txn).to_raw_bson());
@@ -35763,6 +35978,7 @@ mod oplog_entry_bytes_tests {
                     first_ts: ts,
                     wall_millis: -5,
                     term: 4,
+                    limit: APPLY_OPS_ENTRY_LIMIT,
                 }
                 .write(ops.collect(), &mut |seq, b| {
                     assert_eq!(seq, ts_u64(ts) as i64 + made.len() as i64);

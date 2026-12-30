@@ -350,7 +350,8 @@ pub(crate) fn too_wide_vectors(
     }
     let (mut wide, mut width) = (0usize, 0f64);
     for v in values.iter().flatten().filter(|v| ***v != Bson::Null) {
-        let size = 4 + secantus_pgplan::vector::varlena_data(v)?;
+        let size = 4 + crate::extstats::width_only(v)
+            .or_else(|| secantus_pgplan::vector::varlena_data(v))?;
         if size <= 1024 {
             return None;
         }
@@ -832,41 +833,21 @@ impl PgHandler {
     /// stored order. (After a restart, then, a dead tuple's space is free,
     /// its line pointer not, and the free space map is empty.)
     /// On the first touch, a saved heap may be the table's as it is.
-    fn derive_heap(&self, table: &str, first_touch: bool) -> Heap {
+    fn derive_heap(&self, table: &str, first_touch: bool) -> PgWireResult<Heap> {
         // A heap a checkpoint wrote, made true to the rows (RP-193).
         if let Some((saved, current)) = self.saved_heap(table) {
             if current && first_touch {
-                return saved;
+                return Ok(saved);
             }
-            let rows = self.heap_row_places(table);
+            let rows = self.heap_row_places(table)?;
             let mut heap = crate::heap_store::reconcile(saved, &rows);
             heap.dirty = true;
-            return heap;
+            return Ok(heap);
         }
         let mut heap = Heap::default();
-        let Some(def) = self.lookup(table) else {
-            return heap;
-        };
-        // A partition's rows are in its tree's root, under the root's fields.
-        let (def, rows) = match self.partition_rows(&def) {
-            Ok(Some((root, rows))) => (root, rows),
-            _ => {
-                let rows = self
-                    .storage
-                    .find_matching(self.db(), table, &Document::new())
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|b| crate::decode_doc(b).ok())
-                    .collect();
-                (def, rows)
-            }
-        };
         let mut last = -1;
         let mut held: std::collections::HashMap<u32, Vec<u16>> = Default::default();
-        for row in rows {
-            let Some((block, off)) = ctid_of(&row).and_then(untid) else {
-                continue;
-            };
+        for (block, off, len) in self.heap_row_places(table)? {
             let ctid = tid(block, off);
             heap.disordered |= ctid < last;
             last = ctid;
@@ -874,7 +855,7 @@ impl PgHandler {
                 heap.pages.resize(block as usize + 1, Page::default());
             }
             let page = &mut heap.pages[block as usize];
-            page.free += tuple_len(&def, &row) as u32;
+            page.free += len;
             page.nlp = page.nlp.max(off);
             held.entry(block).or_default().push(off);
         }
@@ -888,7 +869,7 @@ impl PgHandler {
                 }
             }
         }
-        heap
+        Ok(heap)
     }
 
     /// `BLCKSZ * (100 - fillfactor) / 100`: the bytes an INSERT leaves free
@@ -950,12 +931,14 @@ impl PgHandler {
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&key);
         // Read before the lock is taken: deriving reads the store.
-        let derived = (!known).then(|| {
+        let derived = if known {
+            None
+        } else {
             let first = !touched().contains(&key);
-            let derived = self.derive_heap(table, first);
+            let derived = self.derive_heap(table, first)?;
             touched().insert(key.clone());
-            derived
-        });
+            Some(derived)
+        };
         // The running xids alone: the removal horizon `visibility` also
         // takes is not needed to forget ended inserts. Few run at once, so a
         // list serves as well as a set.
@@ -1646,13 +1629,23 @@ impl PgHandler {
         } else {
             (table.to_string(), def)
         };
-        let rows: Vec<Document> = self
-            .storage
-            .find_matching(self.db(), &source, &Document::new())
-            .map_err(|e| Self::storage_err("could not read", e))?
-            .iter()
-            .filter_map(|raw| crate::decode_doc(raw).ok())
-            .collect();
+        // Which heap each row is in, where, and how long it is.
+        let failed = std::cell::RefCell::new(None);
+        let rows = self.map_rows(&source, |_, def, row| {
+            let ctid = ctid_of(row)?;
+            let heap = self.heap_of(&source, def, row);
+            let heap = match heap {
+                Ok(heap) => heaps.iter().position(|h| *h == heap)?,
+                Err(e) => {
+                    failed.borrow_mut().get_or_insert(e);
+                    return None;
+                }
+            };
+            Some((heap, ctid, tuple_len(def, row) as u32))
+        })?;
+        if let Some(e) = failed.into_inner() {
+            return Err(e);
+        }
         // A table without a primary key has no index the row id's `_id_`
         // stands for.
         let has_indexes = def.columns.iter().any(|c| c.pk)
@@ -1667,17 +1660,11 @@ impl PgHandler {
             )
         });
         let (running, horizon) = visibility();
-        for heap_table in heaps {
-            let mut live: std::collections::HashMap<i64, u32> = Default::default();
-            for row in &rows {
-                if self.heap_of(&source, &def, row)? != heap_table {
-                    continue;
-                }
-                if let Some(ctid) = ctid_of(row) {
-                    live.insert(ctid, tuple_len(&def, row) as u32);
-                }
-            }
-            let index_pass = self.with_heap(&heap_table, |heap| {
+        for (n, heap_table) in heaps.iter().enumerate() {
+            let here = rows.iter().filter(|(heap, ..)| *heap == n);
+            let live: std::collections::HashMap<i64, u32> =
+                here.map(|(_, ctid, len)| (*ctid, *len)).collect();
+            let index_pass = self.with_heap(heap_table, |heap| {
                 heap.settle_all(&|c| live.contains_key(&c), &|x| running.contains(&x));
                 heap.vacuum(
                     horizon,
@@ -1692,12 +1679,12 @@ impl PgHandler {
             let visited = match index_pass {
                 Some(dead) => {
                     let dead: std::collections::HashSet<i64> = dead.into_iter().collect();
-                    self.btree_bulk_delete(&heap_table, &dead)?
+                    self.btree_bulk_delete(heap_table, &dead)?
                 }
-                None => self.btree_cleanup(&heap_table)?,
+                None => self.btree_cleanup(heap_table)?,
             };
             for (index, pages, tuples) in visited {
-                self.record_index_size(&heap_table, &index, pages, tuples as f64)?;
+                self.record_index_size(heap_table, &index, pages, tuples as f64)?;
             }
         }
         Ok(())
@@ -1896,30 +1883,55 @@ impl PgHandler {
     }
 
     /// Each stored row of `table`'s place and length, `(block, offset,
-    /// length)`.
-    fn heap_row_places(&self, table: &str) -> Vec<(u32, u16, u32)> {
+    /// length)`, in the stored order.
+    fn heap_row_places(&self, table: &str) -> PgWireResult<Vec<(u32, u16, u32)>> {
+        self.map_rows(table, |_, def, row| {
+            let (b, o) = ctid_of(row).and_then(untid)?;
+            Some((b, o, tuple_len(def, row) as u32))
+        })
+    }
+
+    /// What `f` makes of each stored row of `table`, in the stored order,
+    /// given a number that says where in it the row is. The rows themselves
+    /// may be more than there is memory for.
+    pub(crate) fn map_rows<T>(
+        &self,
+        table: &str,
+        f: impl Fn(usize, &TableDef, &Document) -> Option<T>,
+    ) -> PgWireResult<Vec<T>> {
         let Some(def) = self.lookup(table) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let (def, rows) = match self.partition_rows(&def) {
-            Ok(Some((root, rows))) => (root, rows),
-            _ => {
-                let rows = self
-                    .storage
-                    .find_matching(self.db(), table, &Document::new())
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|b| crate::decode_doc(b).ok())
-                    .collect();
-                (def, rows)
+        // A partition's rows are in its tree's root, under the root's fields.
+        let (def, within) = match crate::partition::parent_of(&def) {
+            Some(_) => {
+                let cond = self.partition_path_condition(&def)?;
+                (self.partition_root(&def), Some(cond))
             }
+            None => (def, None),
         };
-        rows.iter()
-            .filter_map(|row| {
-                let (b, o) = ctid_of(row).and_then(untid)?;
-                Some((b, o, tuple_len(&def, row) as u32))
+        let stored = within.as_ref().map_or(table, |_| &def.name);
+        let make = |i: usize, b: Vec<u8>| {
+            let row = crate::decode_doc(&b)
+                .map_err(|e| Self::storage_err("could not decode a row", e))?;
+            if let Some(cond) = &within {
+                if !self.row_satisfies(&def, cond, &row)? {
+                    return Ok(None);
+                }
+            }
+            Ok(f(i, &def, &row))
+        };
+        let mut failed = None;
+        let made = self
+            .storage
+            .map_documents(self.db(), stored, |i, b| {
+                make(i, b).unwrap_or_else(|e| {
+                    failed.get_or_insert(e);
+                    None
+                })
             })
-            .collect()
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        failed.map_or(Ok(made), Err)
     }
 
     /// Start (`Some(use_fsm)`) or end (`None`) this backend's bulk insert
@@ -2066,6 +2078,7 @@ fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: boo
         }
         // The checkpointer's write, which no snapshot reads: not a commit
         // a REPEATABLE READ transaction must see (`without_commit_count`).
+        let _all = secantus_core::process_memory::unrefused();
         let written = secantus_storage::without_commit_count(|| {
             storage.outside_user_transaction(|| -> secantus_storage::Result<()> {
                 if !storage.collection_exists(&db, crate::heap_store::COLLECTION)? {

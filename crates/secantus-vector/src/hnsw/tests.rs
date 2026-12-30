@@ -244,7 +244,9 @@ fn a_graph_built_in_memory_by_several_threads_is_as_good() {
             scope.spawn(move || {
                 let (mut rng, mut s) = (Rng(100 + t as u64), Scratch::default());
                 for (i, v) in data.iter().enumerate().skip(t).step_by(4) {
-                    assert!(b.insert(i as i64, v, level_of(rng.unit(), 16), &mut s));
+                    assert!(b
+                        .insert(i as i64, v, level_of(rng.unit(), 16), &mut s)
+                        .unwrap());
                 }
             });
         }
@@ -271,11 +273,56 @@ fn a_builder_stops_at_its_memory() {
     let (mut rng, mut s) = (Rng(5), Scratch::default());
     let taken = data
         .iter()
-        .take_while(|v| b.insert(0, v, level_of(rng.unit(), 16), &mut s))
+        .take_while(|v| b.insert(0, v, level_of(rng.unit(), 16), &mut s).unwrap())
         .count();
     assert!((200..1000).contains(&taken), "{taken}");
     assert!(b.memory_used() < 210_000);
     assert_eq!(b.rows(), taken);
+}
+
+#[test]
+fn a_graph_goes_on_in_a_file_past_its_memory_and_is_the_same() {
+    let data = clustered(3000, 24, 9);
+    let p = params(Metric::L2);
+    let build = |memory: usize| {
+        let mut b = Builder::new(p, memory);
+        let (mut rng, mut s) = (Rng(5), Scratch::default());
+        let mut fell = None;
+        for (i, v) in data.iter().enumerate() {
+            let level = level_of(rng.unit(), 16);
+            if !b.insert(i as i64, v, level, &mut s).unwrap() {
+                assert!(fell.replace(i).is_none(), "twice");
+                b.go_on_in(tempfile::tempfile().unwrap());
+                assert!(b.insert(i as i64, v, level, &mut s).unwrap());
+            }
+        }
+        (b, fell)
+    };
+    let ((whole, none), (in_file, fell)) = (build(1 << 30), build(200_000));
+    assert!(none.is_none() && fell.is_some_and(|n| n < 1000), "{fell:?}");
+    assert_eq!(
+        (whole.len(), whole.entry()),
+        (in_file.len(), in_file.entry())
+    );
+    for id in 0..whole.len() as NodeId {
+        let (a, b) = (whole.built(id).unwrap(), in_file.built(id).unwrap());
+        assert_eq!(
+            (a.level, a.vector, a.rows, a.neighbors),
+            (b.level, b.vector, b.rows, b.neighbors)
+        );
+    }
+    Store::of(&in_file).check(p.m);
+}
+
+#[test]
+fn a_file_with_no_room_is_an_error_of_the_insert() {
+    let mut b = Builder::new(params(Metric::L2), 0);
+    let mut s = Scratch::default();
+    // A file nothing can be written to stands in for one.
+    let read_only = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+    b.go_on_in(read_only.unwrap());
+    assert!(b.insert(1, &to_bytes(&[1.0, 2.0]), 0, &mut s).is_err());
+    assert_eq!(b.len(), 0);
 }
 
 #[test]
@@ -292,7 +339,7 @@ fn equal_vectors_share_an_element_ten_at_a_time() {
     assert!(rows.len() <= 4, "{rows:?}");
     let b = Builder::new(p, 1 << 20);
     for i in 0..25 {
-        assert!(b.insert(i, &v, 0, &mut s));
+        assert!(b.insert(i, &v, 0, &mut s).unwrap());
     }
     assert_eq!((b.len(), b.rows()), (3, 25));
 }

@@ -5,6 +5,7 @@
 //! writes its nodes through a trait, and a vector is a slice of
 //! little-endian `f32` bytes at any alignment, as a stored value holds it.
 
+mod arena;
 pub mod build;
 pub mod distance;
 pub mod hnsw;

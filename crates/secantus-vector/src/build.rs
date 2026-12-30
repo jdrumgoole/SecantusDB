@@ -1,11 +1,17 @@
 //! An HNSW graph built in memory (`hnswbuild.c`): what `CREATE INDEX` makes
 //! before it writes the graph out, by as many threads as share the
-//! [`Builder`]. It stops taking rows once it holds the memory it was given;
-//! the caller writes out what it has and inserts the rest one by one.
+//! [`Builder`]. It stops taking rows once it holds the memory it was given,
+//! and goes on in a file when it is given one. pgvector writes out what it
+//! has there and inserts the rest one by one, by which its pages are written
+//! again and again; here a page of the index is written once.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fs::File;
+use std::io;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
+use crate::arena::Arena;
 use crate::hnsw::{
     choose, layer_m, select, Candidate, Element, Entry, Graph, NodeId, Params, Scratch,
     ELEMENT_ROWS,
@@ -14,8 +20,9 @@ use crate::hnsw::{
 /// A row, as the caller names it.
 pub type RowId = i64;
 
-/// Nodes in one allocation.
-const CHUNK: usize = 1024;
+/// Places for nodes come in groups, each as large as those before it
+/// together, the first of this many.
+const FIRST: usize = 1024;
 /// The most nodes a builder takes, whatever its memory.
 const MAX_NODES: usize = 1 << 31;
 
@@ -44,37 +51,105 @@ impl Neighbor {
     }
 }
 
+/// `len` values of the arena's, the first `used` of them set.
+struct Room<T> {
+    at: NonNull<T>,
+    len: u32,
+    used: u32,
+}
+
+// SAFETY: it owns what it points to, as a `Box` does.
+unsafe impl<T: Send> Send for Room<T> {}
+unsafe impl<T: Sync> Sync for Room<T> {}
+
+impl<T> Room<T> {
+    fn values(&self) -> &[T] {
+        // SAFETY: `used` values are set, and the arena outlives its nodes.
+        unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.used as usize) }
+    }
+
+    fn is_full(&self) -> bool {
+        self.used == self.len
+    }
+
+    fn push(&mut self, value: T) {
+        assert!(!self.is_full(), "no room for a value");
+        // SAFETY: it lies in the room, which `&mut` gives to this call alone.
+        unsafe { self.at.as_ptr().add(self.used as usize).write(value) };
+        self.used += 1;
+    }
+}
+
 struct List {
     /// The `closer` marks describe this list.
     closer_set: bool,
-    neighbors: Vec<Neighbor>,
+    neighbors: Room<Neighbor>,
+}
+
+struct Rows {
+    used: usize,
+    ids: [RowId; ELEMENT_ROWS],
 }
 
 struct Node {
-    rows: Mutex<Vec<RowId>>,
+    rows: Mutex<Rows>,
     base: RwLock<List>,
     /// Layers 1 and up.
-    upper: Box<[RwLock<List>]>,
-    vector: Box<[u8]>,
+    upper: Room<RwLock<List>>,
+    vector: Room<u8>,
 }
 
 impl Node {
     fn list(&self, layer: usize) -> Option<&RwLock<List>> {
         match layer {
             0 => Some(&self.base),
-            l => self.upper.get(l - 1),
+            l => self.upper.values().get(l - 1),
         }
+    }
+
+    fn level(&self) -> usize {
+        self.upper.used as usize
     }
 }
 
-type Chunk = Box<[OnceLock<Node>]>;
+/// The parts of one node, laid one after the other in memory of the arena.
+struct Parts {
+    at: NonNull<u8>,
+    left: usize,
+}
+
+impl Parts {
+    fn room<T>(&mut self, len: usize) -> Room<T> {
+        const { assert!(std::mem::align_of::<T>() <= 8) };
+        let size = Parts::size::<T>(len);
+        assert!(size <= self.left, "a node is larger than it was counted");
+        let at = self.at.cast();
+        // SAFETY: that many bytes are left.
+        self.at = unsafe { self.at.add(size) };
+        self.left -= size;
+        Room {
+            at,
+            len: len as u32,
+            used: 0,
+        }
+    }
+
+    fn size<T>(len: usize) -> usize {
+        (len * std::mem::size_of::<T>()).next_multiple_of(8)
+    }
+}
+
+type Group = Box<[AtomicPtr<Node>]>;
 
 /// A graph being built.
 pub struct Builder {
     params: Params,
     memory_total: usize,
     memory_used: AtomicUsize,
-    nodes: Box<[OnceLock<Chunk>]>,
+    /// It goes on in a file.
+    in_file: bool,
+    arena: Arena,
+    nodes: [OnceLock<Group>; 22],
     len: AtomicUsize,
     entry: RwLock<Option<Entry>>,
     rows: AtomicUsize,
@@ -100,21 +175,27 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 impl Builder {
     /// A graph that takes up to `memory_total` bytes.
     pub fn new(params: Params, memory_total: usize) -> Builder {
-        // No node is smaller than its lists.
-        let least = std::mem::size_of::<Node>() + layer_m(params.m, 0) * 8;
-        let most = (memory_total / least + CHUNK * 2).min(MAX_NODES);
         Builder {
             params,
             memory_total,
             memory_used: AtomicUsize::new(0),
-            nodes: (0..most.div_ceil(CHUNK)).map(|_| OnceLock::new()).collect(),
+            in_file: false,
+            arena: Arena::default(),
+            nodes: Default::default(),
             len: AtomicUsize::new(0),
             entry: RwLock::new(None),
             rows: AtomicUsize::new(0),
         }
     }
 
-    /// The bytes it holds.
+    /// Go on in `file`, which is empty and nobody else's, past the memory it
+    /// was given.
+    pub fn go_on_in(&mut self, file: File) {
+        self.in_file = true;
+        self.arena.go_on_in(file);
+    }
+
+    /// The bytes its nodes take, in memory and in a file.
     pub fn memory_used(&self) -> usize {
         self.memory_used.load(Ordering::Relaxed)
     }
@@ -126,8 +207,7 @@ impl Builder {
 
     /// Its nodes, named from 0.
     pub fn len(&self) -> usize {
-        let given = self.len.load(Ordering::Acquire);
-        given.min(self.nodes.len() * CHUNK)
+        self.len.load(Ordering::Acquire).min(MAX_NODES)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -138,26 +218,43 @@ impl Builder {
         *read(&self.entry)
     }
 
-    fn node(&self, id: NodeId) -> Option<&Node> {
+    /// The group a node's place is in, and which it is there.
+    fn place(id: NodeId) -> (usize, usize) {
         let id = id as usize;
-        self.nodes.get(id / CHUNK)?.get()?.get(id % CHUNK)?.get()
+        let group = (usize::BITS - (id / FIRST).leading_zeros()) as usize;
+        match group {
+            0 => (0, id),
+            g => (g, id - (FIRST << (g - 1))),
+        }
+    }
+
+    fn node(&self, id: NodeId) -> Option<&Node> {
+        let (group, at) = Builder::place(id);
+        let node = self.nodes.get(group)?.get()?.get(at)?;
+        // SAFETY: a node is whole before its place is set, and stays as long
+        // as the arena.
+        unsafe { node.load(Ordering::Acquire).as_ref() }
     }
 
     /// The highest layer of a node.
     pub fn level(&self, id: NodeId) -> usize {
-        self.node(id).map_or(0, |n| n.upper.len())
+        self.node(id).map_or(0, Node::level)
     }
 
     /// A node of the finished graph.
     pub fn built(&self, id: NodeId) -> Option<Built<'_>> {
         let node = self.node(id)?;
-        let list = |l: &RwLock<List>| read(l).neighbors.iter().map(|n| n.node()).collect();
+        let list = |l: &RwLock<List>| {
+            let list = read(l);
+            list.neighbors.values().iter().map(|n| n.node()).collect()
+        };
+        let rows = node.rows.lock().unwrap_or_else(|e| e.into_inner());
         Some(Built {
-            level: node.upper.len(),
-            vector: &node.vector,
-            rows: node.rows.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            level: node.level(),
+            vector: node.vector.values(),
+            rows: rows.ids[..rows.used].to_vec(),
             neighbors: std::iter::once(&node.base)
-                .chain(node.upper.iter())
+                .chain(node.upper.values())
                 .map(list)
                 .collect(),
         })
@@ -191,7 +288,7 @@ impl Builder {
             while at < order.len() {
                 let neighbors = self.node(order[at]).map(|n| read(&n.base));
                 at += 1;
-                for n in neighbors.iter().flat_map(|l| l.neighbors.iter()) {
+                for n in neighbors.iter().flat_map(|l| l.neighbors.values()) {
                     let node = n.node();
                     if placed.get(node as usize) != Some(&false) {
                         continue;
@@ -209,33 +306,35 @@ impl Builder {
 
     /// Add `row`, whose vector (as [`crate::hnsw::Metric::stored`] gives it)
     /// gets a node of `level`. `false`, with nothing done, once the graph
-    /// holds the memory it was given.
-    pub fn insert(&self, row: RowId, vector: &[u8], level: usize, scratch: &mut Scratch) -> bool {
-        if self.memory_used() >= self.memory_total {
-            return false;
+    /// holds the memory it was given and has no file; an error is the file's.
+    pub fn insert(
+        &self,
+        row: RowId,
+        vector: &[u8],
+        level: usize,
+        scratch: &mut Scratch,
+    ) -> io::Result<bool> {
+        if !self.in_file && self.memory_used() >= self.memory_total {
+            return Ok(false);
         }
         // Held to the end: a node that raises the entry point is placed
         // alone, as nothing else would find it meanwhile.
         let shared = read(&self.entry);
         if shared.is_some_and(|e| level <= e.level) {
-            return self
-                .insert_from(*shared, row, vector, level, scratch)
-                .is_some();
+            self.insert_from(*shared, row, vector, level, scratch)?;
+            return Ok(true);
         }
         drop(shared);
         let mut alone = write(&self.entry);
-        let Some(node) = self.insert_from(*alone, row, vector, level, scratch) else {
-            return false;
-        };
-        if let Some(node) = node {
+        if let Some(node) = self.insert_from(*alone, row, vector, level, scratch)? {
             if alone.is_none_or(|e| level > e.level) {
                 *alone = Some(Entry { node, level });
             }
         }
-        true
+        Ok(true)
     }
 
-    /// `None` when there is no room, else the node added, if one was.
+    /// The node added, if one was.
     fn insert_from(
         &self,
         entry: Option<Entry>,
@@ -243,7 +342,7 @@ impl Builder {
         vector: &[u8],
         level: usize,
         scratch: &mut Scratch,
-    ) -> Option<Option<NodeId>> {
+    ) -> io::Result<Option<NodeId>> {
         let mut graph = Shared(self);
         let Ok(chosen) = choose(
             &mut graph,
@@ -255,61 +354,77 @@ impl Builder {
             scratch,
         );
         for c in &chosen[0] {
-            let near = self.node(c.node)?;
-            if *near.vector != *vector {
+            let Some(near) = self.node(c.node) else {
+                break;
+            };
+            if near.vector.values() != vector {
                 break;
             }
             let mut rows = near.rows.lock().unwrap_or_else(|e| e.into_inner());
-            if rows.len() < ELEMENT_ROWS {
-                rows.push(row);
+            let used = rows.used;
+            if let Some(place) = rows.ids.get_mut(used) {
+                *place = row;
+                rows.used += 1;
                 self.rows.fetch_add(1, Ordering::Relaxed);
-                self.memory_used.fetch_add(8, Ordering::Relaxed);
-                return Some(None);
+                return Ok(None);
             }
         }
-        let id = self.len.fetch_add(1, Ordering::AcqRel);
-        if id >= self.nodes.len() * CHUNK {
-            return None;
-        }
-        let list = |layer: usize| {
-            let mut neighbors = Vec::with_capacity(layer_m(self.params.m, layer));
-            neighbors.extend(
-                chosen[layer]
-                    .iter()
-                    .map(|c| Neighbor::new(c.node, c.distance, false)),
-            );
+        let m = self.params.m;
+        let lists: usize = (0..=level)
+            .map(|layer| Parts::size::<Neighbor>(layer_m(m, layer)))
+            .sum();
+        let size = Parts::size::<Node>(1)
+            + Parts::size::<RwLock<List>>(level)
+            + lists
+            + Parts::size::<u8>(vector.len());
+        let mut parts = Parts {
+            at: self.arena.take(size)?,
+            left: size,
+        };
+        let mut node: Room<Node> = parts.room(1);
+        let mut upper = parts.room(level);
+        let mut list = |layer: usize| {
+            let mut neighbors: Room<Neighbor> = parts.room(layer_m(m, layer));
+            for c in &chosen[layer] {
+                neighbors.push(Neighbor::new(c.node, c.distance, false));
+            }
             RwLock::new(List {
                 closer_set: false,
                 neighbors,
             })
         };
-        let node = Node {
-            rows: Mutex::new(vec![row]),
-            base: list(0),
-            upper: (1..=level).map(list).collect(),
-            vector: vector.into(),
+        let base = list(0);
+        (1..=level).for_each(|layer| upper.push(list(layer)));
+        let mut own: Room<u8> = parts.room(vector.len());
+        // SAFETY: the room has the vector's length and nothing else has it.
+        unsafe { std::ptr::copy_nonoverlapping(vector.as_ptr(), own.at.as_ptr(), vector.len()) };
+        own.used = own.len;
+        let mut ids = [0; ELEMENT_ROWS];
+        ids[0] = row;
+        node.push(Node {
+            rows: Mutex::new(Rows { used: 1, ids }),
+            base,
+            upper,
+            vector: own,
+        });
+        let id = self.len.fetch_add(1, Ordering::AcqRel) as NodeId;
+        let (group, at) = Builder::place(id);
+        let Some(places) = self.nodes.get(group) else {
+            return Err(io::Error::other("a graph has no place for more nodes"));
         };
-        let per_layer = |layer: usize| {
-            std::mem::size_of::<RwLock<List>>() + 16 + layer_m(self.params.m, layer) * 8
-        };
-        // What the allocator takes for each block is counted too.
-        let size = std::mem::size_of::<OnceLock<Node>>()
-            + 48
-            + vector.len()
-            + (0..=level).map(per_layer).sum::<usize>();
-        self.memory_used.fetch_add(size, Ordering::Relaxed);
-        let chunk =
-            self.nodes[id / CHUNK].get_or_init(|| (0..CHUNK).map(|_| OnceLock::new()).collect());
-        let set = chunk[id % CHUNK].set(node);
-        debug_assert!(set.is_ok(), "a node's place is its own");
+        let places = places.get_or_init(|| {
+            let len = FIRST << group.saturating_sub(1);
+            (0..len).map(|_| AtomicPtr::default()).collect()
+        });
+        places[at].store(node.at.as_ptr(), Ordering::Release);
+        self.memory_used.fetch_add(size + 8, Ordering::Relaxed);
         self.rows.fetch_add(1, Ordering::Relaxed);
-        let id = id as NodeId;
         for (layer, chosen) in chosen.iter().enumerate().rev() {
             for c in chosen {
                 self.connect(*c, layer, id, vector);
             }
         }
-        Some(Some(id))
+        Ok(Some(id))
     }
 
     /// `HnswUpdateConnection` in memory: `new` asks to be on `at`'s list.
@@ -319,12 +434,13 @@ impl Builder {
         };
         let lm = layer_m(self.params.m, layer);
         let mut list = write(list);
-        if list.neighbors.len() < lm {
+        if !list.neighbors.is_full() {
             list.neighbors.push(Neighbor::new(new, at.distance, false));
             return;
         }
         let mut order: Vec<(Candidate, bool)> = list
             .neighbors
+            .values()
             .iter()
             .map(|n| (n.node(), n.distance, n.closer()))
             .chain([(new, at.distance, false)])
@@ -346,7 +462,7 @@ impl Builder {
         let vectors: Vec<&[u8]> = candidates
             .iter()
             .map(|c| match self.node(c.node) {
-                Some(n) if c.node != new => &*n.vector,
+                Some(n) if c.node != new => n.vector.values(),
                 _ => vector,
             })
             .collect();
@@ -369,15 +485,35 @@ impl Builder {
         };
         let pruned = candidates[pruned].node;
         // Each candidate keeps the mark this selection gave it.
-        list.neighbors.clear();
-        list.neighbors.extend(
-            candidates
-                .iter()
-                .zip(&closer)
-                .filter(|(c, _)| c.node != pruned)
-                .map(|(c, closer)| Neighbor::new(c.node, c.distance, *closer)),
-        );
+        list.neighbors.used = 0;
+        for (c, closer) in candidates.iter().zip(&closer) {
+            if c.node != pruned {
+                list.neighbors
+                    .push(Neighbor::new(c.node, c.distance, *closer));
+            }
+        }
         list.closer_set = true;
+    }
+}
+
+impl Drop for Builder {
+    /// Where the system's locks are more than a number, they are its own.
+    fn drop(&mut self) {
+        if !std::mem::needs_drop::<RwLock<List>>() && !std::mem::needs_drop::<Mutex<Rows>>() {
+            return;
+        }
+        for place in self.nodes.iter().filter_map(OnceLock::get).flatten() {
+            let node = place.load(Ordering::Acquire);
+            if node.is_null() {
+                continue;
+            }
+            // SAFETY: a whole node, dropped once: nobody else has the builder.
+            unsafe {
+                let upper = (*node).upper.at.as_ptr();
+                (0..(*node).level()).for_each(|l| upper.add(l).drop_in_place());
+                node.drop_in_place();
+            }
+        }
     }
 }
 
@@ -394,7 +530,7 @@ impl Graph for Shared<'_> {
         out: &mut Vec<NodeId>,
     ) -> Result<(), Self::Error> {
         if let Some(list) = self.0.node(node).and_then(|n| n.list(layer)) {
-            out.extend(read(list).neighbors.iter().map(|n| n.node()));
+            out.extend(read(list).neighbors.values().iter().map(|n| n.node()));
         }
         Ok(())
     }
@@ -406,15 +542,15 @@ impl Graph for Shared<'_> {
     ) -> Result<(), Self::Error> {
         for (i, id) in nodes.iter().enumerate() {
             if let Some(ahead) = nodes.get(i + 2).and_then(|n| self.0.node(*n)) {
-                crate::distance::prefetch(&ahead.vector);
+                crate::distance::prefetch(ahead.vector.values());
             }
             if let Some(node) = self.0.node(*id) {
                 visit(
                     i,
                     Element {
-                        level: node.upper.len(),
+                        level: node.level(),
                         live: true,
-                        vector: &node.vector,
+                        vector: node.vector.values(),
                     },
                 );
             }
