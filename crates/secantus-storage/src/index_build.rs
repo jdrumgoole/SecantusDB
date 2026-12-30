@@ -514,7 +514,9 @@ impl ExtSorter {
         let path = self
             .dir
             .join(format!("extsort-index.{}-{}", self.prefix, self.runs.len()));
-        let file = std::fs::File::create(&path).map_err(io_error)?;
+        let file = secantus_core::memlimit::create_spill_file(&path).map_err(io_error)?;
+        // Before it is written, so that one cut short is removed too.
+        self.runs.push(path);
         let mut w = BufWriter::new(file);
         for k in self.buf.drain(..) {
             w.write_all(&(k.len() as u32).to_be_bytes())
@@ -522,7 +524,6 @@ impl ExtSorter {
             w.write_all(&k).map_err(io_error)?;
         }
         w.flush().map_err(io_error)?;
-        self.runs.push(path);
         self.bytes = 0;
         Ok(())
     }
@@ -1949,6 +1950,13 @@ mod tests {
             s.push(k.clone()).unwrap();
         }
         assert!(s.spilled() > 10, "{} runs", s.spilled());
+        // They hold the collection's values: only the server's user reads them.
+        #[cfg(unix)]
+        for run in &s.runs {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(run).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let mut keys = s.finish().unwrap();
         let mut got = Vec::new();
         while let Some(k) = keys.next_key().unwrap() {

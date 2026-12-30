@@ -282,6 +282,11 @@ pub(crate) struct BucketScan {
     /// The measurements still to come of a bucket too large to unpack into
     /// one buffer.
     rest: Option<crate::ts_store::Unpacked>,
+    /// The bucket `rest` is of: its `control.min` time and its fields, as
+    /// [`Buffered::mins`] and [`Buffered::fields`] give them.
+    rest_of: (i64, usize),
+    /// The fields the pipeline keeps of a measurement; `None`: all of them.
+    kept: Option<std::collections::BTreeSet<String>>,
     /// The rows earlier buffers took.
     rows_taken: usize,
 }
@@ -458,6 +463,9 @@ pub(crate) struct Buffered {
     pub sizes: Vec<usize>,
     /// Each of those buckets' `control.min` time, in milliseconds.
     pub mins: Vec<i64>,
+    /// How many fields those buckets hold beside the meta field, of the ones
+    /// the pipeline keeps.
+    pub fields: Vec<usize>,
 }
 
 impl BucketScan {
@@ -503,6 +511,8 @@ impl BucketScan {
             rows: None,
             pending: Vec::new(),
             rest: None,
+            rest_of: (0, 0),
+            kept: None,
             rows_taken: 0,
         }))
     }
@@ -607,6 +617,11 @@ impl BucketScan {
             })
         }
         names_meta(&self.filter)
+    }
+
+    /// The pipeline keeps only the fields `kept` of a measurement.
+    pub(crate) fn keep(&mut self, kept: Option<std::collections::BTreeSet<String>>) {
+        self.kept = kept;
     }
 
     /// Read the buckets in descending `_id` order.
@@ -725,6 +740,7 @@ impl BucketScan {
             buckets: 0,
             sizes: Vec::new(),
             mins: Vec::new(),
+            fields: Vec::new(),
         };
         let (mut count, mut bytes) = (0usize, 0usize);
         let by_rows = self.rows.is_some();
@@ -734,6 +750,7 @@ impl BucketScan {
             if take > 0 {
                 out.sizes.push(take);
                 out.mins.push(0);
+                out.fields.push(0);
             }
             if !self.pending.is_empty() {
                 out.exhausted = false;
@@ -798,7 +815,9 @@ impl BucketScan {
             bytes += raw.len();
             count += 1;
             out.sizes.push(out.docs.len() - before);
-            out.mins.push(self.control_min(&document));
+            self.rest_of = (self.control_min(&document), self.fields_of(&document));
+            out.mins.push(self.rest_of.0);
+            out.fields.push(self.rest_of.1);
             if self.rest.is_some() {
                 out.exhausted = false;
                 break;
@@ -873,7 +892,8 @@ impl BucketScan {
             self.take_rows(rows, out, max_bytes)?;
             if !out.docs.is_empty() {
                 out.sizes.push(out.docs.len());
-                out.mins.push(0);
+                out.mins.push(self.rest_of.0);
+                out.fields.push(self.rest_of.1);
             }
         } else if self.rest.is_none() {
             return Ok(false);
@@ -883,6 +903,16 @@ impl BucketScan {
     }
 
     /// The bucket's `control.min` time, in milliseconds.
+    /// How many fields `bucket` holds beside its meta field, of those the
+    /// pipeline keeps.
+    fn fields_of(&self, bucket: &Document) -> usize {
+        bucket.get_document("data").map_or(0, |data| {
+            data.keys()
+                .filter(|k| self.kept.as_ref().is_none_or(|kept| kept.contains(*k)))
+                .count()
+        })
+    }
+
     fn control_min(&self, bucket: &Document) -> i64 {
         bucket
             .get_document("control")
@@ -909,6 +939,7 @@ impl BucketScan {
             buckets: 0,
             sizes: Vec::new(),
             mins: Vec::new(),
+            fields: Vec::new(),
         };
         let (mut count, mut bytes) = (0usize, 0usize);
         const CHUNK: usize = 64;
@@ -919,6 +950,7 @@ impl BucketScan {
             if take > 0 {
                 out.sizes.push(take);
                 out.mins.push(0);
+                out.fields.push(0);
             }
             if !self.pending.is_empty() {
                 self.rows_taken += out.docs.len();
@@ -1031,7 +1063,9 @@ impl BucketScan {
                 bytes += raw.len();
                 count += 1;
                 out.sizes.push(out.docs.len() - before);
-                out.mins.push(self.control_min(&document));
+                self.rest_of = (self.control_min(&document), self.fields_of(&document));
+                out.mins.push(self.rest_of.0);
+                out.fields.push(self.rest_of.1);
                 if self.rest.is_some() {
                     stopped = true;
                     break;

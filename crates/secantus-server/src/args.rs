@@ -605,6 +605,18 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--setParameter" => {
                 let v = take_value("--setParameter")?;
                 if let Some((name, value)) = v.split_once('=') {
+                    // Given twice, a parameter has one value or is refused
+                    // (mongod 8.2.12, 2026-12-30).
+                    let twice = o.set_parameters.iter().flatten().any(|p| {
+                        p.split_once('=')
+                            .is_some_and(|(n, held)| n == name && held != value)
+                    });
+                    if twice {
+                        return Err(format!(
+                            "Key Value Option: setParameter has a duplicate key from the same \
+                             source: {name}"
+                        ));
+                    }
                     set_option(&mut cmd_line, &["setParameter", name], value.into());
                 }
                 o.set_parameters.get_or_insert_with(Vec::new).push(v);
