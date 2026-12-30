@@ -46,6 +46,7 @@ mod trial;
 pub(crate) mod ts_engine;
 mod union;
 
+use crate::index_bytes::Edge;
 use crate::util::{as_i64, command_error, decode_docs};
 use crate::{CommandContext, CommandError, HandlerResult, SERVER_VERSION};
 use bson::{doc, Bson, Document};
@@ -4807,9 +4808,8 @@ fn index_seek(
             })
             .collect();
     }
-    // A seek key is the KeyString of its values with a discriminator for
-    // its `kEnd`: `kExclusiveBefore` (1) sorts ahead of every entry with
-    // that key, `kExclusiveAfter` (254) behind them. A field with no
+    // A seek key is the index key of its values with an end byte that sorts
+    // it before (1) or after (254) every entry with that key. A field with no
     // bounds takes its end on the same side (measured 8.2.11, RM-827:
     // `(1, inf]` over `{a: 1, b: 1}` starts at 1 and MaxKey).
     let seek_key = |values: &[&Bson], before: bool| -> Option<Vec<u8>> {
@@ -4823,10 +4823,8 @@ fn index_seek(
             };
             parts.push((value, descending));
         }
-        let mut key = crate::key_string::encode_key(&parts, index.collation.as_ref()).ok()?;
-        key.pop();
-        key.push(if before { 1 } else { 254 });
-        Some(key)
+        let edge = if before { Edge::Before } else { Edge::After };
+        crate::index_bytes::key(&parts, edge, index.collation.as_ref()).ok()
     };
     let mut intervals = Vec::with_capacity(prefixes.len());
     for prefix in &prefixes {

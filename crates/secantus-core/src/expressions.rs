@@ -10173,7 +10173,7 @@ fn op_find_all_values_at_path(arg: &Bson, ctx: &Ctx) -> R {
 
 fn op_to_hashed_index_key(arg: &Bson, ctx: &Ctx) -> R {
     let v = eval(arg, ctx)?;
-    Ok(Bson::Int64(crate::hashed::hash64(&v, is_missing(&v))))
+    Ok(crate::hashed::operator_key((!is_missing(&v)).then_some(&v)))
 }
 
 /// `$isArray`: true iff the argument is an array.

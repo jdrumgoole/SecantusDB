@@ -1,7 +1,7 @@
 //! SecantusDB's storage layer, in Rust: mongod's storage model on WiredTiger,
 //! at store format 11 (`store_format.rs`; the layout and how it was reached:
 //! `tasks/mongod-storage-model-plan.md`), built on `secantus-wt` (the
-//! WiredTiger FFI) and `secantus-core`'s `keystring` and `sortkey` (the
+//! WiredTiger FFI) and `secantus-core`'s `index_key` and `sortkey` (the
 //! index keys, and the in-memory identity and `$sort` bytes).
 //!
 //! * `_mdb_catalog` lists each collection and its indexes with their idents,
@@ -15,7 +15,7 @@
 //!   it, with no frame around it. The RecordId is a monotonic per-insertion
 //!   counter, so iterating the table yields insertion (natural / RecordId)
 //!   order. The `_id` index (`_id_`, a table of its own, `index-<UUID>`: the
-//!   KeyString of `_id` -> the RecordId, as mongod's) resolves an `_id` to
+//!   index key of `_id` -> the RecordId, as mongod's) resolves an `_id` to
 //!   its RecordId, and every other index is a table of its own too;
 //! * inserts write the `_id` index with a non-overwriting cursor so a duplicate
 //!   `_id` surfaces as a duplicate-key error;
@@ -41,7 +41,7 @@ use bson::{Binary, Bson, Document};
 use secantus_core::collation::Collation;
 use secantus_core::deadline;
 use secantus_core::diff::compute_update_description_for;
-use secantus_core::keystring;
+use secantus_core::index_key::{self, KeyVersion};
 use secantus_core::order;
 use secantus_core::order::{with_bindata_order, BinDataOrder};
 use secantus_core::query::matches as query_matches;
@@ -72,11 +72,11 @@ pub mod share_locks;
 pub mod spill;
 
 mod adopt;
-mod implication;
 mod index_build;
 mod ixkeys;
 mod key_upgrade;
 mod lockfile;
+mod partial_cover;
 pub use lockfile::LockFileRecord;
 pub mod mdb_catalog;
 mod scan_bounds;
@@ -771,7 +771,7 @@ struct DocCursor {
     cur: Cursor,
     db: String,
     coll: String,
-    /// The table is keyed by the KeyString of `_id` (`key_format=u`) rather
+    /// The table is keyed by the index key of `_id` (`key_format=u`) rather
     /// than by an int64 RecordId.
     clustered: bool,
     /// The records' tuple headers, when there can be any.
@@ -1017,7 +1017,7 @@ fn open_doc_cursor(
 const SNAPSHOT_UNAVAILABLE: i32 = -246;
 
 /// The ident `(db, coll)`'s documents live in, as `session` sees it, and
-/// whether the collection is clustered (its table keyed by the KeyString of
+/// whether the collection is clustered (its table keyed by the index key of
 /// `_id`).
 fn placement_ident(
     session: &Session,
@@ -1090,7 +1090,7 @@ fn place_new_collection(
     };
     if coll_config.is_empty() {
         let cfg = if clustered {
-            // Keyed by the KeyString of `_id`, zstd for a time-series
+            // Keyed by the index key of `_id`, zstd for a time-series
             // collection's buckets (measured, mongod 8.2.11).
             mdb_catalog::clustered_collection_table_cfg(mdb_catalog::is_buckets_collection(coll))
         } else {
@@ -1298,7 +1298,7 @@ fn make_index_table(
         None => String::new(),
     };
     let own = mdb_catalog::wired_tiger_config_string(spec.get("storageEngine"));
-    let v0 = ixkeys::keystring_version(spec) == keystring::Version::V0;
+    let v0 = ixkeys::key_version(spec) == KeyVersion::One;
     let cfg =
         mdb_catalog::index_table_cfg(unique, v0, &defaults, Some(&own), !store.data_nonlogged);
     create_user_configured_table(
@@ -1538,9 +1538,9 @@ pub struct IndexRow {
 /// One entry as [`Storage::index_keys_page`] reads it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexKeyRow {
-    /// The KeyString of the entry's values with its end byte, no RecordId.
+    /// The index key of the entry's values with its end byte, no RecordId.
     pub key: Vec<u8>,
-    /// The values, as the KeyString and its TypeBits hold them (a collated
+    /// The values as mongod reads them back from the key (`misread`; a collated
     /// index's strings are the collation's sort keys).
     pub values: Vec<Bson>,
     pub rid: RecordId,
@@ -1662,7 +1662,7 @@ fn index_build_chunks(entries: &[EntryKey]) -> Vec<&[EntryKey]> {
     let mut out = Vec::new();
     let (mut start, mut bytes) = (0usize, 0usize);
     for (i, e) in entries.iter().enumerate() {
-        let size = e.key.len() + e.type_bits.len();
+        let size = e.key.len() + e.note.len();
         if i > start
             && (i - start >= INDEX_BUILD_CHUNK_MAX_ENTRIES
                 || bytes + size > INDEX_BUILD_CHUNK_MAX_BYTES)
@@ -1683,8 +1683,8 @@ fn index_build_chunks(entries: &[EntryKey]) -> Vec<&[EntryKey]> {
 struct IndexPlan {
     /// The catalog row.
     payload: Vec<u8>,
-    /// Every entry: the KeyString of its values with the document's
-    /// RecordId, and the TypeBits.
+    /// Every entry: the index key of its values with the document's
+    /// RecordId, and the type note.
     entries: Vec<EntryKey>,
 }
 
@@ -2533,7 +2533,7 @@ const RANGE_OPS: &[&str] = &["$eq", "$gt", "$gte", "$lt", "$lte", "$in"];
 /// operator is in `RANGE_OPS`.
 ///
 /// A range bounded by a document or an array is answered from bounds too:
-/// the entries are KeyStrings, which order a document or an array by value,
+/// the entries are index keys, which order a document or an array by value,
 /// so byte bounds are value bounds for every type. (An order by raw BSON
 /// leads with a little-endian LENGTH, so with an index on `x`,
 /// `find({x: {$gt: [1, 2, 3]}})` would drop `{x: [9]}`; measured against
@@ -2633,14 +2633,14 @@ struct IndexDesc {
     /// The collection is clustered (a duplicate key is reported as
     /// mongod reports one on a clustered collection's key).
     clustered: bool,
-    /// The collection's table is keyed by the KeyString of `_id`, so an entry
+    /// The collection's table is keyed by the index key of `_id`, so an entry
     /// of this index ends in that as its RecordId.
     rid_bytes: bool,
     /// The BinData order this index's keys are written in (see
     /// [`BINDATA_ORDER_OPT`]).
     key_order: BinDataOrder,
-    /// The KeyString version its entries are keyed in (V0 for `v: 1`).
-    ks_version: keystring::Version,
+    /// The format its entries are keyed in (`One` for `v: 1`).
+    key_version: KeyVersion,
 }
 
 impl IndexDesc {
@@ -2659,11 +2659,11 @@ impl IndexDesc {
         })
     }
 
-    /// How this index's values become the KeyString its entries are keyed by.
+    /// How this index's values become its entries' keys.
     fn shape(&self) -> KeyShape {
         let shape = KeyShape::new(&self.key_spec, self.collation.clone(), self.key_order)
             .clustered(self.rid_bytes)
-            .version(self.ks_version);
+            .version(self.key_version);
         match &self.wildcard {
             Some(w) => shape.wildcard_at(w.at),
             None => shape,
@@ -2845,7 +2845,7 @@ struct IdIndex {
     /// The table's URI, for a write conflict's cause.
     uri: String,
     /// A clustered collection has no `_id_` table: its documents' own table,
-    /// keyed by the KeyString of `_id`, answers for it.
+    /// keyed by the index key of `_id`, answers for it.
     clustered: Option<DocCursor>,
 }
 
@@ -2896,8 +2896,8 @@ impl IdIndex {
     }
 
     /// The RecordId a clustered collection gives the document with this
-    /// `_id`: the KeyString of `_id` (under the collection's collation),
-    /// with no end byte and no TypeBits, as mongod's `keyForObj` makes it.
+    /// `_id`: the index key of `_id` (under the collection's collation),
+    /// with no end byte and no type note, as on mongod.
     fn cluster_key(&self, id: &Bson) -> Result<RecordId> {
         let key = self
             .shape
@@ -4521,7 +4521,7 @@ fn index_desc_from(name: String, key_spec: Document, opts: &Document) -> IndexDe
         clustered: false,
         rid_bytes: false,
         key_order: index_bindata_order(opts),
-        ks_version: ixkeys::keystring_version(opts),
+        key_version: ixkeys::key_version(opts),
     }
 }
 
@@ -4599,7 +4599,7 @@ fn geo_key_problem(doc: &Document, descs: &[IndexDesc], walk: bool) -> Option<(i
 }
 
 /// Why a hashed index cannot hold `doc`: one of the index's key fields holds
-/// an array (mongod's `ExpressionKeysPrivate::getHashKeys`, code 16766).
+/// an array (code 16766).
 /// The check is of every key field in order, the ascending ones of a
 /// compound hashed index too (measured 8.2.11, 2026-11-23). `None` when the
 /// index is not hashed or the document is fine.
@@ -4608,7 +4608,7 @@ fn hashed_array_problem(doc: &Document, key_spec: &Document) -> Option<String> {
         return None;
     }
     key_spec.keys().find_map(|field| {
-        secantus_core::hashed::array_along_path(doc, field).map(|at| {
+        secantus_core::hashed::array_on_path(doc, field).map(|at| {
             format!("Error: hashed indexes do not currently support array values. Found array at path: {at}")
         })
     })
@@ -4629,18 +4629,15 @@ fn wildcard_array_problem(doc: &Document, key_spec: &Document) -> Option<String>
         .map(|f| format!("field {f} cannot be indexed as an array (multikey)"))
 }
 
-/// Why mongod's B-tree key generator cannot make the keys of `doc` for an
-/// ordinary index: two key fields reaching two different arrays (171, `cannot
-/// index parallel arrays [b] [a]`), or a positional component that is also a
-/// key of an array element (16746). The walk is `BtreeKeyGenerator::
-/// _getKeysWithArray`, which `secantus_core::key_walk_refusal` ports; a sort
-/// shares it.
+/// Why mongod refuses to key `doc` in an ordinary index: two key fields
+/// reaching two different arrays (171, `cannot index parallel arrays [b]
+/// [a]`), or a positional component that is also a key of an array element
+/// (16746): [`secantus_core::array_keys::refusal`].
 ///
-/// Only an index made of plain ascending / descending fields is generated by
-/// it: a hashed index refuses an array outright (16766, [`hashed_array_problem`]),
+/// Only an index made of plain ascending / descending fields is keyed so: a hashed index refuses an array outright (16766, [`hashed_array_problem`]),
 /// a 2dsphere / 2d index takes the arrays of its other fields as they come
 /// (measured 8.2.11, 2026-12-10: `{loc: "2dsphere", a: 1, b: 1}` indexes
-/// `{a: [1, 2], b: [1, 2]}`), and a wildcard index has its own generator.
+/// `{a: [1, 2], b: [1, 2]}`), and a wildcard index its own way.
 /// A field alone cannot meet two arrays, so one without a dot is not walked.
 fn key_walk_problem(doc: &Document, key_spec: &Document) -> Option<(i32, String)> {
     if !key_spec.iter().all(|(f, v)| {
@@ -4657,14 +4654,8 @@ fn key_walk_problem(doc: &Document, key_spec: &Document) -> Option<(i32, String)
         return None;
     }
     let paths: Vec<&str> = key_spec.keys().map(String::as_str).collect();
-    match secantus_core::key_walk_refusal(doc, &paths)? {
-        secantus_core::KeyWalkRefusal::Parallel { found, first } => {
-            Some((171, secantus_core::parallel_arrays_message(found, first)))
-        }
-        secantus_core::KeyWalkRefusal::Ambiguous(part, items) => {
-            Some((16746, secantus_core::ambiguous_sort_message(part, items)))
-        }
-    }
+    let refusal = secantus_core::array_keys::refusal(doc, &paths)?;
+    Some(secantus_core::index_keys::index_refusal(&refusal))
 }
 
 /// An index build that met a document it cannot index, after `scanned` it
@@ -4739,16 +4730,16 @@ fn multikey_components(doc: &Document, key_spec: &Document) -> Vec<Vec<String>> 
             })
             .collect()
     } else {
-        match secantus_core::btree_keys(doc, &fields, false) {
-            Ok(keys) => keys.multikey,
-            // A document the generator refuses, held by an index all the
+        match secantus_core::array_keys::keys(doc, &fields, false) {
+            Ok(keys) => keys.spread,
+            // A document mongod refuses, held by an index all the
             // same ([`combined_keys`]): each path on its own.
             Err(_) => fields
                 .iter()
                 .map(|field| {
-                    secantus_core::btree_keys(doc, std::slice::from_ref(field), false)
+                    secantus_core::array_keys::keys(doc, std::slice::from_ref(field), false)
                         .ok()
-                        .and_then(|mut k| k.multikey.pop())
+                        .and_then(|mut k| k.spread.pop())
                         .unwrap_or_default()
                 })
                 .collect(),
@@ -5374,7 +5365,7 @@ fn doc_makes_multikey(doc: &Document, key_spec: &Document) -> bool {
 }
 
 /// All byte-keys `doc` contributes to an index under `key_spec`: mongod's
-/// (`BtreeKeyGenerator`, `secantus_core::btree_keys`). Fields that share an
+/// (`secantus_core::array_keys`). Fields that share an
 /// array are keyed element by element, never combined across elements.
 /// Mirrors `storage._index_key_variants`.
 #[cfg(test)]
@@ -5397,7 +5388,7 @@ fn index_key_variants_c(
 
 /// The keys `doc` contributes to an index, each as its sort-key bytes (what
 /// uniqueness claims and in-memory comparisons are keyed by) and as the
-/// values it is made of, one per key field (what the index's KeyString is
+/// values it is made of, one per key field (what the index key is
 /// built from).
 fn index_key_values_c(
     doc: &Document,
@@ -5432,9 +5423,9 @@ fn index_key_values_c(
         })
         .collect();
     let combined;
-    let tuples: Vec<Vec<&Bson>> = match secantus_core::btree_keys(doc, &paths, sparse) {
+    let tuples: Vec<Vec<&Bson>> = match secantus_core::array_keys::keys(doc, &paths, sparse) {
         Ok(keys) => keys.keys,
-        // Two different arrays, which mongod's generator refuses: an index
+        // Two different arrays, which mongod refuses: an index
         // still holds a row the PostgreSQL server wrote, whose array columns
         // are values, under every combination -- or the write is refused.
         Err(_) => {
@@ -5573,89 +5564,24 @@ fn is_op_doc(v: &Bson) -> bool {
     matches!(v, Bson::Document(d) if !d.is_empty() && d.keys().all(|k| k.starts_with('$')))
 }
 
-/// Does a single query constraint `(qop, qv)` guarantee the partial bound
-/// `(pop, pv)`? Comparison uses `encode_value` so it follows MongoDB's
-/// cross-type BSON sort order. Returns `false` for any pairing it can't prove
-/// (soundness over completeness). Mirrors `storage._op_implies_bound`.
-/// The BSON comparison bracket of an `encode_value` result.
-///
-/// `sortkey`'s layout is `<rank_byte><payload>`, so the leading byte IS the type
-/// rank — and the numeric types deliberately share one, exactly like mongod's
-/// "numbers compare with numbers" bracket.
-fn type_bracket(encoded: &[u8]) -> i16 {
-    encoded.first().map_or(-1, |b| i16::from(*b))
+/// Whether an index partial on `partial` holds every document `query` can match,
+/// under the collation of the query in hand. An index of another collation is
+/// kept from the planner before this is asked.
+pub fn query_implies_partial(query: &Document, partial: &Document) -> bool {
+    struct Engine;
+    impl partial_cover::Values for Engine {
+        fn compare(&self, a: &Bson, b: &Bson) -> std::cmp::Ordering {
+            secantus_core::order::cmp(a, b)
+        }
+        fn matches(&self, doc: &Document, filter: &Document) -> bool {
+            // A filter that cannot be evaluated proves nothing.
+            query_matches(doc, filter, &Vars::new(), None).unwrap_or(false)
+        }
+    }
+    let _collated =
+        with_query_collation(|c| c.map(|c| secantus_core::collation::activate(Some(c))));
+    partial_cover::covers(query, partial, &Engine)
 }
-
-fn op_implies_bound(qop: &str, qv: &Bson, pop: &str, pv: &Bson) -> bool {
-    let (a, b) = match (
-        sortkey::encode_value(qv, None),
-        sortkey::encode_value(pv, None),
-    ) {
-        (Ok(a), Ok(b)) => (a, b),
-        _ => return false,
-    };
-    // The range operators are TYPE-BRACKETED: `{b: {$gt: 0}}` matches numbers
-    // greater than zero and NOTHING of another type, even though a string sorts
-    // above every number in BSON order. Comparing across brackets is what a
-    // plain `encode_value` byte compare does, and it made this claim that
-    // `{b: "x"}` implies `{b: {$gt: 0}}` — so a partial index on that filter was
-    // used for a query whose matching documents it does not contain, and
-    // `find({a: 5, b: "x"})` returned NOTHING. Measured against mongod 8.2.11;
-    // the Python server carried the same bug (`storage._op_implies_bound`).
-    // NaN satisfies NO range comparison -- `{b: {$lte: 1.5}}` and even
-    // `{b: {$gte: -Infinity}}` exclude it -- but it IS equal to itself, so
-    // `{b: NaN}` matches. The byte compare cannot see that: NaN's sort key
-    // orders below every number, so this concluded `{b: NaN}` implies
-    // `{b: {$lte: 1.5}}`, used a partial index that does not contain the
-    // document, and `find({b: NaN})` returned NOTHING where a collection scan
-    // and mongod both return it. Silent data loss on BOTH servers; measured
-    // 8.2.11, 2026-09-03.
-    //
-    // The type bracket below does NOT catch it -- NaN is inside the numeric
-    // bracket, and that comment's "within one bracket the byte compare is
-    // exactly right" has this one exception.
-    if pop != "$eq"
-        && (secantus_core::query::is_nan_bson(qv) || secantus_core::query::is_nan_bson(pv))
-    {
-        return false;
-    }
-    if pop != "$eq" && type_bracket(&a) != type_bracket(&b) {
-        return false;
-    }
-    // Documents and arrays need no refusal of their own here: KeyStrings
-    // order them by value like every other type, so the bracket check above
-    // is the whole story.
-    let (le, lt, ge, gt, eq) = (a <= b, a < b, a >= b, a > b, a == b);
-    match pop {
-        // query upper-bounds the field; need its max <= / < pv.
-        "$lte" | "$lt" => match qop {
-            "$eq" | "$lte" => {
-                if pop == "$lte" {
-                    le
-                } else {
-                    lt
-                }
-            }
-            "$lt" => le, // a < qv <= pv => a < pv => a <= pv (and a < pv for $lt)
-            _ => false,
-        },
-        "$gte" | "$gt" => match qop {
-            "$eq" | "$gte" => {
-                if pop == "$gte" {
-                    ge
-                } else {
-                    gt
-                }
-            }
-            "$gt" => ge,
-            _ => false,
-        },
-        "$eq" => qop == "$eq" && eq,
-        _ => false,
-    }
-}
-
-pub use implication::query_implies_partial;
 
 /// `(field, direction)` if `sort` is a single `±1` field (not operator-prefixed),
 /// else `(None, 0)`. Mirrors `storage._single_sort_spec`.
@@ -5787,18 +5713,12 @@ fn sort_key(
 }
 
 /// The refusal mongod raises for a document it cannot build a sort key for --
-/// see [`secantus_core::sort_key_refusal`] for the measured rule. Shared
+/// see [`secantus_core::array_keys::refusal`] for the rule. Shared
 /// with the aggregation `$sort` stage so the two sort paths cannot drift.
 fn sort_key_refusal(doc: &Document, spec: &[(String, i32)]) -> Option<StorageError> {
     let paths: Vec<&str> = spec.iter().map(|(f, _)| f.as_str()).collect();
-    let (code, errmsg) = match secantus_core::sort_key_refusal(doc, &paths)? {
-        secantus_core::SortKeyRefusal::ParallelArrays => {
-            (2, secantus_core::PARALLEL_ARRAYS_MESSAGE.to_string())
-        }
-        secantus_core::SortKeyRefusal::Ambiguous(part, items) => {
-            (16746, secantus_core::ambiguous_sort_message(part, items))
-        }
-    };
+    let refusal = secantus_core::array_keys::refusal(doc, &paths)?;
+    let (code, errmsg) = secantus_core::index_keys::sort_refusal(&refusal);
     Some(StorageError::QueryError {
         code,
         errmsg,
@@ -11887,8 +11807,8 @@ impl Storage {
             .and_then(|entry| entry.get_str("ident").ok().map(mdb_catalog::table_uri)))
     }
 
-    /// Index `name`'s entries as the table holds them: each key (the KeyString
-    /// of the entry's values with its RecordId) and its value (the TypeBits),
+    /// Index `name`'s entries as the table holds them: each key (the index key
+    /// of the entry's values with its RecordId) and its value (the type note),
     /// in the table's order. For tests of the on-disk layout.
     #[doc(hidden)]
     pub fn index_table_rows(
@@ -16402,9 +16322,9 @@ impl Storage {
                         }
                         continue;
                     }
-                    // So is a Decimal128 under a `v: 1` index, whose KeyString
+                    // So is a Decimal128 under a `v: 1` index, whose index key
                     // V0 cannot hold one (mongod's UnsupportedFormat, 12).
-                    if self.keystring_v0_problem(doc, &descs)? {
+                    if self.decimal_in_version_one(doc, &descs)? {
                         let mut e = Document::new();
                         e.insert("index", index as i32);
                         e.insert("code", 12i32);
@@ -19113,8 +19033,8 @@ impl Storage {
             // multikey so the regular (numeric) pickers skip it.
             stored_options.insert("multikey", Bson::Boolean(true));
             let mut out: Vec<EntryKey> = Vec::new();
-            let shape = KeyShape::new(key_spec, None, build_order)
-                .version(ixkeys::keystring_version(options));
+            let shape =
+                KeyShape::new(key_spec, None, build_order).version(ixkeys::key_version(options));
             let mut flat_paths: Vec<Vec<String>> = vec![Vec::new(); key_spec.len()];
             let rows = self.scan_docs(session, db, coll)?;
             for (scanned, (rid, blob)) in rows.into_iter().enumerate() {
@@ -19164,8 +19084,8 @@ impl Storage {
                 .entry("2dsphereIndexVersion".to_string())
                 .or_insert(Bson::Int32(3));
             let mut out: Vec<EntryKey> = Vec::new();
-            let shape = KeyShape::new(key_spec, None, build_order)
-                .version(ixkeys::keystring_version(options));
+            let shape =
+                KeyShape::new(key_spec, None, build_order).version(ixkeys::key_version(options));
             let mut multikey = false;
             let mut sphere_paths: Vec<Vec<String>> = vec![Vec::new(); key_spec.len()];
             let rows = self.scan_docs(session, db, coll)?;
@@ -19232,7 +19152,7 @@ impl Storage {
             let mut entries: Vec<EntryKey> = Vec::new();
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
             let shape = KeyShape::new(key_spec, key_coll.clone(), build_order)
-                .version(ixkeys::keystring_version(options));
+                .version(ixkeys::key_version(options));
             for (scanned, (rid, blob)) in self.scan_docs(session, db, coll)?.into_iter().enumerate()
             {
                 // The scan itself polls, but building the entries is per-document
@@ -20473,7 +20393,7 @@ impl Storage {
         Ok(rid.as_long().unwrap_or(0))
     }
 
-    /// The shape of `(db, coll)`'s `_id_` keys: the KeyString of `_id` under
+    /// The shape of `(db, coll)`'s `_id_` keys: the index key of `_id` under
     /// the collection's default collation, which is what mongod's `_id_`
     /// index takes (an `_id` the collation calls equal to another is a
     /// duplicate), in mongod's BinData order.
@@ -20530,7 +20450,7 @@ impl Storage {
         id: &Bson,
     ) -> Result<RecordId> {
         if ix.clustered.is_some() {
-            // The RecordId is `_id`'s own KeyString: a document that has the
+            // The RecordId is `_id`'s own index key: a document that has the
             // key already is the duplicate (the row insert that follows
             // raises a write conflict for one a racing writer has made).
             let rid = ix.cluster_key(id)?;
@@ -20545,8 +20465,8 @@ impl Storage {
         self.write_nat_entry_at(session, ix, db, coll, id, &recordid)
     }
 
-    /// The `_id_` entry of `id`, held by `recordid`: `_id`'s KeyString as
-    /// the key, the RecordId and TypeBits as the value, inserted with
+    /// The `_id_` entry of `id`, held by `recordid`: `_id`'s index key as
+    /// the key, the RecordId and type note as the value, inserted with
     /// `overwrite=false` so a key another document holds is a duplicate (the
     /// way mongod's `WiredTigerIdIndex::_insert` finds one).
     fn write_nat_entry_at(
@@ -21033,9 +20953,9 @@ impl Storage {
     ///
     /// A unique index's keys are claimed BEFORE any entry is written, so a
     /// rejected claim leaves nothing behind ([`Self::claim_unique_key`]).
-    /// Whether a `v: 1` index (KeyString V0) would key a Decimal128 of
-    /// `doc`, which V0 cannot encode.
-    fn keystring_v0_problem(&self, doc: &Document, descs: &[IndexDesc]) -> Result<bool> {
+    /// Whether a `v: 1` index would key a Decimal128 of `doc`, which that
+    /// format cannot hold.
+    fn decimal_in_version_one(&self, doc: &Document, descs: &[IndexDesc]) -> Result<bool> {
         fn has_decimal(v: &Bson) -> bool {
             match v {
                 Bson::Decimal128(_) => true,
@@ -21045,7 +20965,7 @@ impl Storage {
             }
         }
         for desc in descs {
-            if desc.ks_version != keystring::Version::V0
+            if desc.key_version != KeyVersion::One
                 || desc.geo_2d.is_some()
                 || desc.geo_sphere.is_some()
                 || !self.doc_in_partial(doc, desc)?
@@ -21114,7 +21034,7 @@ impl Storage {
     /// the RecordId in their key (so two documents with one value hold two
     /// keys and WiredTiger itself would not tell them apart):
     ///
-    /// 1. insert the KeyString of the value alone (the prefix key) with
+    /// 1. insert the index key of the value alone (the prefix key) with
     ///    `overwrite=false` -- WiredTiger refuses it to a transaction that
     ///    meets another's write of it, committed after the snapshot or still
     ///    open, which a read of the snapshot cannot see -- then remove it
@@ -21402,7 +21322,7 @@ impl Storage {
     ) -> Result<()> {
         cur.reset()?;
         cur.set_key_u(&entry.key);
-        cur.set_value_u(&entry.type_bits);
+        cur.set_value_u(&entry.note);
         match cur.insert() {
             Ok(()) => {
                 self.sizes.adjust(
@@ -21934,7 +21854,7 @@ impl Storage {
                 clustered,
                 rid_bytes: clustered,
                 key_order: BinDataOrder::Format4,
-                ks_version: keystring::Version::V1,
+                key_version: KeyVersion::Two,
             }),
         )
     }
@@ -22044,7 +21964,7 @@ impl Storage {
     }
 
     /// Every index-entry key of `(db, coll)`, with its index's name: the
-    /// keys (KeyString and RecordId) of each index table the placement lists.
+    /// keys (index key and RecordId) of each index table the placement lists.
     fn collect_entry_rows(
         &self,
         session: &Session,
@@ -22355,7 +22275,7 @@ impl Storage {
     }
 
     /// Introspection: the entries of index `name` as `(key, RecordId)` in the
-    /// index table's order, where `key` is the KeyString of the entry's values
+    /// index table's order, where `key` is the index key of the entry's values
     /// with its end byte (the RecordId, which is also at the end of the stored
     /// key, taken off). Primarily for tests and explain-style inspection.
     pub fn index_entries(&self, db: &str, coll: &str, name: &str) -> Result<Vec<(Vec<u8>, i64)>> {
@@ -22370,7 +22290,7 @@ impl Storage {
         let mut out = Vec::new();
         while scan.next()? {
             let key = scan.get_key_u()?;
-            if let Ok((prefix, rid)) = keystring::without_record_id_long_at_end(&key) {
+            if let Ok((prefix, rid)) = index_key::split_number_id(&key) {
                 out.push((prefix.to_vec(), rid));
             }
         }
@@ -22630,7 +22550,7 @@ impl Storage {
     /// documents in RecordId order and its indexes' entries, the rows
     /// `records_after` / `index_entries_from` read. Not a table a read
     /// overlay covers or a time-series collection. A clustered collection
-    /// streams by its `_id` KeyString RecordIds (RM-819), and the oplog by
+    /// streams by its RecordIds, the `_id` keys (RM-819), and the oplog by
     /// its entries' `ts` (RM-1048).
     pub fn can_stream(&self, db: &str, coll: &str) -> Result<bool> {
         if self.is_oplog_rs(db, coll) {
@@ -22780,7 +22700,7 @@ impl Storage {
     /// `COMPOUND_SEP` (`raw`), its RecordId, and `resume`, the position just
     /// after it: where a streaming cursor's last batch left it, on this
     /// call's snapshot. The entries are decoded from the index table's
-    /// KeyStrings (`keystring::to_bson`); an index with a collation holds
+    /// index keys (`index_key::read_fields`); an index with a collation holds
     /// the collation's sort keys in place of its strings, so those are what
     /// `raw` is made of.
     ///
@@ -22788,7 +22708,7 @@ impl Storage {
     /// `from` (before `Resume`).
     ///
     /// The `_id` index (`_id_`) is read as any other: its table holds the
-    /// KeyString of `_id` as the key and the RecordId and TypeBits as the
+    /// index key of `_id` as the key and the RecordId and type note as the
     /// value, and no other document shares a key, so a resumed scan goes
     /// past the key it resumes from.
     #[allow(clippy::too_many_arguments)]
@@ -22854,7 +22774,7 @@ impl Storage {
             let key = cur.get_key_u()?;
             let value = cur.get_value_u()?;
             // An `_id_` entry holds its RecordId in the value, any other the
-            // TypeBits only (and the RecordId at the end of its key).
+            // type note only (and the RecordId at the end of its key).
             let (values, rid) = if is_id {
                 let (id, rid) = shape.decode_id(&key, &value)?;
                 (vec![id], RecordId::Long(rid))
@@ -22924,6 +22844,10 @@ impl Storage {
                     })?;
                     (key.to_vec(), values, rid)
                 };
+                let values = values
+                    .into_iter()
+                    .map(|v| index_key::misread(&v).unwrap_or(v))
+                    .collect();
                 keys.push(IndexKeyRow {
                     key,
                     values,
@@ -27925,7 +27849,7 @@ impl Storage {
         self.bounded_id_keys(session, db, coll, idx, value)
     }
 
-    /// The KeyString shape of index `name` of `(db, coll)`.
+    /// The key shape of index `name` of `(db, coll)`.
     fn index_shape(&self, session: &Session, db: &str, coll: &str, name: &str) -> Result<KeyShape> {
         let descs = self.index_descs_cached(session, db, coll)?;
         descs
@@ -28102,9 +28026,9 @@ impl Storage {
         Ok(out)
     }
 
-    /// Read index `name` over `spans` (KeyString bytes, from
+    /// Read index `name` over `spans` (key bytes, from
     /// [`scan_bounds::to_key_spans`]) of one column, each behind `prefix` (the
-    /// KeyString of the equality columns before it in a compound index;
+    /// index key of the equality columns before it in a compound index;
     /// empty for a leading column).
     /// The RecordIds come in entry order, span after span. Also whether that
     /// is the order of the values: not once a key that does not sort where
@@ -28251,7 +28175,7 @@ impl Storage {
         if let Some(docs) = &ix.clustered {
             // The spans are those of `_id_` entries (a key and its end byte),
             // which a clustered collection's rows are read as: its table is
-            // keyed by the KeyString alone, so a row's entry key is that and
+            // keyed by the index key alone, so a row's entry key is that and
             // the end byte.
             let Some(spans) = scan_bounds::to_key_spans(&bounds, 1, &ix.shape, 0) else {
                 return Ok(None);
@@ -29199,11 +29123,11 @@ fn create_spec_order(options: &Document) -> Bson {
 }
 
 /// An index's spec version as its catalog row records it: 1 for a `v: 1`
-/// index, keyed in KeyString V0, else 2.
+/// index, else 2.
 pub(crate) fn spec_version(options: &Document) -> i32 {
-    match ixkeys::keystring_version(options) {
-        keystring::Version::V0 => 1,
-        keystring::Version::V1 => 2,
+    match ixkeys::key_version(options) {
+        KeyVersion::One => 1,
+        KeyVersion::Two => 2,
     }
 }
 
@@ -29340,7 +29264,7 @@ fn ensure_collection(store: &Storage, session: &Session, db: &str, coll: &str) -
 }
 
 /// [`ensure_collection`] for a collection that is `clustered` when it has to
-/// be made: its documents' table is keyed by the KeyString of `_id`, and it
+/// be made: its documents' table is keyed by the index key of `_id`, and it
 /// has no `_id_` table.
 fn ensure_collection_as(
     store: &Storage,
@@ -29496,7 +29420,7 @@ fn meta_filter_on_buckets(filter: &Document, meta: &str) -> Document {
     out
 }
 
-/// Whether the collection is clustered: its table is keyed by the KeyString
+/// Whether the collection is clustered: its table is keyed by the index key
 /// of `_id`, and it has no `_id_` table. Read from the collection's
 /// placement, which a transaction's own create is in before it commits.
 fn is_clustered(session: &Session, db: &str, coll: &str) -> Result<bool> {
@@ -30283,7 +30207,7 @@ fn pre_image_record_by_id(session: &Session, id: &Document) -> Result<Option<Vec
 /// (`changeStreamOptions.preAndPostImages`'s `expireAfterSeconds`).
 /// Returns how many went.
 /// The key a walk of `config.system.preimages` resumes at past the run of
-/// the collection whose pre-image has key `rid`: the KeyString of its `_id`
+/// the collection whose pre-image has key `rid`: the index key of its `_id`
 /// begins `{nsUUID: <16 bytes>`, 27 bytes (object, BinData, the field name
 /// and the value with its length and subtype), so the next run is at the
 /// successor of those. `None` at the end of the table.
@@ -32045,7 +31969,7 @@ mod tests {
     }
 
     /// A document `_id` is unique by value, as mongod's: the `_id_` index
-    /// keys it by KeyString, where `{a: 1}`, `{a: 1.0}` and `{a: 1i64}` are
+    /// keys it by index key, where `{a: 1}`, `{a: 1.0}` and `{a: 1i64}` are
     /// one key. It is no claim of its own to take or to lose: the key is the
     /// entry of the document that holds it, so deleting that document frees
     /// the value, and a reopen keeps the answer.
@@ -32784,7 +32708,7 @@ mod tests {
                 .entry(&[Bson::Int32(99)], &RecordId::Long(12345))
                 .unwrap();
             entries.set_key_u(&stray.key);
-            entries.set_value_u(&stray.type_bits);
+            entries.set_value_u(&stray.note);
             entries.insert().unwrap();
             let id_table = index_table_of(&session, "app", "t", ID_INDEX_NAME)
                 .unwrap()
@@ -33639,17 +33563,13 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_is_the_keystring_then_the_recordid() {
-        // `KeyString(values) + RecordId`, the TypeBits as the value.
+    fn an_entry_is_the_index_key_then_the_record_id() {
+        // The values' key and the record id; the type note as the value.
         let shape = KeyShape::new(&doc! {"k": 1i32}, None, BinDataOrder::Mongod);
         let entry = shape.entry(&[Bson::Int32(7)], &RecordId::Long(1)).unwrap();
-        let mut b =
-            keystring::Builder::new(keystring::Version::V1, keystring::Ordering::all_ascending());
-        b.append_bson_element(&Bson::Int32(7)).unwrap();
-        b.append_record_id_long(1).unwrap();
-        let (key, tb) = b.finish().unwrap();
-        assert_eq!(entry.key, key);
-        assert_eq!(entry.type_bits, tb.serialize());
+        // 7 is `2b` and twice its value; the record id 1 is `00 08`.
+        assert_eq!(entry.key, [0x2b, 0x0e, 0x04, 0x00, 0x08]);
+        assert!(entry.note.is_empty());
         assert_eq!(
             ixkeys::entry_rid(&entry.key, false),
             Some(RecordId::Long(1))

@@ -2044,9 +2044,9 @@ fn transform_options(spec: &Spec, start: Timestamp) -> Document {
 }
 
 /// The time a resume token resumes from: its `clusterTime`, the first
-/// element of its KeyString.
+/// field of the key it is.
 fn token_time(token: &Document) -> Option<Timestamp> {
-    crate::resume_keystring::cluster_time(token)
+    secantus_core::resume_token::leading_time(token)
 }
 
 /// The stages after the read, as mongod lists them: the user's `$match`es
@@ -2294,10 +2294,16 @@ pub(super) fn reply(
     let (start, token, from_seq) = match (spec.resume(), raw.get_timestamp("startAtOperationTime"))
     {
         (Some((_, token)), _) => {
-            let from_seq = match storage.resume_token_info(token) {
-                Some(info) if info.event && !info.from_invalidate => info.position - 1,
-                Some(info) => info.position,
-                None => storage.oplog_tail_seq(),
+            let from_seq = match secantus_core::engine_text::read_resume_token(token) {
+                Ok(t) => {
+                    let at = crate::storage::ts_position(t.time);
+                    if t.event && !t.from_invalidate {
+                        at - 1
+                    } else {
+                        at
+                    }
+                }
+                Err(_) => storage.oplog_tail_seq(),
             };
             (
                 token_time(token).unwrap_or(Timestamp {

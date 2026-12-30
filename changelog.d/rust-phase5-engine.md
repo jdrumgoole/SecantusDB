@@ -24,9 +24,8 @@ mongod's own error, and the `Slow query` log line names the plan.
   to a FIFO model through resizing updates, deletes, `collMod`, rename, drop,
   reopen and concurrent writers).
 - Fixes RM-075 in part (tests/backlog/test_rm_057_084.py::test_undecodable_resume_token_errors):
-  a resume token that is not this server's gets mongod's KeyString-decoder
-  error (15, 50811, 50816, 40649, 50796, ... ; 37 shapes measured), from a
-  transcription of mongod 8.2's decoder (`secantus-commands/src/resume_keystring.rs`).
+  a resume token that is not this server's gets mongod's error (15, 50811,
+  50816, 40649, 50796, ... ; 37 shapes measured).
 - Fixes RM-078 (tests/backlog/test_rm_057_084.py::test_resume_token_not_found_message_names_the_event_found,
   tests/backlog/test_rm_057_084.py::test_transaction_event_uid_hashes_the_user):
   a 280 `resume token was not found` names the token of the event found in

@@ -1,6 +1,6 @@
 //! A clustered collection as mongod 8.2.11 keeps it (storage-model plan,
-//! phase 5): its table is keyed by the KeyString of `_id` (`key_format=u`, no
-//! TypeBits and no end byte), its value is the document alone, and it has no
+//! phase 5): its table is keyed by the index key of `_id` (`key_format=u`, no
+//! type note and no end byte), its value is the document alone, and it has no
 //! `_id_` table. A time-series collection's buckets and
 //! `config.system.preimages` are clustered the same way; the buckets' table
 //! is zstd-compressed, as mongod makes it.

@@ -1,13 +1,14 @@
 //! Every secondary index is a WiredTiger table of its own, `index-<UUID>`,
 //! in mongod 8.2.11's format (storage-model plan, phase 4a and 4b): each
-//! entry's key is the KeyString of the index key's values followed by the
-//! RecordId, its value the TypeBits; the table is named in the collection's
+//! entry's key is the index key's values followed by the RecordId, its value
+//! the note of their types; the table is named in the collection's
 //! `_mdb_catalog` row (`idxIdent`) and goes when the index, the collection
 //! or the transaction that made it does.
 
 use bson::{doc, Bson, Document};
 use secantus_core::collation;
-use secantus_core::keystring::{Builder, Ordering, Version};
+use secantus_core::engine_text::EngineText;
+use secantus_core::index_key::{Directions, KeyVersion, KeyWriter};
 use secantus_storage::{IndexPos, Storage};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -49,24 +50,19 @@ fn documents(st: &Storage, coll: &str) -> Vec<(i64, Document)> {
         .collect()
 }
 
-/// A collation's sort-key function, as KeyString takes it.
-type Transform<'a> = &'a dyn Fn(&str) -> Vec<u8>;
-
-/// What mongod's KeyString writes for one index entry: the values in the
-/// directions of the key pattern, then the RecordId, and the TypeBits.
+/// What mongod writes for one index entry: the values in the directions of the
+/// key pattern, then the RecordId, and the note of the values' types.
 fn expected_entry(
     dirs: &[i32],
     values: &[Bson],
     rid: i64,
-    transform: Option<Transform<'_>>,
+    collation: Option<&collation::Collation>,
 ) -> (Vec<u8>, Vec<u8>) {
-    let mut b = Builder::new(Version::V1, Ordering::from_directions(dirs));
+    let mut w = KeyWriter::new(KeyVersion::Two, Directions::new(dirs));
     for v in values {
-        b.append_bson_element_with(v, transform).unwrap();
+        w.field(v, &EngineText::collated(collation)).unwrap();
     }
-    b.append_record_id_long(rid).unwrap();
-    let (key, tb) = b.finish().unwrap();
-    (key, tb.serialize())
+    w.finish_with_number(rid).unwrap()
 }
 
 fn rows(st: &Storage, coll: &str, index: &str) -> BTreeSet<(Vec<u8>, Vec<u8>)> {
@@ -180,7 +176,7 @@ fn an_index_is_a_table_of_its_own_named_as_mongod_names_one() {
 }
 
 #[test]
-fn a_compound_index_of_mixed_directions_holds_keystring_entries() {
+fn a_compound_index_of_mixed_directions_holds_mongods_entries() {
     with_db(|st| {
         insert(
             st,
@@ -207,8 +203,8 @@ fn a_compound_index_of_mixed_directions_holds_keystring_entries() {
             .collect();
         let got = rows(st, "c", "a_1_b_-1");
         assert_eq!(got, want);
-        // The TypeBits are the entry's value: empty when every value is the
-        // default of its KeyString type (an int and a string), not otherwise.
+        // The note is the entry's value: empty when every value is the
+        // default of its type (an int and a string), not otherwise.
         assert!(got.iter().any(|(_, tb)| tb.is_empty()));
         assert!(got.iter().any(|(_, tb)| !tb.is_empty()));
         // A write after the build keeps the same layout.
@@ -283,12 +279,9 @@ fn a_collated_index_keys_its_strings_by_the_collations_sort_key() {
         )
         .unwrap();
         let c = collation::parse(&spec).unwrap();
-        let transform = |s: &str| collation::sort_key(s, &c);
         let want: BTreeSet<_> = documents(st, "c")
             .into_iter()
-            .map(|(rid, d)| {
-                expected_entry(&[1], &[d.get("s").cloned().unwrap()], rid, Some(&transform))
-            })
+            .map(|(rid, d)| expected_entry(&[1], &[d.get("s").cloned().unwrap()], rid, Some(&c)))
             .collect();
         assert_eq!(rows(st, "c", "s_ci"), want);
         // "Apple" and "apple" are one key under strength 2: their entries

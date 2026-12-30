@@ -13,6 +13,7 @@ use super::geo::{trailing_intervals, trailing_keys, Trailing};
 use super::node::{num, Filter, IndexInfo, IxScan, Node, Stats, WorkCounts};
 use crate::storage::RecordId;
 use bson::{Bson, Document};
+use secantus_core::array_keys;
 use secantus_core::collation::Collation;
 use secantus_core::fallback::Fallback;
 use secantus_core::geoorder::near::{Candidate, IntervalCounts, NearSearch, Source};
@@ -175,12 +176,12 @@ pub(crate) fn multikey_paths(docs: &[Document], key: &Document) -> Vec<Vec<Strin
     let mut found: Vec<Vec<String>> = vec![Vec::new(); fields.len()];
     for doc in docs {
         // mongod's: a position read in an array expands nothing
-        // (`secantus_core::btree_keys`). A document it refuses (two arrays,
+        // (`secantus_core::array_keys`). A document it refuses (two arrays,
         // which only a geo or hashed index holds): each path on its own.
-        let per_field: Vec<Vec<String>> = match secantus_core::btree_keys(doc, &fields, false) {
+        let per_field: Vec<Vec<String>> = match array_keys::keys(doc, &fields, false) {
             Ok(keys) => fields
                 .iter()
-                .zip(keys.multikey)
+                .zip(keys.spread)
                 .map(|(field, at)| {
                     let parts: Vec<&str> = field.split('.').collect();
                     at.into_iter()
@@ -397,7 +398,7 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
         }
         // mongod's keys: fields that share an array are keyed element by
         // element, and a sparse index keys nothing where no field reaches a
-        // value (`secantus_core::btree_keys`).
+        // value (`secantus_core::array_keys`).
         let paths: Vec<&str> = fields.iter().map(|(field, _)| &**field).collect();
         let tuples = secantus_core::index_keys::key_tuples(doc, &paths, index.sparse);
         let mut keys: Vec<Vec<Vec<u8>>> = tuples
@@ -1947,21 +1948,12 @@ pub(crate) fn is_clustered(storage: &dyn crate::storage::Storage, db: &str, coll
 }
 
 /// The RecordId row `row` of `env` stands for: its place, or for a clustered
-/// collection the KeyString of its `_id` as mongod's `keyForObj` makes it.
+/// collection the index key of its `_id`.
 fn record_id_of(env: &Env, row: usize) -> RecordId {
-    use secantus_core::keystring::{Builder, Ordering, Version};
     if env.clustered {
-        let id = env.docs[row].get("_id").cloned().unwrap_or(Bson::Null);
-        let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-        let appended = match env.collation {
-            Some(c) => b.append_bson_element_with(
-                &id,
-                Some(&|s: &str| secantus_core::collation::sort_key(s, c)),
-            ),
-            None => b.append_bson_element(&id),
-        };
-        if appended.is_ok() {
-            return RecordId::Bytes(b.buffer().to_vec());
+        let id = env.docs[row].get("_id").unwrap_or(&Bson::Null);
+        if let Ok(key) = crate::index_bytes::prefix(&[(id, false)], env.collation) {
+            return RecordId::Bytes(key);
         }
     }
     RecordId::Long(row as i64 + 1)

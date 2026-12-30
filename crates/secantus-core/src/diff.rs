@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bson::{Bson, Document};
 
+use crate::engine_text::EngineText;
 use crate::expressions;
+use crate::update_log::{self, Logged};
 
 pub use crate::fallback::Fallback;
 
@@ -489,7 +491,7 @@ fn changed_elements(pre: &Document, post: &Document, path: &str) -> usize {
     };
     (0..a.len().max(b.len()))
         .filter(|&i| match (a.get(i), b.get(i)) {
-            (Some(x), Some(y)) => !binary_equal(x, y),
+            (Some(x), Some(y)) => !same_encoding(x, y),
             _ => true,
         })
         .count()
@@ -528,285 +530,43 @@ fn typed_segments(doc: &Document, path: &str) -> Vec<Bson> {
     segments
 }
 
-// --- pipeline updates: mongod's own diff --------------------------------------
+// --- pipeline updates ----------------------------------------------------------
 //
-// A PIPELINE update is not described by what operators touched (there are none):
-// mongod diffs the two documents into its `$v: 2` oplog diff, and logs a full
-// REPLACEMENT instead whenever that diff is not clearly smaller than the new
-// document. Both halves are observable -- the event is `replace` rather than
-// `update`, and an `update`'s `updatedFields` follows the diff's own choices (a
-// changed sub-document is reported whole when that is smaller than its
-// sub-diff). Measured against mongod 8.2.11, 2026-10-01
-// (`tools/probes/update_description.py`, `change_stream_fuzz.py`):
-//
-// * a diff is logged iff `bsonsize(diff) + 15 < bsonsize(post)` -- the 15 is
-//   the oplog entry's own overhead, and the boundary was found by growing an
-//   untouched field one byte at a time on two different diff shapes;
-// * fields are compared in lockstep while their names line up; once the order
-//   diverges, the rest of `post` is INSERTED and the rest of `pre` that `post`
-//   lacks is DELETED;
-// * a document or array that changed gets a sub-diff only when the sub-diff is
-//   smaller than the new value; otherwise the whole value is an update.
+// A pipeline update names no fields, so what it logs is found by comparing the
+// two documents ([`crate::update_log`]): a description of the change, or the
+// whole new document where a description would not be short enough. The change
+// event is then `replace` rather than `update`.
 
-enum Node {
-    Doc(DocDiff),
-    Arr(ArrDiff),
-}
-
-#[derive(Default)]
-struct DocDiff {
-    deletes: Vec<String>,
-    updates: Vec<(String, Bson)>,
-    inserts: Vec<(String, Bson)>,
-    subs: Vec<(String, Node)>,
-}
-
-#[derive(Default)]
-struct ArrDiff {
-    new_len: Option<usize>,
-    entries: Vec<(usize, ArrEntry)>,
-}
-
-enum ArrEntry {
-    Update(Bson),
-    Sub(Node),
-}
-
-fn binary_equal(a: &Bson, b: &Bson) -> bool {
-    let mut da = Document::new();
-    da.insert("", a.clone());
-    let mut db = Document::new();
-    db.insert("", b.clone());
-    let (mut ba, mut bb) = (Vec::new(), Vec::new());
-    crate::bsondoc::write(&da, &mut ba).is_ok()
-        && crate::bsondoc::write(&db, &mut bb).is_ok()
-        && ba == bb
-}
-
-fn bson_size(v: &Bson) -> usize {
-    let mut d = Document::new();
-    d.insert("", v.clone());
-    let mut buf = Vec::new();
-    let _ = crate::bsondoc::write(&d, &mut buf);
-    // document header (4) + type byte (1) + empty name's NUL (1) + trailer (1)
-    buf.len().saturating_sub(7)
-}
-
-impl Node {
-    fn serialize(&self) -> Document {
-        match self {
-            Node::Doc(d) => {
-                let mut out = Document::new();
-                if !d.deletes.is_empty() {
-                    let mut del = Document::new();
-                    for f in &d.deletes {
-                        del.insert(f.clone(), false);
-                    }
-                    out.insert("d", del);
-                }
-                if !d.updates.is_empty() {
-                    let mut u = Document::new();
-                    for (f, v) in &d.updates {
-                        u.insert(f.clone(), v.clone());
-                    }
-                    out.insert("u", u);
-                }
-                if !d.inserts.is_empty() {
-                    let mut i = Document::new();
-                    for (f, v) in &d.inserts {
-                        i.insert(f.clone(), v.clone());
-                    }
-                    out.insert("i", i);
-                }
-                for (f, sub) in &d.subs {
-                    out.insert(format!("s{f}"), sub.serialize());
-                }
-                out
-            }
-            Node::Arr(a) => {
-                let mut out = Document::new();
-                out.insert("a", true);
-                if let Some(n) = a.new_len {
-                    out.insert("l", n as i32);
-                }
-                for (i, e) in &a.entries {
-                    match e {
-                        ArrEntry::Update(v) => {
-                            out.insert(format!("u{i}"), v.clone());
-                        }
-                        ArrEntry::Sub(sub) => {
-                            out.insert(format!("s{i}"), sub.serialize());
-                        }
-                    }
-                }
-                out
-            }
-        }
-    }
-
-    fn size(&self) -> usize {
-        bson_size(&Bson::Document(self.serialize()))
-    }
-}
-
-/// The update for one changed value: a sub-diff when both sides are documents
-/// (or both arrays) and the sub-diff is smaller than the new value, else the
-/// whole value.
-fn changed_value(pre: &Bson, post: &Bson) -> Result<Node, Bson> {
-    let sub = match (pre, post) {
-        (Bson::Document(a), Bson::Document(b)) => diff_doc(a, b).map(Node::Doc),
-        (Bson::Array(a), Bson::Array(b)) => diff_arr(a, b).map(Node::Arr),
-        _ => None,
-    };
-    match sub {
-        Some(node) if node.size() < bson_size(post) => Ok(node),
-        _ => Err(post.clone()),
-    }
-}
-
-fn diff_doc(pre: &Document, post: &Document) -> Option<DocDiff> {
-    let mut d = DocDiff::default();
-    let pre_items: Vec<(&String, &Bson)> = pre.iter().collect();
-    let post_items: Vec<(&String, &Bson)> = post.iter().collect();
-    let mut i = 0;
-    while i < pre_items.len() && i < post_items.len() && pre_items[i].0 == post_items[i].0 {
-        let (name, a) = pre_items[i];
-        let b = post_items[i].1;
-        if !binary_equal(a, b) {
-            match changed_value(a, b) {
-                Ok(node) => d.subs.push((name.clone(), node)),
-                Err(v) => d.updates.push((name.clone(), v)),
-            }
-        }
-        i += 1;
-    }
-    // Past the first name mismatch the order changed (or fields came and went):
-    // everything left in `post` is inserted, and what `post` no longer has is
-    // deleted.
-    for (name, _) in &pre_items[i..] {
-        if !post.contains_key(name.as_str()) {
-            d.deletes.push((*name).clone());
-        }
-    }
-    for (name, v) in &post_items[i..] {
-        d.inserts.push(((*name).clone(), (*v).clone()));
-    }
-    let empty =
-        d.deletes.is_empty() && d.updates.is_empty() && d.inserts.is_empty() && d.subs.is_empty();
-    (!empty).then_some(d)
-}
-
-fn diff_arr(pre: &[Bson], post: &[Bson]) -> Option<ArrDiff> {
-    let mut a = ArrDiff::default();
-    for (i, b) in post.iter().enumerate() {
-        match pre.get(i) {
-            Some(p) if binary_equal(p, b) => {}
-            Some(p) => match changed_value(p, b) {
-                Ok(node) => a.entries.push((i, ArrEntry::Sub(node))),
-                Err(v) => a.entries.push((i, ArrEntry::Update(v))),
-            },
-            None => a.entries.push((i, ArrEntry::Update(b.clone()))),
-        }
-    }
-    if post.len() < pre.len() {
-        a.new_len = Some(post.len());
-    }
-    (a.new_len.is_some() || !a.entries.is_empty()).then_some(a)
-}
-
-fn describe(node: &Node, prefix: &str, segs: &[Bson], acc: &mut Acc) {
-    let path = |name: &str| {
-        if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{prefix}.{name}")
-        }
-    };
-    match node {
-        Node::Doc(d) => {
-            for f in &d.deletes {
-                let mut s = segs.to_vec();
-                s.push(Bson::String(f.clone()));
-                record_ambiguous(&path(f), &s, acc);
-                acc.removed.push(Bson::String(path(f)));
-            }
-            for (f, v) in d.updates.iter().chain(d.inserts.iter()) {
-                let mut s = segs.to_vec();
-                s.push(Bson::String(f.clone()));
-                record_ambiguous(&path(f), &s, acc);
-                acc.updated.insert(path(f), v.clone());
-            }
-            for (f, sub) in &d.subs {
-                let mut s = segs.to_vec();
-                s.push(Bson::String(f.clone()));
-                describe(sub, &path(f), &s, acc);
-            }
-        }
-        Node::Arr(a) => {
-            if let Some(n) = a.new_len {
-                let mut t = Document::new();
-                t.insert("field", prefix.to_string());
-                t.insert("newSize", n as i32);
-                acc.truncated.push(Bson::Document(t));
-            }
-            for (i, e) in &a.entries {
-                let mut s = segs.to_vec();
-                s.push(Bson::Int32(*i as i32));
-                let p = path(&i.to_string());
-                match e {
-                    ArrEntry::Update(v) => {
-                        record_ambiguous(&p, &s, acc);
-                        acc.updated.insert(p, v.clone());
-                    }
-                    ArrEntry::Sub(sub) => describe(sub, &p, &s, acc),
-                }
-            }
-        }
-    }
-}
-
-/// mongod's per-entry overhead of a delta oplog entry (see the section docs).
-const DELTA_OPLOG_OVERHEAD: usize = 15;
-
-/// What mongod logs for a PIPELINE update of `pre` into `post`: `None` when it
-/// logs a full replacement (the event is then `replace`), else the
-/// `updateDescription` its delta yields. An unchanged document is an empty
+/// The `updateDescription` of a pipeline update of `pre` into `post`: `None`
+/// when the whole new document is logged. An unchanged document has an empty
 /// description, as for any no-op update.
 pub fn pipeline_update_description(pre: &Document, post: &Document) -> Option<Document> {
-    let mut acc = Acc {
-        updated: Document::new(),
-        removed: Vec::new(),
-        truncated: Vec::new(),
-        disambiguated: Document::new(),
-        elementwise: None,
-        push_targets: BTreeSet::new(),
-    };
-    if let Some(d) = diff_doc(pre, post) {
-        let node = Node::Doc(d);
-        if node.size() + DELTA_OPLOG_OVERHEAD >= bson_size(&Bson::Document(post.clone())) {
-            return None;
-        }
-        describe(&node, "", &[], &mut acc);
-    }
-    let mut out = Document::new();
-    out.insert("updatedFields", Bson::Document(acc.updated));
-    out.insert("removedFields", Bson::Array(acc.removed));
-    out.insert("truncatedArrays", Bson::Array(acc.truncated));
-    if !acc.disambiguated.is_empty() {
-        out.insert("disambiguatedPaths", Bson::Document(acc.disambiguated));
-    }
-    Some(out)
+    update_description_from_oplog_diff(&pipeline_oplog_diff(pre, post)?)
 }
 
-/// mongod's own `$v: 2` oplog diff for a PIPELINE update of `pre` into
-/// `post` (`computeOplogDiff`), or `None` when mongod logs a full
-/// replacement -- the same decision [`pipeline_update_description`] makes.
+/// The `$v: 2` oplog diff of a pipeline update of `pre` into `post`, or `None`
+/// when the whole new document is logged -- the same decision
+/// [`pipeline_update_description`] makes.
 pub fn pipeline_oplog_diff(pre: &Document, post: &Document) -> Option<Document> {
-    let node = Node::Doc(diff_doc(pre, post).unwrap_or_default());
-    if node.size() + DELTA_OPLOG_OVERHEAD >= bson_size(&Bson::Document(post.clone())) {
-        return None;
+    match update_log::how_logged(pre, post, &EngineText::PLAIN) {
+        Logged::Nothing => Some(Document::new()),
+        Logged::Description(diff) => Some(diff),
+        Logged::Whole => None,
     }
-    Some(node.serialize())
+}
+
+/// The `updateDescription` of an update whose oplog entry holds `diff` (its
+/// `o.diff`): a change event says what the diff says and nothing else. `None`
+/// for a diff this does not read.
+pub fn update_description_from_oplog_diff(diff: &Document) -> Option<Document> {
+    let mut fields = update_log::event_fields(diff)?;
+    if fields
+        .get_document("disambiguatedPaths")
+        .is_ok_and(Document::is_empty)
+    {
+        fields.remove("disambiguatedPaths");
+    }
+    Some(fields)
 }
 
 /// Apply a `$v: 2` `updateDescription` (`{updatedFields, removedFields,
@@ -862,163 +622,6 @@ pub fn apply_update_description(mut doc: Document, diff: &Document) -> R<Documen
         }
     }
     Ok(doc)
-}
-
-/// A `$v: 2` oplog diff read back into its tree: `d` / `u` / `i` and the
-/// `s<field>` sub-diffs of a document, `a: true`, `l`, `u<i>` and `s<i>` of an
-/// array. `None` for a diff that is not one.
-fn parse_oplog_diff(diff: &Document, array: bool) -> Option<Node> {
-    if array {
-        let mut a = ArrDiff::default();
-        for (k, v) in diff {
-            if k == "a" {
-                continue;
-            }
-            if k == "l" {
-                a.new_len = Some(v.as_i64().or(v.as_i32().map(i64::from))? as usize);
-                continue;
-            }
-            let (kind, idx) = k.split_at(1);
-            let i: usize = idx.parse().ok()?;
-            match kind {
-                "u" => a.entries.push((i, ArrEntry::Update(v.clone()))),
-                "s" => {
-                    let sub = v.as_document()?;
-                    let sub_array = sub.get_bool("a").unwrap_or(false);
-                    a.entries
-                        .push((i, ArrEntry::Sub(parse_oplog_diff(sub, sub_array)?)));
-                }
-                _ => return None,
-            }
-        }
-        Some(Node::Arr(a))
-    } else {
-        let mut d = DocDiff::default();
-        for (k, v) in diff {
-            match k.as_str() {
-                "d" => d.deletes = v.as_document()?.keys().cloned().collect(),
-                "u" => {
-                    d.updates = v
-                        .as_document()?
-                        .iter()
-                        .map(|(f, x)| (f.clone(), x.clone()))
-                        .collect()
-                }
-                "i" => {
-                    d.inserts = v
-                        .as_document()?
-                        .iter()
-                        .map(|(f, x)| (f.clone(), x.clone()))
-                        .collect()
-                }
-                other if other.starts_with('s') && other.len() > 1 => {
-                    let sub = v.as_document()?;
-                    let sub_array = sub.get_bool("a").unwrap_or(false);
-                    d.subs
-                        .push((other[1..].to_string(), parse_oplog_diff(sub, sub_array)?));
-                }
-                _ => return None,
-            }
-        }
-        Some(Node::Doc(d))
-    }
-}
-
-/// The `updateDescription` of an update whose oplog entry holds `diff` (its
-/// `o.diff`, mongod's `$v: 2` delta): what mongod builds a change event's
-/// description from, the diff itself and nothing else. `None` for a diff this
-/// does not read.
-pub fn update_description_from_oplog_diff(diff: &Document) -> Option<Document> {
-    let node = parse_oplog_diff(diff, false)?;
-    let mut acc = Acc {
-        updated: Document::new(),
-        removed: Vec::new(),
-        truncated: Vec::new(),
-        disambiguated: Document::new(),
-        elementwise: None,
-        push_targets: BTreeSet::new(),
-    };
-    describe(&node, "", &[], &mut acc);
-    let mut out = Document::new();
-    out.insert("updatedFields", Bson::Document(acc.updated));
-    out.insert("removedFields", Bson::Array(acc.removed));
-    out.insert("truncatedArrays", Bson::Array(acc.truncated));
-    if !acc.disambiguated.is_empty() {
-        out.insert("disambiguatedPaths", Bson::Document(acc.disambiguated));
-    }
-    Some(out)
-}
-
-fn apply_doc_node(doc: &mut Document, d: &DocDiff) -> bool {
-    for f in &d.deletes {
-        doc.remove(f.as_str());
-    }
-    for (f, v) in &d.updates {
-        match doc.get_mut(f.as_str()) {
-            Some(slot) => *slot = v.clone(),
-            None => {
-                doc.insert(f.clone(), v.clone());
-            }
-        }
-    }
-    for (f, v) in &d.inserts {
-        doc.insert(f.clone(), v.clone());
-    }
-    for (f, sub) in &d.subs {
-        let Some(slot) = doc.get_mut(f.as_str()) else {
-            return false;
-        };
-        if !apply_node(slot, sub) {
-            return false;
-        }
-    }
-    true
-}
-
-fn apply_node(value: &mut Bson, node: &Node) -> bool {
-    match (value, node) {
-        (Bson::Document(doc), Node::Doc(d)) => apply_doc_node(doc, d),
-        (Bson::Array(arr), Node::Arr(a)) => {
-            if let Some(n) = a.new_len {
-                arr.truncate(n);
-            }
-            for (i, e) in &a.entries {
-                match e {
-                    ArrEntry::Update(v) => {
-                        if *i < arr.len() {
-                            arr[*i] = v.clone();
-                        } else {
-                            // An append past the end fills in order.
-                            while arr.len() < *i {
-                                arr.push(Bson::Null);
-                            }
-                            arr.push(v.clone());
-                        }
-                    }
-                    ArrEntry::Sub(sub) => {
-                        let Some(slot) = arr.get_mut(*i) else {
-                            return false;
-                        };
-                        if !apply_node(slot, sub) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Apply an oplog entry's `$v: 2` delta to `doc`: what mongod's oplog
-/// application does with an update entry. `None` if the diff does not fit the
-/// document (a replay of an entry against the wrong state).
-pub fn apply_oplog_diff(mut doc: Document, diff: &Document) -> Option<Document> {
-    let Node::Doc(d) = parse_oplog_diff(diff, false)? else {
-        return None;
-    };
-    apply_doc_node(&mut doc, &d).then_some(doc)
 }
 
 #[cfg(test)]
@@ -1677,7 +1280,7 @@ mod oplog_diff_tests {
                 "{update:?}"
             );
             assert_eq!(
-                apply_oplog_diff(pre.clone(), &diff),
+                apply_update_description(pre.clone(), &back).ok(),
                 Some(post),
                 "{update:?}"
             );

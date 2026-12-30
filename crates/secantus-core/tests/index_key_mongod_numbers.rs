@@ -1,4 +1,4 @@
-//! KeyString against mongod 8.2.11 for numbers: Decimal128 values with long
+//! Index keys against mongod 8.2.11 for numbers: Decimal128 values with long
 //! continuations, at the exponent extremes and equal to a double or not;
 //! doubles at the subnormal, integer and 2**53 boundaries; and ints and longs
 //! at their edges. Recorded by `tools/probes/mongod_keystring_corpus.py`
@@ -7,7 +7,8 @@
 //! position + 1, under an ascending and a descending `{v}` index.
 
 use bson::Bson;
-use secantus_core::keystring::{Builder, Ordering, Version};
+use secantus_core::engine_text::EngineText;
+use secantus_core::index_key::{Directions, KeyVersion, KeyWriter};
 use std::collections::HashMap;
 
 fn fixture() -> serde_json::Value {
@@ -32,7 +33,7 @@ fn values(fx: &serde_json::Value) -> Vec<Bson> {
         .collect()
 }
 
-/// mongod's rows, `key hex -> TypeBits hex`.
+/// mongod's rows, `key hex -> type note hex`.
 fn rows(fx: &serde_json::Value, which: &str) -> HashMap<String, String> {
     fx[which]
         .as_array()
@@ -59,14 +60,13 @@ fn check(which: &str, direction: i32) {
     assert_eq!(mongod.len(), values.len(), "one row per value");
     let mut wrong = Vec::new();
     for (i, v) in values.iter().enumerate() {
-        let mut b = Builder::new(Version::V1, Ordering::from_directions(&[direction]));
-        b.append_bson_element(v).unwrap();
-        b.append_record_id_long(i as i64 + 1).unwrap();
-        let (key, tb) = b.finish().unwrap();
-        let (key, tb) = (hex(&key), hex(&tb.serialize()));
+        let mut w = KeyWriter::new(KeyVersion::Two, Directions::new(&[direction]));
+        w.field(v, &EngineText::PLAIN).unwrap();
+        let (key, note) = w.finish_with_number(i as i64 + 1).unwrap();
+        let (key, note) = (hex(&key), hex(&note));
         match mongod.get(&key) {
-            Some(want) if *want == tb => {}
-            Some(want) => wrong.push(format!("{v:?}: TypeBits {tb}, mongod {want}")),
+            Some(want) if *want == note => {}
+            Some(want) => wrong.push(format!("{v:?}: note {note}, mongod {want}")),
             None => wrong.push(format!("{v:?}: key {key} is not one mongod wrote")),
         }
     }

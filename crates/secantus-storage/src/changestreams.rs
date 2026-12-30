@@ -7,8 +7,8 @@
 //! / `updateDescription`.
 //!
 //! Resume tokens are mongod 8.2.11's own: `{_data: "<hex>", _typeBits?}`, the
-//! KeyString of `{clusterTime, version, tokenType, txnOpIndex, fromInvalidate,
-//! uuid, eventIdentifier, fragmentNum?}` ([`ResumeTokenData`]). A position in
+//! index key of `{clusterTime, version, tokenType, txnOpIndex, fromInvalidate,
+//! uuid, eventIdentifier, fragmentNum?}` ([`TokenFields`]). A position in
 //! the oplog is a timestamp, so `clusterTime` is the position, and a resume
 //! finds the event by it, `txnOpIndex`, the collection and the identifier.
 //!
@@ -18,6 +18,8 @@
 //! `fullDocumentBeforeChange`.
 
 use bson::{Bson, Document, Timestamp};
+use secantus_core::engine_text::EngineText;
+use secantus_core::index_key::{read_fields, Directions, Edge, KeyVersion, KeyWriter};
 
 use crate::{decode_doc, encode_doc, Result, Storage, StorageError};
 
@@ -48,10 +50,9 @@ pub const TOKEN_TYPE_HIGH_WATER_MARK: i32 = 0;
 /// The version of the tokens mongod 8.2 makes.
 pub const TOKEN_VERSION: i32 = 2;
 
-/// The contents of a resume token, as mongod 8.2.11's `ResumeTokenData`
-/// (`src/mongo/db/pipeline/resume_token.cpp`): its `_data` is the KeyString
-/// (V1, all ascending) of these fields in this order, and `_typeBits` beside
-/// it is that KeyString's TypeBits when they are not all zero.
+/// The contents of a resume token of mongod 8.2.11: its `_data` is the index
+/// key (version 2, all ascending) of these fields in this order, and `_typeBits` beside
+/// it is that key's type note when it has one.
 ///
 /// ```text
 /// clusterTime  Timestamp   the oplog entry's `ts`: a stream position
@@ -66,7 +67,7 @@ pub const TOKEN_VERSION: i32 = 2;
 /// fragmentNum  int         a fragment of a split event, numbered from 0
 /// ```
 #[derive(Debug, Clone, PartialEq)]
-pub struct ResumeTokenData {
+pub struct TokenFields {
     pub cluster_time: Timestamp,
     pub version: i32,
     pub token_type: i32,
@@ -77,15 +78,15 @@ pub struct ResumeTokenData {
     pub fragment: Option<i32>,
 }
 
-impl ResumeTokenData {
+impl TokenFields {
     /// The token of an event of the entry `cluster_time`.
     pub fn event(
         cluster_time: Timestamp,
         op_index: Option<i64>,
         uuid: Option<Vec<u8>>,
         event_identifier: Document,
-    ) -> ResumeTokenData {
-        ResumeTokenData {
+    ) -> TokenFields {
+        TokenFields {
             cluster_time,
             version: TOKEN_VERSION,
             token_type: TOKEN_TYPE_EVENT,
@@ -98,8 +99,8 @@ impl ResumeTokenData {
     }
 
     /// A high-water mark at `cluster_time`.
-    pub fn high_water_mark(cluster_time: Timestamp) -> ResumeTokenData {
-        ResumeTokenData {
+    pub fn high_water_mark(cluster_time: Timestamp) -> TokenFields {
+        TokenFields {
             cluster_time,
             version: TOKEN_VERSION,
             token_type: TOKEN_TYPE_HIGH_WATER_MARK,
@@ -160,44 +161,39 @@ fn token_err(msg: impl Into<String>) -> StorageError {
 
 /// Build a resume token, `{_data: "<hex>", _typeBits?: BinData}`, as mongod's
 /// `ResumeToken::toDocument` does.
-pub fn make_resume_token(data: &ResumeTokenData) -> Result<Document> {
-    use secantus_core::keystring::{Builder, Ordering, Version};
-    let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-    let k = |e: secantus_core::keystring::Error| token_err(format!("resume token: {e}"));
-    b.append_bson_element(&Bson::Timestamp(data.cluster_time))
-        .map_err(k)?;
-    b.append_bson_element(&Bson::Int32(data.version))
-        .map_err(k)?;
-    b.append_bson_element(&Bson::Int32(data.token_type))
-        .map_err(k)?;
-    b.append_bson_element(&Bson::Int32(data.op_index as i32))
-        .map_err(k)?;
-    b.append_bson_element(&Bson::Boolean(data.from_invalidate))
-        .map_err(k)?;
-    b.append_bson_element(&match &data.uuid {
+pub fn make_resume_token(data: &TokenFields) -> Result<Document> {
+    let mut w = KeyWriter::new(KeyVersion::Two, Directions::ASCENDING);
+    let mut put = |v: Bson| {
+        w.field(&v, &EngineText::PLAIN)
+            .map_err(|e| token_err(format!("resume token: {e}")))
+    };
+    put(Bson::Timestamp(data.cluster_time))?;
+    put(Bson::Int32(data.version))?;
+    put(Bson::Int32(data.token_type))?;
+    put(Bson::Int32(data.op_index as i32))?;
+    put(Bson::Boolean(data.from_invalidate))?;
+    put(match &data.uuid {
         Some(u) => Bson::Binary(bson::Binary {
             subtype: bson::spec::BinarySubtype::Uuid,
             bytes: u.clone(),
         }),
         None => Bson::Null,
-    })
-    .map_err(k)?;
+    })?;
     if let Some(ident) = &data.event_identifier {
-        b.append_bson_element(&Bson::Document(ident.clone()))
-            .map_err(k)?;
+        put(Bson::Document(ident.clone()))?;
     }
     if let Some(f) = data.fragment {
-        b.append_bson_element(&Bson::Int32(f)).map_err(k)?;
+        put(Bson::Int32(f))?;
     }
-    let (key, type_bits) = b.finish().map_err(k)?;
+    let (key, note) = w.finish(Edge::Exact);
     let mut out = Document::new();
     out.insert("_data", hex_encode(&key));
-    if !type_bits.is_all_zeros() {
+    if !note.is_empty() {
         out.insert(
             "_typeBits",
             Bson::Binary(bson::Binary {
                 subtype: bson::spec::BinarySubtype::Generic,
-                bytes: type_bits.serialize(),
+                bytes: note,
             }),
         );
     }
@@ -206,21 +202,25 @@ pub fn make_resume_token(data: &ResumeTokenData) -> Result<Document> {
 
 /// Decode a resume token in mongod 8.2's form (version 2). An older version,
 /// or bytes that are not a token, are an error: mongod's own answer for those
-/// is `secantus-commands`' `resume_keystring`.
-pub fn parse_resume_token(token: &Document) -> Result<ResumeTokenData> {
-    use secantus_core::keystring::{to_bson, Ordering, TypeBits, Version};
+/// is `secantus_core::resume_token`'s.
+pub fn parse_resume_token(token: &Document) -> Result<TokenFields> {
     let raw = token
         .get_str("_data")
         .map_err(|_| token_err("resume token missing _data"))?;
     let bytes = hex_decode(raw).ok_or_else(|| token_err("resume token _data not hex"))?;
-    let type_bits = match token.get("_typeBits") {
-        None => TypeBits::new(Version::V1),
-        Some(Bson::Binary(b)) => TypeBits::from_buffer(Version::V1, &b.bytes)
-            .map_err(|e| token_err(format!("resume token _typeBits: {e}")))?,
+    let note: &[u8] = match token.get("_typeBits") {
+        None => &[],
+        Some(Bson::Binary(b)) => &b.bytes,
         Some(_) => return Err(token_err("resume token _typeBits of wrong type")),
     };
-    let elems = to_bson(&bytes, Ordering::all_ascending(), &type_bits)
-        .map_err(|e| token_err(format!("resume token: {e}")))?;
+    let elems = read_fields(
+        &bytes,
+        KeyVersion::Two,
+        Directions::ASCENDING,
+        note,
+        &EngineText::PLAIN,
+    )
+    .map_err(|e| token_err(format!("resume token: {e}")))?;
     let int = |e: Option<&Bson>| match e {
         Some(Bson::Int32(n)) => Some(i64::from(*n)),
         _ => None,
@@ -263,7 +263,7 @@ pub fn parse_resume_token(token: &Document) -> Result<ResumeTokenData> {
     if it.next().is_some() {
         return Err(bad());
     }
-    Ok(ResumeTokenData {
+    Ok(TokenFields {
         cluster_time: *cluster_time,
         version: TOKEN_VERSION,
         token_type,
@@ -305,7 +305,7 @@ fn entry_uuid(entry: &Document) -> Option<Vec<u8>> {
 
 /// A high-water-mark token at `position` (an oplog position, a time).
 pub fn make_high_water_mark_token(position: i64) -> Result<Document> {
-    make_resume_token(&ResumeTokenData::high_water_mark(position_ts(position)))
+    make_resume_token(&TokenFields::high_water_mark(position_ts(position)))
 }
 
 /// The place of `op` (an unwound operation) in its `applyOps` entry, when it
@@ -678,7 +678,7 @@ fn project_unordered(
                 }
             }
         }
-        let token = make_resume_token(&ResumeTokenData::event(
+        let token = make_resume_token(&TokenFields::event(
             ts,
             op_index_of(oplog_entry),
             entry_uuid(oplog_entry),
@@ -814,7 +814,7 @@ fn project_view_write(
             }
         }
     }
-    let token = make_resume_token(&ResumeTokenData::event(
+    let token = make_resume_token(&TokenFields::event(
         ts,
         op_index_of(oplog_entry),
         None,
@@ -867,7 +867,7 @@ fn project_command(
                 _ => None,
             })
         });
-        let token = make_resume_token(&ResumeTokenData::event(
+        let token = make_resume_token(&TokenFields::event(
             ts,
             op_index_of(oplog_entry),
             entry_uuid(oplog_entry),

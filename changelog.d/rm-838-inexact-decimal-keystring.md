@@ -1,11 +1,8 @@
-### A decimal no double holds is written as mongod's KeyString
+### A decimal no double holds is keyed as mongod keys it
 
-The KeyString encoder behind `dbCheck`'s `extraIndexKeysCheck` hashes and
-the SBE `$lookup` joins now writes every finite `Decimal128` as mongod 8.2
-does (`_appendNumberDecimal`): the truncated double with its decimal
-continuation marker and bytes, the 2**53-2**63 integer form, and the tiny
-and huge forms beyond the doubles. It used to refuse a decimal such as
-`0.1`, so a `$lookup` over one fell back to a classic plan.
+The index keys behind `dbCheck`'s `extraIndexKeysCheck` hashes and the SBE
+`$lookup` joins now hold every finite `Decimal128` as mongod 8.2's do. A
+decimal such as `0.1` used to be refused, so a `$lookup` over one fell back to a classic plan.
 
 #### Fixed
 

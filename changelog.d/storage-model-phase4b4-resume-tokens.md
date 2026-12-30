@@ -1,7 +1,7 @@
 ### Change-stream resume tokens are mongod's own
 
 A change-stream resume token from the Rust MongoDB server is now the token
-mongod 8.2.11 makes: `_data` is the hex KeyString (V1) of `{clusterTime,
+mongod 8.2.11 makes: `_data` is the hex index key of `{clusterTime,
 version: 2, tokenType, txnOpIndex, fromInvalidate, uuid, eventIdentifier,
 fragmentNum?}`, with `_typeBits` beside it when mongod includes one. Built from
 the same inputs, our token is mongod's bytes; a high-water mark
@@ -30,7 +30,7 @@ entry read returns that token.
   bits, `txnOpIndex` in a batch and a transaction, every DDL event, both
   `invalidate`s, split fragments, high-water marks, collection, database and
   cluster scope), with what each holds. `crates/secantus-storage/tests/resume_tokens.rs`
-  decodes them with this repo's KeyString decoder and rebuilds them byte for
+  decodes them and rebuilds them byte for
   byte.
 - `tests/mongod_live/test_resume_tokens.py`: the same writes on both servers
   make equal tokens (the cluster time and UUIDs masked), and a resume from each
@@ -38,8 +38,7 @@ entry read returns that token.
 
 #### Changed
 
-- `secantus-storage`: `ResumeTokenData`, `make_resume_token`,
-  `parse_resume_token` are mongod's form; the `invalidate` event's token is the
+- `secantus-storage`: tokens are written and read in mongod's form; the `invalidate` event's token is the
   triggering event's with `fromInvalidate`; a token holds the collection UUID
   of its entry and, for a command, its `operationDescription` whether or not
   the stream shows it.

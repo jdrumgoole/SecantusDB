@@ -4040,7 +4040,7 @@ fn validate_query_stats(spec: Option<&Bson>) -> Result<(), CommandError> {
 
 /// `$sample`'s `size` as mongod reads it; `None` for what is not a number.
 fn sample_size(size: &Bson) -> Option<i64> {
-    secantus_core::hashed::safe_number_long(size)
+    secantus_core::hashed::whole_number(size)
 }
 
 /// `$sample`'s `size`: a number, and a positive one.

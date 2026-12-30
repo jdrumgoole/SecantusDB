@@ -918,13 +918,11 @@ fn key_string(bytes: &[u8]) -> String {
 /// byte) in lower-case hex (measured, mongod 8.2.11). `None` for an end a
 /// scan leaves open, whose printing was not measured.
 pub(super) fn record_id(v: &Bson) -> Option<String> {
-    use secantus_core::keystring::{Builder, Ordering, Version};
     if matches!(v, Bson::MinKey | Bson::MaxKey) {
         return None;
     }
-    let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-    b.append_bson_element(v).ok()?;
-    let hex: String = b.buffer().iter().map(|b| format!("{b:02x}")).collect();
+    let key = crate::index_bytes::prefix(&[(v, false)], None).ok()?;
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     Some(format!("RecordId({hex})"))
 }
 

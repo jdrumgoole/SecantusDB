@@ -10,7 +10,7 @@
 use bson::{spec::BinarySubtype, Binary, Bson, Document, Timestamp};
 use secantus_storage::changestreams::{
     make_high_water_mark_token, make_resume_token, parse_resume_token, position_ts, ts_position,
-    ResumeTokenData, TOKEN_TYPE_EVENT, TOKEN_TYPE_HIGH_WATER_MARK, TOKEN_VERSION,
+    TokenFields, TOKEN_TYPE_EVENT, TOKEN_TYPE_HIGH_WATER_MARK, TOKEN_VERSION,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -47,7 +47,7 @@ fn token_of(case: &serde_json::Value) -> Document {
 }
 
 /// What the case says the token holds, as the inputs to build one.
-fn expected(case: &serde_json::Value) -> ResumeTokenData {
+fn expected(case: &serde_json::Value) -> TokenFields {
     let ct = case["clusterTime"].as_array().unwrap();
     let ident = match &case["eventIdentifier"] {
         serde_json::Value::Null => None,
@@ -56,7 +56,7 @@ fn expected(case: &serde_json::Value) -> ResumeTokenData {
             other => panic!("identifier {other:?}"),
         },
     };
-    ResumeTokenData {
+    TokenFields {
         cluster_time: Timestamp {
             time: ct[0].as_u64().unwrap() as u32,
             increment: ct[1].as_u64().unwrap() as u32,
@@ -113,7 +113,7 @@ fn our_encoder_makes_mongods_bytes_from_the_same_inputs() {
 #[test]
 fn the_cases_cover_every_kind_of_token() {
     let cases = cases();
-    let any = |f: &dyn Fn(&ResumeTokenData) -> bool| cases.iter().any(|c| f(&expected(c)));
+    let any = |f: &dyn Fn(&TokenFields) -> bool| cases.iter().any(|c| f(&expected(c)));
     assert!(any(&|t| t.token_type == TOKEN_TYPE_HIGH_WATER_MARK));
     assert!(any(&|t| t.token_type == TOKEN_TYPE_EVENT && t.op_index == 2));
     assert!(any(&|t| t.from_invalidate && t.uuid.is_some()));

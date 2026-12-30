@@ -402,13 +402,13 @@ enum SideOp<'a> {
     Skipped(&'a RecordId),
 }
 
-/// An entry as a side write or a sorter holds it: its key, its TypeBits,
-/// and the TypeBits' length (so the two can be told apart).
+/// An entry as a side write or a sorter holds it: its key, its type note,
+/// and the note's length (so the two can be told apart).
 fn encode_entry(e: &EntryKey) -> Vec<u8> {
-    let mut out = Vec::with_capacity(e.key.len() + e.type_bits.len() + 4);
+    let mut out = Vec::with_capacity(e.key.len() + e.note.len() + 4);
     out.extend_from_slice(&e.key);
-    out.extend_from_slice(&e.type_bits);
-    out.extend_from_slice(&(e.type_bits.len() as u32).to_be_bytes());
+    out.extend_from_slice(&e.note);
+    out.extend_from_slice(&(e.note.len() as u32).to_be_bytes());
     out
 }
 
@@ -419,7 +419,7 @@ fn decode_entry(bytes: &[u8]) -> Result<EntryKey> {
     let key_len = split.checked_sub(tb_len).ok_or_else(bad)?;
     Ok(EntryKey {
         key: bytes[..key_len].to_vec(),
-        type_bits: bytes[key_len..split].to_vec(),
+        note: bytes[key_len..split].to_vec(),
     })
 }
 
@@ -1316,7 +1316,7 @@ impl Storage {
                         }
                     }
                 }
-                bytes += entry.key.len() + entry.type_bits.len();
+                bytes += entry.key.len() + entry.note.len();
                 chunk.push(entry.clone());
                 prev = Some(entry);
                 if chunk.len() >= INDEX_BUILD_CHUNK_MAX_ENTRIES
@@ -1464,7 +1464,7 @@ impl Storage {
     }
 
     /// Whether an entry of `ix` other than RecordId `rid`'s holds the key
-    /// whose KeyString (with its end byte, no RecordId) is `prefix`.
+    /// whose index key (with its end byte, no RecordId) is `prefix`.
     fn key_held_by_another(
         &self,
         session: &Session,
@@ -1479,7 +1479,7 @@ impl Storage {
     }
 
     /// Up to `max` RecordIds whose entries of `ix` hold the key whose
-    /// KeyString is `prefix`.
+    /// index key is `prefix`.
     fn rids_holding(
         &self,
         session: &Session,
