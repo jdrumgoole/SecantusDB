@@ -89,7 +89,7 @@ fn main() {
         .define("HAVE_BUILTIN_EXTENSION_ZSTD", "ON")
         .define("HAVE_LIBZSTD", Path::new(&zstd_inc).join("zstd.h"))
         .define("HAVE_LIBZSTD_INCLUDES", &zstd_inc);
-    // zlib, builtin on every platform from mongo's copy, as mongod builds it
+    // zlib, builtin on every platform from the vendored copy, as mongod has it
     // (Windows included: RM-10013). Headers only here, as for snappy and
     // zstd; secantus-compressors links the code.
     let zlib_inc = env::var("DEP_SECANTUS_COMPRESSORS_ZLIB_INCLUDE")

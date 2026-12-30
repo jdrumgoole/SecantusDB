@@ -1,0 +1,13 @@
+The locale cache's hash overflowed a signed int; the same bits in unsigned arithmetic.
+
+--- a/source/common/unifiedcache.h
++++ b/source/common/unifiedcache.h
+@@ -140,7 +140,7 @@
+            : CacheKey<T>(other), fLoc(other.fLoc) { }
+    virtual ~LocaleCacheKey() { }
+    virtual int32_t hashCode() const {
+-       return 37 *CacheKey<T>::hashCode() + fLoc.hashCode();
++       return (int32_t)(37u * (uint32_t)CacheKey<T>::hashCode() + (uint32_t)fLoc.hashCode());
+    }
+    virtual UBool operator == (const CacheKeyBase &other) const {
+        // reflexive

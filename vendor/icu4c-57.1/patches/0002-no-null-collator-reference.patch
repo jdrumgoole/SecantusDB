@@ -1,0 +1,15 @@
+A failed open bound a reference to a null Collator, which lets a compiler drop the null checks after it.
+
+--- a/source/i18n/coll.cpp
++++ b/source/i18n/coll.cpp
+@@ -445,7 +445,9 @@
+     {
+         coll = makeInstance(desiredLocale, status);
+     }
+-    setAttributesFromKeywords(desiredLocale, *coll, status);
++    if (coll != NULL) {
++        setAttributesFromKeywords(desiredLocale, *coll, status);
++    }
+     if (U_FAILURE(status)) {
+         delete coll;
+         return NULL;

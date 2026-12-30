@@ -2889,7 +2889,7 @@ operators, and a fresh database per scenario for defaults, indexes, views and
 writes). The Rust server differs on 1 (2026-11-09): text indexes, which it does not
 build (hashed indexes are built since RM-732). It
 compares through the ICU
-57.1 mongod links, built from mongo's own copy (`crates/secantus-icu`,
+57.1 mongod links, built from its release (`crates/secantus-icu`,
 `vendor/icu4c-57.1`), so locales, per-locale defaults, order and sort-key
 bytes are ICU's. What is left, there and beside it:
 

@@ -658,7 +658,7 @@ def test_canonically_equivalent_strings_differ_without_normalization(
 ) -> None:
     """mongod 8.2.11, `normalization: false` (the default): the two orderings
     of a dot below and a diaeresis on `o` are not equal. The Rust server
-    called them equal under every collation until it linked mongod's ICU
+    called them equal under every collation until it linked ICU 57.1
     57.1 in place of ICU4X, which always normalised."""
     a = "ọ̈"  # o-dot-below, then diaeresis
     b = "ọ̈"  # o-diaeresis, then dot below
@@ -719,7 +719,7 @@ def test_out_change_stream_sees_rename_then_invalidate(rust_mongo: Any, mongod_r
 def test_five_collation_types_are_accepted(rust_mongo: Any, mongod: Any) -> None:
     """mongod 8.2.11 accepts each of these `@collation=` types. The Rust
     server refused them (2) while it compared through ICU4X, whose data
-    lacked them, until it linked mongod's ICU 57.1 and mongo's data."""
+    lacked them, until it linked ICU 57.1 and its data."""
     locales = [
         "ko@collation=search",
         "ko@collation=searchjl",

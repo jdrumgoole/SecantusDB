@@ -1316,7 +1316,7 @@ jobs:
         # ENOTSUP, 129 under MSVC, where Windows sent Linux's 95 until it ran
         # here. test_rm_windows_zlib.py (RM-10013) makes zlib tables and hands
         # them to mongod and back: zlib was missing from WiredTiger on Windows
-        # until mongod's own copy (vendor/zlib) went into every build.
+        # until the vendored copy (vendor/zlib) went into every build.
         # test_wire_compression_vs_mongod.py holds hello's compression
         # negotiation and a round trip under snappy, zstd and zlib to the
         # mongod beside it (Phase 4; pymongo's snappy and zstd extras do the
