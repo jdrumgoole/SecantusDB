@@ -370,28 +370,31 @@ fn scan_size(l: &Layout, s: &Document) -> Option<u64> {
     )
 }
 
-/// The entry's `estimatedSizeBytes`. `created_from` is its
-/// `createdFromQuery`, `creation` its `creationExecStats`, best first, and
-/// `tree` its `PlanCacheIndexTree`. `None` when a stage is one this does
-/// not size.
-pub(crate) fn estimate(
-    l: &Layout,
-    created_from: &Document,
-    creation: &[Document],
-    tree: &TreeNode,
-) -> Option<u64> {
+/// The size of one candidate's statistics, an element of the entry's
+/// `creationExecStats`. `None` for a stage this does not size.
+pub(crate) fn candidate(l: &Layout, creation: &Document) -> Option<u64> {
+    stage(l, creation.get_document("executionStages").ok()?)
+}
+
+/// What an entry's `DebugInfo` takes: `created_from` is its
+/// `createdFromQuery`, and `candidates` the size of each candidate's
+/// statistics ([`candidate`]).
+pub(crate) fn debug_info(l: &Layout, created_from: &Document, candidates: &[u64]) -> Option<u64> {
     let mut created = 0;
     for f in ["query", "sort", "projection", "collation", "distinct"] {
         created += objsize(created_from.get_document(f).ok())?;
     }
-    let mut stats = 0;
-    for c in creation {
-        stats += stage(l, c.get_document("executionStages").ok()?)?;
-    }
     // `candidatePlanStats`, `scores` and `candidateOrder` grow one by one;
     // no candidate failed, so `failedCandidates` holds nothing.
-    let decision = stats + grown(l, creation.len()) * 8 * 3 + l.ranking_decision;
-    Some(l.entry + l.solution_cache_data + index_tree(l, tree)? + created + decision)
+    let decision =
+        candidates.iter().sum::<u64>() + grown(l, candidates.len()) * 8 * 3 + l.ranking_decision;
+    Some(created + decision)
+}
+
+/// The `estimatedSizeBytes` of an entry that keeps no `DebugInfo`. `tree` is
+/// its `PlanCacheIndexTree`.
+pub(crate) fn estimate(l: &Layout, tree: &TreeNode) -> Option<u64> {
+    Some(l.entry + l.solution_cache_data + index_tree(l, tree)?)
 }
 
 /// The `PlanCacheIndexTree` mongod builds from the match expression
@@ -662,6 +665,18 @@ fn sort_tagged(mut node: TreeNode) -> TreeNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The whole entry, its `DebugInfo` included.
+    fn whole(
+        l: &Layout,
+        created: &Document,
+        creation: &[Document],
+        tree: &TreeNode,
+    ) -> Option<u64> {
+        let candidates: Option<Vec<u64>> = creation.iter().map(|c| candidate(l, c)).collect();
+        Some(estimate(l, tree)? + debug_info(l, created, &candidates?)?)
+    }
+
     use bson::doc;
 
     fn ixscan(name: &str, key: Document, bounds: Document) -> Document {
@@ -724,7 +739,7 @@ mod tests {
         let clauses = vec![doc! { "a": { "$lt": 5 } }, doc! { "b": { "$lt": 90 } }];
         let tags = [ClauseTag::One(a_1(name)), ClauseTag::None];
         let tree = tagged_tree(&canonical, &clauses, &tags).unwrap();
-        estimate(l, &created, &creation, &tree).unwrap()
+        whole(l, &created, &creation, &tree).unwrap()
     }
 
     #[test]
@@ -778,13 +793,10 @@ mod tests {
         let canonical = doc! { "a": { "$lt": 5 } };
         let clauses = vec![canonical.clone()];
         let tree = tagged_tree(&canonical, &clauses, &[ClauseTag::One(a_1("a_1"))]).unwrap();
-        assert_eq!(
-            estimate(&LIBCXX_ARM64, &created, &creation, &tree),
-            Some(2483)
-        );
+        assert_eq!(whole(&LIBCXX_ARM64, &created, &creation, &tree), Some(2483));
         // Linux x86_64: 2513.
         assert_eq!(
-            estimate(&LIBSTDCXX_X86_64, &created, &creation, &tree),
+            whole(&LIBSTDCXX_X86_64, &created, &creation, &tree),
             Some(2513)
         );
     }

@@ -10,7 +10,7 @@
 
 use super::bounds::{sort_key, Interval};
 use super::geo::{trailing_intervals, trailing_keys, Trailing};
-use super::node::{num, IndexInfo, IxScan, Node, Stats, WorkCounts};
+use super::node::{num, Filter, IndexInfo, IxScan, Node, Stats, WorkCounts};
 use crate::storage::RecordId;
 use bson::{Bson, Document};
 use secantus_core::collation::Collation;
@@ -58,21 +58,21 @@ pub(crate) struct Env<'a> {
 }
 
 impl Env<'_> {
-    pub(crate) fn matches(&self, row: usize, filter: &Option<Document>) -> bool {
+    pub(crate) fn matches(&self, row: usize, filter: &Filter) -> bool {
         if let (Some(known), Some(_)) = (self.known, filter) {
             return known[row];
         }
-        self.evaluate(row, filter)
+        self.evaluate(row, filter.as_deref())
     }
 
     /// An index scan's filter over the keys: only part of the query (the
     /// rest is its FETCH's), so `known` does not answer it. Its fields are
     /// the index's, which the documents hold (RM-440).
     pub(crate) fn key_matches(&self, row: usize, filter: &Option<Document>) -> bool {
-        self.evaluate(row, filter)
+        self.evaluate(row, filter.as_ref())
     }
 
-    fn evaluate(&self, row: usize, filter: &Option<Document>) -> bool {
+    fn evaluate(&self, row: usize, filter: Option<&Document>) -> bool {
         match filter {
             None => true,
             Some(f) => {
@@ -285,7 +285,7 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
     let mut out: Vec<Entry> = Vec::with_capacity(env.docs.len());
     let reversed = |dir: i64| (dir < 0) != backward;
     for (row, doc) in env.docs.iter().enumerate() {
-        if partial.is_some() && !env.matches(row, &partial) {
+        if partial.is_some() && !env.key_matches(row, &partial) {
             continue;
         }
         // A wildcard index's entries (an entry of it for one path reads them all): `$_path`, then the value
