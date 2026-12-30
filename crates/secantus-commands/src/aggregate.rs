@@ -328,6 +328,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // stages, before it parses their expressions (RM-362).
     if let Ok(storage) = ctx.storage() {
         crate::opdebug::note_resolved_views(storage, &ctx.db_name, coll.as_deref(), &pipeline);
+        crate::pipeline_limits::check_views(storage, &ctx.db_name, &pipeline)?;
     }
     // Its accesses end before it runs (`topstats`); its `explain` counts
     // them itself.
@@ -6219,6 +6220,7 @@ pub(crate) fn resolve_view(
     pipeline: Vec<Bson>,
 ) -> Result<(String, Vec<Bson>), CommandError> {
     let mut coll = coll.to_string();
+    let own = pipeline.len();
     let mut combined = pipeline;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
@@ -6252,6 +6254,10 @@ pub(crate) fn resolve_view(
             break;
         }
         coll = view_on.to_string();
+    }
+    if combined.len() > own {
+        crate::pipeline_limits::check_written(combined.len() - own)?;
+        crate::pipeline_limits::check_views(storage, db, &combined)?;
     }
     crate::pipeline_limits::check_parsed(&combined)?;
     Ok((coll, combined))

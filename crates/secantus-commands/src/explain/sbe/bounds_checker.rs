@@ -86,16 +86,15 @@ fn interval_cmp(interval: &Interval, key: &Bson, direction: i32) -> Location {
 }
 
 /// `IndexBoundsChecker::findIntervalForField`: the left-most interval the
-/// key is not ahead of (the binary search finds the same one, the intervals
-/// being in order), and where the key stands against it.
+/// key is not ahead of (a binary search, the intervals being in order), and
+/// where the key stands against it.
 fn find_interval(key: &Bson, intervals: &[Interval], direction: i32) -> (Location, usize) {
-    for (at, interval) in intervals.iter().enumerate() {
-        let loc = interval_cmp(interval, key, direction);
-        if loc != Location::Ahead {
-            return (loc, at);
-        }
+    let ahead = |i: &Interval| interval_cmp(i, key, direction) == Location::Ahead;
+    let at = intervals.partition_point(ahead);
+    match intervals.get(at) {
+        Some(interval) => (interval_cmp(interval, key, direction), at),
+        None => (Location::Ahead, 0),
     }
-    (Location::Ahead, 0)
 }
 
 /// `IndexBoundsChecker`.

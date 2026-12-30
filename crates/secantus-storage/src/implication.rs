@@ -12,6 +12,8 @@
 //! flatten, `$ne` is `NOT(EQ)`, `{$exists: false}` is `NOT(EXISTS)`.
 //! SOUNDNESS is the rule: anything not proved implied answers `false`.
 
+use std::collections::{BTreeMap, HashSet};
+
 use bson::{Bson, Document};
 
 use crate::{op_implies_bound, sortkey};
@@ -89,12 +91,7 @@ impl Expr {
                     vals: b,
                     regexes: r2,
                 },
-            ) => {
-                p1 == p2
-                    && r1 == r2
-                    && a.iter().all(|x| b.iter().any(|y| same_value(x, y)))
-                    && b.iter().all(|y| a.iter().any(|x| same_value(x, y)))
-            }
+            ) => p1 == p2 && r1 == r2 && Values::of(b).hold_all(a) && Values::of(a).hold_all(b),
             (Expr::Exists { path: p1 }, Expr::Exists { path: p2 }) => p1 == p2,
             (
                 Expr::Opaque {
@@ -120,6 +117,43 @@ fn same_value(a: &Bson, b: &Bson) -> bool {
     ) {
         (Ok(x), Ok(y)) => x == y,
         _ => a == b,
+    }
+}
+
+/// Values, looked up as [`same_value`] compares them.
+#[derive(Default)]
+struct Values<'a> {
+    keyed: HashSet<Vec<u8>>,
+    /// Those with no sort key.
+    others: Vec<&'a Bson>,
+}
+
+impl<'a> Values<'a> {
+    fn of(values: &'a [Bson]) -> Self {
+        let mut out = Self::default();
+        for v in values {
+            out.insert(v);
+        }
+        out
+    }
+
+    /// Whether `v` is new.
+    fn insert(&mut self, v: &'a Bson) -> bool {
+        match sortkey::encode_value(v, None) {
+            Ok(key) => self.keyed.insert(key),
+            Err(_) => {
+                let new = !self.others.contains(&v);
+                self.others.push(v);
+                new
+            }
+        }
+    }
+
+    fn hold_all(&self, values: &[Bson]) -> bool {
+        values.iter().all(|v| match sortkey::encode_value(v, None) {
+            Ok(key) => self.keyed.contains(&key),
+            Err(_) => self.others.contains(&v),
+        })
     }
 }
 
@@ -190,33 +224,35 @@ fn or_of(children: Vec<Expr>) -> Expr {
         matches!(e, Expr::Cmp { op: "$eq", .. })
             || matches!(e, Expr::Opaque { kind, .. } if kind == "regex")
     };
-    let mut paths: Vec<String> = Vec::new();
-    for c in kept.iter().filter(|c| eligible(c)) {
-        if !paths.iter().any(|p| p == c.path()) {
-            paths.push(c.path().to_string());
-        }
+    // The branches on each path, in the paths' order.
+    let mut on: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (at, c) in kept.iter().enumerate().filter(|(_, c)| eligible(c)) {
+        on.entry(c.path()).or_default().push(at);
     }
-    paths.retain(|p| kept.iter().filter(|c| eligible(c) && c.path() == p).count() > 1);
-    if paths.is_empty() {
+    on.retain(|_, branches| branches.len() > 1);
+    if on.is_empty() {
         return Expr::Or(kept);
     }
-    paths.sort();
     let mut ins = Vec::new();
-    for path in &paths {
+    let mut joined = HashSet::new();
+    for (path, branches) in &on {
         let mut vals = Vec::new();
         let mut regexes = Vec::new();
-        for c in kept.iter().filter(|c| eligible(c) && c.path() == path) {
-            match c {
+        for at in branches {
+            match &kept[*at] {
                 Expr::Cmp { val, .. } => vals.push(val.clone()),
                 Expr::Opaque { val, .. } => regexes.push(val.clone()),
                 _ => {}
             }
         }
         ins.push(in_from(path, &vals, regexes));
+        joined.extend(branches.iter().copied());
     }
     let rest: Vec<Expr> = kept
         .into_iter()
-        .filter(|c| !(eligible(c) && paths.iter().any(|p| p == c.path())))
+        .enumerate()
+        .filter(|(at, _)| !joined.contains(at))
+        .map(|(_, c)| c)
         .collect();
     if rest.is_empty() && ins.len() == 1 {
         return ins.pop().unwrap();
@@ -250,12 +286,8 @@ fn in_of(path: &str, vals: &[Bson]) -> Expr {
 /// deduplicated, a lone one an `$eq`, a lone regex a regex, none at all
 /// `$alwaysFalse`.
 fn in_from(path: &str, eqs: &[Bson], regexes: Vec<Bson>) -> Expr {
-    let mut vals: Vec<Bson> = Vec::new();
-    for v in eqs {
-        if !vals.iter().any(|e| same_value(e, v)) {
-            vals.push(v.clone());
-        }
-    }
+    let mut seen = Values::default();
+    let vals: Vec<Bson> = eqs.iter().filter(|v| seen.insert(v)).cloned().collect();
     match (vals.len(), regexes.len()) {
         (0, 0) => always_false(),
         (1, 0) => eq_of(path, &vals[0]),
