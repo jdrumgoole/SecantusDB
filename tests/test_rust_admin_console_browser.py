@@ -413,7 +413,9 @@ def test_a_refused_index_is_said_in_the_form(tab: Tab, console: Server) -> None:
     made = console.client["shop"]["unindexable"]
     made.insert_one({"_id": 1})
     with pytest.raises(pymongo.errors.OperationFailure) as told:
-        made.create_index([("body", "columnar")])
+        # As the console sends it: the message quotes the fields in their order.
+        index = {"key": {"body": "columnar"}, "name": "body_columnar"}
+        console.client["shop"].command("createIndexes", "unindexable", indexes=[index])
     open_console(tab, console, "/db/shop/unindexable/indexes")
     form = tab.page.locator("form[hx-post$='/indexes']")
     form.locator("[name=key]").fill('{"body": "columnar"}')

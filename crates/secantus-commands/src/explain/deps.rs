@@ -274,7 +274,7 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
             if deps.expr(start).is_none() {
                 return Step::Whole;
             }
-            deps.written.push(joined.to_string());
+            deps.written.insert(joined.to_string());
             Step::On
         }
         // A window reads its partition, its order and its functions'
