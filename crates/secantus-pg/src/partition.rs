@@ -1284,13 +1284,30 @@ impl PgHandler {
         &self,
         def: &TableDef,
     ) -> PgWireResult<Option<(TableDef, Vec<Document>)>> {
+        self.partition_rows_of(def, |root| self.table_docs(root))
+    }
+
+    /// [`Self::partition_rows`] with the rows committed since the
+    /// transaction's snapshot: the ones a new constraint is checked on.
+    pub(crate) fn partition_rows_to_check(
+        &self,
+        def: &TableDef,
+    ) -> PgWireResult<Option<(TableDef, Vec<Document>)>> {
+        self.partition_rows_of(def, |root| self.docs_to_index(root))
+    }
+
+    fn partition_rows_of(
+        &self,
+        def: &TableDef,
+        docs: impl Fn(&str) -> PgWireResult<Vec<Document>>,
+    ) -> PgWireResult<Option<(TableDef, Vec<Document>)>> {
         if parent_of(def).is_none() {
             return Ok(None);
         }
         let root = self.partition_root(def);
         let cond = self.partition_path_condition(def)?;
         let mut rows = Vec::new();
-        for row in self.table_docs(&root.name)? {
+        for row in docs(&root.name)? {
             if self.row_satisfies(&root, &cond, &row)? {
                 rows.push(row);
             }
@@ -1315,6 +1332,7 @@ impl PgHandler {
     pub(crate) fn delete_partition_rows(&self, part: &TableDef) -> PgWireResult<()> {
         let root = self.partition_root(part);
         let cond = self.partition_path_condition(part)?;
+        self.refuse_unseen_rows(&root.name, |row| self.row_satisfies(&root, &cond, row))?;
         // A step of the DROP or TRUNCATE, not a command of its own.
         crate::command_counter::held(|| {
             self.internal_sql(&format!(
@@ -1432,7 +1450,7 @@ impl PgHandler {
         self.prepare_partition(name, parent, &mut bound)?;
         let siblings: Vec<Document> = self.partitions_of(parent)?.iter().map(bound_of).collect();
         let cond = partitions::bound_condition(&key_of(&parent_def), &bound, &siblings);
-        let docs = self.table_docs(name)?;
+        let docs = self.docs_to_rewrite(name)?;
         for row in &docs {
             if !self.row_satisfies(&def, &cond, row)? {
                 return Err(user_err(
@@ -1477,6 +1495,7 @@ impl PgHandler {
         }
         let root = self.partition_root(&def);
         let cond = self.partition_path_condition(&def)?;
+        self.refuse_unseen_rows(&root.name, |row| self.row_satisfies(&root, &cond, row))?;
         let mut docs = Vec::new();
         for row in self.table_docs(&root.name)? {
             if self.row_satisfies(&root, &cond, &row)? {
