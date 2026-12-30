@@ -4612,7 +4612,7 @@ fn geo_key_problem(doc: &Document, descs: &[IndexDesc], walk: bool) -> Option<(i
 }
 
 /// Why a hashed index cannot hold `doc`: one of the index's key fields holds
-/// an array (mongod's `ExpressionKeysPrivate::getHashKeys`, code 16766).
+/// an array (code 16766).
 /// The check is of every key field in order, the ascending ones of a
 /// compound hashed index too (measured 8.2.11, 2026-11-23). `None` when the
 /// index is not hashed or the document is fine.
@@ -4621,7 +4621,7 @@ fn hashed_array_problem(doc: &Document, key_spec: &Document) -> Option<String> {
         return None;
     }
     key_spec.keys().find_map(|field| {
-        secantus_core::hashed::array_along_path(doc, field).map(|at| {
+        secantus_core::hashed::array_on_path(doc, field).map(|at| {
             format!("Error: hashed indexes do not currently support array values. Found array at path: {at}")
         })
     })

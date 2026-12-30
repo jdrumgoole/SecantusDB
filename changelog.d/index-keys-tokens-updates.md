@@ -30,6 +30,7 @@ the same bytes as before, so the store format does not change.
 #### Changed
 
 - `secantus-core`: `index_key`, `array_keys`, `update_log` and `resume_token`
-  are the modules for this, shared by the MongoDB and PostgreSQL servers
+  are the modules for this, and `hashed_key` makes a hashed index's number
+  (the same one as before). They are shared by the MongoDB and PostgreSQL servers
   through `secantus-storage`. Answers recorded from mongod 8.2.11 are under
   `tests/fixtures/mongod_recorded/` and run as `secantus-core` tests.

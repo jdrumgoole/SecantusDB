@@ -1,0 +1,1081 @@
+{"id": "type-null", "kind": "operator", "value": null, "hash": "2338878944348059895"}
+{"id": "type-undefined", "kind": "operator", "raw": "BwAAAAYAAA==", "hash": "40158834000849533"}
+{"id": "type-minkey", "kind": "operator", "value": {"$minKey": 1}, "hash": "7961148599568647290"}
+{"id": "type-maxkey", "kind": "operator", "value": {"$maxKey": 1}, "hash": "5504842513779440750"}
+{"id": "type-double", "kind": "operator", "value": {"$numberDouble": "1.0"}, "hash": "5902408780260971510"}
+{"id": "type-int", "kind": "operator", "value": {"$numberInt": "1"}, "hash": "5902408780260971510"}
+{"id": "type-long", "kind": "operator", "value": {"$numberLong": "1"}, "hash": "5902408780260971510"}
+{"id": "type-decimal", "kind": "operator", "value": {"$numberDecimal": "1"}, "hash": "5902408780260971510"}
+{"id": "type-string", "kind": "operator", "value": "a", "hash": "2780795045148116090"}
+{"id": "type-string_empty", "kind": "operator", "value": "", "hash": "2049396243249673340"}
+{"id": "type-string_nul", "kind": "operator", "value": "a\u0000b", "hash": "5846247960051164223"}
+{"id": "type-string_nul_end", "kind": "operator", "value": "a\u0000", "hash": "2962414262176125472"}
+{"id": "type-string_only_nul", "kind": "operator", "value": "\u0000", "hash": "6110048057526507918"}
+{"id": "type-string_not_utf8", "kind": "operator", "raw": "DgAAAAIAAwAAAP/+AAA=", "hash": "-5434379601607254759"}
+{"id": "type-string_utf8", "kind": "operator", "value": "\u00e9\u20ac\ud83d\ude00", "hash": "-9014000989255780106"}
+{"id": "type-symbol", "kind": "operator", "raw": "DQAAAA4AAgAAAGEAAA==", "hash": "2780795045148116090"}
+{"id": "type-symbol_nul", "kind": "operator", "raw": "DwAAAA4ABAAAAGEAYgAA", "hash": "5846247960051164223"}
+{"id": "type-code", "kind": "operator", "value": {"$code": "a"}, "hash": "-5266627414080319161"}
+{"id": "type-code_nul", "kind": "operator", "value": {"$code": "a\u0000b"}, "hash": "4887053692500109598"}
+{"id": "type-scope_empty", "kind": "operator", "value": {"$code": "a", "$scope": {}}, "hash": "1360064162080239167"}
+{"id": "type-scope_one", "kind": "operator", "value": {"$code": "a", "$scope": {"q": null}}, "hash": "7825843487678141519"}
+{"id": "type-scope_nul", "kind": "operator", "value": {"$code": "a\u0000b", "$scope": {}}, "hash": "-8636501482041865472"}
+{"id": "type-scope_nul_one", "kind": "operator", "value": {"$code": "a\u0000b", "$scope": {"q": null}}, "hash": "2680561511127526607"}
+{"id": "type-scope_nocode", "kind": "operator", "value": {"$code": "", "$scope": {}}, "hash": "1613428063302525268"}
+{"id": "type-scope_number", "kind": "operator", "value": {"$code": "a", "$scope": {"n": {"$numberDouble": "1.5"}}}, "hash": "2033041382510353386"}
+{"id": "type-oid", "kind": "operator", "value": {"$oid": "000102030405060708090a0b"}, "hash": "-2256862523844231597"}
+{"id": "type-false", "kind": "operator", "value": false, "hash": "6289544573401934092"}
+{"id": "type-true", "kind": "operator", "value": true, "hash": "6405873908747105701"}
+{"id": "type-date0", "kind": "operator", "value": {"$date": {"$numberLong": "0"}}, "hash": "-1178696894582842035"}
+{"id": "type-date_neg", "kind": "operator", "value": {"$date": {"$numberLong": "-1"}}, "hash": "-9185066864950842249"}
+{"id": "type-date_min", "kind": "operator", "raw": "DwAAAAkAAAAAAAAAAIAA", "hash": "-6412865968187266351"}
+{"id": "type-date_max", "kind": "operator", "raw": "DwAAAAkA/////////38A", "hash": "-9123994247521981395"}
+{"id": "type-timestamp", "kind": "operator", "value": {"$timestamp": {"t": 1, "i": 2}}, "hash": "6130793394493442031"}
+{"id": "type-timestamp0", "kind": "operator", "value": {"$timestamp": {"t": 0, "i": 0}}, "hash": "-7867208682377458672"}
+{"id": "type-regex", "kind": "operator", "value": {"$regularExpression": {"pattern": "a", "options": ""}}, "hash": "-7327181645914333288"}
+{"id": "type-regex_i", "kind": "operator", "value": {"$regularExpression": {"pattern": "a", "options": "i"}}, "hash": "-1736204118293582337"}
+{"id": "type-regex_imsx", "kind": "operator", "value": {"$regularExpression": {"pattern": "a", "options": "imsx"}}, "hash": "-3122578044638692360"}
+{"id": "type-regex_unsorted", "kind": "operator", "raw": "DAAAAAsAYQB4aQAA", "hash": "-4896141921759900495"}
+{"id": "type-regex_unknown", "kind": "operator", "raw": "CwAAAAsAYQB6AAA=", "hash": "-2692990883283821194"}
+{"id": "type-regex_empty", "kind": "operator", "value": {"$regularExpression": {"pattern": "", "options": ""}}, "hash": "4059912250979542871"}
+{"id": "type-regex_not_utf8", "kind": "operator", "raw": "CwAAAAsA/wBpAAA=", "hash": "5270502738279184374"}
+{"id": "type-pointer", "kind": "operator", "raw": "GwAAAAwABAAAAGEuYgABAQEBAQEBAQEBAQEA", "hash": "3030881320743368990"}
+{"id": "type-pointer_nul", "kind": "operator", "raw": "GwAAAAwABAAAAGEAYgABAQEBAQEBAQEBAQEA", "hash": "920728749494326861"}
+{"id": "type-pointer_cut", "kind": "operator", "raw": "GQAAAAwAAgAAAGEAAQEBAQEBAQEBAQEBAA==", "hash": "920728749494326861"}
+{"id": "type-pointer_empty", "kind": "operator", "raw": "GAAAAAwAAQAAAAABAQEBAQEBAQEBAQEA", "hash": "5785656863866645758"}
+{"id": "type-doc_empty", "kind": "operator", "value": {}, "hash": "7980500913326740417"}
+{"id": "type-array_empty", "kind": "operator", "value": [], "hash": "8849948234993459283"}
+{"id": "type-doc_pointer_nul", "kind": "operator", "raw": "IwAAAAMAHAAAAAxwAAQAAABhAGIAAQEBAQEBAQEBAQEBAAA=", "hash": "-2142938766411853692"}
+{"id": "type-array_pointer_nul", "kind": "operator", "raw": "IwAAAAQAHAAAAAwwAAQAAABhAGIAAQEBAQEBAQEBAQEBAAA=", "hash": "-5304895585534256076"}
+{"id": "type-array_names", "kind": "operator", "raw": "DwAAAAQACAAAAAo3AAAA", "hash": "8693821054885483359"}
+{"id": "type-array_names_same", "kind": "operator", "value": [null], "hash": "8693821054885483359"}
+{"id": "type-array_array_names", "kind": "operator", "raw": "FwAAAAQAEAAAAAQwAAgAAAAKNwAAAAA=", "hash": "5501169603298031218"}
+{"id": "bin-0-empty", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "00"}}, "hash": "-6439747103366268393"}
+{"id": "bin-0-short", "kind": "operator", "value": {"$binary": {"base64": "AA==", "subType": "00"}}, "hash": "1087634206434298428"}
+{"id": "bin-0-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "00"}}, "hash": "3789791423744621844"}
+{"id": "bin-0-inner", "kind": "operator", "value": {"$binary": {"base64": "AwAAAGFiYw==", "subType": "00"}}, "hash": "4419598052613475505"}
+{"id": "bin-1-empty", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "01"}}, "hash": "4171743331054982277"}
+{"id": "bin-1-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "01"}}, "hash": "-5604797978018709267"}
+{"id": "bin-1-inner", "kind": "operator", "value": {"$binary": {"base64": "AwAAAGFiYw==", "subType": "01"}}, "hash": "-5403888191154879039"}
+{"id": "bin-2-empty", "kind": "operator", "raw": "DAAAAAUAAAAAAAIA", "hash": "-2553148139017753130"}
+{"id": "bin-2-short", "kind": "operator", "raw": "DQAAAAUAAQAAAAIAAA==", "hash": "-6078929714577615124"}
+{"id": "bin-2-inner", "kind": "operator", "value": {"$binary": {"base64": "YWJj", "subType": "02"}}, "hash": "9201357337759527400"}
+{"id": "bin-3-empty", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "03"}}, "hash": "-884084043410476229"}
+{"id": "bin-3-short", "kind": "operator", "value": {"$binary": {"base64": "AA==", "subType": "03"}}, "hash": "820567796151805694"}
+{"id": "bin-3-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "03"}}, "hash": "2845434170370730867"}
+{"id": "bin-4-empty", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "04"}}, "hash": "-8425783107169688860"}
+{"id": "bin-4-short", "kind": "operator", "value": {"$binary": {"base64": "AA==", "subType": "04"}}, "hash": "-8314415690650268392"}
+{"id": "bin-4-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "04"}}, "hash": "6058994496334023213"}
+{"id": "bin-4-inner", "kind": "operator", "value": {"$binary": {"base64": "AwAAAGFiYw==", "subType": "04"}}, "hash": "-1120013627399920389"}
+{"id": "bin-5-short", "kind": "operator", "value": {"$binary": {"base64": "AA==", "subType": "05"}}, "hash": "-285189065400098557"}
+{"id": "bin-5-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "05"}}, "hash": "-4800211444081307769"}
+{"id": "bin-5-inner", "kind": "operator", "value": {"$binary": {"base64": "AwAAAGFiYw==", "subType": "05"}}, "hash": "6587660253671614437"}
+{"id": "bin-6-empty", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "06"}}, "hash": "3092863825934801013"}
+{"id": "bin-6-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "06"}}, "hash": "-3024931223835266018"}
+{"id": "bin-6-inner", "kind": "operator", "value": {"$binary": {"base64": "AwAAAGFiYw==", "subType": "06"}}, "hash": "-4782001390699963865"}
+{"id": "bin-7-short", "kind": "operator", "value": {"$binary": {"base64": "AA==", "subType": "07"}}, "hash": "-2743173137254965294"}
+{"id": "bin-8-empty", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "08"}}, "hash": "7684505462938415403"}
+{"id": "bin-8-short", "kind": "operator", "value": {"$binary": {"base64": "AA==", "subType": "08"}}, "hash": "416954795429308224"}
+{"id": "bin-8-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "08"}}, "hash": "-5509098606664494369"}
+{"id": "bin-9-empty", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "09"}}, "hash": "-4443620422688998356"}
+{"id": "bin-9-short", "kind": "operator", "value": {"$binary": {"base64": "AA==", "subType": "09"}}, "hash": "4653666766133404679"}
+{"id": "bin-9-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "09"}}, "hash": "-7853144334453617742"}
+{"id": "bin-9-inner", "kind": "operator", "value": {"$binary": {"base64": "AwAAAGFiYw==", "subType": "09"}}, "hash": "3220279476008846541"}
+{"id": "bin-10-short", "kind": "operator", "value": {"$binary": {"base64": "AA==", "subType": "0a"}}, "hash": "-681261199998897389"}
+{"id": "bin-10-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "0a"}}, "hash": "-8316821209427673673"}
+{"id": "bin-10-inner", "kind": "operator", "value": {"$binary": {"base64": "AwAAAGFiYw==", "subType": "0a"}}, "hash": "2936708755161322542"}
+{"id": "bin-127-empty", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "7f"}}, "hash": "1827131227102267086"}
+{"id": "bin-127-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "7f"}}, "hash": "7405974902087304580"}
+{"id": "bin-127-inner", "kind": "operator", "value": {"$binary": {"base64": "AwAAAGFiYw==", "subType": "7f"}}, "hash": "-6755466776447336072"}
+{"id": "bin-128-empty", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "80"}}, "hash": "-3734835911195279464"}
+{"id": "bin-128-short", "kind": "operator", "value": {"$binary": {"base64": "AA==", "subType": "80"}}, "hash": "-8652715095224422427"}
+{"id": "bin-128-inner", "kind": "operator", "value": {"$binary": {"base64": "AwAAAGFiYw==", "subType": "80"}}, "hash": "355644414156537666"}
+{"id": "bin-255-empty", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "ff"}}, "hash": "1331187604308790547"}
+{"id": "bin-255-short", "kind": "operator", "value": {"$binary": {"base64": "AA==", "subType": "ff"}}, "hash": "-8913804034133518693"}
+{"id": "bin-255-sixteen", "kind": "operator", "value": {"$binary": {"base64": "YWFhYWFhYWFhYWFhYWFhYQ==", "subType": "ff"}}, "hash": "7192885750298704283"}
+{"id": "doc-one", "kind": "operator", "value": {"a": {"$numberInt": "1"}}, "hash": "-8705610352600103477"}
+{"id": "doc-one_double", "kind": "operator", "value": {"a": {"$numberDouble": "1.9"}}, "hash": "-8705610352600103477"}
+{"id": "doc-name", "kind": "operator", "value": {"b": {"$numberInt": "1"}}, "hash": "8344889663970221592"}
+{"id": "doc-noname", "kind": "operator", "value": {"": {"$numberInt": "1"}}, "hash": "-7510532284758524181"}
+{"id": "doc-order1", "kind": "operator", "value": {"a": {"$numberInt": "1"}, "b": {"$numberInt": "2"}}, "hash": "-7728811426608343164"}
+{"id": "doc-order2", "kind": "operator", "value": {"b": {"$numberInt": "2"}, "a": {"$numberInt": "1"}}, "hash": "7382093831737844346"}
+{"id": "doc-aslist", "kind": "operator", "value": {"0": {"$numberInt": "1"}}, "hash": "3707708422814163669"}
+{"id": "doc-list", "kind": "operator", "value": [{"$numberInt": "1"}], "hash": "2057342063119257436"}
+{"id": "doc-list2", "kind": "operator", "value": [{"$numberInt": "1"}, {"$numberInt": "2"}], "hash": "8312708174902235769"}
+{"id": "doc-list21", "kind": "operator", "value": [{"$numberInt": "2"}, {"$numberInt": "1"}], "hash": "-7002607410942055988"}
+{"id": "doc-listnull", "kind": "operator", "value": [null], "hash": "8693821054885483359"}
+{"id": "doc-null", "kind": "operator", "value": {"a": null}, "hash": "-1646200106475511666"}
+{"id": "doc-dec15", "kind": "operator", "value": {"a": {"$numberDecimal": "1.5"}}, "hash": "4756372085418871367"}
+{"id": "doc-dbl15", "kind": "operator", "value": {"a": {"$numberDouble": "1.5"}}, "hash": "-8705610352600103477"}
+{"id": "doc-arrdec25", "kind": "operator", "value": [{"$numberDecimal": "2.5"}], "hash": "-3930871118797755671"}
+{"id": "doc-arrdbl25", "kind": "operator", "value": [{"$numberDouble": "2.5"}], "hash": "-3930871118797755671"}
+{"id": "doc-innerdoc", "kind": "operator", "value": {"a": {"b": {}}}, "hash": "-8150921215282942624"}
+{"id": "doc-innerarr", "kind": "operator", "value": [[[]]], "hash": "-5103670716883502830"}
+{"id": "doc-nul", "kind": "operator", "value": {"a": "x\u0000y"}, "hash": "-5893688934684511836"}
+{"id": "doc-negz", "kind": "operator", "value": [{"$numberDouble": "-0.0"}, {"$numberDouble": "NaN"}, {"$numberDouble": "Infinity"}, {"$numberDouble": "9.223372036854776e+18"}], "hash": "-1770373172685299907"}
+{"id": "doc-undef", "kind": "operator", "raw": "DwAAAAMACAAAAAZhAAAA", "hash": "-5020042896593412596"}
+{"id": "doc-undef_noname", "kind": "operator", "raw": "DgAAAAMABwAAAAYAAAA=", "hash": "-6915184019939430745"}
+{"id": "doc-name_not_utf8", "kind": "operator", "raw": "DwAAAAMACAAAAAr/AAAA", "hash": "4805944179481472429"}
+{"id": "deep-doc-2", "kind": "operator", "value": {"a": {}}, "hash": "-7846132695519428032"}
+{"id": "deep-doc-3", "kind": "operator", "value": {"a": {"a": {}}}, "hash": "4419988401146337503"}
+{"id": "deep-doc-10", "kind": "operator", "value": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {}}}}}}}}}}, "hash": "-7081653292303431774"}
+{"id": "deep-doc-50", "kind": "operator", "value": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {"a": {}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}, "hash": "1673439276332838681"}
+{"id": "deep-array-2", "kind": "operator", "value": [[]], "hash": "260292682558267699"}
+{"id": "deep-array-3", "kind": "operator", "value": [[[]]], "hash": "-5103670716883502830"}
+{"id": "deep-array-10", "kind": "operator", "value": [[[[[[[[[[]]]]]]]]]], "hash": "-34048233330689106"}
+{"id": "deep-array-50", "kind": "operator", "value": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]], "hash": "130477226366802448"}
+{"id": "long-0000", "kind": "operator", "value": {"$numberLong": "0"}, "hash": "4854801880128277513"}
+{"id": "long-0001", "kind": "operator", "value": {"$numberLong": "1"}, "hash": "5902408780260971510"}
+{"id": "long-0002", "kind": "operator", "value": {"$numberLong": "-1"}, "hash": "1140205862565771219"}
+{"id": "long-0003", "kind": "operator", "value": {"$numberLong": "2"}, "hash": "848411777775835583"}
+{"id": "long-0004", "kind": "operator", "value": {"$numberLong": "127"}, "hash": "-4056225848687264522"}
+{"id": "long-0005", "kind": "operator", "value": {"$numberLong": "128"}, "hash": "8737905028238310831"}
+{"id": "long-0006", "kind": "operator", "value": {"$numberLong": "255"}, "hash": "-5097089895424519757"}
+{"id": "long-0007", "kind": "operator", "value": {"$numberLong": "256"}, "hash": "-8280334573662799824"}
+{"id": "long-0008", "kind": "operator", "value": {"$numberLong": "2147483647"}, "hash": "1143184177162245883"}
+{"id": "long-0009", "kind": "operator", "value": {"$numberLong": "-2147483648"}, "hash": "6165898260261354870"}
+{"id": "long-0010", "kind": "operator", "value": {"$numberLong": "2147483648"}, "hash": "-6026746251351052787"}
+{"id": "long-0011", "kind": "operator", "value": {"$numberLong": "-2147483649"}, "hash": "-3022243851680959062"}
+{"id": "long-0012", "kind": "operator", "value": {"$numberLong": "9007199254740991"}, "hash": "-5634436770544215063"}
+{"id": "long-0013", "kind": "operator", "value": {"$numberLong": "9007199254740992"}, "hash": "-4751030678854255901"}
+{"id": "long-0014", "kind": "operator", "value": {"$numberLong": "9007199254740993"}, "hash": "-4223421864049415010"}
+{"id": "long-0015", "kind": "operator", "value": {"$numberLong": "-9007199254740992"}, "hash": "-8469692560783824077"}
+{"id": "long-0016", "kind": "operator", "value": {"$numberLong": "-9007199254740993"}, "hash": "-6094570910976777289"}
+{"id": "long-0017", "kind": "operator", "value": {"$numberLong": "4611686018427387904"}, "hash": "-7843268048599641581"}
+{"id": "long-0018", "kind": "operator", "value": {"$numberLong": "9223372036854775807"}, "hash": "921523596458303250"}
+{"id": "long-0019", "kind": "operator", "value": {"$numberLong": "9223372036854775806"}, "hash": "-7004977212089732901"}
+{"id": "long-0020", "kind": "operator", "value": {"$numberLong": "-9223372036854775808"}, "hash": "4532067210535695462"}
+{"id": "long-0021", "kind": "operator", "value": {"$numberLong": "-9223372036854775807"}, "hash": "-2150490134643876565"}
+{"id": "int-0000", "kind": "operator", "value": {"$numberInt": "0"}, "hash": "4854801880128277513"}
+{"id": "int-0001", "kind": "operator", "value": {"$numberInt": "1"}, "hash": "5902408780260971510"}
+{"id": "int-0002", "kind": "operator", "value": {"$numberInt": "-1"}, "hash": "1140205862565771219"}
+{"id": "int-0003", "kind": "operator", "value": {"$numberInt": "2"}, "hash": "848411777775835583"}
+{"id": "int-0004", "kind": "operator", "value": {"$numberInt": "127"}, "hash": "-4056225848687264522"}
+{"id": "int-0005", "kind": "operator", "value": {"$numberInt": "128"}, "hash": "8737905028238310831"}
+{"id": "int-0006", "kind": "operator", "value": {"$numberInt": "255"}, "hash": "-5097089895424519757"}
+{"id": "int-0007", "kind": "operator", "value": {"$numberInt": "256"}, "hash": "-8280334573662799824"}
+{"id": "int-0008", "kind": "operator", "value": {"$numberInt": "2147483647"}, "hash": "1143184177162245883"}
+{"id": "int-0009", "kind": "operator", "value": {"$numberInt": "-2147483648"}, "hash": "6165898260261354870"}
+{"id": "double-0000", "kind": "operator", "value": {"$numberDouble": "0.0"}, "hash": "4854801880128277513"}
+{"id": "double-0001", "kind": "operator", "value": {"$numberDouble": "-0.0"}, "hash": "4854801880128277513"}
+{"id": "double-0002", "kind": "operator", "value": {"$numberDouble": "1.0"}, "hash": "5902408780260971510"}
+{"id": "double-0004", "kind": "operator", "value": {"$numberDouble": "1.9"}, "hash": "5902408780260971510"}
+{"id": "double-0005", "kind": "operator", "value": {"$numberDouble": "-1.5"}, "hash": "1140205862565771219"}
+{"id": "double-0007", "kind": "operator", "value": {"$numberDouble": "0.5"}, "hash": "4854801880128277513"}
+{"id": "double-0008", "kind": "operator", "value": {"$numberDouble": "-0.5"}, "hash": "4854801880128277513"}
+{"id": "double-0009", "kind": "operator", "value": {"$numberDouble": "0.9999999999999999"}, "hash": "4854801880128277513"}
+{"id": "double-0011", "kind": "operator", "value": {"$numberDouble": "2.5"}, "hash": "848411777775835583"}
+{"id": "double-0012", "kind": "operator", "value": {"$numberDouble": "5e-324"}, "hash": "4854801880128277513"}
+{"id": "double-0014", "kind": "operator", "value": {"$numberDouble": "1e-300"}, "hash": "4854801880128277513"}
+{"id": "double-0015", "kind": "operator", "value": {"$numberDouble": "1.7976931348623157e+308"}, "hash": "921523596458303250"}
+{"id": "double-0016", "kind": "operator", "value": {"$numberDouble": "-1.7976931348623157e+308"}, "hash": "4532067210535695462"}
+{"id": "double-0018", "kind": "operator", "value": {"$numberDouble": "-1e+19"}, "hash": "4532067210535695462"}
+{"id": "double-0019", "kind": "operator", "value": {"$numberDouble": "1.8446744073709552e+19"}, "hash": "921523596458303250"}
+{"id": "double-0020", "kind": "operator", "value": {"$numberDouble": "-1.8446744073709552e+19"}, "hash": "4532067210535695462"}
+{"id": "double-0022", "kind": "operator", "value": {"$numberDouble": "-Infinity"}, "hash": "4532067210535695462"}
+{"id": "double-0023", "kind": "operator", "value": {"$numberDouble": "4503599627370495.0"}, "hash": "8149590046615801054"}
+{"id": "double-0025", "kind": "operator", "value": {"$numberDouble": "4503599627370496.0"}, "hash": "2392536644595754423"}
+{"id": "double-0026", "kind": "operator", "value": {"$numberDouble": "4503599627370497.0"}, "hash": "-3415785408392865602"}
+{"id": "double-0027", "kind": "operator", "value": {"$numberDouble": "4503599627370498.0"}, "hash": "2630737215966421581"}
+{"id": "double-0029", "kind": "operator", "value": {"$numberDouble": "-4503599627370495.5"}, "hash": "-113553917060793616"}
+{"id": "double-0030", "kind": "operator", "value": {"$numberDouble": "-4503599627370496.0"}, "hash": "-4043424736787696272"}
+{"id": "double-0032", "kind": "operator", "value": {"$numberDouble": "-4503599627370498.0"}, "hash": "4187565504714203986"}
+{"id": "double-0033", "kind": "operator", "value": {"$numberDouble": "9007199254740990.0"}, "hash": "3045158045408696645"}
+{"id": "double-0034", "kind": "operator", "value": {"$numberDouble": "9007199254740991.0"}, "hash": "-5634436770544215063"}
+{"id": "double-0036", "kind": "operator", "value": {"$numberDouble": "9007199254740994.0"}, "hash": "7008066163313208426"}
+{"id": "double-0037", "kind": "operator", "value": {"$numberDouble": "9007199254740996.0"}, "hash": "-2496881500146244360"}
+{"id": "double-0039", "kind": "operator", "value": {"$numberDouble": "-9007199254740991.0"}, "hash": "4001057505470063557"}
+{"id": "double-0040", "kind": "operator", "value": {"$numberDouble": "-9007199254740992.0"}, "hash": "-8469692560783824077"}
+{"id": "double-0041", "kind": "operator", "value": {"$numberDouble": "-9007199254740994.0"}, "hash": "1101817567392466673"}
+{"id": "double-0043", "kind": "operator", "value": {"$numberDouble": "4.611686018427387e+18"}, "hash": "-3920933190290820998"}
+{"id": "double-0044", "kind": "operator", "value": {"$numberDouble": "4.6116860184273874e+18"}, "hash": "-5828458248877442533"}
+{"id": "double-0046", "kind": "operator", "value": {"$numberDouble": "4.611686018427389e+18"}, "hash": "9004315255515232572"}
+{"id": "double-0047", "kind": "operator", "value": {"$numberDouble": "4.61168601842739e+18"}, "hash": "4087577971556214818"}
+{"id": "double-0048", "kind": "operator", "value": {"$numberDouble": "-4.611686018427387e+18"}, "hash": "-2152931176443012442"}
+{"id": "double-0050", "kind": "operator", "value": {"$numberDouble": "-4.611686018427388e+18"}, "hash": "3959274826622780650"}
+{"id": "double-0051", "kind": "operator", "value": {"$numberDouble": "-4.611686018427389e+18"}, "hash": "4558480497676104199"}
+{"id": "double-0053", "kind": "operator", "value": {"$numberDouble": "9.223372036854774e+18"}, "hash": "4533963488722526836"}
+{"id": "double-0054", "kind": "operator", "value": {"$numberDouble": "9.223372036854775e+18"}, "hash": "-5819673466895598527"}
+{"id": "double-0055", "kind": "operator", "value": {"$numberDouble": "9.223372036854776e+18"}, "hash": "4532067210535695462"}
+{"id": "double-0057", "kind": "operator", "value": {"$numberDouble": "9.22337203685478e+18"}, "hash": "921523596458303250"}
+{"id": "double-0058", "kind": "operator", "value": {"$numberDouble": "-9.223372036854774e+18"}, "hash": "-4326814815298741816"}
+{"id": "double-0060", "kind": "operator", "value": {"$numberDouble": "-9.223372036854776e+18"}, "hash": "4532067210535695462"}
+{"id": "double-0061", "kind": "operator", "value": {"$numberDouble": "-9.223372036854778e+18"}, "hash": "4532067210535695462"}
+{"id": "double-0062", "kind": "operator", "value": {"$numberDouble": "-9.22337203685478e+18"}, "hash": "4532067210535695462"}
+{"id": "double-nan-0000", "kind": "operator", "value": {"$numberDouble": "NaN"}, "hash": "4854801880128277513"}
+{"id": "double-nan-0001", "kind": "operator", "raw": "DwAAAAEAAAAAAAAA+P8A", "hash": "4854801880128277513"}
+{"id": "double-nan-0002", "kind": "operator", "raw": "DwAAAAEAAQAAAAAA8H8A", "hash": "4854801880128277513"}
+{"id": "double-nan-0003", "kind": "operator", "raw": "DwAAAAEA//////////8A", "hash": "4854801880128277513"}
+{"id": "dec-0000", "kind": "operator", "value": {"$numberDecimal": "0"}, "hash": "4854801880128277513"}
+{"id": "dec-0001", "kind": "operator", "value": {"$numberDecimal": "-0"}, "hash": "4854801880128277513"}
+{"id": "dec-0002", "kind": "operator", "value": {"$numberDecimal": "0E+10"}, "hash": "4854801880128277513"}
+{"id": "dec-0004", "kind": "operator", "value": {"$numberDecimal": "1"}, "hash": "5902408780260971510"}
+{"id": "dec-0005", "kind": "operator", "value": {"$numberDecimal": "1.0"}, "hash": "5902408780260971510"}
+{"id": "dec-0007", "kind": "operator", "value": {"$numberDecimal": "1"}, "hash": "5902408780260971510"}
+{"id": "dec-0008", "kind": "operator", "value": {"$numberDecimal": "1.0"}, "hash": "5902408780260971510"}
+{"id": "dec-0009", "kind": "operator", "value": {"$numberDecimal": "1"}, "hash": "5902408780260971510"}
+{"id": "dec-0011", "kind": "operator", "value": {"$numberDecimal": "1.5"}, "hash": "848411777775835583"}
+{"id": "dec-0012", "kind": "operator", "value": {"$numberDecimal": "1.50"}, "hash": "848411777775835583"}
+{"id": "dec-0014", "kind": "operator", "value": {"$numberDecimal": "1.9"}, "hash": "848411777775835583"}
+{"id": "dec-0015", "kind": "operator", "value": {"$numberDecimal": "2.5"}, "hash": "848411777775835583"}
+{"id": "dec-0016", "kind": "operator", "value": {"$numberDecimal": "-2.5"}, "hash": "4563317049361071164"}
+{"id": "dec-0018", "kind": "operator", "value": {"$numberDecimal": "0.5"}, "hash": "4854801880128277513"}
+{"id": "dec-0019", "kind": "operator", "value": {"$numberDecimal": "-0.5"}, "hash": "4854801880128277513"}
+{"id": "dec-0020", "kind": "operator", "value": {"$numberDecimal": "0.50"}, "hash": "4854801880128277513"}
+{"id": "dec-0022", "kind": "operator", "value": {"$numberDecimal": "-0.51"}, "hash": "1140205862565771219"}
+{"id": "dec-0023", "kind": "operator", "value": {"$numberDecimal": "0.49"}, "hash": "4854801880128277513"}
+{"id": "dec-0025", "kind": "operator", "value": {"$numberDecimal": "1E+3"}, "hash": "-738538609052670267"}
+{"id": "dec-0026", "kind": "operator", "value": {"$numberDecimal": "1E+18"}, "hash": "9163520264488138694"}
+{"id": "dec-0027", "kind": "operator", "value": {"$numberDecimal": "9E+18"}, "hash": "-4487521418770721124"}
+{"id": "dec-0029", "kind": "operator", "value": {"$numberDecimal": "-1E+19"}, "hash": "4532067210535695462"}
+{"id": "dec-0030", "kind": "operator", "value": {"$numberDecimal": "1.000000000000000000000000000000000E+6144"}, "hash": "921523596458303250"}
+{"id": "dec-0032", "kind": "operator", "value": {"$numberDecimal": "9.999999999999999999999999999999999E+6144"}, "hash": "921523596458303250"}
+{"id": "dec-0033", "kind": "operator", "value": {"$numberDecimal": "1E-6176"}, "hash": "4854801880128277513"}
+{"id": "dec-0034", "kind": "operator", "value": {"$numberDecimal": "-1E-6176"}, "hash": "4854801880128277513"}
+{"id": "dec-0036", "kind": "operator", "value": {"$numberDecimal": "0.5000000000000000000000000000000001"}, "hash": "5902408780260971510"}
+{"id": "dec-0037", "kind": "operator", "value": {"$numberDecimal": "0.4999999999999999999999999999999999"}, "hash": "4854801880128277513"}
+{"id": "dec-0039", "kind": "operator", "value": {"$numberDecimal": "2.500000000000000000000000000000000"}, "hash": "848411777775835583"}
+{"id": "dec-0040", "kind": "operator", "value": {"$numberDecimal": "2.500000000000000000000000000000001"}, "hash": "-1529429926180645992"}
+{"id": "dec-0041", "kind": "operator", "value": {"$numberDecimal": "3.499999999999999999999999999999999"}, "hash": "-1529429926180645992"}
+{"id": "dec-0043", "kind": "operator", "value": {"$numberDecimal": "9007199254740993"}, "hash": "-4223421864049415010"}
+{"id": "dec-0044", "kind": "operator", "value": {"$numberDecimal": "9223372036854775806"}, "hash": "-7004977212089732901"}
+{"id": "dec-0046", "kind": "operator", "value": {"$numberDecimal": "9223372036854775806.50001"}, "hash": "921523596458303250"}
+{"id": "dec-0047", "kind": "operator", "value": {"$numberDecimal": "9223372036854775807"}, "hash": "921523596458303250"}
+{"id": "dec-0048", "kind": "operator", "value": {"$numberDecimal": "9223372036854775807.4"}, "hash": "921523596458303250"}
+{"id": "dec-0050", "kind": "operator", "value": {"$numberDecimal": "9223372036854775807.6"}, "hash": "921523596458303250"}
+{"id": "dec-0051", "kind": "operator", "value": {"$numberDecimal": "9223372036854775808"}, "hash": "921523596458303250"}
+{"id": "dec-0053", "kind": "operator", "value": {"$numberDecimal": "-9223372036854775807"}, "hash": "-2150490134643876565"}
+{"id": "dec-0054", "kind": "operator", "value": {"$numberDecimal": "-9223372036854775807.5"}, "hash": "4532067210535695462"}
+{"id": "dec-0055", "kind": "operator", "value": {"$numberDecimal": "-9223372036854775808"}, "hash": "4532067210535695462"}
+{"id": "dec-0057", "kind": "operator", "value": {"$numberDecimal": "-9223372036854775809"}, "hash": "4532067210535695462"}
+{"id": "dec-0058", "kind": "operator", "value": {"$numberDecimal": "NaN"}, "hash": "4854801880128277513"}
+{"id": "dec-0060", "kind": "operator", "raw": "FwAAABMAAAAAAAAAAAAAAAAAAAAAfgA=", "hash": "4854801880128277513"}
+{"id": "dec-0061", "kind": "operator", "value": {"$numberDecimal": "Infinity"}, "hash": "921523596458303250"}
+{"id": "dec-0062", "kind": "operator", "value": {"$numberDecimal": "-Infinity"}, "hash": "4532067210535695462"}
+{"id": "dec-bits-over34digits", "kind": "operator", "raw": "FwAAABMA//////////////////9BMAA=", "hash": "4854801880128277513"}
+{"id": "dec-bits-ten34", "kind": "operator", "raw": "FwAAABMAAAAAAGSOjTfAh62+Ce1BMAA=", "hash": "4854801880128277513"}
+{"id": "dec-bits-ten34less", "kind": "operator", "value": {"$numberDecimal": "9.999999999999999999999999999999999"}, "hash": "7766103514953448109"}
+{"id": "dec-bits-ten34scaled", "kind": "operator", "raw": "FwAAABMAAAAAAGSOjTfAh62+Ce3/LwA=", "hash": "4854801880128277513"}
+{"id": "dec-bits-second_form", "kind": "operator", "raw": "FwAAABMAAQAAAAAAAAAAAAAAAAAQbAA=", "hash": "4854801880128277513"}
+{"id": "dec-bits-second_form_neg", "kind": "operator", "raw": "FwAAABMAAQAAAAAAAAAAAAAAAAAQ7AA=", "hash": "4854801880128277513"}
+{"id": "dec-bits-nan_payload", "kind": "operator", "raw": "FwAAABMABQAAAAAAAAAAAAAAAAAAfAA=", "hash": "4854801880128277513"}
+{"id": "dec-bits-inf_payload", "kind": "operator", "raw": "FwAAABMABQAAAAAAAAABAAAAAAAAeAA=", "hash": "921523596458303250"}
+{"id": "dec-tie-0000", "kind": "operator", "value": {"$numberDecimal": "-40.5"}, "hash": "8485546395026208273"}
+{"id": "dec-tie-0005", "kind": "operator", "value": {"$numberDecimal": "-39.50000000000000000000000000"}, "hash": "8485546395026208273"}
+{"id": "dec-tie-0010", "kind": "operator", "value": {"$numberDecimal": "-37.50"}, "hash": "6507285434049242353"}
+{"id": "dec-tie-0016", "kind": "operator", "value": {"$numberDecimal": "-35.50"}, "hash": "4338531481599688481"}
+{"id": "dec-tie-0021", "kind": "operator", "value": {"$numberDecimal": "-33.5"}, "hash": "6528782406335102249"}
+{"id": "dec-tie-0027", "kind": "operator", "value": {"$numberDecimal": "-31.5"}, "hash": "7131543889518659225"}
+{"id": "dec-tie-0032", "kind": "operator", "value": {"$numberDecimal": "-30.50000000000000000000000000"}, "hash": "1949872537055772006"}
+{"id": "dec-tie-0038", "kind": "operator", "value": {"$numberDecimal": "-28.50000000000000000000000000"}, "hash": "-9155051667701724793"}
+{"id": "dec-tie-0043", "kind": "operator", "value": {"$numberDecimal": "-26.50"}, "hash": "4379215417742145780"}
+{"id": "dec-tie-0049", "kind": "operator", "value": {"$numberDecimal": "-24.50"}, "hash": "-7560578986741838103"}
+{"id": "dec-tie-0054", "kind": "operator", "value": {"$numberDecimal": "-22.5"}, "hash": "-281821972335514132"}
+{"id": "dec-tie-0060", "kind": "operator", "value": {"$numberDecimal": "-20.5"}, "hash": "-2650027025349104277"}
+{"id": "dec-tie-0065", "kind": "operator", "value": {"$numberDecimal": "-19.50000000000000000000000000"}, "hash": "-2650027025349104277"}
+{"id": "dec-tie-0071", "kind": "operator", "value": {"$numberDecimal": "-17.50000000000000000000000000"}, "hash": "-5312734806981648559"}
+{"id": "dec-tie-0076", "kind": "operator", "value": {"$numberDecimal": "-15.50"}, "hash": "-4823966612976815897"}
+{"id": "dec-tie-0082", "kind": "operator", "value": {"$numberDecimal": "-13.50"}, "hash": "1525202414277571365"}
+{"id": "dec-tie-0087", "kind": "operator", "value": {"$numberDecimal": "-11.5"}, "hash": "2756399226680889761"}
+{"id": "dec-tie-0092", "kind": "operator", "value": {"$numberDecimal": "-10.50000000000000000000000000"}, "hash": "-4512952467244767959"}
+{"id": "dec-tie-0098", "kind": "operator", "value": {"$numberDecimal": "-8.50000000000000000000000000"}, "hash": "-699288217023006158"}
+{"id": "dec-tie-0103", "kind": "operator", "value": {"$numberDecimal": "-6.50"}, "hash": "-4682066552107256369"}
+{"id": "dec-tie-0109", "kind": "operator", "value": {"$numberDecimal": "-4.50"}, "hash": "4591527561242418471"}
+{"id": "dec-tie-0114", "kind": "operator", "value": {"$numberDecimal": "-2.5"}, "hash": "4563317049361071164"}
+{"id": "dec-tie-0120", "kind": "operator", "value": {"$numberDecimal": "-0.5"}, "hash": "4854801880128277513"}
+{"id": "dec-tie-0125", "kind": "operator", "value": {"$numberDecimal": "0.50000000000000000000000000"}, "hash": "4854801880128277513"}
+{"id": "dec-tie-0131", "kind": "operator", "value": {"$numberDecimal": "2.50000000000000000000000000"}, "hash": "848411777775835583"}
+{"id": "dec-tie-0136", "kind": "operator", "value": {"$numberDecimal": "4.50"}, "hash": "2433984061343616404"}
+{"id": "dec-tie-0142", "kind": "operator", "value": {"$numberDecimal": "6.50"}, "hash": "-6504342592125989714"}
+{"id": "dec-tie-0147", "kind": "operator", "value": {"$numberDecimal": "8.5"}, "hash": "-6200100076853976706"}
+{"id": "dec-tie-0153", "kind": "operator", "value": {"$numberDecimal": "10.5"}, "hash": "7766103514953448109"}
+{"id": "dec-tie-0158", "kind": "operator", "value": {"$numberDecimal": "11.50000000000000000000000000"}, "hash": "-6563062838750079931"}
+{"id": "dec-tie-0164", "kind": "operator", "value": {"$numberDecimal": "13.50000000000000000000000000"}, "hash": "9137023093463105281"}
+{"id": "dec-tie-0169", "kind": "operator", "value": {"$numberDecimal": "15.50"}, "hash": "2598032665634823220"}
+{"id": "dec-tie-0174", "kind": "operator", "value": {"$numberDecimal": "17.5"}, "hash": "8070303164487751293"}
+{"id": "dec-tie-0180", "kind": "operator", "value": {"$numberDecimal": "19.5"}, "hash": "-9117533237618642180"}
+{"id": "dec-tie-0185", "kind": "operator", "value": {"$numberDecimal": "20.50000000000000000000000000"}, "hash": "-9117533237618642180"}
+{"id": "dec-tie-0191", "kind": "operator", "value": {"$numberDecimal": "22.50000000000000000000000000"}, "hash": "5549944328270006466"}
+{"id": "dec-tie-0196", "kind": "operator", "value": {"$numberDecimal": "24.50"}, "hash": "1316682807929033769"}
+{"id": "dec-tie-0202", "kind": "operator", "value": {"$numberDecimal": "26.50"}, "hash": "-8775129052947240990"}
+{"id": "dec-tie-0207", "kind": "operator", "value": {"$numberDecimal": "28.5"}, "hash": "5728680133961294070"}
+{"id": "dec-tie-0213", "kind": "operator", "value": {"$numberDecimal": "30.5"}, "hash": "-1196399207910989725"}
+{"id": "dec-tie-0218", "kind": "operator", "value": {"$numberDecimal": "31.50000000000000000000000000"}, "hash": "-4512156061265555455"}
+{"id": "dec-tie-0224", "kind": "operator", "value": {"$numberDecimal": "33.50000000000000000000000000"}, "hash": "8672747418984240894"}
+{"id": "dec-tie-0229", "kind": "operator", "value": {"$numberDecimal": "35.50"}, "hash": "7618808261848727468"}
+{"id": "dec-tie-0235", "kind": "operator", "value": {"$numberDecimal": "37.50"}, "hash": "-275679842271839293"}
+{"id": "dec-tie-0240", "kind": "operator", "value": {"$numberDecimal": "39.5"}, "hash": "-6156241875644863097"}
+{"id": "dec-near-0000", "kind": "operator", "value": {"$numberDecimal": "0.49"}, "hash": "4854801880128277513"}
+{"id": "dec-near-0004", "kind": "operator", "value": {"$numberDecimal": "0.51"}, "hash": "5902408780260971510"}
+{"id": "dec-near-0008", "kind": "operator", "value": {"$numberDecimal": "0.50000000"}, "hash": "4854801880128277513"}
+{"id": "dec-near-0012", "kind": "operator", "value": {"$numberDecimal": "0.49999999999999"}, "hash": "4854801880128277513"}
+{"id": "dec-near-0016", "kind": "operator", "value": {"$numberDecimal": "0.50000000000001"}, "hash": "5902408780260971510"}
+{"id": "dec-near-0020", "kind": "operator", "value": {"$numberDecimal": "1.50"}, "hash": "848411777775835583"}
+{"id": "dec-near-0024", "kind": "operator", "value": {"$numberDecimal": "1.49999999"}, "hash": "5902408780260971510"}
+{"id": "dec-near-0028", "kind": "operator", "value": {"$numberDecimal": "1.50000001"}, "hash": "848411777775835583"}
+{"id": "dec-near-0032", "kind": "operator", "value": {"$numberDecimal": "1.50000000000000"}, "hash": "848411777775835583"}
+{"id": "dec-near-0036", "kind": "operator", "value": {"$numberDecimal": "2.49"}, "hash": "848411777775835583"}
+{"id": "dec-near-0040", "kind": "operator", "value": {"$numberDecimal": "2.51"}, "hash": "-1529429926180645992"}
+{"id": "dec-near-0044", "kind": "operator", "value": {"$numberDecimal": "2.50000000"}, "hash": "848411777775835583"}
+{"id": "dec-near-0048", "kind": "operator", "value": {"$numberDecimal": "2.49999999999999"}, "hash": "848411777775835583"}
+{"id": "dec-near-0052", "kind": "operator", "value": {"$numberDecimal": "2.50000000000001"}, "hash": "-1529429926180645992"}
+{"id": "dec-near-0056", "kind": "operator", "value": {"$numberDecimal": "3.50"}, "hash": "2433984061343616404"}
+{"id": "dec-near-0060", "kind": "operator", "value": {"$numberDecimal": "3.49999999"}, "hash": "-1529429926180645992"}
+{"id": "dec-near-0064", "kind": "operator", "value": {"$numberDecimal": "3.50000001"}, "hash": "2433984061343616404"}
+{"id": "dec-near-0068", "kind": "operator", "value": {"$numberDecimal": "3.50000000000000"}, "hash": "2433984061343616404"}
+{"id": "dec-near-0072", "kind": "operator", "value": {"$numberDecimal": "10.49"}, "hash": "7766103514953448109"}
+{"id": "dec-near-0076", "kind": "operator", "value": {"$numberDecimal": "10.51"}, "hash": "-1949123555808602880"}
+{"id": "dec-near-0080", "kind": "operator", "value": {"$numberDecimal": "10.50000000"}, "hash": "7766103514953448109"}
+{"id": "dec-near-0084", "kind": "operator", "value": {"$numberDecimal": "10.49999999999999"}, "hash": "7766103514953448109"}
+{"id": "dec-near-0088", "kind": "operator", "value": {"$numberDecimal": "10.50000000000001"}, "hash": "-1949123555808602880"}
+{"id": "dec-near-0092", "kind": "operator", "value": {"$numberDecimal": "11.50"}, "hash": "-6563062838750079931"}
+{"id": "dec-near-0096", "kind": "operator", "value": {"$numberDecimal": "11.49999999"}, "hash": "-1949123555808602880"}
+{"id": "dec-near-0100", "kind": "operator", "value": {"$numberDecimal": "11.50000001"}, "hash": "-6563062838750079931"}
+{"id": "dec-near-0104", "kind": "operator", "value": {"$numberDecimal": "11.50000000000000"}, "hash": "-6563062838750079931"}
+{"id": "dec-near-0108", "kind": "operator", "value": {"$numberDecimal": "9007199254740992.49"}, "hash": "-4751030678854255901"}
+{"id": "dec-near-0112", "kind": "operator", "value": {"$numberDecimal": "9007199254740992.51"}, "hash": "-4223421864049415010"}
+{"id": "dec-near-0116", "kind": "operator", "value": {"$numberDecimal": "9007199254740992.50000000"}, "hash": "-4751030678854255901"}
+{"id": "dec-near-0120", "kind": "operator", "value": {"$numberDecimal": "9007199254740992.49999999999999"}, "hash": "-4751030678854255901"}
+{"id": "dec-near-0124", "kind": "operator", "value": {"$numberDecimal": "9007199254740992.50000000000001"}, "hash": "-4223421864049415010"}
+{"id": "dec-near-0128", "kind": "operator", "value": {"$numberDecimal": "9007199254740993.50"}, "hash": "7008066163313208426"}
+{"id": "dec-near-0132", "kind": "operator", "value": {"$numberDecimal": "9007199254740993.49999999"}, "hash": "-4223421864049415010"}
+{"id": "dec-near-0136", "kind": "operator", "value": {"$numberDecimal": "9007199254740993.50000001"}, "hash": "7008066163313208426"}
+{"id": "dec-near-0140", "kind": "operator", "value": {"$numberDecimal": "9007199254740993.50000000000000"}, "hash": "7008066163313208426"}
+{"id": "dec-near-0144", "kind": "operator", "value": {"$numberDecimal": "9223372036854775806.49"}, "hash": "-7004977212089732901"}
+{"id": "dec-near-0148", "kind": "operator", "value": {"$numberDecimal": "9223372036854775806.51"}, "hash": "921523596458303250"}
+{"id": "dec-near-0152", "kind": "operator", "value": {"$numberDecimal": "9223372036854775806.50000000"}, "hash": "-7004977212089732901"}
+{"id": "dec-near-0156", "kind": "operator", "value": {"$numberDecimal": "9223372036854775806.49999999999999"}, "hash": "-7004977212089732901"}
+{"id": "dec-near-0160", "kind": "operator", "value": {"$numberDecimal": "9223372036854775806.50000000000001"}, "hash": "921523596458303250"}
+{"id": "dec-near-0164", "kind": "operator", "value": {"$numberDecimal": "9223372036854775807.50"}, "hash": "921523596458303250"}
+{"id": "dec-near-0168", "kind": "operator", "value": {"$numberDecimal": "9223372036854775807.49999999"}, "hash": "921523596458303250"}
+{"id": "dec-near-0172", "kind": "operator", "value": {"$numberDecimal": "9223372036854775807.50000001"}, "hash": "921523596458303250"}
+{"id": "dec-near-0176", "kind": "operator", "value": {"$numberDecimal": "9223372036854775807.50000000000000"}, "hash": "921523596458303250"}
+{"id": "dec-power-0000", "kind": "operator", "value": {"$numberDecimal": "5.000000000000000000000000000000000E-12"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0009", "kind": "operator", "value": {"$numberDecimal": "5.000000000000000000000000000000001E-8"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0018", "kind": "operator", "value": {"$numberDecimal": "0.005000000000000000000000000000000000"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0027", "kind": "operator", "value": {"$numberDecimal": "50.00000000000000000000000000000001"}, "hash": "-583041312879390487"}
+{"id": "dec-power-0036", "kind": "operator", "value": {"$numberDecimal": "5000000.000000000000000000000000000"}, "hash": "3035579122649016141"}
+{"id": "dec-power-0045", "kind": "operator", "value": {"$numberDecimal": "50000000000.00000000000000000000001"}, "hash": "6977826227635417383"}
+{"id": "dec-power-0054", "kind": "operator", "value": {"$numberDecimal": "5000000000000000.000000000000000000"}, "hash": "-134102855404541942"}
+{"id": "dec-power-0063", "kind": "operator", "value": {"$numberDecimal": "50000000000000000000.00000000000001"}, "hash": "921523596458303250"}
+{"id": "dec-power-0072", "kind": "operator", "value": {"$numberDecimal": "5000000000000000000000000.000000000"}, "hash": "921523596458303250"}
+{"id": "dec-power-0081", "kind": "operator", "value": {"$numberDecimal": "50000000000000000000000000000.00001"}, "hash": "921523596458303250"}
+{"id": "dec-power-0090", "kind": "operator", "value": {"$numberDecimal": "5000000000000000000000000000000000"}, "hash": "921523596458303250"}
+{"id": "dec-power-0099", "kind": "operator", "value": {"$numberDecimal": "1E-37"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0108", "kind": "operator", "value": {"$numberDecimal": "1E-28"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0117", "kind": "operator", "value": {"$numberDecimal": "1E-19"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0126", "kind": "operator", "value": {"$numberDecimal": "1E-10"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0135", "kind": "operator", "value": {"$numberDecimal": "0.1"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0144", "kind": "operator", "value": {"$numberDecimal": "1E+8"}, "hash": "6015405468817462614"}
+{"id": "dec-power-0153", "kind": "operator", "value": {"$numberDecimal": "1E+17"}, "hash": "-7256459400925249854"}
+{"id": "dec-power-0162", "kind": "operator", "value": {"$numberDecimal": "5E-36"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0171", "kind": "operator", "value": {"$numberDecimal": "5E-27"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0180", "kind": "operator", "value": {"$numberDecimal": "5E-18"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0189", "kind": "operator", "value": {"$numberDecimal": "5E-9"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0198", "kind": "operator", "value": {"$numberDecimal": "5"}, "hash": "4470791281878691347"}
+{"id": "dec-power-0207", "kind": "operator", "value": {"$numberDecimal": "5E+9"}, "hash": "-7755918485131242390"}
+{"id": "dec-power-0216", "kind": "operator", "value": {"$numberDecimal": "5E+18"}, "hash": "1932999990245966883"}
+{"id": "dec-power-0225", "kind": "operator", "value": {"$numberDecimal": "1.5E-34"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0234", "kind": "operator", "value": {"$numberDecimal": "1.5E-25"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0243", "kind": "operator", "value": {"$numberDecimal": "1.5E-16"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0252", "kind": "operator", "value": {"$numberDecimal": "1.5E-7"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0261", "kind": "operator", "value": {"$numberDecimal": "1.5E+2"}, "hash": "9002984030040611364"}
+{"id": "dec-power-0270", "kind": "operator", "value": {"$numberDecimal": "1.5E+11"}, "hash": "-7779733358629114247"}
+{"id": "dec-power-0279", "kind": "operator", "value": {"$numberDecimal": "1.5E+20"}, "hash": "921523596458303250"}
+{"id": "dec-power-0288", "kind": "operator", "value": {"$numberDecimal": "2.5E-33"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0297", "kind": "operator", "value": {"$numberDecimal": "2.5E-24"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0306", "kind": "operator", "value": {"$numberDecimal": "2.5E-15"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0315", "kind": "operator", "value": {"$numberDecimal": "0.0000025"}, "hash": "4854801880128277513"}
+{"id": "dec-power-0324", "kind": "operator", "value": {"$numberDecimal": "2.5E+3"}, "hash": "1815666391161736117"}
+{"id": "dec-power-0333", "kind": "operator", "value": {"$numberDecimal": "2.5E+12"}, "hash": "6837170589354047604"}
+{"id": "dec-power-0342", "kind": "operator", "value": {"$numberDecimal": "2.5E+21"}, "hash": "921523596458303250"}
+{"id": "dec-power-0351", "kind": "operator", "value": {"$numberDecimal": "9.999999999999999999999999999999999"}, "hash": "7766103514953448109"}
+{"id": "dec-power-0360", "kind": "operator", "value": {"$numberDecimal": "9999999999.999999999999999999999999"}, "hash": "7836747956866873986"}
+{"id": "dec-power-0369", "kind": "operator", "value": {"$numberDecimal": "9999999999999999999.999999999999999"}, "hash": "921523596458303250"}
+{"id": "dec-power-0378", "kind": "operator", "value": {"$numberDecimal": "9999999999999999999999999999.999999"}, "hash": "921523596458303250"}
+{"id": "dec-power-0387", "kind": "operator", "value": {"$numberDecimal": "9.999999999999999999999999999999999E+36"}, "hash": "921523596458303250"}
+{"id": "dec-power-0396", "kind": "operator", "value": {"$numberDecimal": "9.999999999999999999999999999999999E+45"}, "hash": "921523596458303250"}
+{"id": "rnd-dec-0000", "kind": "operator", "value": {"$numberDecimal": "2.963087974835050E+5472"}, "hash": "921523596458303250"}
+{"id": "rnd-dec-0066", "kind": "operator", "value": {"$numberDecimal": "-36647491.50000000"}, "hash": "1983557425208326766"}
+{"id": "rnd-dec-0133", "kind": "operator", "value": {"$numberDecimal": "-4.91613139559038945169704061936949E+34"}, "hash": "4532067210535695462"}
+{"id": "rnd-dec-0200", "kind": "operator", "value": {"$numberDecimal": "7.5969535E-20"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-0266", "kind": "operator", "value": {"$numberDecimal": "0.00055677280606"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-0333", "kind": "operator", "value": {"$numberDecimal": "5.00000000000"}, "hash": "4470791281878691347"}
+{"id": "rnd-dec-0400", "kind": "operator", "value": {"$numberDecimal": "-4.132543926643290169841054246706250E+1959"}, "hash": "4532067210535695462"}
+{"id": "rnd-dec-0466", "kind": "operator", "value": {"$numberDecimal": "-1.647E+2256"}, "hash": "4532067210535695462"}
+{"id": "rnd-dec-0533", "kind": "operator", "value": {"$numberDecimal": "-9.1E-21"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-0600", "kind": "operator", "value": {"$numberDecimal": "18.499999999"}, "hash": "8070303164487751293"}
+{"id": "rnd-dec-0666", "kind": "operator", "value": {"$numberDecimal": "-9223372036854775806.500000000000000"}, "hash": "-327963798675460711"}
+{"id": "rnd-dec-0733", "kind": "operator", "value": {"$numberDecimal": "-1.004184942997E-20"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-0799", "kind": "operator", "value": {"$numberDecimal": "5.6159147143838E-16"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-0866", "kind": "operator", "value": {"$numberDecimal": "3.882074206576680538782E+1391"}, "hash": "921523596458303250"}
+{"id": "rnd-dec-0933", "kind": "operator", "value": {"$numberDecimal": "-1.50000000000000"}, "hash": "4563317049361071164"}
+{"id": "rnd-dec-0999", "kind": "operator", "value": {"$numberDecimal": "-9223372036854775807.50000000"}, "hash": "4532067210535695462"}
+{"id": "rnd-dec-1066", "kind": "operator", "value": {"$numberDecimal": "-9.707958147E-1062"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-1133", "kind": "operator", "value": {"$numberDecimal": "0.00032173645458361900195018204976938"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-1200", "kind": "operator", "value": {"$numberDecimal": "7.371789607E+6074"}, "hash": "921523596458303250"}
+{"id": "rnd-dec-1266", "kind": "operator", "value": {"$numberDecimal": "7.83233861136935136382557874E-89"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-1333", "kind": "operator", "value": {"$numberDecimal": "7.5556534200435E-13"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-1400", "kind": "operator", "value": {"$numberDecimal": "-3.25785407515036125147091315361701E-1349"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-1466", "kind": "operator", "value": {"$numberDecimal": "-5.395935561330968443E-5062"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-1533", "kind": "operator", "value": {"$numberDecimal": "-9223372036854775807.4999"}, "hash": "-2150490134643876565"}
+{"id": "rnd-dec-1600", "kind": "operator", "value": {"$numberDecimal": "9223372036854775806.50000000000"}, "hash": "-7004977212089732901"}
+{"id": "rnd-dec-1666", "kind": "operator", "value": {"$numberDecimal": "-5.143877E+905"}, "hash": "4532067210535695462"}
+{"id": "rnd-dec-1733", "kind": "operator", "value": {"$numberDecimal": "-7.635233469334E-5740"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-1800", "kind": "operator", "value": {"$numberDecimal": "-4020300411193.3609216"}, "hash": "4686434810562900162"}
+{"id": "rnd-dec-1866", "kind": "operator", "value": {"$numberDecimal": "-6.12309897E+11"}, "hash": "1483137667763553561"}
+{"id": "rnd-dec-1933", "kind": "operator", "value": {"$numberDecimal": "9223372036854775804.0000000000000"}, "hash": "-1258424875256352106"}
+{"id": "rnd-dec-2000", "kind": "operator", "value": {"$numberDecimal": "-3.34E-32"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-2066", "kind": "operator", "value": {"$numberDecimal": "-3.69633550838E-74"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-2133", "kind": "operator", "value": {"$numberDecimal": "21.51"}, "hash": "5549944328270006466"}
+{"id": "rnd-dec-2200", "kind": "operator", "raw": "FwAAABMAhoK1uQB596cWOSlbnSrWdQA=", "hash": "4854801880128277513"}
+{"id": "rnd-dec-2266", "kind": "operator", "value": {"$numberDecimal": "-725132328763201480808598.47999596"}, "hash": "4532067210535695462"}
+{"id": "rnd-dec-2333", "kind": "operator", "value": {"$numberDecimal": "-14.499999999999999"}, "hash": "1525202414277571365"}
+{"id": "rnd-dec-2400", "kind": "operator", "value": {"$numberDecimal": "-7.3288755804026606522431E-7"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-2466", "kind": "operator", "value": {"$numberDecimal": "-0E-21"}, "hash": "4854801880128277513"}
+{"id": "rnd-dec-2533", "kind": "operator", "value": {"$numberDecimal": "-1.06284108704648472874443332E+42"}, "hash": "4532067210535695462"}
+{"id": "rnd-dec-2599", "kind": "operator", "value": {"$numberDecimal": "9223372036854775806.0"}, "hash": "-7004977212089732901"}
+{"id": "rnd-dec-2666", "kind": "operator", "value": {"$numberDecimal": "3.05361278194996944111745E+2010"}, "hash": "921523596458303250"}
+{"id": "rnd-dec-2733", "kind": "operator", "value": {"$numberDecimal": "27.500001"}, "hash": "5728680133961294070"}
+{"id": "rnd-dec-2799", "kind": "operator", "value": {"$numberDecimal": "-2.5339588296947136865815906031669E+45"}, "hash": "4532067210535695462"}
+{"id": "rnd-dec-2866", "kind": "operator", "value": {"$numberDecimal": "-23884772528342980680185.0197721088"}, "hash": "4532067210535695462"}
+{"id": "rnd-dec-2933", "kind": "operator", "raw": "FwAAABMAgKo7XtIIA/3R6I0bXYuqZwA=", "hash": "4854801880128277513"}
+{"id": "rnd-dec-2999", "kind": "operator", "value": {"$numberDecimal": "-4.4999873950757484301944666E+1359"}, "hash": "4532067210535695462"}
+{"id": "rnd-dbl-0000", "kind": "operator", "value": {"$numberDouble": "9.223372036854766e+18"}, "hash": "-4781460907205430145"}
+{"id": "rnd-dbl-0033", "kind": "operator", "value": {"$numberDouble": "9.223372036854764e+18"}, "hash": "-4086773058617675795"}
+{"id": "rnd-dbl-0066", "kind": "operator", "value": {"$numberDouble": "-3153.439684635324"}, "hash": "-2641611371747928440"}
+{"id": "rnd-dbl-0100", "kind": "operator", "value": {"$numberDouble": "9.223372036854772e+18"}, "hash": "-1003962231784718886"}
+{"id": "rnd-dbl-0133", "kind": "operator", "value": {"$numberDouble": "9.223372036854778e+18"}, "hash": "921523596458303250"}
+{"id": "rnd-dbl-0166", "kind": "operator", "value": {"$numberDouble": "508377479998.49023"}, "hash": "-4623627277917584855"}
+{"id": "rnd-dbl-0200", "kind": "operator", "value": {"$numberDouble": "410003429886.18164"}, "hash": "-8593710250621623980"}
+{"id": "rnd-dbl-0233", "kind": "operator", "value": {"$numberDouble": "-35875893392513.25"}, "hash": "-7268206528134169353"}
+{"id": "rnd-dbl-0266", "kind": "operator", "value": {"$numberDouble": "-9.223372036854786e+18"}, "hash": "4532067210535695462"}
+{"id": "rnd-dbl-0300", "kind": "operator", "value": {"$numberDouble": "29.999"}, "hash": "2876759774450124732"}
+{"id": "rnd-dbl-0333", "kind": "operator", "value": {"$numberDouble": "-1.5572780866120562e+104"}, "hash": "4532067210535695462"}
+{"id": "rnd-dbl-0366", "kind": "operator", "value": {"$numberDouble": "-9.22337203685477e+18"}, "hash": "8288499901616970797"}
+{"id": "rnd-dbl-0399", "kind": "operator", "value": {"$numberDouble": "-1942.1321293828223"}, "hash": "6073927179751982683"}
+{"id": "rnd-dbl-0433", "kind": "operator", "value": {"$numberDouble": "-9.223372036854778e+18"}, "hash": "4532067210535695462"}
+{"id": "rnd-dbl-0466", "kind": "operator", "value": {"$numberDouble": "987279964783.023"}, "hash": "920172278026737017"}
+{"id": "rnd-dbl-0499", "kind": "operator", "value": {"$numberDouble": "108.49871877595692"}, "hash": "-5281178604161445688"}
+{"id": "rnd-dbl-0533", "kind": "operator", "value": {"$numberDouble": "-4.995692347571227e+195"}, "hash": "4532067210535695462"}
+{"id": "rnd-dbl-0566", "kind": "operator", "value": {"$numberDouble": "1.4863484417400334e-260"}, "hash": "4854801880128277513"}
+{"id": "rnd-dbl-0600", "kind": "operator", "value": {"$numberDouble": "2.999"}, "hash": "848411777775835583"}
+{"id": "rnd-dbl-0633", "kind": "operator", "value": {"$numberDouble": "1.6077654648330962e+303"}, "hash": "921523596458303250"}
+{"id": "rnd-dbl-0666", "kind": "operator", "value": {"$numberDouble": "9.22337203685477e+18"}, "hash": "-4325299819645362886"}
+{"id": "rnd-dbl-0700", "kind": "operator", "value": {"$numberDouble": "3.710205669947298e+16"}, "hash": "-1543314294960824587"}
+{"id": "rnd-dbl-0733", "kind": "operator", "value": {"$numberDouble": "-49.75"}, "hash": "4866944253568135035"}
+{"id": "rnd-dbl-0766", "kind": "operator", "value": {"$numberDouble": "1.4962039747508822e+19"}, "hash": "921523596458303250"}
+{"id": "rnd-dbl-0800", "kind": "operator", "value": {"$numberDouble": "14885418626769.75"}, "hash": "6999066930121309403"}
+{"id": "rnd-dbl-0833", "kind": "operator", "value": {"$numberDouble": "-1.456392504965845e+18"}, "hash": "-3729503886346496545"}
+{"id": "rnd-dbl-0866", "kind": "operator", "value": {"$numberDouble": "60500741441992.33"}, "hash": "-4755990701266228003"}
+{"id": "rnd-dbl-0900", "kind": "operator", "value": {"$numberDouble": "-19.75"}, "hash": "-4400940558883115412"}
+{"id": "rnd-dbl-0933", "kind": "operator", "value": {"$numberDouble": "-48.75"}, "hash": "-1803964688177578501"}
+{"id": "rnd-dbl-0966", "kind": "operator", "value": {"$numberDouble": "1.2322359548822447e-42"}, "hash": "4854801880128277513"}
+{"id": "rnd-dbl-1000", "kind": "operator", "value": {"$numberDouble": "14.25"}, "hash": "9137023093463105281"}
+{"id": "rnd-dbl-1033", "kind": "operator", "value": {"$numberDouble": "-28.5"}, "hash": "-9155051667701724793"}
+{"id": "rnd-dbl-1066", "kind": "operator", "value": {"$numberDouble": "-1.4595129310774834e-297"}, "hash": "4854801880128277513"}
+{"id": "rnd-dbl-1100", "kind": "operator", "value": {"$numberDouble": "6.0"}, "hash": "-6504342592125989714"}
+{"id": "rnd-dbl-1133", "kind": "operator", "value": {"$numberDouble": "-616488134415.6914"}, "hash": "-173715597633348877"}
+{"id": "rnd-dbl-1166", "kind": "operator", "value": {"$numberDouble": "-9.223372036854764e+18"}, "hash": "-2288573987731583477"}
+{"id": "rnd-dbl-1200", "kind": "operator", "value": {"$numberDouble": "0.25"}, "hash": "4854801880128277513"}
+{"id": "rnd-dbl-1233", "kind": "operator", "value": {"$numberDouble": "-46.0"}, "hash": "8803384380215248685"}
+{"id": "rnd-dbl-1266", "kind": "operator", "value": {"$numberDouble": "2.50551065760385e+20"}, "hash": "921523596458303250"}
+{"id": "rnd-dbl-1299", "kind": "operator", "value": {"$numberDouble": "5.25"}, "hash": "4470791281878691347"}
+{"id": "rnd-dbl-1333", "kind": "operator", "value": {"$numberDouble": "-9.22337203685477e+18"}, "hash": "8288499901616970797"}
+{"id": "rnd-dbl-1366", "kind": "operator", "value": {"$numberDouble": "267117.5664687889"}, "hash": "7503030850938982992"}
+{"id": "rnd-dbl-1399", "kind": "operator", "value": {"$numberDouble": "5484694169360550.0"}, "hash": "-6536804008318502679"}
+{"id": "rnd-dbl-1433", "kind": "operator", "value": {"$numberDouble": "-34.0"}, "hash": "6528782406335102249"}
+{"id": "rnd-dbl-1466", "kind": "operator", "value": {"$numberDouble": "2.8266412497784607e+18"}, "hash": "388117725706598053"}
+{"id": "rnd-dbl-1499", "kind": "operator", "value": {"$numberDouble": "18.0"}, "hash": "8070303164487751293"}
+{"id": "rnd-any-0000", "kind": "operator", "value": {"$oid": "e33c6b09474aad43716acf95"}, "hash": "8381472395698196265"}
+{"id": "rnd-any-0110", "kind": "operator", "value": {"$numberInt": "967035204"}, "hash": "-7558605354643226153"}
+{"id": "rnd-any-0221", "kind": "operator", "value": {"$minKey": 1}, "hash": "7961148599568647290"}
+{"id": "rnd-any-0332", "kind": "operator", "raw": "QQAAAAQAOgAAAAswAGExAHoADjEAEAAAANKoa7BJ2KWtfugUMXBgGAARMgC3c2uDO////wkzAERYYiWtBwAAAAA=", "hash": "7315114658284921655"}
+{"id": "rnd-any-0443", "kind": "operator", "value": "\u20acZcZ\ud83d\ude001  Z2", "hash": "-2173161149622753385"}
+{"id": "rnd-any-0552", "kind": "operator", "raw": "MQAAAAIAJgAAAIGF6/g+ngBl9nTJjtzo3ruOic1iR1qnb6w9UzQpX93+OoW82NkAAA==", "hash": "3551592946449896333"}
+{"id": "rnd-any-0664", "kind": "operator", "raw": "DAAAAA4AAQAAAAAA", "hash": "2049396243249673340"}
+{"id": "rnd-any-0775", "kind": "operator", "value": {"$timestamp": {"t": 4294966605, "i": 1338281763}}, "hash": "2939923349980121498"}
+{"id": "rnd-any-0887", "kind": "operator", "value": {"$minKey": 1}, "hash": "7961148599568647290"}
+{"id": "rnd-any-0997", "kind": "operator", "raw": "JgAAAAIAGwAAAAjOC5DBSqbo7Y6zkbM8GFNhlZ7cG1scEADpAAA=", "hash": "-1361252026525723389"}
+{"id": "rnd-any-1106", "kind": "operator", "raw": "BwAAAAYAAA==", "hash": "40158834000849533"}
+{"id": "rnd-any-1220", "kind": "operator", "value": {"$numberLong": "256"}, "hash": "-8280334573662799824"}
+{"id": "rnd-any-1331", "kind": "operator", "raw": "LQAAAAwAFgAAAJjqaPaF5LHJa6xMgDXOhJeayNUaiwDUH4WVGn+UezVhuJIA", "hash": "-5233965887864505907"}
+{"id": "rnd-any-1439", "kind": "operator", "value": {"$oid": "d017621fe6d55ce9081bda33"}, "hash": "-771964960748944838"}
+{"id": "rnd-any-1548", "kind": "operator", "value": {"$regularExpression": {"pattern": ".10", "options": "imsu"}}, "hash": "-7492197227355506856"}
+{"id": "rnd-any-1658", "kind": "operator", "raw": "BwAAAAYAAA==", "hash": "40158834000849533"}
+{"id": "rnd-any-1770", "kind": "operator", "value": {"$numberDecimal": "6.611651274844708768669068306315401E-5782"}, "hash": "4854801880128277513"}
+{"id": "rnd-any-1881", "kind": "operator", "value": {"$regularExpression": {"pattern": "\u001a\u03c6r", "options": "s"}}, "hash": "5244476129038889487"}
+{"id": "rnd-any-1993", "kind": "operator", "value": {"$binary": {"base64": "nI5O1b5LkmAwIj1XMl4=", "subType": "80"}}, "hash": "3728323384045258661"}
+{"id": "rnd-any-2104", "kind": "operator", "raw": "KgAAAAQAIwAAAA0wABcAAACTtLBYivxjUz+ZkJtOXsV/2xXhO2HJAAAA", "hash": "6184484618104579408"}
+{"id": "rnd-any-2215", "kind": "operator", "raw": "DQAAAAsAAGltdXoAAA==", "hash": "7113624977119416723"}
+{"id": "rnd-any-2327", "kind": "operator", "value": {"$code": "\ud83d\ude00ba2Y\u20ac2"}, "hash": "5542343850712221391"}
+{"id": "rnd-any-2438", "kind": "operator", "raw": "BwAAAAYAAA==", "hash": "40158834000849533"}
+{"id": "rnd-any-2548", "kind": "operator", "value": {"$maxKey": 1}, "hash": "5504842513779440750"}
+{"id": "rnd-any-2659", "kind": "operator", "value": {"$maxKey": 1}, "hash": "5504842513779440750"}
+{"id": "rnd-any-2771", "kind": "operator", "value": null, "hash": "2338878944348059895"}
+{"id": "rnd-any-2883", "kind": "operator", "value": {"$numberInt": "-209185510"}, "hash": "3700614255527128589"}
+{"id": "rnd-any-2994", "kind": "operator", "value": {"$numberInt": "1779446587"}, "hash": "592629704550551932"}
+{"id": "rnd-any-3104", "kind": "operator", "raw": "DwAAAAkASum00ioRaccA", "hash": "5493699540219462066"}
+{"id": "rnd-any-3214", "kind": "operator", "raw": "FAAAAA0ACQAAAH0mSbsKbUa8AAA=", "hash": "-9145379981493371195"}
+{"id": "rnd-any-3324", "kind": "operator", "value": {"$numberDouble": "26.5"}, "hash": "-8775129052947240990"}
+{"id": "rnd-any-3437", "kind": "operator", "value": {"$binary": {"base64": "", "subType": "06"}}, "hash": "3092863825934801013"}
+{"id": "rnd-any-3548", "kind": "operator", "value": null, "hash": "2338878944348059895"}
+{"id": "rnd-any-3659", "kind": "operator", "value": {"$maxKey": 1}, "hash": "5504842513779440750"}
+{"id": "rnd-any-3773", "kind": "operator", "value": {"$binary": {"base64": "DcRsvCmPVlZspfY=", "subType": "01"}}, "hash": "-2949183932953138409"}
+{"id": "rnd-any-3886", "kind": "operator", "value": {"$numberDecimal": "8.42874462982E-5192"}, "hash": "4854801880128277513"}
+{"id": "rnd-any-3998", "kind": "operator", "raw": "RQAAAAMAPgAAAAQxJAATAAAADTAABwAAAGEAYgIDAgAAB4DV44wA/jgN87xrvUPr+WPFDQAKAAAAWjEy8J+YgFhYAAAA", "hash": "-4625362304221004442"}
+{"id": "rnd-any-4115", "kind": "operator", "value": {}, "hash": "7980500913326740417"}
+{"id": "rnd-any-4225", "kind": "operator", "raw": "IQAAAA4AFgAAAHnwecw2zNpcEUaJz8Ck2vCfG4P/xQAA", "hash": "4394790314124441805"}
+{"id": "rnd-any-4334", "kind": "operator", "raw": "HAAAAAwABQAAAGEAYgIAEqkMm+MmVQypJQEPAA==", "hash": "-5551366471282322506"}
+{"id": "rnd-any-4446", "kind": "operator", "raw": "WAAAAA8AUQAAACEAAABDiHF4OKxZed5kAIJdfTuahMZZ125PeMtyAv/FSm29+AAoAAAAf2IuMC4ABi4kLgANJGIACAAAAGEAYgABAQIAA6AABQAAAAAAAA==", "hash": "-1007686320034038550"}
+{"id": "rnd-any-4556", "kind": "operator", "raw": "BwAAAAYAAA==", "hash": "40158834000849533"}
+{"id": "rnd-any-4665", "kind": "operator", "value": {"$minKey": 1}, "hash": "7961148599568647290"}
+{"id": "rnd-any-4779", "kind": "operator", "value": {"$oid": "67453268caa228b64c093977"}, "hash": "-269214060350292020"}
+{"id": "rnd-any-4889", "kind": "operator", "raw": "EQAAAA0ABgAAAAl6XYnnAAA=", "hash": "-3764992371279122194"}
+{"id": "rnd-arr-0000", "kind": "operator", "raw": "TgAAAAMARwAAAA8kADwAAAAIAAAAYjBaMFnDqQAsAAAADjAkYjEADwAAAGFZY1oxMvCfmIBiYWNiAAYkABEwAHnFzbA8PdmuAP8wAAAA", "hash": "3045098651587505639"}
+{"id": "rnd-arr-0022", "kind": "operator", "value": [{"$timestamp": {"t": 3795259708, "i": 894025719}}, {"$minKey": 1}, {"$date": {"$numberLong": "5101244422112"}}], "hash": "2119889081616051252"}
+{"id": "rnd-arr-0044", "kind": "operator", "value": [{"$binary": {"base64": "/FCd7RxPNsgM0KFdADsw3g==", "subType": "03"}}, []], "hash": "7796100862630533543"}
+{"id": "rnd-arr-0066", "kind": "operator", "raw": "GQAAAAMAEgAAAP/yQdMACwBmz3wAaQAAAA==", "hash": "-6879781202678249961"}
+{"id": "rnd-arr-0087", "kind": "operator", "raw": "lgAAAAMAjwAAAAMXn3BarABGAAAAEyQAHlWhCAAAAAAAAAAAAADErQQADQAAAAMwAAUAAAAAAAZiMTEABWIwYi4ADwAAAP8pF4p7dm2MSxZEVM2EuOYABC5iYgAqAAAAEzAAAECRzibv/v//Hz2IeS0kMAcxANXQfGuzyJT3JIIM7/8yAAABMTBiLgDAn9mA3jC4QQAA", "hash": "-2535145623222148308"}
+{"id": "rnd-arr-0110", "kind": "operator", "value": {}, "hash": "7980500913326740417"}
+{"id": "rnd-arr-0132", "kind": "operator", "value": [true], "hash": "2764750161083509760"}
+{"id": "rnd-arr-0155", "kind": "operator", "raw": "PwAAAAQAOAAAAAIwAA0AAADwn5iAMcOpMTDigqwADDEAAQAAAABDR5FycxTYoYdVCD8RMgCyseisd/f//wAA", "hash": "-2314098642523717949"}
+{"id": "rnd-arr-0179", "kind": "operator", "raw": "MgAAAAQAKwAAAAgwAAEDMQAcAAAABmIAA2IuLgAPAAAAC2EAMGIwAGltAAAABjIAAAA=", "hash": "3927987276846371503"}
+{"id": "rnd-arr-0200", "kind": "operator", "raw": "FwAAAAQAEAAAAAI3AAEAAAAABjEAAAA=", "hash": "-7322073147187781540"}
+{"id": "rnd-arr-0223", "kind": "operator", "raw": "IgAAAAQAGwAAAAgwAAEOMQALAAAAY2Mg4oKs8J+YgAAAAA==", "hash": "-1543737823390525839"}
+{"id": "rnd-arr-0245", "kind": "operator", "value": [], "hash": "8849948234993459283"}
+{"id": "rnd-arr-0266", "kind": "operator", "raw": "SQAAAAMAQgAAAA581HAAJQAAAAI0B9noQtW20QwpyItOlwIjY8eiDskLUZTkQcSyGhcbRxjx4AAHYQDVCzm8esg4vYyg+DUAAA==", "hash": "7299431577767837396"}
+{"id": "rnd-arr-0289", "kind": "operator", "raw": "FwAAAAQAEAAAAAkwAMaW7lnuA7eaAAA=", "hash": "-680265476901914143"}
+{"id": "rnd-arr-0311", "kind": "operator", "value": [{"$minKey": 1}], "hash": "5311562503379046768"}
+{"id": "rnd-arr-0333", "kind": "operator", "raw": "HQAAAAMAFgAAAAo7U5QACwBhYSQxAGlsbXoAAAA=", "hash": "-9091882659858097590"}
+{"id": "rnd-arr-0354", "kind": "operator", "value": [], "hash": "8849948234993459283"}
+{"id": "rnd-arr-0376", "kind": "operator", "raw": "PAAAAAQANQAAABAwANL///8EMQAmAAAADjAAFAAAAPCfmIDigqxYWPCfmIAgICBiMFkACjEACjIAAAAA", "hash": "6757823288563371650"}
+{"id": "rnd-arr-0398", "kind": "operator", "raw": "HAAAAAMAFQAAAAigKsj3SLYAAQskYgAuAAAAAA==", "hash": "5169128400988484595"}
+{"id": "rnd-arr-0465", "kind": "operator", "value": {}, "hash": "7980500913326740417"}
+{"id": "rnd-arr-0486", "kind": "operator", "raw": "NwAAAAMAMAAAAAouAAUwYWIADwAAAP87f6+oLfaI4PXhF0K9UcQDCwAFAAAAABCBAGCzTZIAAA==", "hash": "2280128689714830830"}
+{"id": "rnd-arr-0509", "kind": "operator", "value": {"": {"$oid": "cc91b7491ee65c329fd26fe2"}}, "hash": "-3051966002513396372"}
+{"id": "rnd-arr-0532", "kind": "operator", "raw": "PAAAAAQANQAAAH8wAAcxAONm7a2lHWam/1VIbwEyALQwYR9ldBrCEzcAxO4GAAAAAAAAAAAAAAA+MAAA", "hash": "2344882643000435091"}
+{"id": "rnd-arr-0554", "kind": "operator", "value": ["2a1ca2\ud83d\ude002b", {"$date": {"$numberLong": "783069146769"}}, {"$numberDecimal": "0.001574987756597080016497338243"}], "hash": "3192774212927008851"}
+{"id": "rnd-arr-0577", "kind": "operator", "raw": "bwAAAAQAaAAAAAMwACoAAAB/MQAEYWEAHgAAAAUwAAYAAAAFTWDoCfzlETEAJgjXcM////8AAAsxAC4wAGltdQAHNwCHSCFf+h9vtIhso6ENMwAWAAAA67yvZCLytk6itOwX0ZbbGPVvNj2wAAAA", "hash": "-481861200697126927"}
+{"id": "rnd-arr-0600", "kind": "operator", "value": [{"$numberDecimal": "6.0105E+2814"}], "hash": "-8004105924988875044"}
+{"id": "rnd-arr-0621", "kind": "operator", "raw": "LgAAAAQAJwAAAAo3AA8xABwAAAAMAAAAMTLwn5iAWMOpMFkACAAAAAgAAQAAAA==", "hash": "3149655590688797648"}
+{"id": "rnd-arr-0645", "kind": "operator", "value": [{"$oid": "9d47f96df11263857ae82443"}, false, {"$numberInt": "16"}], "hash": "-7511026889520065575"}
+{"id": "rnd-arr-0666", "kind": "operator", "raw": "CQEAAAQAAgEAAAcwAPkBzlnD2/C+wo/lcwsxAC4AegAPMgDkAAAAIQAAAKMTgpesXDWu4oNTzyeDUjH4s7spUE2DKO84d2FDjqb5ALsAAAABMTAA6u2Jy51YUUADMWFhMAAFAAAAAARhAJwAAAANMAAQAAAAYzEww6nwn5iAWFpiY2EwAAYxAAMyAGsAAAAEYjBiLgAFAAAAAATKiKcAQQAAABAwAN9nsbgOMQAKAAAAWTDwn5iA4oKsAA4yAAoAAAAyYzFh4oKsMGMAEzcA0Zv34gAAAAAAAAAAAABksAATLi4uAMUJAAAAAAAAAAAAAAAAOjAABzMAjlJgO6CmsDd38NjPAAAAAA==", "hash": "-2486820411806867563"}
+{"id": "rnd-arr-0688", "kind": "operator", "value": [], "hash": "8849948234993459283"}
+{"id": "rnd-arr-0710", "kind": "operator", "raw": "WgAAAAMAUwAAAASt9C0ALwAAAAIwAB0AAACafjRc45XDbnBo9lMY4TUgTvkZ+obmVlaUeTi/AH8xAH8yAAD/YiQuAAkkJABdbCrZ1/n//wvKSp4AAHV6AAAA", "hash": "6377250991466807522"}
+{"id": "rnd-arr-0733", "kind": "operator", "value": {"b.00": {"$oid": "601f4eabf0a984a0b1aee640"}, "$00": "ccYaZc2aa\u20acc"}, "hash": "-8696425634881273361"}
+{"id": "rnd-arr-0756", "kind": "operator", "raw": "IAAAAAQAGQAAAAowAA4xAAoAAAAwMGHigqxYYjEAAAA=", "hash": "-2349828723117911898"}
+{"id": "rnd-arr-0779", "kind": "operator", "value": [], "hash": "8849948234993459283"}
+{"id": "rnd-arr-0800", "kind": "operator", "raw": "JgAAAAMAHwAAAA8RABcAAAAEAAAAIGJZAAsAAAAGYS5iMAAAAAA=", "hash": "-4422846081190400445"}
+{"id": "rnd-arr-0822", "kind": "operator", "raw": "zQAAAAQAxgAAAAMwAIMAAAAESJ9QGjoAUQAAAAUwAA0AAAAFv6yqjfVkNHZlR30icw4xACEAAADr43LcTEldM0HyPyvwiVDaDxAHGvyCRUkaQOGOBIyETQACMgAIAAAAYQBiAwAAAQAAEgDt9+cTH/muhAxhMTEABwAAAGEAYgEBAwAzhmwvKNhjtmLU7SsABTEAGAAAAAgb73EbKrV4ULd/aW9ytz6bbEL3xE60JbJ/MgAMMwAFAAAAYQBiAQA9A/9Nwc6KB4UollUAAA==", "hash": "-1415225608515659146"}
+{"id": "rnd-arr-0865", "kind": "operator", "raw": "FwAAAAQAEAAAAAQwAAUAAAAABjEAAAA=", "hash": "-692940040213950429"}
+{"id": "rnd-arr-0911", "kind": "operator", "raw": "gQAAAAQAegAAAAMwADsAAAALqxowACQAeHoAEzFhMS4AvwEAAAAAAAAAAAAAAAA6MBOCnIT4AIcf8lLNEPBa/GH2FTbVA4AADTEAEAAAADEg8J+YgFgxIDIgw6laWAAFMgAYAAAAAI1YX0Ed1uS5jYaa+xb6qE11mOBFn5si5gAA", "hash": "3366408844432192058"}
+{"id": "rnd-arr-0933", "kind": "operator", "value": {"$baa": []}, "hash": "8036537101608801679"}
+{"id": "rnd-arr-0956", "kind": "operator", "value": [{"$timestamp": {"t": 1624321138, "i": 4132261879}}, {"$timestamp": {"t": 1291413753, "i": 3749517442}}, {"$code": "0\u20acXZZ"}], "hash": "5965578657517016509"}
+{"id": "rnd-arr-0999", "kind": "operator", "raw": "RwAAAAQAQAAAAAc3AAI/XN3ahuVYtp9tKAExAEhaaaTuEFjCBDIAHgAAAAowAAIxAAQAAAAwMiAAEjIA2QAAAAAAAAAAAAA=", "hash": "5357382350275943122"}
+{"id": "small-19191873328", "kind": "operator", "value": {"$numberLong": "19191873328"}, "hash": "-1386319111", "resultType": 18, "typeName": "long"}
+{"id": "small-20039225002", "kind": "operator", "value": {"$numberLong": "20039225002"}, "hash": "-478278019", "resultType": 18, "typeName": "long"}
+{"id": "small-30788782843", "kind": "operator", "value": {"$numberLong": "30788782843"}, "hash": "1320034567", "resultType": 18, "typeName": "long"}
+{"id": "small-31174650845", "kind": "operator", "value": {"$numberLong": "31174650845"}, "hash": "984048750", "resultType": 18, "typeName": "long"}
+{"id": "small-33848555101", "kind": "operator", "value": {"$numberLong": "33848555101"}, "hash": "1125385521", "resultType": 18, "typeName": "long"}
+{"id": "missing-missing", "kind": "operator", "value": null, "given": "missing", "hash": "2338878944348059895"}
+{"id": "missing-null", "kind": "operator", "value": null, "given": "null", "hash": "2338878944348059895"}
+{"id": "missing-remove", "kind": "operator", "value": null, "given": "remove", "hash": "2338878944348059895"}
+{"id": "missing-missing_below", "kind": "operator", "value": null, "given": "missing_below", "hash": "2338878944348059895"}
+{"id": "operator-collation", "kind": "operator", "value": "Ab", "collation": {"locale": "en", "strength": 2}, "hash": "-5712827720927907771"}
+{"id": "path-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}}, "index": [["a.b.c", "hashed"]], "hash": "2338878944348059895"}
+{"id": "path-0001", "kind": "index", "doc": {"_id": {"$numberInt": "1"}, "a": null}, "index": [["a.b.c", "hashed"]], "hash": "2338878944348059895"}
+{"id": "path-0002", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "a": {"$numberInt": "5"}}, "index": [["a.b.c", "hashed"]], "hash": "2338878944348059895"}
+{"id": "path-0003", "kind": "index", "doc": {"_id": {"$numberInt": "3"}, "a": []}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "path-0004", "kind": "index", "doc": {"_id": {"$numberInt": "4"}, "a": [{"$numberInt": "1"}]}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "path-0005", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "a": [{"b": {"c": {"$numberInt": "1"}}}]}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "path-0006", "kind": "index", "doc": {"_id": {"$numberInt": "6"}, "a": {}}, "index": [["a.b.c", "hashed"]], "hash": "2338878944348059895"}
+{"id": "path-0007", "kind": "index", "doc": {"_id": {"$numberInt": "7"}, "a": {"b": []}}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.b"}}
+{"id": "path-0008", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "a": {"b": [{"$numberInt": "1"}]}}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.b"}}
+{"id": "path-0009", "kind": "index", "doc": {"_id": {"$numberInt": "9"}, "a": {"b": [{"c": {"$numberInt": "1"}}]}}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.b"}}
+{"id": "path-0010", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "a": {"b": {"c": []}}}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.b.c"}}
+{"id": "path-0011", "kind": "index", "doc": {"_id": {"$numberInt": "11"}, "a": {"b": {"c": [{"$numberInt": "1"}]}}}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.b.c"}}
+{"id": "path-0012", "kind": "index", "doc": {"_id": {"$numberInt": "12"}, "a": {"b": {"c": [[{"$numberInt": "1"}]]}}}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.b.c"}}
+{"id": "path-0013", "kind": "index", "doc": {"_id": {"$numberInt": "13"}, "a": {"b": {"c": {"d": [{"$numberInt": "1"}, [{"$numberInt": "2"}]]}}}}, "index": [["a.b.c", "hashed"]], "hash": "-4325305185754827601"}
+{"id": "path-0014", "kind": "index", "doc": {"_id": {"$numberInt": "14"}, "a": [{"b": [{"c": [{"$numberInt": "1"}]}]}]}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "path-0015", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "a": {"b": {"x": [{"$numberInt": "1"}]}}}, "index": [["a.b.c", "hashed"]], "hash": "2338878944348059895"}
+{"id": "path-0016", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "a": {"0": [{"$numberInt": "1"}]}}, "index": [["a.b.c", "hashed"]], "hash": "2338878944348059895"}
+{"id": "path-0017", "kind": "index", "doc": {"_id": {"$numberInt": "17"}, "x": [{"$numberInt": "1"}]}, "index": [["a.b.c", "hashed"]], "hash": "2338878944348059895"}
+{"id": "path-0018", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "a": [[]]}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "path-0019", "kind": "index", "doc": {"_id": {"$numberInt": "19"}, "a": [[{"b": {"$numberInt": "1"}}]]}, "index": [["a.b.c", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "path-0020", "kind": "index", "doc": {"_id": {"$numberInt": "20"}, "a": {"b": {"c": {"$numberDouble": "1.9"}}}}, "index": [["a.b.c", "hashed"]], "hash": "5902408780260971510"}
+{"id": "path-0021", "kind": "index", "doc": {"_id": {"$numberInt": "21"}, "a": {"b": {"c": null}}}, "index": [["a.b.c", "hashed"]], "hash": "2338878944348059895"}
+{"id": "path-0022", "kind": "index", "doc": {"_id": {"$numberInt": "22"}, "a.b.c": {"$numberInt": "3"}}, "index": [["a.b.c", "hashed"]], "hash": "2338878944348059895"}
+{"id": "digit-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "a": []}, "index": [["a.0", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "digit-0001", "kind": "index", "doc": {"_id": {"$numberInt": "1"}, "a": [{"$numberInt": "7"}]}, "index": [["a.0", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "digit-0002", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "a": [[{"$numberInt": "7"}]]}, "index": [["a.0", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "digit-0003", "kind": "index", "doc": {"_id": {"$numberInt": "3"}, "a": {"0": {"$numberInt": "7"}}}, "index": [["a.0", "hashed"]], "hash": "9174449368162552349"}
+{"id": "digit-0004", "kind": "index", "doc": {"_id": {"$numberInt": "4"}, "a": {"0": [{"$numberInt": "7"}]}}, "index": [["a.0", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.0"}}
+{"id": "digit-0005", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "a": [{"0": {"$numberInt": "1"}}]}, "index": [["a.0", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "digit-mid-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "a": [{"b": {"$numberInt": "1"}}]}, "index": [["a.0.b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "digit-mid-0001", "kind": "index", "doc": {"_id": {"$numberInt": "1"}, "a": []}, "index": [["a.0.b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "digit-mid-0002", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "a": {"0": {"b": [{"$numberInt": "1"}]}}}, "index": [["a.0.b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.0.b"}}
+{"id": "digit-mid-0003", "kind": "index", "doc": {"_id": {"$numberInt": "3"}, "a": {"0": [{"b": {"$numberInt": "1"}}]}}, "index": [["a.0.b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.0"}}
+{"id": "digit-mid-0004", "kind": "index", "doc": {"_id": {"$numberInt": "4"}, "a": {"0": {"b": {"$numberInt": "1"}}}}, "index": [["a.0.b", "hashed"]], "hash": "5902408780260971510"}
+{"id": "compound0-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "a": {"$numberInt": "1"}, "b": {"$numberInt": "2"}, "c": {"$numberInt": "3"}}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "hash": "848411777775835583"}
+{"id": "compound0-0001", "kind": "index", "doc": {"_id": {"$numberInt": "1"}}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "hash": "2338878944348059895"}
+{"id": "compound0-0002", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "a": [{"$numberInt": "1"}], "b": {"$numberInt": "1"}}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "compound0-0003", "kind": "index", "doc": {"_id": {"$numberInt": "3"}, "a": {"$numberInt": "1"}, "b": [{"$numberInt": "1"}]}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound0-0004", "kind": "index", "doc": {"_id": {"$numberInt": "4"}, "a": {"$numberInt": "1"}, "b": {"$numberInt": "1"}, "c": []}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: c"}}
+{"id": "compound0-0005", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "a": [], "b": []}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "compound0-0006", "kind": "index", "doc": {"_id": {"$numberInt": "6"}, "a": [{"$numberInt": "1"}], "b": [{"$numberInt": "2"}], "c": [{"$numberInt": "3"}]}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "compound0-0007", "kind": "index", "doc": {"_id": {"$numberInt": "7"}, "c": [{"$numberInt": "3"}], "b": [{"$numberInt": "2"}], "a": {"$numberInt": "1"}}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound0-0008", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "c": [{"$numberInt": "3"}], "a": {"$numberInt": "1"}, "b": [{"$numberInt": "1"}]}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound0-0009", "kind": "index", "doc": {"_id": {"$numberInt": "9"}, "b": {"$numberDouble": "1.9"}}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "hash": "5902408780260971510"}
+{"id": "compound0-0010", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "b": {"x": [{"$numberInt": "1"}]}}, "index": [["a", 1], ["b", "hashed"], ["c", -1]], "hash": "1715276281844019362"}
+{"id": "compound1-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "a": {"$numberInt": "1"}, "b": {"$numberInt": "2"}, "c": {"$numberInt": "3"}}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "hash": "848411777775835583"}
+{"id": "compound1-0001", "kind": "index", "doc": {"_id": {"$numberInt": "1"}}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "hash": "2338878944348059895"}
+{"id": "compound1-0002", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "a": [{"$numberInt": "1"}], "b": {"$numberInt": "1"}}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "compound1-0003", "kind": "index", "doc": {"_id": {"$numberInt": "3"}, "a": {"$numberInt": "1"}, "b": [{"$numberInt": "1"}]}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound1-0004", "kind": "index", "doc": {"_id": {"$numberInt": "4"}, "a": {"$numberInt": "1"}, "b": {"$numberInt": "1"}, "c": []}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: c"}}
+{"id": "compound1-0005", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "a": [], "b": []}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound1-0006", "kind": "index", "doc": {"_id": {"$numberInt": "6"}, "a": [{"$numberInt": "1"}], "b": [{"$numberInt": "2"}], "c": [{"$numberInt": "3"}]}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: c"}}
+{"id": "compound1-0007", "kind": "index", "doc": {"_id": {"$numberInt": "7"}, "c": [{"$numberInt": "3"}], "b": [{"$numberInt": "2"}], "a": {"$numberInt": "1"}}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: c"}}
+{"id": "compound1-0008", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "c": [{"$numberInt": "3"}], "a": {"$numberInt": "1"}, "b": [{"$numberInt": "1"}]}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: c"}}
+{"id": "compound1-0009", "kind": "index", "doc": {"_id": {"$numberInt": "9"}, "b": {"$numberDouble": "1.9"}}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "hash": "5902408780260971510"}
+{"id": "compound1-0010", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "b": {"x": [{"$numberInt": "1"}]}}, "index": [["c", 1], ["b", "hashed"], ["a", 1]], "hash": "1715276281844019362"}
+{"id": "compound2-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "a": {"$numberInt": "1"}, "b": {"$numberInt": "2"}, "c": {"$numberInt": "3"}}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "hash": "848411777775835583"}
+{"id": "compound2-0001", "kind": "index", "doc": {"_id": {"$numberInt": "1"}}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "hash": "2338878944348059895"}
+{"id": "compound2-0002", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "a": [{"$numberInt": "1"}], "b": {"$numberInt": "1"}}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "compound2-0003", "kind": "index", "doc": {"_id": {"$numberInt": "3"}, "a": {"$numberInt": "1"}, "b": [{"$numberInt": "1"}]}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound2-0004", "kind": "index", "doc": {"_id": {"$numberInt": "4"}, "a": {"$numberInt": "1"}, "b": {"$numberInt": "1"}, "c": []}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: c"}}
+{"id": "compound2-0005", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "a": [], "b": []}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "compound2-0006", "kind": "index", "doc": {"_id": {"$numberInt": "6"}, "a": [{"$numberInt": "1"}], "b": [{"$numberInt": "2"}], "c": [{"$numberInt": "3"}]}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "compound2-0007", "kind": "index", "doc": {"_id": {"$numberInt": "7"}, "c": [{"$numberInt": "3"}], "b": [{"$numberInt": "2"}], "a": {"$numberInt": "1"}}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: c"}}
+{"id": "compound2-0008", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "c": [{"$numberInt": "3"}], "a": {"$numberInt": "1"}, "b": [{"$numberInt": "1"}]}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: c"}}
+{"id": "compound2-0009", "kind": "index", "doc": {"_id": {"$numberInt": "9"}, "b": {"$numberDouble": "1.9"}}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "hash": "5902408780260971510"}
+{"id": "compound2-0010", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "b": {"x": [{"$numberInt": "1"}]}}, "index": [["a", 1], ["c", 1], ["b", "hashed"]], "hash": "1715276281844019362"}
+{"id": "compound3-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "a": {"$numberInt": "1"}, "b": {"$numberInt": "2"}, "c": {"$numberInt": "3"}}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "hash": "848411777775835583"}
+{"id": "compound3-0001", "kind": "index", "doc": {"_id": {"$numberInt": "1"}}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "hash": "2338878944348059895"}
+{"id": "compound3-0002", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "a": [{"$numberInt": "1"}], "b": {"$numberInt": "1"}}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "compound3-0003", "kind": "index", "doc": {"_id": {"$numberInt": "3"}, "a": {"$numberInt": "1"}, "b": [{"$numberInt": "1"}]}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound3-0004", "kind": "index", "doc": {"_id": {"$numberInt": "4"}, "a": {"$numberInt": "1"}, "b": {"$numberInt": "1"}, "c": []}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: c"}}
+{"id": "compound3-0005", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "a": [], "b": []}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound3-0006", "kind": "index", "doc": {"_id": {"$numberInt": "6"}, "a": [{"$numberInt": "1"}], "b": [{"$numberInt": "2"}], "c": [{"$numberInt": "3"}]}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound3-0007", "kind": "index", "doc": {"_id": {"$numberInt": "7"}, "c": [{"$numberInt": "3"}], "b": [{"$numberInt": "2"}], "a": {"$numberInt": "1"}}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound3-0008", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "c": [{"$numberInt": "3"}], "a": {"$numberInt": "1"}, "b": [{"$numberInt": "1"}]}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: b"}}
+{"id": "compound3-0009", "kind": "index", "doc": {"_id": {"$numberInt": "9"}, "b": {"$numberDouble": "1.9"}}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "hash": "5902408780260971510"}
+{"id": "compound3-0010", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "b": {"x": [{"$numberInt": "1"}]}}, "index": [["b", "hashed"], ["c", 1], ["a", 1]], "hash": "1715276281844019362"}
+{"id": "compound-sub-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "a": {"x": [{"$numberInt": "1"}], "y": {"$numberInt": "2"}}}, "index": [["a.x", 1], ["a.y", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.x"}}
+{"id": "compound-sub-0001", "kind": "index", "doc": {"_id": {"$numberInt": "1"}, "a": [{"x": {"$numberInt": "1"}, "y": {"$numberInt": "2"}}]}, "index": [["a.x", 1], ["a.y", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "compound-sub-0002", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "a": {"x": {"$numberInt": "1"}, "y": [{"$numberInt": "2"}]}}, "index": [["a.x", 1], ["a.y", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a.y"}}
+{"id": "compound-sub-0003", "kind": "index", "doc": {"_id": {"$numberInt": "3"}, "a": {"x": {"$numberInt": "1"}, "y": {"$numberInt": "2"}}}, "index": [["a.x", 1], ["a.y", "hashed"]], "hash": "848411777775835583"}
+{"id": "compound-sub-0004", "kind": "index", "doc": {"_id": {"$numberInt": "4"}}, "index": [["a.x", 1], ["a.y", "hashed"]], "hash": "2338878944348059895"}
+{"id": "rnd-ix-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": {"$oid": "53323d31d2f01d4a79f38eff"}}, "index": [["v", "hashed"]], "hash": "3752896850442096851"}
+{"id": "rnd-ix-0032", "kind": "index", "rawdoc": "FgAAABBfaWQAIAAAAAt2ADAAbHoAAA==", "index": [["v", "hashed"]], "hash": "-2712489987963055524"}
+{"id": "rnd-ix-0065", "kind": "index", "rawdoc": "KAAAABBfaWQAQQAAAAx2AAcAAABaYmFZIFoA4K1KTAdOsKdHWxX6AA==", "index": [["v", "hashed"]], "hash": "-2182766038496015272"}
+{"id": "rnd-ix-0098", "kind": "index", "rawdoc": "GgAAABBfaWQAYgAAAA52AAUAAAAOM871AAA=", "index": [["v", "hashed"]], "hash": "8613224212958259268"}
+{"id": "rnd-ix-0130", "kind": "index", "rawdoc": "PAAAABBfaWQAggAAAAN2ACsAAAAMXGwADAAAAGJaYTJiYmPigqxYAHLfZlUszYa/j/sLCwhhMWIAAQAA", "index": [["v", "hashed"]], "hash": "-8678473535356700157"}
+{"id": "rnd-ix-0163", "kind": "index", "rawdoc": "TQAAABBfaWQAowAAAAR2ADwAAAARMACRrSO9dGViXAoxAAwyAAcAAABhYSBZWjIAbWxq7d22ImhO20hSBzMA2DDqrgV9ZvUbrnX3AAA=", "index": [["v", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "rnd-ix-0196", "kind": "index", "doc": {"_id": {"$numberInt": "196"}, "v": {"$date": {"$numberLong": "-4718125237085"}}}, "index": [["v", "hashed"]], "hash": "-6933526942090030984"}
+{"id": "rnd-ix-0229", "kind": "index", "doc": {"_id": {"$numberInt": "229"}, "v": {"$regularExpression": {"pattern": "0", "options": "l"}}}, "index": [["v", "hashed"]], "hash": "-1123946409685302248"}
+{"id": "rnd-ix-0262", "kind": "index", "doc": {"_id": {"$numberInt": "262"}, "v": {"$minKey": 1}}, "index": [["v", "hashed"]], "hash": "7961148599568647290"}
+{"id": "rnd-ix-0296", "kind": "index", "doc": {"_id": {"$numberInt": "296"}, "v": {"$numberInt": "-194"}}, "index": [["v", "hashed"]], "hash": "-562446922762644625"}
+{"id": "rnd-ix-0330", "kind": "index", "doc": {"_id": {"$numberInt": "330"}, "v": {"$regularExpression": {"pattern": "..a.", "options": "i"}}}, "index": [["v", "hashed"]], "hash": "1781507712150882180"}
+{"id": "rnd-ix-0364", "kind": "index", "doc": {"_id": {"$numberInt": "364"}, "v": {"$numberDouble": "-42.001"}}, "index": [["v", "hashed"]], "hash": "-6824599703653362089"}
+{"id": "rnd-ix-0431", "kind": "index", "doc": {"_id": {"$numberInt": "431"}, "v": {"$code": "02YZ\u20acb\u00e90\u00e9X\u00e9"}}, "index": [["v", "hashed"]], "hash": "-3475707236414807013"}
+{"id": "rnd-ix-0465", "kind": "index", "rawdoc": "GQAAABBfaWQA0QEAAAl2ACzX2DjCoHhAAA==", "index": [["v", "hashed"]], "hash": "-9207316539060473285"}
+{"id": "rnd-ix-0498", "kind": "index", "doc": {"_id": {"$numberInt": "498"}, "v": "11 XcY\u20acb\ud83d\ude00c 2"}, "index": [["v", "hashed"]], "hash": "4588638933323913883"}
+{"id": "rnd-ix-0533", "kind": "index", "rawdoc": "gQAAABBfaWQAFQIAAAN2AHAAAAAIygAAESiAYQB9WtSk3KNNbQMAMQAAAAYADDEACQAAAFpiYmNiMVhjANs7+TSkL//vVY4BywFhYSRiAPb//////99DAAQkACQAAAAKMAAHMQB4UmsrxdaJT/YM9yQDMgAKAAAABi5iYQAAAAAA", "index": [["v", "hashed"]], "hash": "6888467065834079170"}
+{"id": "rnd-ix-0567", "kind": "index", "doc": {"_id": {"$numberInt": "567"}, "v": {"$minKey": 1}}, "index": [["v", "hashed"]], "hash": "7961148599568647290"}
+{"id": "rnd-ix-0600", "kind": "index", "doc": {"_id": {"$numberInt": "600"}, "v": {}}, "index": [["v", "hashed"]], "hash": "7980500913326740417"}
+{"id": "rnd-ix-0632", "kind": "index", "doc": {"_id": {"$numberInt": "632"}, "v": {"$regularExpression": {"pattern": "", "options": ""}}}, "index": [["v", "hashed"]], "hash": "4059912250979542871"}
+{"id": "rnd-ix-0665", "kind": "index", "rawdoc": "YwAAABBfaWQAmQIAAAN2AFIAAAAE9qAASQAAAA4wABQAAACqJhlPPxRtUQo58LuMjj4Ax0HaAAkxAOXVmOlUUbefBDIAGAAAABMwAIGMv1q+TAAAAAAAAAAAMDAAfzMAAAAA", "index": [["v", "hashed"]], "hash": "943129855842894907"}
+{"id": "rnd-ix-0698", "kind": "index", "doc": {"_id": {"$numberInt": "698"}, "v": {"$binary": {"base64": "Wff7/PwQRzVDt+cyPcpW/Q==", "subType": "04"}}}, "index": [["v", "hashed"]], "hash": "-5409151916910091213"}
+{"id": "rnd-ix-0731", "kind": "index", "rawdoc": "IAAAABBfaWQA2wIAAA52AAsAAABhYVrwn5iAMVogAAA=", "index": [["v", "hashed"]], "hash": "-7428277390150293169"}
+{"id": "rnd-ix-0763", "kind": "index", "rawdoc": "PAAAABBfaWQA+wIAAA12ACcAAABkhzAz8ipd1WNeZQIGuqTta8Qx6+ob44jTJdUp0NWIOC9yyck0tQAA", "index": [["v", "hashed"]], "hash": "-3843805904658559907"}
+{"id": "rnd-ix-0799", "kind": "index", "doc": {"_id": {"$numberInt": "799"}, "v": {"$code": "\u20ac0\ud83d\ude00\ud83d\ude00\u00e9", "$scope": {}}}, "index": [["v", "hashed"]], "hash": "4570868461415933558"}
+{"id": "rnd-ix-0833", "kind": "index", "rawdoc": "JwAAABBfaWQAQQMAAAJ2ABIAAACNI0IMkN9dEpqbEsyFJR0XlgAA", "index": [["v", "hashed"]], "hash": "1113066328375944392"}
+{"id": "rnd-ix-0866", "kind": "index", "doc": {"_id": {"$numberInt": "866"}, "v": {"$maxKey": 1}}, "index": [["v", "hashed"]], "hash": "5504842513779440750"}
+{"id": "rnd-ix-0899", "kind": "index", "rawdoc": "HAAAABBfaWQAgwMAAAt2ADkEwpj/AGlsbXMAAA==", "index": [["v", "hashed"]], "hash": "-8669531193685686290"}
+{"id": "rnd-ix-0933", "kind": "index", "doc": {"_id": {"$numberInt": "933"}, "v": false}, "index": [["v", "hashed"]], "hash": "6289544573401934092"}
+{"id": "rnd-ix-0968", "kind": "index", "doc": {"_id": {"$numberInt": "968"}, "v": [[], {"$oid": "30824349a3e85e4bb40c9e84"}, {"$numberLong": "-1"}, false]}, "index": [["v", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "rnd-ix-1002", "kind": "index", "rawdoc": "HgAAABBfaWQA6gMAAA52AAkAAAD0Ozzxi7+wNgAA", "index": [["v", "hashed"]], "hash": "-5586079177340499622"}
+{"id": "rnd-ix-1034", "kind": "index", "rawdoc": "GAAAABBfaWQACgQAAAt2AGIxMC4AegAA", "index": [["v", "hashed"]], "hash": "-8381021853803395201"}
+{"id": "rnd-ix-1067", "kind": "index", "rawdoc": "KwAAABBfaWQAKwQAAAN2ABoAAAALMTFhAJtjlABzdXgACGEAAf9MnQAAAA==", "index": [["v", "hashed"]], "hash": "-7371858153223199563"}
+{"id": "rnd-ix-1101", "kind": "index", "rawdoc": "hwAAABBfaWQATQQAAAR2AHYAAAASMAB40bTpo0b4Mw8xAFgAAAAFAAAAYQBiAQBLAAAADjEkAA4AAAAw8J+YgDLDqcOpMSBaABMkANeL86YffZO7TbG6nDCuczYJZSqOxSEApINgMmkseB0SMDBiMABi2wusA2P60gAJMgAwJlW00b38agAA", "index": [["v", "hashed"]], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "rnd-ix-1133", "kind": "index", "rawdoc": "EQAAABBfaWQAbQQAAAZ2AAA=", "index": [["v", "hashed"]], "hash": "40158834000849533"}
+{"id": "rnd-ix-1166", "kind": "index", "rawdoc": "EQAAABBfaWQAjgQAAAZ2AAA=", "index": [["v", "hashed"]], "hash": "40158834000849533"}
+{"id": "rnd-ix-1199", "kind": "index", "doc": {"_id": {"$numberInt": "1199"}, "v": {"$numberDecimal": "9.798811536146832197051719877616449E-4806"}}, "index": [["v", "hashed"]], "hash": "4854801880128277513"}
+{"id": "rnd-ix-1233", "kind": "index", "doc": {"_id": {"$numberInt": "1233"}, "v": false}, "index": [["v", "hashed"]], "hash": "6289544573401934092"}
+{"id": "rnd-ix-1265", "kind": "index", "doc": {"_id": {"$numberInt": "1265"}, "v": null}, "index": [["v", "hashed"]], "hash": "2338878944348059895"}
+{"id": "rnd-ix-1300", "kind": "index", "doc": {"_id": {"$numberInt": "1300"}, "v": {"$numberDouble": "-2.00605005600047e+187"}}, "index": [["v", "hashed"]], "hash": "4532067210535695462"}
+{"id": "rnd-ix-1334", "kind": "index", "doc": {"_id": {"$numberInt": "1334"}, "v": " Z0"}, "index": [["v", "hashed"]], "hash": "7640438457753058723"}
+{"id": "rnd-ix-1368", "kind": "index", "rawdoc": "EQAAABBfaWQAWAUAAAZ2AAA=", "index": [["v", "hashed"]], "hash": "40158834000849533"}
+{"id": "rnd-ix-1401", "kind": "index", "doc": {"_id": {"$numberInt": "1401"}, "v": {"$binary": {"base64": "ZFR1IslkQyg3ZVOG2EzBAWIVISN+K17vfvdh", "subType": "ff"}}}, "index": [["v", "hashed"]], "hash": "3345996330614242396"}
+{"id": "rnd-ix-1434", "kind": "index", "doc": {"_id": {"$numberInt": "1434"}, "v": {"$date": {"$numberLong": "-5681123608207"}}}, "index": [["v", "hashed"]], "hash": "-5056123414319634830"}
+{"id": "rnd-ix-1467", "kind": "index", "doc": {"_id": {"$numberInt": "1467"}, "v": {"$binary": {"base64": "t3kL", "subType": "09"}}}, "index": [["v", "hashed"]], "hash": "8857574291714067402"}
+{"id": "pointer-ix-0000", "kind": "index", "rawdoc": "JQAAABBfaWQAAAAAAAx2AAQAAABhAGIAAQEBAQEBAQEBAQEBAA==", "index": [["v", "hashed"]], "hash": "8597710547214294023"}
+{"id": "pointer-ix-0001", "kind": "index", "rawdoc": "IwAAABBfaWQAAQAAAAx2AAIAAABhAAEBAQEBAQEBAQEBAQA=", "index": [["v", "hashed"]], "hash": "920728749494326861"}
+{"id": "make-over-array", "kind": "index", "index": [["a", "hashed"]], "options": {}, "stored": [{"_id": 0, "a": [1]}], "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "sparse-1", "kind": "index", "doc": {"a": null, "_id": 0}, "index": [["a", "hashed"]], "options": {"sparse": true}, "hash": "2338878944348059895"}
+{"id": "sparse-2", "kind": "index", "doc": {"a": 1, "_id": 0}, "index": [["a", "hashed"]], "options": {"sparse": true}, "hash": "5902408780260971510"}
+{"id": "sparse-3", "kind": "index", "doc": {"a": [], "_id": 0}, "index": [["a", "hashed"]], "options": {"sparse": true}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: a"}}
+{"id": "sparse-two-1", "kind": "index", "doc": {"b": 1, "_id": 0}, "index": [["a", "hashed"], ["b", 1]], "options": {"sparse": true}, "hash": "2338878944348059895"}
+{"id": "sparse-two-2", "kind": "index", "doc": {"a": null, "_id": 0}, "index": [["a", "hashed"], ["b", 1]], "options": {"sparse": true}, "hash": "2338878944348059895"}
+{"id": "sparse-two-3", "kind": "index", "doc": {"a": 1, "_id": 0}, "index": [["a", "hashed"], ["b", 1]], "options": {"sparse": true}, "hash": "5902408780260971510"}
+{"id": "col-en-1-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "strings": [["QWI=", "292b"]], "hash": "-4107945122248054576"}
+{"id": "col-en-1-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "strings": [["YQBC", "292b"]], "hash": "-4107945122248054576"}
+{"id": "col-en-1-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "hash": "-3426604127230060245"}
+{"id": "col-en-1-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "hash": "3639209762417843210"}
+{"id": "col-en-1-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "strings": [["QWI=", "292b"]], "hash": "7820376700038509718"}
+{"id": "col-en-1-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "hash": "8383622251177461312"}
+{"id": "col-en-1-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "hash": "-6624436743147058084"}
+{"id": "col-en-1-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-en-2-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["QWI=", "292b0106"]], "hash": "-8547797608848693394"}
+{"id": "col-en-2-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["YQBC", "292b0106"]], "hash": "-8547797608848693394"}
+{"id": "col-en-2-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "-3426604127230060245"}
+{"id": "col-en-2-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "3639209762417843210"}
+{"id": "col-en-2-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["QWI=", "292b0106"]], "hash": "3188346449260442372"}
+{"id": "col-en-2-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "8383622251177461312"}
+{"id": "col-en-2-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "-6624436743147058084"}
+{"id": "col-en-2-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-en-3-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 3}, "strings": [["YQBC", "292b010601c5dc"]], "hash": "6324726784343343061"}
+{"id": "col-en-3-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 3}, "hash": "-3426604127230060245"}
+{"id": "col-en-3-pointer", "kind": "index", "rawdoc": "JAAAABBfaWQABwAAAAx2AAMAAABBYgABAQEBAQEBAQEBAQEA", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 3}, "hash": "-513759879849420799"}
+{"id": "col-en-3-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 3}, "strings": [["QWI=", "292b010601dc05"]], "hash": "4496560147689967073"}
+{"id": "col-en-3-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 3}, "hash": "8383622251177461312"}
+{"id": "col-en-3-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 3}, "hash": "-6624436743147058084"}
+{"id": "col-en-3-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 3}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-en-4-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 4}, "strings": [["YQBC", "292b010601c5dc01"]], "hash": "-8823546575007349780"}
+{"id": "col-en-4-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 4}, "hash": "-3426604127230060245"}
+{"id": "col-en-4-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 4}, "hash": "3639209762417843210"}
+{"id": "col-en-4-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 4}, "strings": [["QWI=", "292b010601dc0501"]], "hash": "8423049558919903549"}
+{"id": "col-en-4-doc_array_doc", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": {"x": [{"s": "Ab"}]}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 4}, "strings": [["QWI=", "292b010601dc0501"]], "hash": "3134701747622497309"}
+{"id": "col-en-4-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 4}, "hash": "-6624436743147058084"}
+{"id": "col-en-4-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 4}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-en-5-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "4698092830744934482"}
+{"id": "col-en-5-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 5}, "strings": [["YQBC", "292b010601c5dc0101923173"]], "hash": "-5842014367274500761"}
+{"id": "col-en-5-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 5}, "hash": "-3426604127230060245"}
+{"id": "col-en-5-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 5}, "hash": "3639209762417843210"}
+{"id": "col-en-5-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "7188838215228825713"}
+{"id": "col-en-5-doc_array_doc", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": {"x": [{"s": "Ab"}]}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "8104293176262301898"}
+{"id": "col-en-5-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 5}, "hash": "-6624436743147058084"}
+{"id": "col-en-5-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 5}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-fr-1-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 1}, "strings": [["QWI=", "292b"]], "hash": "-4107945122248054576"}
+{"id": "col-fr-1-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 1}, "strings": [["YQBC", "292b"]], "hash": "-4107945122248054576"}
+{"id": "col-fr-1-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 1}, "hash": "-3426604127230060245"}
+{"id": "col-fr-1-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 1}, "hash": "3639209762417843210"}
+{"id": "col-fr-1-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 1}, "strings": [["QWI=", "292b"]], "hash": "7820376700038509718"}
+{"id": "col-fr-1-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 1}, "hash": "8383622251177461312"}
+{"id": "col-fr-1-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 1}, "hash": "-6624436743147058084"}
+{"id": "col-fr-1-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 1}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-fr-2-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 2}, "strings": [["QWI=", "292b0106"]], "hash": "-8547797608848693394"}
+{"id": "col-fr-2-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 2}, "strings": [["YQBC", "292b0106"]], "hash": "-8547797608848693394"}
+{"id": "col-fr-2-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 2}, "hash": "-3426604127230060245"}
+{"id": "col-fr-2-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 2}, "hash": "3639209762417843210"}
+{"id": "col-fr-2-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 2}, "strings": [["QWI=", "292b0106"]], "hash": "3188346449260442372"}
+{"id": "col-fr-2-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 2}, "hash": "8383622251177461312"}
+{"id": "col-fr-2-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 2}, "hash": "-6624436743147058084"}
+{"id": "col-fr-2-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 2}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-fr-3-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 3}, "strings": [["YQBC", "292b010601c5dc"]], "hash": "6324726784343343061"}
+{"id": "col-fr-3-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 3}, "hash": "-3426604127230060245"}
+{"id": "col-fr-3-pointer", "kind": "index", "rawdoc": "JAAAABBfaWQABwAAAAx2AAMAAABBYgABAQEBAQEBAQEBAQEA", "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 3}, "hash": "-513759879849420799"}
+{"id": "col-fr-3-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 3}, "strings": [["QWI=", "292b010601dc05"]], "hash": "4496560147689967073"}
+{"id": "col-fr-3-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 3}, "hash": "8383622251177461312"}
+{"id": "col-fr-3-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 3}, "hash": "-6624436743147058084"}
+{"id": "col-fr-3-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 3}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-fr-4-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 4}, "strings": [["YQBC", "292b010601c5dc01"]], "hash": "-8823546575007349780"}
+{"id": "col-fr-4-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 4}, "hash": "-3426604127230060245"}
+{"id": "col-fr-4-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 4}, "hash": "3639209762417843210"}
+{"id": "col-fr-4-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 4}, "strings": [["QWI=", "292b010601dc0501"]], "hash": "8423049558919903549"}
+{"id": "col-fr-4-doc_array_doc", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": {"x": [{"s": "Ab"}]}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 4}, "strings": [["QWI=", "292b010601dc0501"]], "hash": "3134701747622497309"}
+{"id": "col-fr-4-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 4}, "hash": "-6624436743147058084"}
+{"id": "col-fr-4-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 4}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-fr-5-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "4698092830744934482"}
+{"id": "col-fr-5-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 5}, "strings": [["YQBC", "292b010601c5dc0101923173"]], "hash": "-5842014367274500761"}
+{"id": "col-fr-5-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 5}, "hash": "-3426604127230060245"}
+{"id": "col-fr-5-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 5}, "hash": "3639209762417843210"}
+{"id": "col-fr-5-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "7188838215228825713"}
+{"id": "col-fr-5-doc_array_doc", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": {"x": [{"s": "Ab"}]}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "8104293176262301898"}
+{"id": "col-fr-5-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 5}, "hash": "-6624436743147058084"}
+{"id": "col-fr-5-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "fr", "strength": 5}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-de-1-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 1}, "strings": [["QWI=", "292b"]], "hash": "-4107945122248054576"}
+{"id": "col-de-1-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 1}, "strings": [["YQBC", "292b"]], "hash": "-4107945122248054576"}
+{"id": "col-de-1-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 1}, "hash": "-3426604127230060245"}
+{"id": "col-de-1-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 1}, "hash": "3639209762417843210"}
+{"id": "col-de-1-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 1}, "strings": [["QWI=", "292b"]], "hash": "7820376700038509718"}
+{"id": "col-de-1-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 1}, "hash": "8383622251177461312"}
+{"id": "col-de-1-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 1}, "hash": "-6624436743147058084"}
+{"id": "col-de-1-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 1}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-de-2-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 2}, "strings": [["QWI=", "292b0106"]], "hash": "-8547797608848693394"}
+{"id": "col-de-2-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 2}, "strings": [["YQBC", "292b0106"]], "hash": "-8547797608848693394"}
+{"id": "col-de-2-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 2}, "hash": "-3426604127230060245"}
+{"id": "col-de-2-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 2}, "hash": "3639209762417843210"}
+{"id": "col-de-2-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 2}, "strings": [["QWI=", "292b0106"]], "hash": "3188346449260442372"}
+{"id": "col-de-2-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 2}, "hash": "8383622251177461312"}
+{"id": "col-de-2-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 2}, "hash": "-6624436743147058084"}
+{"id": "col-de-2-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 2}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-de-3-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 3}, "strings": [["YQBC", "292b010601c5dc"]], "hash": "6324726784343343061"}
+{"id": "col-de-3-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 3}, "hash": "-3426604127230060245"}
+{"id": "col-de-3-pointer", "kind": "index", "rawdoc": "JAAAABBfaWQABwAAAAx2AAMAAABBYgABAQEBAQEBAQEBAQEA", "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 3}, "hash": "-513759879849420799"}
+{"id": "col-de-3-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 3}, "strings": [["QWI=", "292b010601dc05"]], "hash": "4496560147689967073"}
+{"id": "col-de-3-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 3}, "hash": "8383622251177461312"}
+{"id": "col-de-3-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 3}, "hash": "-6624436743147058084"}
+{"id": "col-de-3-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 3}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-de-4-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 4}, "strings": [["YQBC", "292b010601c5dc01"]], "hash": "-8823546575007349780"}
+{"id": "col-de-4-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 4}, "hash": "-3426604127230060245"}
+{"id": "col-de-4-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 4}, "hash": "3639209762417843210"}
+{"id": "col-de-4-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 4}, "strings": [["QWI=", "292b010601dc0501"]], "hash": "8423049558919903549"}
+{"id": "col-de-4-doc_array_doc", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": {"x": [{"s": "Ab"}]}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 4}, "strings": [["QWI=", "292b010601dc0501"]], "hash": "3134701747622497309"}
+{"id": "col-de-4-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 4}, "hash": "-6624436743147058084"}
+{"id": "col-de-4-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 4}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-de-5-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "4698092830744934482"}
+{"id": "col-de-5-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 5}, "strings": [["YQBC", "292b010601c5dc0101923173"]], "hash": "-5842014367274500761"}
+{"id": "col-de-5-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 5}, "hash": "-3426604127230060245"}
+{"id": "col-de-5-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 5}, "hash": "3639209762417843210"}
+{"id": "col-de-5-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "7188838215228825713"}
+{"id": "col-de-5-doc_array_doc", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": {"x": [{"s": "Ab"}]}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "8104293176262301898"}
+{"id": "col-de-5-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 5}, "hash": "-6624436743147058084"}
+{"id": "col-de-5-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "de", "strength": 5}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-sv-1-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 1}, "strings": [["QWI=", "292b"]], "hash": "-4107945122248054576"}
+{"id": "col-sv-1-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 1}, "strings": [["YQBC", "292b"]], "hash": "-4107945122248054576"}
+{"id": "col-sv-1-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 1}, "hash": "-3426604127230060245"}
+{"id": "col-sv-1-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 1}, "hash": "3639209762417843210"}
+{"id": "col-sv-1-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 1}, "strings": [["QWI=", "292b"]], "hash": "7820376700038509718"}
+{"id": "col-sv-1-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 1}, "hash": "8383622251177461312"}
+{"id": "col-sv-1-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 1}, "hash": "-6624436743147058084"}
+{"id": "col-sv-1-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 1}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-sv-2-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "strings": [["QWI=", "292b0106"]], "hash": "-8547797608848693394"}
+{"id": "col-sv-2-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "strings": [["YQBC", "292b0106"]], "hash": "-8547797608848693394"}
+{"id": "col-sv-2-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "hash": "-3426604127230060245"}
+{"id": "col-sv-2-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "hash": "3639209762417843210"}
+{"id": "col-sv-2-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "strings": [["QWI=", "292b0106"]], "hash": "3188346449260442372"}
+{"id": "col-sv-2-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "hash": "8383622251177461312"}
+{"id": "col-sv-2-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "hash": "-6624436743147058084"}
+{"id": "col-sv-2-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-sv-3-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 3}, "strings": [["YQBC", "292b010601c5dc"]], "hash": "6324726784343343061"}
+{"id": "col-sv-3-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 3}, "hash": "-3426604127230060245"}
+{"id": "col-sv-3-pointer", "kind": "index", "rawdoc": "JAAAABBfaWQABwAAAAx2AAMAAABBYgABAQEBAQEBAQEBAQEA", "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 3}, "hash": "-513759879849420799"}
+{"id": "col-sv-3-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 3}, "strings": [["QWI=", "292b010601dc05"]], "hash": "4496560147689967073"}
+{"id": "col-sv-3-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 3}, "hash": "8383622251177461312"}
+{"id": "col-sv-3-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 3}, "hash": "-6624436743147058084"}
+{"id": "col-sv-3-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 3}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-sv-4-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 4}, "strings": [["YQBC", "292b010601c5dc01"]], "hash": "-8823546575007349780"}
+{"id": "col-sv-4-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 4}, "hash": "-3426604127230060245"}
+{"id": "col-sv-4-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 4}, "hash": "3639209762417843210"}
+{"id": "col-sv-4-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 4}, "strings": [["QWI=", "292b010601dc0501"]], "hash": "8423049558919903549"}
+{"id": "col-sv-4-doc_array_doc", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": {"x": [{"s": "Ab"}]}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 4}, "strings": [["QWI=", "292b010601dc0501"]], "hash": "3134701747622497309"}
+{"id": "col-sv-4-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 4}, "hash": "-6624436743147058084"}
+{"id": "col-sv-4-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 4}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-sv-5-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "4698092830744934482"}
+{"id": "col-sv-5-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 5}, "strings": [["YQBC", "292b010601c5dc0101923173"]], "hash": "-5842014367274500761"}
+{"id": "col-sv-5-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 5}, "hash": "-3426604127230060245"}
+{"id": "col-sv-5-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 5}, "hash": "3639209762417843210"}
+{"id": "col-sv-5-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "7188838215228825713"}
+{"id": "col-sv-5-doc_array_doc", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": {"x": [{"s": "Ab"}]}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "8104293176262301898"}
+{"id": "col-sv-5-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 5}, "hash": "-6624436743147058084"}
+{"id": "col-sv-5-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 5}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-ja-1-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 1}, "strings": [["QWI=", "292b"]], "hash": "-4107945122248054576"}
+{"id": "col-ja-1-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 1}, "strings": [["YQBC", "292b"]], "hash": "-4107945122248054576"}
+{"id": "col-ja-1-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 1}, "hash": "-3426604127230060245"}
+{"id": "col-ja-1-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 1}, "hash": "3639209762417843210"}
+{"id": "col-ja-1-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 1}, "strings": [["QWI=", "292b"]], "hash": "7820376700038509718"}
+{"id": "col-ja-1-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 1}, "hash": "8383622251177461312"}
+{"id": "col-ja-1-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 1}, "hash": "-6624436743147058084"}
+{"id": "col-ja-1-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 1}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-ja-2-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 2}, "strings": [["QWI=", "292b0106"]], "hash": "-8547797608848693394"}
+{"id": "col-ja-2-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 2}, "strings": [["YQBC", "292b0106"]], "hash": "-8547797608848693394"}
+{"id": "col-ja-2-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 2}, "hash": "-3426604127230060245"}
+{"id": "col-ja-2-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 2}, "hash": "3639209762417843210"}
+{"id": "col-ja-2-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 2}, "strings": [["QWI=", "292b0106"]], "hash": "3188346449260442372"}
+{"id": "col-ja-2-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 2}, "hash": "8383622251177461312"}
+{"id": "col-ja-2-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 2}, "hash": "-6624436743147058084"}
+{"id": "col-ja-2-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 2}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-ja-3-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 3}, "strings": [["YQBC", "292b010601c5dc"]], "hash": "6324726784343343061"}
+{"id": "col-ja-3-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 3}, "hash": "-3426604127230060245"}
+{"id": "col-ja-3-pointer", "kind": "index", "rawdoc": "JAAAABBfaWQABwAAAAx2AAMAAABBYgABAQEBAQEBAQEBAQEA", "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 3}, "hash": "-513759879849420799"}
+{"id": "col-ja-3-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 3}, "strings": [["QWI=", "292b010601dc05"]], "hash": "4496560147689967073"}
+{"id": "col-ja-3-doc_code", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": {"x": {"$code": "Ab"}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 3}, "hash": "8383622251177461312"}
+{"id": "col-ja-3-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 3}, "hash": "-6624436743147058084"}
+{"id": "col-ja-3-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 3}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-ja-4-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 4}, "strings": [["YQBC", "292b010601c5dc01"]], "hash": "-8823546575007349780"}
+{"id": "col-ja-4-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 4}, "hash": "-3426604127230060245"}
+{"id": "col-ja-4-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 4}, "hash": "3639209762417843210"}
+{"id": "col-ja-4-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 4}, "strings": [["QWI=", "292b010601dc0501"]], "hash": "8423049558919903549"}
+{"id": "col-ja-4-doc_array_doc", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": {"x": [{"s": "Ab"}]}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 4}, "strings": [["QWI=", "292b010601dc0501"]], "hash": "3134701747622497309"}
+{"id": "col-ja-4-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 4}, "hash": "-6624436743147058084"}
+{"id": "col-ja-4-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 4}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "col-ja-5-string", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "Ab"}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "4698092830744934482"}
+{"id": "col-ja-5-nul", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "a\u0000B"}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 5}, "strings": [["YQBC", "292b010601c5dc0101923173"]], "hash": "-5842014367274500761"}
+{"id": "col-ja-5-code", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": {"$code": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 5}, "hash": "-3426604127230060245"}
+{"id": "col-ja-5-regex", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": {"$regularExpression": {"pattern": "Ab", "options": "i"}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 5}, "hash": "3639209762417843210"}
+{"id": "col-ja-5-doc", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": {"Ab": "Ab"}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "7188838215228825713"}
+{"id": "col-ja-5-doc_array_doc", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": {"x": [{"s": "Ab"}]}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 5}, "strings": [["QWI=", "292b010601dc0501017293"]], "hash": "8104293176262301898"}
+{"id": "col-ja-5-doc_scope", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": {"x": {"$code": "Ab", "$scope": {"s": "Ab"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 5}, "hash": "-6624436743147058084"}
+{"id": "col-ja-5-array_symbol", "kind": "index", "rawdoc": "IAAAABBfaWQAFQAAAAR2AA8AAAAOMAADAAAAQWIAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "ja", "strength": 5}, "error": {"code": 16766, "message": "Error: hashed indexes do not currently support array values. Found array at path: v"}}
+{"id": "word0-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "a"}, "index": [["v", "hashed"]], "collation": {"locale": "simple"}, "strings": [["YQ==", "61"]], "hash": "2780795045148116090"}
+{"id": "word0-0005", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": "E"}, "index": [["v", "hashed"]], "collation": {"locale": "simple"}, "strings": [["RQ==", "45"]], "hash": "-2695722496167148766"}
+{"id": "word0-0011", "kind": "index", "doc": {"_id": {"$numberInt": "11"}, "v": " a"}, "index": [["v", "hashed"]], "collation": {"locale": "simple"}, "strings": [["IGE=", "2061"]], "hash": "125731075111683537"}
+{"id": "word0-0016", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": "ae"}, "index": [["v", "hashed"]], "collation": {"locale": "simple"}, "strings": [["YWU=", "6165"]], "hash": "-5811797288398989913"}
+{"id": "word0-0022", "kind": "index", "doc": {"_id": {"$numberInt": "22"}, "v": "e\u0301"}, "index": [["v", "hashed"]], "collation": {"locale": "simple"}, "strings": [["ZcyB", "65cc81"]], "hash": "-5969676020414717852"}
+{"id": "word1-0005", "kind": "index", "doc": {"_id": {"$numberInt": "5"}, "v": "E"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1, "caseLevel": true}, "strings": [["RQ==", "3101f0"]], "hash": "3453824757212746079"}
+{"id": "word1-0010", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": "9"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1, "caseLevel": true}, "strings": [["OQ==", "2401"]], "hash": "-6254521347677407511"}
+{"id": "word1-0016", "kind": "index", "doc": {"_id": {"$numberInt": "16"}, "v": "ae"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1, "caseLevel": true}, "strings": [["YWU=", "293101"]], "hash": "5414917313928532639"}
+{"id": "word1-0021", "kind": "index", "doc": {"_id": {"$numberInt": "21"}, "v": "\ud83d\ude00"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1, "caseLevel": true}, "strings": [["8J+YgA==", "0d136601"]], "hash": "8016234179788895141"}
+{"id": "word2-0004", "kind": "index", "doc": {"_id": {"$numberInt": "4"}, "v": "e"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "numericOrdering": true}, "strings": [["ZQ==", "3101050105"]], "hash": "-3066164643546500676"}
+{"id": "word2-0010", "kind": "index", "doc": {"_id": {"$numberInt": "10"}, "v": "9"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "numericOrdering": true}, "strings": [["OQ==", "0f0b01050105"]], "hash": "-7989466937109971175"}
+{"id": "word2-0015", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": "\u00e4"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "numericOrdering": true}, "strings": [["w6Q=", "290145960106"]], "hash": "5188660282114659213"}
+{"id": "word2-0021", "kind": "index", "doc": {"_id": {"$numberInt": "21"}, "v": "\ud83d\ude00"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "numericOrdering": true}, "strings": [["8J+YgA==", "0d136601050105"]], "hash": "-1410253159512772007"}
+{"id": "word3-0004", "kind": "index", "doc": {"_id": {"$numberInt": "4"}, "v": "e"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "alternate": "shifted"}, "strings": [["ZQ==", "3101050105"]], "hash": "-3066164643546500676"}
+{"id": "word3-0009", "kind": "index", "doc": {"_id": {"$numberInt": "9"}, "v": "10"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "alternate": "shifted"}, "strings": [["MTA=", "141201060106"]], "hash": "5349541179196919573"}
+{"id": "word3-0015", "kind": "index", "doc": {"_id": {"$numberInt": "15"}, "v": "\u00e4"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "alternate": "shifted"}, "strings": [["w6Q=", "290145960106"]], "hash": "5188660282114659213"}
+{"id": "word3-0020", "kind": "index", "doc": {"_id": {"$numberInt": "20"}, "v": "\u30a2"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "alternate": "shifted"}, "strings": [["44Ki", "7906010501de"]], "hash": "7537149358169420611"}
+{"id": "word4-0003", "kind": "index", "doc": {"_id": {"$numberInt": "3"}, "v": "\u00e9"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "alternate": "shifted", "maxVariable": "space"}, "strings": [["w6k=", "310145880106"]], "hash": "8311509693181389584"}
+{"id": "word4-0009", "kind": "index", "doc": {"_id": {"$numberInt": "9"}, "v": "10"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "alternate": "shifted", "maxVariable": "space"}, "strings": [["MTA=", "141201060106"]], "hash": "5349541179196919573"}
+{"id": "word4-0014", "kind": "index", "doc": {"_id": {"$numberInt": "14"}, "v": "ab"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "alternate": "shifted", "maxVariable": "space"}, "strings": [["YWI=", "292b01060106"]], "hash": "-8067725581215931043"}
+{"id": "word4-0020", "kind": "index", "doc": {"_id": {"$numberInt": "20"}, "v": "\u30a2"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "alternate": "shifted", "maxVariable": "space"}, "strings": [["44Ki", "7906010501de"]], "hash": "7537149358169420611"}
+{"id": "word5-0003", "kind": "index", "doc": {"_id": {"$numberInt": "3"}, "v": "\u00e9"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "backwards": true}, "strings": [["w6k=", "310188050106"]], "hash": "-2562778170115899714"}
+{"id": "word5-0008", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": "c\u00f4te"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "backwards": true}, "strings": [["Y8O0dGU=", "2d454f3101448e060109"]], "hash": "-2239180384977321718"}
+{"id": "word5-0014", "kind": "index", "doc": {"_id": {"$numberInt": "14"}, "v": "ab"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "backwards": true}, "strings": [["YWI=", "292b01060106"]], "hash": "-8067725581215931043"}
+{"id": "word5-0019", "kind": "index", "doc": {"_id": {"$numberInt": "19"}, "v": "\u3042"}, "index": [["v", "hashed"]], "collation": {"locale": "fr", "backwards": true}, "strings": [["44GC", "790601050105"]], "hash": "8361392579214260862"}
+{"id": "word6-0002", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "b"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "caseFirst": "upper"}, "strings": [["Yg==", "2b01050185"]], "hash": "-4982095606975452276"}
+{"id": "word6-0008", "kind": "index", "doc": {"_id": {"$numberInt": "8"}, "v": "c\u00f4te"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "caseFirst": "upper"}, "strings": [["Y8O0dGU=", "2d454f3101448e060189"]], "hash": "-4937365745996811700"}
+{"id": "word6-0013", "kind": "index", "doc": {"_id": {"$numberInt": "13"}, "v": "a-b"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "caseFirst": "upper"}, "strings": [["YS1i", "29050e2b01070187"]], "hash": "1411386294909165068"}
+{"id": "word6-0019", "kind": "index", "doc": {"_id": {"$numberInt": "19"}, "v": "\u3042"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "caseFirst": "upper"}, "strings": [["44GC", "790601050105"]], "hash": "8361392579214260862"}
+{"id": "word7-0002", "kind": "index", "doc": {"_id": {"$numberInt": "2"}, "v": "b"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "normalization": true}, "strings": [["Yg==", "2b01050105"]], "hash": "-7951700766113785321"}
+{"id": "word7-0007", "kind": "index", "doc": {"_id": {"$numberInt": "7"}, "v": "cot\u00e9"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "normalization": true}, "strings": [["Y290w6k=", "2d454f310142880109"]], "hash": "-8133260481836537269"}
+{"id": "word7-0013", "kind": "index", "doc": {"_id": {"$numberInt": "13"}, "v": "a-b"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "normalization": true}, "strings": [["YS1i", "29050e2b01070107"]], "hash": "-5725903637559751838"}
+{"id": "word7-0018", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": "ss"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "normalization": true}, "strings": [["c3M=", "4d4d01060106"]], "hash": "830127663463756044"}
+{"id": "word8-0001", "kind": "index", "doc": {"_id": {"$numberInt": "1"}, "v": "A"}, "index": [["v", "hashed"]], "collation": {"locale": "de@collation=phonebook"}, "strings": [["QQ==", "29010501dc"]], "hash": "2296831841554282838"}
+{"id": "word8-0007", "kind": "index", "doc": {"_id": {"$numberInt": "7"}, "v": "cot\u00e9"}, "index": [["v", "hashed"]], "collation": {"locale": "de@collation=phonebook"}, "strings": [["Y290w6k=", "2d454f310142880109"]], "hash": "-8133260481836537269"}
+{"id": "word8-0012", "kind": "index", "doc": {"_id": {"$numberInt": "12"}, "v": "-a"}, "index": [["v", "hashed"]], "collation": {"locale": "de@collation=phonebook"}, "strings": [["LWE=", "050e2901060106"]], "hash": "-2570201694196651327"}
+{"id": "word8-0018", "kind": "index", "doc": {"_id": {"$numberInt": "18"}, "v": "ss"}, "index": [["v", "hashed"]], "collation": {"locale": "de@collation=phonebook"}, "strings": [["c3M=", "4d4d01060106"]], "hash": "830127663463756044"}
+{"id": "word9-0001", "kind": "index", "doc": {"_id": {"$numberInt": "1"}, "v": "A"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "strings": [["QQ==", "29"]], "hash": "-4436154732546378615"}
+{"id": "word9-0006", "kind": "index", "doc": {"_id": {"$numberInt": "6"}, "v": "cote"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "strings": [["Y290ZQ==", "2d454f31"]], "hash": "182125724770688973"}
+{"id": "word9-0012", "kind": "index", "doc": {"_id": {"$numberInt": "12"}, "v": "-a"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "strings": [["LWE=", "050e29"]], "hash": "1130842777454771917"}
+{"id": "word9-0017", "kind": "index", "doc": {"_id": {"$numberInt": "17"}, "v": "\u00df"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "strings": [["w58=", "4d4d"]], "hash": "-6334208480583595117"}
+{"id": "word10-0000", "kind": "index", "doc": {"_id": {"$numberInt": "0"}, "v": "a"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "strings": [["YQ==", "290105"]], "hash": "-8319913936405430497"}
+{"id": "word10-0006", "kind": "index", "doc": {"_id": {"$numberInt": "6"}, "v": "cote"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "strings": [["Y290ZQ==", "2d454f310108"]], "hash": "5145182767850884651"}
+{"id": "word10-0011", "kind": "index", "doc": {"_id": {"$numberInt": "11"}, "v": " a"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "strings": [["IGE=", "04290106"]], "hash": "-3601322220265483311"}
+{"id": "word10-0017", "kind": "index", "doc": {"_id": {"$numberInt": "17"}, "v": "\u00df"}, "index": [["v", "hashed"]], "collation": {"locale": "sv", "strength": 2}, "strings": [["w58=", "4d4d017005"]], "hash": "-2245660693706371951"}
+{"id": "rnd-col-0000", "kind": "index", "rawdoc": "LAAAABBfaWQAAAAAAAJ2ABcAAAA7Xl9IrcBe20WFsibcpq1ZsU62B4DDAAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["O15fSK3AXttFhbIm3KatWbFOtgeAww==", "07220c0a050a37fffdfffd0c0afffd31fffdfffd0a8a6618fffffd59fffd43fffdfffdfffd0118"]], "hash": "-1907610271478156811"}
+{"id": "rnd-col-0010", "kind": "index", "rawdoc": "NAAAABBfaWQACgAAAAJ2AB8AAADXmG64HUwa2KGeom430FIrJIKVD5M4YzHGac9DRSwAAA==", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["15huuB1MGtihnqJuN9BSKySClQ+TOGMxxmnPQ0Us", "64160343fffd3f6506fffffdfffd4320fffd4b0c760d65fffdfffdfffd222d14fffd39fffd2d3106011d"]], "hash": "5880985845843004397"}
+{"id": "rnd-col-0020", "kind": "index", "doc": {"_id": {"$numberInt": "20"}, "v": "\ud83d\ude00a\u20ac\u00e9"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["8J+YgGHigqzDqQ==", "0d1366290d9531014288"]], "hash": "3798595963235717085"}
+{"id": "rnd-col-0031", "kind": "index", "doc": {"_id": {"$numberInt": "31"}, "v": "Y\u20accX2X\u20acac "}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["WeKCrGNYMljigqxhYyA=", "590d952d5716570d95292d04010e"]], "hash": "-3036690486972682237"}
+{"id": "rnd-col-0044", "kind": "index", "rawdoc": "dQAAABBfaWQALAAAAAN2AGQAAAAPADUAAAAmAAAALw72Inmkt5hud49igUL9Jb9j91VzROEzZrRpJ/PGBywDBnTu7gAHAAAA/wAAEMh/ZTYAlP///wwwMGEACQAAAGHigqxiWllaADLTx32pbfbRpJt/ZQAA", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "397072327341919095"}
+{"id": "rnd-col-0054", "kind": "index", "doc": {"_id": {"$numberInt": "54"}, "v": {}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "7980500913326740417"}
+{"id": "rnd-col-0064", "kind": "index", "doc": {"_id": {"$numberInt": "64"}, "v": {"g2": {"$oid": "54f076f8985b11ae34e080c1"}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "-7342944612277882757"}
+{"id": "rnd-col-0075", "kind": "index", "doc": {"_id": {"$numberInt": "75"}, "v": "1\u00e9\u00e9a\ud83d\ude00\u20ac\u20ac X\ud83d\ude002"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["McOpw6lh8J+YgOKCrOKCrCBY8J+YgDI=", "143131290d13660d950d9504570d13661601448845880c"]], "hash": "4963920254661634705"}
+{"id": "rnd-col-0120", "kind": "index", "rawdoc": "JAAAABBfaWQAeAAAAAN2ABMAAAANMDAABgAAAIBxixAnAAAA", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "4961486505729690763"}
+{"id": "rnd-col-0131", "kind": "index", "rawdoc": "SgAAABBfaWQAgwAAAAN2ADkAAAAPACYAAAAHAAAAYQBiAgEDABcAAAAOYgALAAAAMuKCrGFh4oKsYQAAAWJhAEDTUrPTOOTDAAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "6552137931245372362"}
+{"id": "rnd-col-0146", "kind": "index", "doc": {"_id": {"$numberInt": "146"}, "v": {}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "7980500913326740417"}
+{"id": "rnd-col-0169", "kind": "index", "rawdoc": "YwAAABBfaWQAqQAAAAN2AFIAAAAMMC5iAAcAAACHCGyu5UUAa8qprZChD/+IhzyaBTFhMQARAAAA/1Z/aA3GZbv/FQjRRofxbMzxE2ExLmIAAaCnNClqCQAAAAAAAAAkMAAA", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "-1744857281283687935"}
+{"id": "rnd-col-0179", "kind": "index", "rawdoc": "LgAAABBfaWQAswAAAAJ2ABkAAAC10wny2YFo0358H96gsaXFwaSWgtEnq2MAAA==", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["tdMJ8tmBaNN+fB/eoLGlxcGkloLRJ6tj", "fffdfffd0304fffd65ac0337fffd0c8a0c866648fffffdfffdfffdfffdfffdfffdfffd0968fffd2d0118"]], "hash": "9201740780822588834"}
+{"id": "rnd-col-0190", "kind": "index", "doc": {"_id": {"$numberInt": "190"}, "v": "b0X00X1"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["YjBYMDBYMQ==", "2b125712125714010b"]], "hash": "-7815521109271546168"}
+{"id": "rnd-col-0201", "kind": "index", "doc": {"_id": {"$numberInt": "201"}, "v": {"1b00": {"$maxKey": 1}, "": {"$oid": "c79ce9ec61299e9e8d455e8a"}, "a1b1": [{"$regularExpression": {"pattern": "1$", "options": "l"}}]}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "8554552123119104491"}
+{"id": "rnd-col-0211", "kind": "index", "rawdoc": "NQAAABBfaWQA0wAAAAN2ACQAAAAMMAAMAAAAWFrigqxhYlkxY2EAH1WoxpQcOenpBcg1AAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "604998181217396145"}
+{"id": "rnd-col-0223", "kind": "index", "doc": {"_id": {"$numberInt": "223"}, "v": "a ZYZYXca"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["YSBaWVpZWGNh", "29045b595b59572d29010d"]], "hash": "-1229935299051588397"}
+{"id": "rnd-col-0235", "kind": "index", "doc": {"_id": {"$numberInt": "235"}, "v": {}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "7980500913326740417"}
+{"id": "rnd-col-0246", "kind": "index", "doc": {"_id": {"$numberInt": "246"}, "v": {}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "7980500913326740417"}
+{"id": "rnd-col-0258", "kind": "index", "doc": {"_id": {"$numberInt": "258"}, "v": {}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "7980500913326740417"}
+{"id": "rnd-col-0268", "kind": "index", "doc": {"_id": {"$numberInt": "268"}, "v": {}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "7980500913326740417"}
+{"id": "rnd-col-0279", "kind": "index", "doc": {"_id": {"$numberInt": "279"}, "v": {"010": {"$numberLong": "1943897358071794885"}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "2862802604558352568"}
+{"id": "rnd-col-0290", "kind": "index", "doc": {"_id": {"$numberInt": "290"}, "v": {"0.10": {"$code": "a11\ud83d\ude002\ud83d\ude000"}, ".$$0": {"$date": {"$numberLong": "4876154021793"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "3248594433975228627"}
+{"id": "rnd-col-0302", "kind": "index", "rawdoc": "ZgAAABBfaWQALgEAAAN2AFUAAAATMDFiLgD/b+E7Q+n///9POSeMBCYwDbjdfAAFAAAAWVljIAATYjBiYQBF5wAAAAAAAAAAAAAAAAywEzEkLiQAu1ygvIWTJ251NW1iagBa3gAA", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "-6689146288228949776"}
+{"id": "rnd-col-0323", "kind": "index", "rawdoc": "OwAAABBfaWQAQwEAAAN2ACoAAAB/MWFhMAAKo0+7ABPLxxVR2gDHXtm3dHhz4iy3nFZ/BM8V/2IAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "-1481540790083680998"}
+{"id": "rnd-col-0333", "kind": "index", "rawdoc": "MwAAABBfaWQATQEAAAN2ACIAAAAQLiRhAD3JFVwKDoJh4rqJAAExLgC8FLbC+kcfkgAA", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "2356133865558425646"}
+{"id": "rnd-col-0343", "kind": "index", "rawdoc": "HAAAABBfaWQAVwEAAAJ2AAcAAAD0iK1oAKgAAA==", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["9IitaACo", "fffd37fffd0107"]], "hash": "4372828237984585046"}
+{"id": "rnd-col-0354", "kind": "index", "rawdoc": "IAAAABBfaWQAYgEAAAN2AA8AAAALMQAuLmExAHoAAAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "7413670425922435120"}
+{"id": "rnd-col-0366", "kind": "index", "doc": {"_id": {"$numberInt": "366"}, "v": {"$b.": true}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "-4141184095022172911"}
+{"id": "rnd-col-0376", "kind": "index", "rawdoc": "MAAAABBfaWQAeAEAAAJ2ABsAAADHWYtWZHPeSnVD7bbv+KKwSaotRkQDkH+BygAA", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["x1mLVmRz3kp1Q+227/iisEmqLUZEA5B/gco=", "fffd59fffd532f4dfffd3b512dfffdfffdfffd39fffd050e332ffffdfffdfffd0119"]], "hash": "-6311508417931819262"}
+{"id": "rnd-col-0386", "kind": "index", "doc": {"_id": {"$numberInt": "386"}, "v": {"..1a": {"$binary": {"base64": "NLDtT85SxUXUAy4Za0FH", "subType": "08"}}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "-3645145913884194062"}
+{"id": "rnd-col-0397", "kind": "index", "rawdoc": "KQAAABBfaWQAjQEAAAJ2ABQAAAB+1X7zA8LogKAm5KlR/vCpxKnJAAA=", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["ftV+8wPC6ICgJuSpUf7wqcSpyQ==", "0c8afffd0c8afffdfffdfc87560a8afffd49fffdfffd39fffd013a9a05"]], "hash": "-7194256251212905352"}
+{"id": "rnd-col-0407", "kind": "index", "doc": {"_id": {"$numberInt": "407"}, "v": {"1$00": {"$maxKey": 1}}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "2266724782492842707"}
+{"id": "rnd-col-0417", "kind": "index", "rawdoc": "NgAAABBfaWQAoQEAAAN2ACUAAAAMLjBiAAsAAAAUAUdw+R5iHmgcAPmNmWbeO6BZAS+abAAA", "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "-8641969767492929846"}
+{"id": "rnd-col-0429", "kind": "index", "doc": {"_id": {"$numberInt": "429"}, "v": {}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "7980500913326740417"}
+{"id": "rnd-col-0444", "kind": "index", "doc": {"_id": {"$numberInt": "444"}, "v": "bZc\u20ac0\u20ac\u00e9X\ud83d\ude001"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["Ylpj4oKsMOKCrMOpWPCfmIAx", "2b5b2d0d95120d9531570d136614013f8807"]], "hash": "-8672478424659977410"}
+{"id": "rnd-col-0457", "kind": "index", "doc": {"_id": {"$numberInt": "457"}, "v": {}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "7980500913326740417"}
+{"id": "rnd-col-0468", "kind": "index", "doc": {"_id": {"$numberInt": "468"}, "v": {}}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "hash": "7980500913326740417"}
+{"id": "rnd-col-0489", "kind": "index", "doc": {"_id": {"$numberInt": "489"}, "v": "a1"}, "index": [["v", "hashed"]], "collation": {"locale": "en", "strength": 2}, "strings": [["YTE=", "29140106"]], "hash": "-2349917265759200808"}
+{"id": "col-compound", "kind": "index", "doc": {"_id": 0, "s": "B", "v": "A"}, "index": [["s", 1], ["v", "hashed"]], "collation": {"locale": "en", "strength": 1}, "strings": [["QQ==", "29"]], "hash": "-4436154732546378615"}
+{"id": "find-00", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "9.223372036854776e+18"}, "hash": "4532067210535695462", "bounds": ["[4532067210535695462, 4532067210535695462]"], "scan": [0, 2], "indexed": [0]}
+{"id": "find-01", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "-9.223372036854776e+18"}, "hash": "4532067210535695462", "bounds": ["[4532067210535695462, 4532067210535695462]"], "scan": [1], "indexed": [1]}
+{"id": "find-02", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDecimal": "9223372036854775808"}, "hash": "921523596458303250", "bounds": ["[921523596458303250, 921523596458303250]"], "scan": [0, 2], "indexed": [2]}
+{"id": "find-03", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberLong": "9223372036854775807"}, "hash": "921523596458303250", "bounds": ["[921523596458303250, 921523596458303250]"], "scan": [3, 4], "indexed": [3, 4]}
+{"id": "find-04", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDecimal": "9223372036854775807"}, "hash": "921523596458303250", "bounds": ["[921523596458303250, 921523596458303250]"], "scan": [3, 4], "indexed": [3, 4]}
+{"id": "find-05", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDecimal": "1.5"}, "hash": "848411777775835583", "bounds": ["[848411777775835583, 848411777775835583]"], "scan": [5, 6], "indexed": [5]}
+{"id": "find-06", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "1.5"}, "hash": "5902408780260971510", "bounds": ["[5902408780260971510, 5902408780260971510]"], "scan": [5, 6], "indexed": [6]}
+{"id": "find-07", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDecimal": "2.5"}, "hash": "848411777775835583", "bounds": ["[848411777775835583, 848411777775835583]"], "scan": [7, 8], "indexed": [7, 8]}
+{"id": "find-08", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "2.5"}, "hash": "848411777775835583", "bounds": ["[848411777775835583, 848411777775835583]"], "scan": [7, 8], "indexed": [7, 8]}
+{"id": "find-09", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "NaN"}, "hash": "4854801880128277513", "bounds": ["[4854801880128277513, 4854801880128277513]"], "scan": [9, 10], "indexed": [9, 10]}
+{"id": "find-10", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDecimal": "NaN"}, "hash": "4854801880128277513", "bounds": ["[4854801880128277513, 4854801880128277513]"], "scan": [9, 10], "indexed": [9, 10]}
+{"id": "find-11", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "1e+300"}, "hash": "921523596458303250", "bounds": ["[921523596458303250, 921523596458303250]"], "scan": [11], "indexed": [11]}
+{"id": "find-12", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "Infinity"}, "hash": "921523596458303250", "bounds": ["[921523596458303250, 921523596458303250]"], "scan": [12, 13], "indexed": [12, 13]}
+{"id": "find-13", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDecimal": "Infinity"}, "hash": "921523596458303250", "bounds": ["[921523596458303250, 921523596458303250]"], "scan": [12, 13], "indexed": [12, 13]}
+{"id": "find-14", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "0.0"}, "hash": "4854801880128277513", "bounds": ["[4854801880128277513, 4854801880128277513]"], "scan": [14, 15, 16], "indexed": [14, 15, 16]}
+{"id": "find-15", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "-0.0"}, "hash": "4854801880128277513", "bounds": ["[4854801880128277513, 4854801880128277513]"], "scan": [14, 15, 16], "indexed": [14, 15, 16]}
+{"id": "find-16", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDecimal": "-0"}, "hash": "4854801880128277513", "bounds": ["[4854801880128277513, 4854801880128277513]"], "scan": [14, 15, 16], "indexed": [14, 15, 16]}
+{"id": "find-17", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "1.8446744073709552e+19"}, "hash": "921523596458303250", "bounds": ["[921523596458303250, 921523596458303250]"], "scan": [17, 18], "indexed": [17, 18]}
+{"id": "find-18", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDecimal": "18446744073709551616"}, "hash": "921523596458303250", "bounds": ["[921523596458303250, 921523596458303250]"], "scan": [17, 18], "indexed": [17, 18]}
+{"id": "find-19", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDecimal": "3.5"}, "hash": "2433984061343616404", "bounds": ["[2433984061343616404, 2433984061343616404]"], "scan": [19, 20], "indexed": [19]}
+{"id": "find-20", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "3.5"}, "hash": "-1529429926180645992", "bounds": ["[-1529429926180645992, -1529429926180645992]"], "scan": [19, 20], "indexed": [20]}
+{"id": "find-21", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberInt": "1"}, "hash": "5902408780260971510", "bounds": ["[5902408780260971510, 5902408780260971510]"], "scan": [21, 22, 23, 24], "indexed": [21, 22, 23, 24]}
+{"id": "find-22", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberLong": "1"}, "hash": "5902408780260971510", "bounds": ["[5902408780260971510, 5902408780260971510]"], "scan": [21, 22, 23, 24], "indexed": [21, 22, 23, 24]}
+{"id": "find-23", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDouble": "1.0"}, "hash": "5902408780260971510", "bounds": ["[5902408780260971510, 5902408780260971510]"], "scan": [21, 22, 23, 24], "indexed": [21, 22, 23, 24]}
+{"id": "find-24", "kind": "index", "index": [["v", "hashed"]], "value": {"$numberDecimal": "1.0"}, "hash": "5902408780260971510", "bounds": ["[5902408780260971510, 5902408780260971510]"], "scan": [21, 22, 23, 24], "indexed": [21, 22, 23, 24]}
+{"id": "find-25", "kind": "index", "index": [["v", "hashed"]], "value": null, "hash": "2338878944348059895", "bounds": ["[2338878944348059895, 2338878944348059895]"], "scan": [25, 99], "indexed": [25, 99]}
+{"id": "find-26", "kind": "index", "index": [["v", "hashed"]], "value": "a", "hash": "2780795045148116090", "bounds": ["[2780795045148116090, 2780795045148116090]"], "scan": [26], "indexed": [26]}
+{"id": "find-27", "kind": "index", "index": [["v", "hashed"]], "value": "", "hash": "2049396243249673340", "bounds": ["[2049396243249673340, 2049396243249673340]"], "scan": [27], "indexed": [27]}
+{"id": "find-28", "kind": "index", "index": [["v", "hashed"]], "value": "a\u0000b", "hash": "5846247960051164223", "bounds": ["[5846247960051164223, 5846247960051164223]"], "scan": [28], "indexed": [28]}
+{"id": "find-29", "kind": "index", "index": [["v", "hashed"]], "value": {}, "hash": "7980500913326740417", "bounds": ["[7980500913326740417, 7980500913326740417]"], "scan": [29], "indexed": [29]}
+{"id": "find-30", "kind": "index", "index": [["v", "hashed"]], "value": {"a": {"$numberDouble": "1.9"}}, "hash": "-8705610352600103477", "bounds": ["[-8705610352600103477, -8705610352600103477]"], "scan": [30], "indexed": [30]}
+{"id": "find-31", "kind": "index", "index": [["v", "hashed"]], "value": {"a": {"$numberInt": "1"}}, "hash": "-8705610352600103477", "bounds": ["[-8705610352600103477, -8705610352600103477]"], "scan": [31], "indexed": [31]}
+{"id": "find-32", "kind": "index", "index": [["v", "hashed"]], "value": {"a": [{"$numberInt": "1"}, {"$numberInt": "2"}]}, "hash": "6341073278760501284", "bounds": ["[6341073278760501284, 6341073278760501284]"], "scan": [32], "indexed": [32]}
+{"id": "find-33", "kind": "index", "index": [["v", "hashed"]], "value": true, "hash": "6405873908747105701", "bounds": ["[6405873908747105701, 6405873908747105701]"], "scan": [33], "indexed": [33]}
+{"id": "find-34", "kind": "index", "index": [["v", "hashed"]], "value": false, "hash": "6289544573401934092", "bounds": ["[6289544573401934092, 6289544573401934092]"], "scan": [34], "indexed": [34]}
+{"id": "find-35", "kind": "index", "index": [["v", "hashed"]], "value": {"$binary": {"base64": "eA==", "subType": "00"}}, "hash": "296733071845007463", "bounds": ["[296733071845007463, 296733071845007463]"], "scan": [35], "indexed": [35]}
+{"id": "find-36", "kind": "index", "index": [["v", "hashed"]], "value": {"$oid": "010101010101010101010101"}, "hash": "-8685274960997770982", "bounds": ["[-8685274960997770982, -8685274960997770982]"], "scan": [36], "indexed": [36]}
+{"id": "find-37", "kind": "index", "index": [["v", "hashed"]], "value": {"$timestamp": {"t": 1, "i": 2}}, "hash": "6130793394493442031", "bounds": ["[6130793394493442031, 6130793394493442031]"], "scan": [37], "indexed": [37]}
+{"id": "find-38", "kind": "index", "index": [["v", "hashed"]], "value": {"$minKey": 1}, "hash": "7961148599568647290", "bounds": ["[7961148599568647290, 7961148599568647290]"], "scan": [38], "indexed": [38]}
+{"id": "find-39", "kind": "index", "index": [["v", "hashed"]], "value": {"$maxKey": 1}, "hash": "5504842513779440750", "bounds": ["[5504842513779440750, 5504842513779440750]"], "scan": [39], "indexed": [39]}
+{"id": "find-pointer_nul", "kind": "index", "index": [["v", "hashed"]], "raw": "GwAAAAwABAAAAGEAYgABAQEBAQEBAQEBAQEA", "hash": "8597710547214294023", "bounds": ["[8597710547214294023, 8597710547214294023]"]}
+{"id": "made-006", "kind": "operator", "made": "{d: value}", "raw": "EgAAAA0ABwAAAGEAYgIBAQAA", "hash": "-5522813027588615193"}
+{"id": "made-013", "kind": "operator", "made": "{d: value}", "raw": "MAAAAA0AJQAAAEew6gDwNZutQ4Z2C2UczWLlwSQE8CSL1qaWcEs/BoUep7CIpQAA", "hash": "1168930434568305666"}
+{"id": "made-021", "kind": "operator", "made": "{d: value}", "raw": "FwAAABMAAOQLVAIAAAAAAAAAAAAusAA=", "hash": "-346420336266287123"}
+{"id": "made-027", "kind": "operator", "made": "{d: value}", "raw": "CAAAAAgAAQA=", "hash": "1136331305033438421"}
+{"id": "made-034", "kind": "operator", "made": "{d: value}", "raw": "DwAAAAsA9l4AaWx1eAAA", "hash": "-7491999507208485173"}
+{"id": "made-041", "kind": "operator", "made": "{d: value}", "raw": "IwAAAAMAHAAAAAoAEy4wMQBnxf///////4cTAAAAADgwAAA=", "hash": "-234113126347873084"}
+{"id": "made-048", "kind": "operator", "made": "{d: value}", "raw": "EQAAAA4ABgAAAGEAYgMAAAA=", "hash": "5571256533146686595"}
+{"id": "made-062", "kind": "operator", "made": "{d: value}", "raw": "DwAAAAEA+v//////38MA", "hash": "3555069288448002868"}
+{"id": "made-068", "kind": "operator", "made": "{d: value}", "raw": "KQAAAAQAIgAAAAEwAAAAAAAAgDXAfzEACDIAABIzAPb/////////AAA=", "hash": "5325432161258655648"}
+{"id": "made-075", "kind": "operator", "made": "{d: value}", "raw": "DwAAABIALv////////8A", "hash": "-8910653178473897233"}
+{"id": "made-082", "kind": "operator", "made": "{d: value}", "raw": "DAAAAA4AAQAAAAAA", "hash": "-1142316984740935215"}
+{"id": "made-088", "kind": "operator", "made": "{d: value}", "raw": "FwAAAA8AEAAAAAMAAAAyWQAFAAAAAAA=", "hash": "-6676168883094686272"}
+{"id": "made-096", "kind": "operator", "made": "{d: value}", "raw": "DAAAAA4AAQAAAAAA", "hash": "-1142316984740935215"}
+{"id": "made-103", "kind": "operator", "made": "{d: value}", "raw": "DwAAAAkAAJZvBBv7//8A", "hash": "-5043274998930365610"}
+{"id": "made-110", "kind": "operator", "made": "{d: value}", "raw": "OQAAAAwAIgAAAKMwNocBXDllniQjfLrjVkT5tfOBB6o+Nf9ZS/Q7EJeSlQDvw5x1hP1NeIUY+ukA", "hash": "-3792636428760292415"}
+{"id": "made-116", "kind": "operator", "made": "{d: value}", "raw": "BwAAAAoAAA==", "hash": "-7336489946814302839"}
+{"id": "made-123", "kind": "operator", "made": "{d: value}", "raw": "DwAAABIAWAAAAAAAAAAA", "hash": "2728211259039490899"}
+{"id": "made-130", "kind": "operator", "made": "{d: value}", "raw": "BwAAAAoAAA==", "hash": "-7336489946814302839"}
+{"id": "made-136", "kind": "operator", "made": "{d: value}", "raw": "IAAAAAQAGQAAABIwAIwAAAAAAAAACjEAfzcA/zMAAAA=", "hash": "-7994135700689195743"}
+{"id": "made-143", "kind": "operator", "made": "{d: value}", "raw": "DwAAAAkApgE/VYIIAAAA", "hash": "-5157992659322930403"}
+{"id": "made-150", "kind": "operator", "made": "{d: value}", "raw": "DwAAABEAti740VYDAAAA", "hash": "-2826097813011422453"}
+{"id": "made-156", "kind": "operator", "made": "{d: value}", "raw": "DwAAAAkAlQV7WgIEAAAA", "hash": "6192503618451086582"}
+{"id": "made-163", "kind": "operator", "made": "{d: value}", "raw": "JAAAAAMAHQAAABAxLmJhALdYcKMHAGnWzX29G+JM8/XQBAAA", "hash": "-4288676778622161783"}
+{"id": "made-170", "kind": "operator", "made": "{d: value}", "raw": "BwAAAAoAAA==", "hash": "-7336489946814302839"}
+{"id": "made-176", "kind": "operator", "made": "{d: value}", "raw": "DwAAABEAZhOAnL9/EK8A", "hash": "-2510473958927304969"}
+{"id": "made-183", "kind": "operator", "made": "{d: value}", "raw": "BwAAAAoAAA==", "hash": "-7336489946814302839"}
+{"id": "made-190", "kind": "operator", "made": "{d: value}", "raw": "EgAAAAIABwAAABnqvZavkQAA", "hash": "-4973929590940239040"}
+{"id": "made-196", "kind": "operator", "made": "{d: value}", "raw": "UQAAAA8ASgAAABUAAAAyMMOpYfCfmIAw4oKs8J+YgDEyYwAtAAAAETAA5Q+hp/nMytYHLgDW1iTnOXLwFuJRwsgHALW9EkmztMssK7VDugAA", "hash": "-7290003914802122375"}
+{"id": "made-203", "kind": "operator", "made": "{d: value}", "raw": "SQAAAAMAQgAAAAKiDCM9bAAgAAAA0MuLKItjgbmJRB+uLJDMTq8jBZ5Uztz3Yc+GQd3CZwARYmIuAJp0Lo57CfgNBiQkYgAAAA==", "hash": "-3177806070061984931"}
+{"id": "made-210", "kind": "operator", "made": "{d: value}", "raw": "CwAAAAsAAHV4AAA=", "hash": "-5346905091267105471"}
+{"id": "made-217", "kind": "operator", "made": "{d: value}", "raw": "DAAAAAQABQAAAAAA", "hash": "3086569865513748740"}
+{"id": "made-223", "kind": "operator", "made": "{d: value}", "raw": "JwAAAAQAIAAAAAswAC4wMABsbXN4AAQxAAwAAAAQMACCAAAAAAAA", "hash": "2136649862164258961"}
+{"id": "made-230", "kind": "operator", "made": "{d: value}", "raw": "TAAAAAMARQAAABIuYmEkAKoAAAAAAAAACQCZXXm7xPr//wUkABAAAAAAB6bS9GsjSxct42/JegOfvAIuLgAIAAAA8J+YgCDDqQAAAA==", "hash": "-8190379260204328351"}
+{"id": "made-237", "kind": "operator", "made": "{d: value}", "raw": "CAAAAAgAAAA=", "hash": "5049873996561394680"}
+{"id": "made-243", "kind": "operator", "made": "{d: value}", "raw": "DwAAAAIABAAAADIwYgAA", "hash": "5480649880423085620"}
+{"id": "made-250", "kind": "operator", "made": "{d: value}", "raw": "YAAAAAMAWQAAAAUxAAkAAAD/EppWTJtl+na7D2IkJDEAPQAAAAgAAADwn5iAMTEyAC0AAAAFMTEuJAAdAAAACUVl8oMZUiz6XVskqEowm9nku9MHqY5beTajaGHaAAAA", "hash": "1170929195475365750"}
+{"id": "made-257", "kind": "operator", "made": "{d: value}", "raw": "FwAAABMAaTbc7cGZEwAAAAAAAACwMgA=", "hash": "-4940253165629894834"}
+{"id": "made-264", "kind": "operator", "made": "{d: value}", "raw": "DAAAAAMABQAAAAAA", "hash": "4633009093534004509"}
+{"id": "made-271", "kind": "operator", "made": "{d: value}", "raw": "BwAAAP8AAA==", "hash": "2392840768801952730"}
+{"id": "made-278", "kind": "operator", "made": "{d: value}", "raw": "BwAAAAoAAA==", "hash": "-7336489946814302839"}
+{"id": "made-284", "kind": "operator", "made": "{d: value}", "raw": "DwAAAAIABAAAACBaYwAA", "hash": "-2731004096014268494"}
+{"id": "made-291", "kind": "operator", "made": "{d: value}", "raw": "BwAAAP8AAA==", "hash": "2392840768801952730"}
+{"id": "made-298", "kind": "operator", "made": "{d: value}", "raw": "BwAAAAoAAA==", "hash": "-7336489946814302839"}
+{"id": "made-304", "kind": "operator", "made": "{d: value}", "raw": "IAAAAAMAGQAAAH8z7IIkAAkuMQCJ2iFmXqXRu38AAAA=", "hash": "-8766000732467701119"}

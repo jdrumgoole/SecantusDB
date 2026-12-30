@@ -82,6 +82,7 @@ mod fill;
 mod group;
 mod group_spill;
 pub mod hashed;
+pub mod hashed_key;
 mod jsonschema;
 mod numeric;
 pub mod oplog_scan;

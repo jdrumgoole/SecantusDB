@@ -2113,11 +2113,13 @@ dependencies = [
 name = "secantus-core"
 version = "0.5.3-beta.203"
 dependencies = [
+ "base64 0.22.1",
  "bson",
  "chrono",
  "fancy-regex",
  "geo",
  "libc",
+ "md-5 0.10.6",
  "rand 0.9.4",
  "regex",
  "regex-automata",
