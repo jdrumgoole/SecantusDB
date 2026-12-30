@@ -11,7 +11,7 @@
 use super::hoist::{expr_paths, filter_paths, unwind_paths};
 use crate::util::truthy;
 use bson::{Bson, Document};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// What the stages read so far.
 #[derive(Default)]
@@ -21,17 +21,18 @@ struct Deps {
     id: BTreeSet<String>,
     /// Paths an earlier stage wrote: a later read of them reads no source
     /// field.
-    written: Vec<String>,
+    written: HashSet<String>,
+}
+
+/// Whether `holds` a path that `path` is inside of.
+fn has_parent(path: &str, holds: impl Fn(&str) -> bool) -> bool {
+    path.match_indices('.').any(|(at, _)| holds(&path[..at]))
 }
 
 impl Deps {
     fn read(&mut self, paths: Vec<String>) {
         for path in paths {
-            let shadowed = self
-                .written
-                .iter()
-                .any(|w| path == *w || path.starts_with(&format!("{w}.")));
-            if shadowed {
+            if self.written.contains(&path) || has_parent(&path, |p| self.written.contains(p)) {
                 continue;
             }
             if path == "_id" || path.starts_with("_id.") {
@@ -53,12 +54,11 @@ impl Deps {
     /// field read whole standing for the paths inside it. `None`: nothing
     /// to project.
     fn projection(self) -> Option<Document> {
-        let mut kept: Vec<String> = Vec::new();
-        for f in &self.fields {
-            if !kept.iter().any(|k| f.starts_with(&format!("{k}."))) {
-                kept.push(f.clone());
-            }
-        }
+        let kept: Vec<&String> = self
+            .fields
+            .iter()
+            .filter(|f| !has_parent(f, |p| self.fields.contains(p)))
+            .collect();
         if kept.is_empty() && self.id.is_empty() {
             return None;
         }
@@ -67,7 +67,7 @@ impl Deps {
             out.insert("_id", 1_i32);
         } else {
             for path in &self.id {
-                if !out.keys().any(|k| path.starts_with(&format!("{k}."))) {
+                if !has_parent(path, |p| self.id.contains(p)) {
                     out.insert(path.clone(), 1_i32);
                 }
             }
@@ -261,7 +261,7 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
             match (spec.get_str("localField"), spec.get_str("as")) {
                 (Ok(local), Ok(joined)) => {
                     deps.read(vec![local.to_string()]);
-                    deps.written.push(joined.to_string());
+                    deps.written.insert(joined.to_string());
                     Step::On
                 }
                 _ => Step::Unknown,
@@ -293,7 +293,7 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
                 }
                 Some(_) => return Step::Unknown,
             }
-            deps.written.push(joined.to_string());
+            deps.written.insert(joined.to_string());
             Step::On
         }
         // An exclusion hides no later read: `[{$unset: "d"}, {$group: {_id:

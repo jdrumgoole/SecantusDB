@@ -4,7 +4,9 @@
 //!
 //! - 7749501: a pipeline, or one inside a stage, of more than
 //!   [`MAX_STAGES`] stages as the client wrote it. Every stage's name has
-//!   been read by then, and no stage's argument.
+//!   been read by then, and no stage's argument. Also a view whose chain
+//!   holds more, and a stage's own pipeline with its view's in front
+//!   ([`check_views`]; measured 8.2.12, 2026-12-30).
 //! - 232: pipelines nested more than [`MAX_NESTED`] deep in `$lookup` and
 //!   `$unionWith`.
 //! - 5054701: more than [`MAX_STAGES`] once a view's pipeline is in front of
@@ -34,16 +36,65 @@ fn check_at(pipeline: &[Bson], depth: usize) -> Result<(), CommandError> {
             format!("Maximum number of nested sub-pipelines exceeded. Limit is {MAX_NESTED}"),
         ));
     }
-    if pipeline.len() > MAX_STAGES {
+    check_written(pipeline.len())?;
+    for (name, inner, _) in pipeline.iter().flat_map(sub_pipelines) {
+        // A `$facet` holds no `$facet`, and is not a level.
+        check_at(inner, depth + usize::from(name != "$facet"))?;
+    }
+    Ok(())
+}
+
+/// Refuse a pipeline written with `stages` stages, when that is too many.
+pub(crate) fn check_written(stages: usize) -> Result<(), CommandError> {
+    if stages > MAX_STAGES {
         return Err(CommandError::new(
             7_749_501,
             "Location7749501",
             format!("Pipeline length must be no longer than {MAX_STAGES} stages."),
         ));
     }
-    for (name, inner, _) in pipeline.iter().flat_map(sub_pipelines) {
-        // A `$facet` holds no `$facet`, and is not a level.
-        check_at(inner, depth + usize::from(name != "$facet"))?;
+    Ok(())
+}
+
+/// Refuse the views `pipeline`'s stages read when one resolves to too many
+/// stages, alone or in front of the pipeline a stage runs over it. A command
+/// that reads such a view itself is refused as the view is resolved.
+pub(crate) fn check_views(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    pipeline: &[Bson],
+) -> Result<(), CommandError> {
+    let views = crate::opdebug::resolved_views(storage, db, None, pipeline);
+    let length = |view: &str| {
+        let stages = views.get(view)?.get_array("resolvedPipeline").ok()?;
+        Some(stages.len())
+    };
+    for view in views.keys() {
+        check_written(length(view).unwrap_or(0))?;
+    }
+    if views.is_empty() {
+        return Ok(());
+    }
+    check_over_views(pipeline, &length)
+}
+
+/// Bounded recursion: [`check`] has refused deeper nesting.
+fn check_over_views(
+    pipeline: &[Bson],
+    length: &dyn Fn(&str) -> Option<usize>,
+) -> Result<(), CommandError> {
+    for stage in pipeline {
+        let view = stage
+            .as_document()
+            .and_then(|d| d.iter().next())
+            .and_then(|(name, spec)| {
+                let source = if name == "$lookup" { "from" } else { "coll" };
+                length(spec.as_document()?.get_str(source).ok()?)
+            });
+        for (_, inner, _) in sub_pipelines(stage) {
+            check_written(view.unwrap_or(0) + inner.len())?;
+            check_over_views(inner, length)?;
+        }
     }
     Ok(())
 }

@@ -317,6 +317,24 @@ pub(crate) enum Hint {
     Index(String),
 }
 
+/// `implies`, asked once for each index filter: the planner asks about every
+/// index at every branch of an `$or`, and the answer is the whole query's.
+pub(crate) fn answered_once(implies: impl Fn(&Document) -> bool) -> impl Fn(&Document) -> bool {
+    let known: std::cell::RefCell<Vec<(Document, bool)>> = Default::default();
+    move |partial| {
+        let held = known
+            .borrow()
+            .iter()
+            .find(|(p, _)| p == partial)
+            .map(|(_, a)| *a);
+        held.unwrap_or_else(|| {
+            let answer = implies(partial);
+            known.borrow_mut().push((partial.clone(), answer));
+            answer
+        })
+    }
+}
+
 /// Everything about a query the plan depends on.
 #[derive(Clone)]
 pub(crate) struct Query<'a> {
