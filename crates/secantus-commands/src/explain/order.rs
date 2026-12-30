@@ -1158,7 +1158,7 @@ impl plan::CacheHook for ReadCache<'_> {
             if let (false, Some(key)) = (l.branch, self.ask.asked.distinct) {
                 created_from.insert("distinct", doc! { "key": key });
             }
-            let bytes = |d: &Document| bson::to_vec(d).ok();
+            let bytes = |d: &Document| crate::bsondoc::to_vec(d).ok();
             let mut creation = Vec::with_capacity(d.ranked.len());
             let mut sizes = Some(Vec::with_capacity(d.ranked.len()));
             for (node, _, stats) in &d.ranked {

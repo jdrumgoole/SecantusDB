@@ -489,7 +489,7 @@ pub(crate) fn to_doc(e: &Entry) -> Document {
         "timeOfCreation": e.created,
     };
     if let Some(debug) = &e.debug {
-        let read = |bytes: &[u8]| Document::from_reader(bytes).unwrap_or_default();
+        let read = |bytes: &[u8]| secantus_core::bsondoc::from_bytes(bytes).unwrap_or_default();
         let creation: Vec<Bson> = debug.creation.iter().map(|c| read(c).into()).collect();
         d.insert("createdFromQuery", read(&debug.created_from));
         d.insert("cachedPlan", read(&debug.cached_plan));
