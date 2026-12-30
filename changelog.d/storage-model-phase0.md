@@ -13,7 +13,7 @@ WiredTiger upgrade is needed.
 - `tools/probes/mongod_store_layout.py`: runs a fixed scenario against mongod
   (or, with `--secantusd`, against `secantusd-mdb`) and records every table,
   its creation config, the `_mdb_catalog` and `sizeStorer` rows, and each
-  index's raw KeyString keys. Captures in
+  index's raw keys. Captures in
   `tests/fixtures/storage_model/`.
 - Backlog items RM-723 (the layout, both directions), RM-724 (no `shutdown`
   command) and RP-1074 (the PostgreSQL server's store), each with gap tests.

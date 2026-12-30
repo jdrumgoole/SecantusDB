@@ -9,6 +9,7 @@
 //! the scan's order (`start` before `end` along the field's expected
 //! direction, which is the key pattern's direction times the scan's).
 
+use crate::index_bytes::{self, Edge};
 use bson::Bson;
 use secantus_core::order::cmp as bson_cmp;
 use std::cmp::Ordering;
@@ -292,10 +293,8 @@ pub(crate) fn seek_key(point: &SeekPoint, bounds: &GenericBounds) -> Option<Vec<
     {
         parts.push((&point.key_suffix[i], desc));
     }
-    let mut key = crate::key_string::encode_key(&parts, None).ok()?;
-    key.pop();
-    key.push(if before { 1 } else { 254 });
-    Some(key)
+    let edge = if before { Edge::Before } else { Edge::After };
+    index_bytes::key(&parts, edge, None).ok()
 }
 
 /// The end key of `checkKeyWithEndPosition`: the key's leading values and
@@ -312,12 +311,12 @@ pub(crate) fn end_key(
         .zip(&bounds.descending)
         .map(|(v, d)| (*v, *d))
         .collect();
-    let mut key = crate::key_string::encode_key(&parts, None).ok()?;
-    if !inclusive {
-        key.pop();
-        key.push(if bounds.backward { 254 } else { 1 });
-    }
-    Some(key)
+    let edge = match (inclusive, bounds.backward) {
+        (true, _) => Edge::Exact,
+        (false, false) => Edge::Before,
+        (false, true) => Edge::After,
+    };
+    index_bytes::key(&parts, edge, None).ok()
 }
 
 #[cfg(test)]

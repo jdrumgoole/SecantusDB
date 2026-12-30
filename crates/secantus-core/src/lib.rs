@@ -22,6 +22,7 @@
 // call directly.
 pub mod absl_hash;
 pub mod aggregate;
+pub mod array_keys;
 pub mod bsoncolumn;
 pub mod bsondoc;
 pub mod buckets;
@@ -31,6 +32,7 @@ pub mod depth;
 pub mod diff;
 pub mod docstore;
 mod elem_match_key;
+pub mod engine_text;
 pub mod expr_parse;
 pub mod expressions;
 pub mod fallback;
@@ -40,8 +42,8 @@ pub mod geoorder;
 pub mod geoshape;
 pub mod heap;
 pub mod hybrid;
+pub mod index_key;
 pub mod index_keys;
-pub mod keystring;
 pub mod logtime;
 pub mod memlimit;
 pub mod oid;
@@ -50,6 +52,7 @@ pub mod projection;
 pub mod query;
 pub mod rawstr;
 pub mod recordid;
+pub mod resume_token;
 pub mod s2legacy;
 pub mod sbe;
 mod snappy;
@@ -61,6 +64,7 @@ mod stl;
 pub mod supervise;
 pub(crate) mod timelib;
 pub mod update;
+pub mod update_log;
 pub mod vars;
 pub mod viewdefs;
 pub mod wildcard;
@@ -96,11 +100,7 @@ pub use windowfields::{set_window_fields_spec_refusal, NO_SORT_KEY_FIELD, SORT_K
 // how `secantus.storage` imports from `secantus.paths`. The module itself stays
 // private — its `set_path` / `unset_path` use deliberate `Result<_, ()>` "defer"
 // signals that shouldn't become public API (clippy::result_unit_err).
-pub use paths::{
-    all_values_at_path, ambiguous_sort_message, btree_keys, get_path, get_path_values, has_path,
-    key_walk_refusal, parallel_arrays_message, sort_key_refusal, sort_path_values,
-    sort_paths_meeting_arrays, BtreeKeys, KeyWalkRefusal, SortKeyRefusal, PARALLEL_ARRAYS_MESSAGE,
-};
+pub use paths::{all_values_at_path, get_path, get_path_values, has_path, sort_path_values};
 // mongod's two double renderings, needed by the command layer's stage
 // echo as well as by this crate's value messages. The module stays
 // private; only the two formatters are public.

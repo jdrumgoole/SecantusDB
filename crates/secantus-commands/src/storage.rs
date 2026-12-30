@@ -152,7 +152,7 @@ pub struct IndexEntry {
 /// One entry as an index's table holds it ([`Storage::index_keys_page`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexKeyRow {
-    /// The KeyString of the entry's values with its end byte, no RecordId.
+    /// The index key of the entry's values with its end byte, no RecordId.
     pub key: Vec<u8>,
     /// The values; a collated index's strings are the collation's sort keys.
     pub values: Vec<Bson>,
@@ -336,21 +336,6 @@ pub struct ChangeStreamOptions {
     /// `(position of the entry, place of that event in it)`. The entry's
     /// events before that place were delivered already.
     pub resume_skip: Option<(i64, i64)>,
-}
-
-/// What a resume token in mongod 8.2's form says (`ResumeTokenData`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ResumeTokenInfo {
-    /// Its `clusterTime`: the oplog position (RecordId) of the entry it names.
-    pub position: i64,
-    /// `txnOpIndex`: the event's place in its `applyOps` entry.
-    pub op_index: i64,
-    /// An event's token, as against a high-water mark (`tokenType`).
-    pub event: bool,
-    /// The token of an `invalidate` event.
-    pub from_invalidate: bool,
-    /// Whether it names a collection (`uuid` is not null).
-    pub has_uuid: bool,
 }
 
 /// An oplog position (a row's RecordId, `secs << 32 | inc`) from its time.
@@ -608,15 +593,6 @@ pub trait Storage: Send + Sync {
     /// A resume token older than this has fallen off the oplog. Default: 0.
     fn oplog_floor_seq(&self) -> i64 {
         0
-    }
-
-    /// Read a change-stream resume token in mongod 8.2's form (version 2) for
-    /// `resumeAfter` / `startAfter`. `None` when it is not one this server
-    /// can read (the caller then gives mongod's answer for it). Kept on the
-    /// seam so the token format stays in the WiredTiger-linked `changestreams`
-    /// module. Default: `None`.
-    fn resume_token_info(&self, _token: &Document) -> Option<ResumeTokenInfo> {
-        None
     }
 
     /// [`Self::coll_mod`], with `given` (what the command said) recorded for
@@ -1749,7 +1725,7 @@ pub trait Storage: Send + Sync {
     }
 
     /// The RecordId a clustered collection keys the document with this
-    /// `_id` by (its KeyString, as mongod's `keyForObj`): where a
+    /// `_id` by (its index key, as on mongod): where a
     /// `CLUSTERED_IXSCAN` between two `_id`s starts and stops. `None` when
     /// the collection is not clustered, or the store cannot say.
     fn cluster_key(

@@ -107,7 +107,7 @@ fn an_index_walk_resumes_after_its_entry() {
             .unwrap();
         assert_eq!(all.len(), 6);
         // In key order, and every key's `raw` splits into its two fields'
-        // sort-key encodings (decoded from the entry's KeyString).
+        // sort-key encodings (decoded from the entry's index key).
         let x0 = encode_value(&Bson::Int32(0), None).unwrap();
         for row in &all {
             let parts = split_compound(&row.raw, 2).expect("a compound key");

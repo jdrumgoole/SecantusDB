@@ -42,7 +42,7 @@ pub const COLLECTION_TABLE_CFG: &str = "type=file,memory_page_max=10m,split_pct=
 
 /// A clustered collection's table (a time-series collection's buckets,
 /// `config.system.preimages`, one made with `clusteredIndex`): the same, with
-/// `key_format=u`, because the RecordId is the KeyString of `_id`, and, for
+/// `key_format=u`, because the RecordId is the index key of `_id`, and, for
 /// the buckets of a time-series collection, zstd where a collection has
 /// snappy (measured on mongod 8.2.11, phase 0b).
 pub fn clustered_collection_table_cfg(buckets: bool) -> String {
@@ -87,8 +87,8 @@ pub fn is_buckets_collection(coll: &str) -> bool {
 }
 
 /// The configuration mongod 8.2.11 creates an index's table with (phase 0b):
-/// `key_format=u,value_format=u` (the KeyString and RecordId are the key, the
-/// TypeBits the value), no block compressor, prefix compression, 16k pages,
+/// `key_format=u,value_format=u` (the index key and RecordId are the key, the
+/// type note the value), no block compressor, prefix compression, 16k pages,
 /// and `app_metadata=(formatVersion=8)`, a unique secondary index's
 /// `formatVersion=14` (the same key layout, the RecordId appended).
 ///
@@ -102,17 +102,17 @@ pub fn is_buckets_collection(coll: &str) -> bool {
 /// (`--wiredTigerIndexConfigString`) is the empty slot before them.
 /// `logged` is the store's logging mode; the caller's data-table mode follows.
 ///
-/// A `v: 1` index (`keystring_v0`), keyed in KeyString V0, is
-/// `formatVersion=6`, or 13 when unique (mongod 8.2.11's
-/// `kDataFormatV1KeyStringV0IndexVersionV1` / `kDataFormatV3KeyStringV0UniqueIndexVersionV1`).
+/// A `v: 1` index (`version_one`) is
+/// `formatVersion=6`, or 13 when unique (read off mongod 8.2.11's
+/// own tables).
 pub fn index_table_cfg(
     unique: bool,
-    keystring_v0: bool,
+    version_one: bool,
     defaults: &str,
     own: Option<&str>,
     logged: bool,
 ) -> String {
-    let format_version = match (unique, keystring_v0) {
+    let format_version = match (unique, version_one) {
         (false, false) => 8,
         (true, false) => 14,
         (false, true) => 6,
@@ -188,7 +188,7 @@ pub struct Placement {
     pub ident: String,
     pub catalog_id: i64,
     pub indexes: BTreeMap<String, String>,
-    /// The collection is clustered: its table is keyed by the KeyString of
+    /// The collection is clustered: its table is keyed by the index key of
     /// `_id` (`key_format=u`) and it has no `_id_` table.
     pub clustered: bool,
 }

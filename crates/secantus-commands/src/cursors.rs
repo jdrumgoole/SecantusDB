@@ -2277,7 +2277,7 @@ fn int64_array(ids: Vec<i64>) -> Vec<Bson> {
 /// newer than a real one.
 fn token_position(tok: &Bson) -> i64 {
     tok.as_document()
-        .and_then(crate::resume_keystring::cluster_time)
+        .and_then(secantus_core::resume_token::leading_time)
         .map_or(-1, crate::storage::ts_position)
 }
 

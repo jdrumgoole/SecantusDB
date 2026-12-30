@@ -1,13 +1,11 @@
-"""An index over two fields that reach two different arrays: mongod's key
-generator refuses the document with 171 `CannotIndexParallelArrays`, on a
+"""An index over two fields that reach two different arrays: mongod
+refuses the document with 171 `CannotIndexParallelArrays`, on a
 build over existing data and on every write into a collection that already
 has the index (measured 8.2.11, 2026-12-10).
 
 
-
-The refusal is `BtreeKeyGenerator::_getKeysWithArray` (r8.2.11), the walk a
-sort shares (`secantus_core::sort_key_refusal`); the message names the field
-of the array met second, then of the one met first.
+A sort refuses the same documents (`secantus_core::array_keys`); the message
+names the field of the array met second, then of the one met first.
 """
 
 from __future__ import annotations

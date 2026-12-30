@@ -1,13 +1,11 @@
 """Resume tokens in mongod's format whose number is a decimal mongod rebuilds
 from a double (RM-075).
 
-mongod's KeyString decoder rebuilds such a decimal with Decimal128
-arithmetic -- a directed conversion from the double, a 15-digit one, a
-multiply for the tiniest, a continuation added at 34 digits -- and then
-rescales its exponent to the six bits `_typeBits` stored. Every token here
+Such a number is a double and a remainder, and `_typeBits` holds the exponent
+it is to have. Every token here
 puts that number where the token's version goes, so a decimal that decodes
-answers 50854 (`wrong type for version`) and one that does not answers the
-decoder's own error. Both servers must give the same code and message.
+answers 50854 (`wrong type for version`) and one that does not answers an
+error of the number's own. Both servers must give the same code and message.
 """
 
 from __future__ import annotations

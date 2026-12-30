@@ -399,7 +399,7 @@ fn drop_event_invalidates_collection_scope() {
             changestreams::parse_resume_token(invalidate.get_document("_id").unwrap()).unwrap();
         assert!(inv_token.from_invalidate && !drop_token.from_invalidate);
         assert_eq!(
-            changestreams::ResumeTokenData {
+            changestreams::TokenFields {
                 from_invalidate: false,
                 ..inv_token
             },
@@ -410,7 +410,7 @@ fn drop_event_invalidates_collection_scope() {
 
 #[test]
 fn resume_token_round_trips() {
-    let data = changestreams::ResumeTokenData::event(
+    let data = changestreams::TokenFields::event(
         Timestamp {
             time: 123,
             increment: 4,
@@ -441,7 +441,7 @@ fn over_16mb_event_splits_as_mongod_splits_it() {
     // two fragments, as pymongo's `test_split_large_change` expects. Each
     // field is in one fragment only, and each fragment has its own token.
     let big = "q".repeat(10 * 1024 * 1024);
-    let token = changestreams::make_resume_token(&changestreams::ResumeTokenData::event(
+    let token = changestreams::make_resume_token(&changestreams::TokenFields::event(
         bson::Timestamp {
             time: 1,
             increment: 1,

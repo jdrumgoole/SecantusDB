@@ -1,7 +1,7 @@
 //! The `_id_` index is a WiredTiger table of its own, `index-<UUID>`, in
 //! mongod 8.2.11's format (storage-model plan, phase 4d): each entry's key is
-//! the KeyString of `_id` alone, its value the RecordId (as
-//! `append_record_id_long` writes it) and then the TypeBits. It replaces the
+//! the index key of `_id` alone, its value the RecordId (as
+//! an ordinary index's keys end in it) and then the type note. It replaces the
 //! `_id -> RecordId` table every collection used to share
 //! (`secantus_natural_seq`).
 //!
@@ -97,7 +97,7 @@ fn the_id_table_of_app_c_matches_mongod_byte_for_byte() {
 #[test]
 fn the_id_table_of_app_ks_matches_mongod_byte_for_byte() {
     with_db(|st| {
-        // `app.ks` holds one document per KeyString test value, its `_id`
+        // `app.ks` holds one document per test value, its `_id`
         // the position in the list, and `{_id: 1000}` last.
         let n = mongod_rows("app.ks/_id_").len() as i32 - 1;
         let mut docs: Vec<Document> = (0..n).map(|i| doc! {"_id": i}).collect();
@@ -114,7 +114,7 @@ fn the_id_table_of_app_ks_matches_mongod_byte_for_byte() {
 fn string_ids_match_mongods_views_catalog_byte_for_byte() {
     with_db(|st| {
         // `app.system.views`' `_id` is the view's namespace: a string key,
-        // whose TypeBits are empty.
+        // whose type note is empty.
         insert(
             st,
             "system.views",
@@ -130,14 +130,14 @@ fn string_ids_match_mongods_views_catalog_byte_for_byte() {
 #[test]
 fn an_id_of_another_type_keeps_its_type_bits_in_the_value() {
     with_db(|st| {
-        // A double `_id` is keyed as the number it is, and its TypeBits say
+        // A double `_id` is keyed as the number it is, and its type note says
         // it was a double: they follow the RecordId in the value.
         insert(st, "c", &[doc! {"_id": 0.5}, doc! {"_id": 2i64}]);
         let rows = st.index_table_rows("app", "c", "_id_").unwrap();
         assert_eq!(rows.len(), 2);
         for (key, value) in &rows {
-            // The RecordId is the first two bytes (1 and 2), the TypeBits
-            // the rest; the key ends in the KeyString end byte.
+            // The RecordId is the first two bytes (1 and 2), the type note
+            // the rest; the key ends in the end byte.
             assert_eq!(key.last(), Some(&0x04));
             assert!(value.len() > 2, "{value:?}");
         }

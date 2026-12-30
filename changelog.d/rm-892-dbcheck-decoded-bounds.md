@@ -9,6 +9,6 @@ none. This server used the keys themselves as the bounds.
 #### Fixed
 
 - The hash read of an `extraIndexKeysCheck` batch starts and ends at the
-  batch's decoded keys written again as KeyStrings, as in mongod 8.2.11, so
+  batch's decoded keys written again as index keys, as in mongod 8.2.11, so
   its MD5 matches when a decimal key decodes as another number.
   Fixes RM-892 (tests/backlog/test_rm_db_check_decimal_batch.py::test_a_fraction_past_two_to_the_53_hashes_as_mongod).

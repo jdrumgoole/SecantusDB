@@ -759,9 +759,9 @@ impl Expr {
                 }
             }
             // `generateSortKey(spec, object)` and `generateCheapSortKey`: the
-            // sort key of the object, which `SortKeyGenerator` builds with
-            // the B-tree key generator, so it refuses what that does: two
-            // paths that meet two arrays (171) and an ambiguous array index
+            // sort key of the object, made as an index on the same paths
+            // makes its keys, so what an index refuses is refused: two paths
+            // that meet two arrays (171) and an ambiguous array index
             // (16746). The key itself is not modelled: no row's place in a
             // sort shows in an `explain` (RM-10075).
             "generateSortKey" | "generateCheapSortKey" => {
@@ -771,23 +771,14 @@ impl Expr {
                     return None;
                 };
                 let paths: Vec<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
-                let refusal = match secantus_core::key_walk_refusal(&d, &paths) {
-                    // The cheap key goes through `computeSortKeyFromDocument`,
-                    // which words the refusal as a sort's (code 2); the whole
-                    // key is the key generator's own (171).
-                    Some(secantus_core::KeyWalkRefusal::Parallel { .. })
-                        if name == "generateCheapSortKey" =>
-                    {
-                        Some((2, secantus_core::PARALLEL_ARRAYS_MESSAGE.to_string()))
-                    }
-                    Some(secantus_core::KeyWalkRefusal::Parallel { found, first }) => {
-                        Some((171, secantus_core::parallel_arrays_message(found, first)))
-                    }
-                    Some(secantus_core::KeyWalkRefusal::Ambiguous(part, items)) => {
-                        Some((16746, secantus_core::ambiguous_sort_message(part, items)))
-                    }
-                    None => None,
+                // The cheap key words two arrays as a sort does (code 2), the
+                // whole key as an index does (171).
+                let worded = if name == "generateCheapSortKey" {
+                    secantus_core::index_keys::sort_refusal
+                } else {
+                    secantus_core::index_keys::index_refusal
                 };
+                let refusal = secantus_core::array_keys::refusal(&d, &paths).map(|r| worded(&r));
                 if let Some(refused) = refusal {
                     if env.failed.is_none() {
                         env.failed = Some(refused);

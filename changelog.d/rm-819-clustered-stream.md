@@ -9,7 +9,7 @@ end, examining what mongod examines.
 
 - A contested read of a clustered collection (`{_id: {$gt: 1}, x: 3}` beside
   an `x_1` index) left nothing in `$planCacheStats`; it now leaves mongod's
-  active entry. Clustered collections stream by their `_id` KeyString
+  active entry. Clustered collections stream by their `_id` key
   RecordIds (a new `Storage::cluster_key` in the shared storage crate, which
   the PostgreSQL server also links).
 

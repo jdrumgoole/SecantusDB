@@ -8,7 +8,7 @@ longer strips a prefix.
 
 A clustered collection (one made with `clusteredIndex`, the buckets of a
 time-series collection, and `config.system.preimages`) is now laid out as
-mongod lays it out. Its table is keyed by the KeyString of `_id` (no TypeBits
+mongod lays it out. Its table is keyed by the index key of `_id` (no type note
 and no end byte: `_id: 1` is `2b02`, `"s"` is `3c7300`, an ObjectId is `64`
 and its twelve bytes), `key_format=u`, and it has no `_id_` table: the row's
 key is the `_id`. A secondary index entry on it ends in those key bytes and
