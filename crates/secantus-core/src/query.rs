@@ -776,7 +776,7 @@ pub(crate) fn resolve_path<'a>(doc: &'a Document, path: &str) -> Vec<Cand<'a>> {
 /// unknown one -- while `{x: 1, $b: 2}` is a value, as is a DBRef. Measured
 /// 8.2.11, 2026-10-22; requiring every key to start with `$` read the first as
 /// a document to compare and the DBRef as unknown operators.
-fn is_operator_dict(d: &Document) -> bool {
+pub fn is_operator_dict(d: &Document) -> bool {
     d.keys().next().is_some_and(|k| k.starts_with('$')) && !is_dbref(d)
 }
 
