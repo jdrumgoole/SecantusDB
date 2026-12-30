@@ -285,3 +285,220 @@ async fn a_setval_does_not_make_the_next_values_transactional() {
     run(&c, "alter sequence s increment 5; commit").await;
     assert_eq!(one(&other, "select nextval('s')").await, 26);
 }
+
+/// `sql`'s last value, or its SQLSTATE.
+async fn last(c: &Client, sql: &str) -> String {
+    let rows = match tokio::time::timeout(SOON, c.simple_query(sql)).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => match e.as_db_error() {
+            Some(e) => return format!("{} {}", e.code().code(), e.message()),
+            None => return format!("connection lost: {e}"),
+        },
+        Err(_) => panic!("{sql} did not return"),
+    };
+    rows.iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or_default()
+}
+
+/// What a ROLLBACK TO a savepoint, or a whole block's ROLLBACK, leaves of a
+/// changed sequence: the sequence as it was, and every value drawn from it
+/// still used. Each answer was read off PostgreSQL 15.20 (2026-12-30).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rolled_back_change_leaves_the_sequence_usable() {
+    // Each on a new sequence `q` that has handed out 1. A step is a
+    // statement and what it answers ("" for no rows).
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "alter, rolled back to the savepoint",
+            &[
+                ("begin; savepoint a; alter sequence q restart with 9", ""),
+                ("select nextval('q')", "9"),
+                ("rollback to a", ""),
+                ("select nextval('q')", "2"),
+                ("commit", ""),
+                ("select nextval('q')", "3"),
+                ("select count(*) > 0 from pg_class", "t"),
+                ("drop sequence q", ""),
+            ],
+        ),
+        (
+            "values drawn in the block before the change stay used",
+            &[
+                ("begin isolation level repeatable read; select 1", "1"),
+                ("select nextval('q')", "2"),
+                ("savepoint a", ""),
+                ("select nextval('q')", "3"),
+                ("alter sequence q increment 10; rollback to a", ""),
+                ("select last_value from q", "3"),
+                ("select nextval('q')", "4"),
+                ("commit", ""),
+                ("select nextval('q')", "5"),
+            ],
+        ),
+        (
+            "and before a drop",
+            &[
+                ("begin isolation level repeatable read; select 1", "1"),
+                ("select nextval('q')", "2"),
+                ("savepoint a; drop sequence q; rollback to a", ""),
+                ("select last_value from q", "2"),
+                ("select nextval('q')", "3"),
+                ("commit", ""),
+                ("select nextval('q')", "4"),
+            ],
+        ),
+        (
+            "nested savepoints",
+            &[
+                ("begin; savepoint a; alter sequence q restart with 50", ""),
+                ("savepoint b; alter sequence q restart with 70", ""),
+                ("select nextval('q')", "70"),
+                ("rollback to b", ""),
+                ("select nextval('q')", "50"),
+                ("release a; commit", ""),
+                ("select nextval('q')", "51"),
+            ],
+        ),
+        (
+            "released into a savepoint that is rolled back",
+            &[
+                ("begin; savepoint a; savepoint b", ""),
+                ("alter sequence q restart with 70; release b", ""),
+                ("rollback to a", ""),
+                ("select nextval('q')", "2"),
+                ("commit", ""),
+                ("select nextval('q')", "3"),
+            ],
+        ),
+        (
+            "committed with the savepoint open",
+            &[
+                ("begin; savepoint a; alter sequence q restart with 70", ""),
+                ("commit", ""),
+                ("select nextval('q')", "70"),
+                ("select nextval('q')", "71"),
+            ],
+        ),
+        (
+            "dropped and made again, then rolled back",
+            &[
+                ("begin; savepoint a; drop sequence q", ""),
+                ("create sequence q start 40", ""),
+                ("select nextval('q')", "40"),
+                ("rollback to a", ""),
+                ("select nextval('q')", "2"),
+                ("commit", ""),
+                ("select nextval('q')", "3"),
+            ],
+        ),
+        (
+            "options",
+            &[
+                ("begin; savepoint a; alter sequence q maxvalue 5 cycle", ""),
+                ("rollback to a; commit", ""),
+                (
+                    "select seqmax from pg_sequence where seqrelid = 'q'::regclass",
+                    "9223372036854775807",
+                ),
+            ],
+        ),
+        (
+            "a rename's block rolled back",
+            &[
+                ("begin; alter sequence q rename to r", ""),
+                ("select nextval('r')", "2"),
+                ("select nextval('r')", "3"),
+                ("rollback", ""),
+                ("select nextval('q')", "4"),
+            ],
+        ),
+        (
+            "a schema move's block rolled back",
+            &[
+                ("begin; create schema z; alter sequence q set schema z", ""),
+                ("select nextval('z.q')", "2"),
+                ("rollback", ""),
+                ("select nextval('q')", "3"),
+            ],
+        ),
+        (
+            "a PL/pgSQL exception block",
+            &[
+                (
+                    "do $$ begin begin alter sequence q restart with 90;
+                     perform nextval('q'); raise exception 'x';
+                     exception when others then null; end; end $$",
+                    "",
+                ),
+                ("select nextval('q')", "2"),
+            ],
+        ),
+        (
+            "a PL/pgSQL block that did not fail",
+            &[
+                (
+                    "do $$ begin begin alter sequence q restart with 90;
+                     perform nextval('q');
+                     exception when others then null; end; end $$",
+                    "",
+                ),
+                ("select nextval('q')", "91"),
+            ],
+        ),
+        (
+            "three times",
+            &[
+                ("begin; savepoint a; alter sequence q restart with 9", ""),
+                ("rollback to a; alter sequence q restart with 20", ""),
+                ("rollback to a; alter sequence q restart with 30", ""),
+                ("commit", ""),
+                ("select nextval('q')", "30"),
+            ],
+        ),
+    ];
+    let server = PgServer::start().unwrap();
+    for (what, steps) in cases {
+        let c = connect(&server).await;
+        run(&c, "create sequence q; select nextval('q')").await;
+        for (sql, answer) in *steps {
+            assert_eq!(last(&c, sql).await, *answer, "{what}: {sql}");
+        }
+        run(&c, "drop sequence if exists q").await;
+    }
+}
+
+/// TRUNCATE ... RESTART IDENTITY and DROP TABLE of a serial column's table,
+/// the same way, and what another session draws afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rolled_back_truncate_or_drop_leaves_the_serial_usable() {
+    let server = PgServer::start().unwrap();
+    let (c, other) = (connect(&server).await, connect(&server).await);
+    run(&c, "create table t (id serial primary key, v int)").await;
+    run(&c, "insert into t (v) values (1), (2)").await;
+    run(&c, "begin; savepoint a; truncate t restart identity").await;
+    assert_eq!(
+        one(&c, "insert into t (v) values (3) returning id::int8").await,
+        1
+    );
+    run(&c, "rollback to a; commit").await;
+    assert_eq!(
+        one(&other, "insert into t (v) values (4) returning id::int8").await,
+        3
+    );
+    run(&c, "begin; savepoint a; drop table t; rollback to a").await;
+    assert_eq!(
+        one(&c, "insert into t (v) values (5) returning id::int8").await,
+        4
+    );
+    run(&c, "commit").await;
+    assert_eq!(
+        one(&other, "insert into t (v) values (6) returning id::int8").await,
+        5
+    );
+    assert_eq!(one(&other, "select count(*) from t").await, 5);
+}

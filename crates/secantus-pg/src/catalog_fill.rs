@@ -289,7 +289,7 @@ impl PgHandler {
         let defs = self.shared_table_defs().unwrap_or_default();
         let mut out = self.builtin_catalog_rows("pg_depend", def).to_vec();
         // Sequences owned by a column.
-        for s in self.all_sequence_docs().unwrap_or_default() {
+        for s in self.catalog_sequence_docs() {
             let (Ok(seq), Ok(owner)) = (s.get_str("_id"), s.get_str("owned_by")) else {
                 continue;
             };
@@ -366,8 +366,7 @@ impl PgHandler {
                             .strip_prefix("public.")
                             .map_or(name.clone(), str::to_string);
                         if self
-                            .all_sequence_docs()
-                            .unwrap_or_default()
+                            .catalog_sequence_docs()
                             .iter()
                             .any(|s| s.get_str("_id") == Ok(name.as_str()))
                         {
@@ -733,8 +732,7 @@ impl PgHandler {
 
     pub(crate) fn pg_sequence_rows(&self, def: &TableDef) -> Vec<Document> {
         let f = |name: &str| def.field_of(name).expect("column");
-        self.all_sequence_docs()
-            .unwrap_or_default()
+        self.catalog_sequence_docs()
             .iter()
             .map(|s| {
                 let int = |k: &str, dflt: i64| {
@@ -778,8 +776,7 @@ impl PgHandler {
     /// only once `nextval` has handed one out (NULL before, as on 15.19).
     pub(crate) fn pg_sequences_rows(&self, def: &TableDef) -> Vec<Document> {
         let f = |name: &str| def.field_of(name).expect("column");
-        self.all_sequence_docs()
-            .unwrap_or_default()
+        self.catalog_sequence_docs()
             .iter()
             .map(|s| {
                 let int = |k: &str, dflt: i64| {

@@ -6003,6 +6003,10 @@ struct Savepoint {
     /// closes every cursor declared since, as the subtransaction's abort
     /// drops its portals (`AtSubAbort_Portals`).
     cursor_mark: u64,
+    /// The sequence relations a statement since this savepoint replaced or
+    /// dropped, which go when no ROLLBACK TO can bring them back
+    /// (`PgHandler::unlink_sequence_relation`).
+    unlinks: Vec<String>,
 }
 
 /// A savepoint's frame in the undo journal, unique in the process.
@@ -30831,8 +30835,7 @@ impl PgHandler {
                     .filter(|c| c.identity.is_some())
                     .filter_map(|c| c.sequence.clone())
                     .collect();
-                self.all_sequence_docs()
-                    .ok()?
+                self.catalog_sequence_docs()
                     .into_iter()
                     .filter(|s| !identity.contains(s.get_str("_id").unwrap_or_default()))
                     .map(|s| {
@@ -31183,7 +31186,7 @@ impl PgHandler {
                     d.insert(f("relpartbound"), Bson::Null);
                     rows.push(d);
                 }
-                for s in self.all_sequence_docs().ok()? {
+                for s in self.catalog_sequence_docs() {
                     let name = s.get_str("_id").unwrap_or_default().to_string();
                     if other_name(&name) {
                         continue;
@@ -32884,7 +32887,7 @@ impl PgHandler {
                 // three columns fixed by `sequence.c`'s `DefineSequence`
                 // (each NOT NULL), plus the system columns. Read from the
                 // same documents `pg_class` lists its relkind 'S' rows from.
-                for s in self.all_sequence_docs().ok()? {
+                for s in self.catalog_sequence_docs() {
                     let relid = self.sequence_relid(s.get_str("_id").unwrap_or_default());
                     if !wanted(relid) {
                         continue;
@@ -39714,7 +39717,9 @@ impl PgHandler {
         coll: &str,
         rows: &[&secantus_storage::UndoRow],
     ) -> PgWireResult<()> {
-        let sequence = db == self.db() && Self::is_sequence_collection(coll);
+        // Not the sequences' catalog, whose rows are undone as any other's:
+        // what a savepoint leaves alone is a sequence's own row.
+        let sequence = db == self.db() && Self::is_sequence_relation(coll);
         let key_of = |id: &Bson| -> PgWireResult<Vec<u8>> {
             bson::to_vec(&bson::doc! { "k": id.clone() })
                 .map_err(|e| Self::storage_err("could not encode a key", e))
@@ -41778,6 +41783,16 @@ impl PgHandler {
         self.read_sequences(|| self.all_sequence_docs_here())
     }
 
+    /// [`Self::all_sequence_docs`] for a virtual catalog's rows, which have no
+    /// error of their own to return: a failure is noted, and the statement
+    /// reading the rows raises it.
+    pub(crate) fn catalog_sequence_docs(&self) -> Vec<Document> {
+        self.all_sequence_docs().unwrap_or_else(|e| {
+            note_catalog_fill_error(e);
+            Vec::new()
+        })
+    }
+
     fn all_sequence_docs_here(&self) -> PgWireResult<Vec<Document>> {
         if !self
             .storage
@@ -42130,8 +42145,10 @@ impl PgHandler {
         let bytes = loop {
             let rel = Self::sequence_relation_of(&doc)?;
             let raw = self
-                .storage
-                .find_matching(self.db(), &rel, &Document::new())
+                .in_sequence_scope(&rel, || {
+                    self.storage
+                        .find_matching(self.db(), &rel, &Document::new())
+                })
                 .map_err(|e| Self::storage_err("could not read the sequence", e))?;
             if let Some(bytes) = raw.into_iter().next() {
                 break bytes;
@@ -42163,6 +42180,71 @@ impl PgHandler {
             }
         }
         Ok(doc)
+    }
+
+    /// Run `f`, a read or write of the sequence relation `rel`'s row, outside
+    /// the open transaction, unless that transaction made the relation.
+    ///
+    /// A sequence's row is not transactional: every session reads it as it
+    /// stands, and no rollback takes back an advance. That holds in a block
+    /// that has renamed the sequence, or altered it and rolled back to a
+    /// savepoint, as in any other: the row is still the one every session
+    /// shares. A relation the transaction made is seen by no other session
+    /// and goes with the transaction.
+    fn in_sequence_scope<T>(
+        &self,
+        rel: &str,
+        f: impl FnOnce() -> secantus_storage::Result<T>,
+    ) -> secantus_storage::Result<T> {
+        let shared = self.storage.in_user_txn()
+            && self
+                .storage
+                .outside_user_transaction(|| self.storage.collection_exists(self.db(), rel))?;
+        if shared {
+            secantus_storage::without_commit_count(|| self.storage.outside_user_transaction(f))
+        } else {
+            f()
+        }
+    }
+
+    /// Drop the relation a sequence no longer has. Under a savepoint only
+    /// once none can bring it back, as PostgreSQL unlinks a relation's file
+    /// at the commit (`RelationDropStorage`): put back from the transaction's
+    /// snapshot, it would hand out again what was drawn since.
+    fn unlink_sequence_relation(&self, rel: String, context: &str) -> PgWireResult<()> {
+        if let Some(sp) = self
+            .savepoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_mut()
+        {
+            sp.unlinks.push(rel);
+            return Ok(());
+        }
+        self.storage
+            .drop_collection(self.db(), &rel)
+            .map_err(|e| Self::storage_err(context, e))?;
+        Ok(())
+    }
+
+    /// Drop the relations [`Self::unlink_sequence_relation`] kept, in the
+    /// open transaction.
+    fn drop_unlinked(&self, rels: &[String]) -> PgWireResult<()> {
+        for rel in rels {
+            self.storage
+                .drop_collection(self.db(), rel)
+                .map_err(|e| Self::storage_err("could not drop a sequence's relation", e))?;
+        }
+        Ok(())
+    }
+
+    /// The transaction is ending: close its savepoints, and give the
+    /// relations they kept, which a commit drops ([`Self::drop_unlinked`]).
+    fn close_savepoints(&self) -> Vec<String> {
+        std::mem::take(&mut *self.savepoints.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_iter()
+            .flat_map(|sp| sp.unlinks)
+            .collect()
     }
 
     /// Write `doc` (a whole sequence, as [`Self::sequence_doc`] reads it) as
@@ -42230,9 +42312,7 @@ impl PgHandler {
         }
         self.create_sequence_relation(&doc, context)?;
         self.note_sequence_logged(&doc)?;
-        self.storage
-            .drop_collection(self.db(), &old)
-            .map_err(|e| Self::storage_err(context, e))?;
+        self.unlink_sequence_relation(old, context)?;
         Ok(doc)
     }
 
@@ -42301,8 +42381,8 @@ impl PgHandler {
         context: &str,
     ) -> PgWireResult<()> {
         let rel = Self::sequence_relation_of(doc)?;
-        self.storage
-            .update_matching(
+        self.in_sequence_scope(&rel, || {
+            self.storage.update_matching(
                 self.db(),
                 &rel,
                 &bson::doc! { "_id": 1i32 },
@@ -42319,7 +42399,8 @@ impl PgHandler {
                 None,
                 false,
             )
-            .map_err(|e| Self::storage_err(context, e))?;
+        })
+        .map_err(|e| Self::storage_err(context, e))?;
         Ok(())
     }
 
@@ -42344,9 +42425,7 @@ impl PgHandler {
                 None,
             )
             .map_err(|e| Self::storage_err(context, e))?;
-        self.storage
-            .drop_collection(self.db(), &Self::sequence_relation_of(&doc)?)
-            .map_err(|e| Self::storage_err(context, e))?;
+        self.unlink_sequence_relation(Self::sequence_relation_of(&doc)?, context)?;
         Ok(true)
     }
 
@@ -43680,9 +43759,9 @@ impl PgHandler {
         secantus_pgplan::read_apart::reads_several(query) || self.names_a_view(query)
     }
 
-    /// Does `query`'s text hold the name of a partitioned table, an
-    /// inheritance parent, or a view that reads several relations? A view of
-    /// one relation reads as that relation does.
+    /// Does `query` read a partitioned table, an inheritance parent, or a
+    /// view that reads several relations? A view of one relation reads as
+    /// that relation does.
     fn names_a_view(&self, query: &str) -> bool {
         let views = self.views_shared().unwrap_or_default();
         let parents = self.inheritance().1;
@@ -43692,16 +43771,12 @@ impl PgHandler {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut texts = vec![query];
         while let Some(text) = texts.pop() {
-            let text = text.to_ascii_lowercase();
-            let named = |key: &str| {
-                let (_, name) = secantus_pgplan::schemas::split_key(key);
-                text.contains(&name.to_ascii_lowercase())
-            };
-            if parents.iter().any(|(p, _)| named(p)) {
+            let named = secantus_pgplan::read_apart::Named::new(text);
+            if parents.iter().any(|(p, _)| named.has(p)) {
                 return true;
             }
             for (view, definition) in views.iter() {
-                if !seen.contains(view.as_str()) && named(view) {
+                if !seen.contains(view.as_str()) && named.has(view) {
                     seen.insert(view);
                     if secantus_pgplan::read_apart::reads_several(definition) {
                         return true;
@@ -43843,10 +43918,7 @@ impl PgHandler {
         // nothing open after its statement.
         self.lo_close_all();
         self.close_cursors_on_txn_end(true);
-        self.savepoints
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let unlinks = self.close_savepoints();
         // The block is over either way, so the failed-transaction gate
         // lifts with it. Left set it would refuse every later statement on
         // this connection, forever.
@@ -43858,7 +43930,10 @@ impl PgHandler {
         if let Some(mut handle) = self.txn.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let checked = self
                 .storage
-                .with_user_transaction(&mut handle, || self.run_deferred_checks())
+                .with_user_transaction(&mut handle, || {
+                    self.run_deferred_checks()?;
+                    self.drop_unlinked(&unlinks)
+                })
                 .map_err(|e| Self::storage_err("transaction failed", e))
                 .and_then(|r| r);
             if let Err(e) = checked {
@@ -47939,12 +48014,12 @@ impl PgHandler {
         let (Some(pos), Some(lock_pos)) = (write_pos, lock_pos) else {
             return Ok(false);
         };
-        // A sequence's rows: its catalog row, and the state row of its own
-        // relation (RP-1076).
+        // The state row of a sequence's own relation (RP-1076). Its catalog
+        // row is undone as any other's.
         let db_prefix = format!("{}.", self.db());
         let sequence_ns = |ns: &str| -> bool {
             ns.strip_prefix(db_prefix.as_str())
-                .is_some_and(Self::is_sequence_collection)
+                .is_some_and(Self::is_sequence_relation)
         };
         // The sequences created since the savepoint, met in write order
         // (a sequence's insert comes before any advance of it), by
@@ -48117,6 +48192,7 @@ impl PgHandler {
                         shared_pos,
                         lock_pos,
                         cursor_mark: next_cursor_born(),
+                        unlinks: Vec::new(),
                     });
                 Ok(vec![Response::Execution(Tag::new("SAVEPOINT"))])
             }
@@ -48128,7 +48204,11 @@ impl PgHandler {
             TransactionControl::Release(_) => {
                 let mut savepoints = self.savepoints.lock().unwrap_or_else(|e| e.into_inner());
                 let idx = index(&savepoints).ok_or_else(missing)?;
-                let dropped: Vec<Savepoint> = savepoints.split_off(idx);
+                let mut dropped: Vec<Savepoint> = savepoints.split_off(idx);
+                let unlinks: Vec<String> = dropped
+                    .iter_mut()
+                    .flat_map(|sp| std::mem::take(&mut sp.unlinks))
+                    .collect();
                 if let Some(held) = self.undo_held() {
                     held.lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -48141,6 +48221,11 @@ impl PgHandler {
                             outer.indexes.entry(table).or_insert(docs);
                         }
                     }
+                    outer.unlinks.extend(unlinks);
+                } else if !unlinks.is_empty() {
+                    // No savepoint is left to bring them back.
+                    drop(savepoints);
+                    self.in_open_transaction(|| self.drop_unlinked(&unlinks))?;
                 }
                 Ok(vec![Response::Execution(Tag::new("RELEASE"))])
             }
@@ -48182,6 +48267,8 @@ impl PgHandler {
                     // The savepoint itself stays open, and starts capturing
                     // again from the state just restored.
                     savepoints[idx].indexes.clear();
+                    // The relations replaced since are the sequences' own again.
+                    savepoints[idx].unlinks.clear();
                     (
                         (undo_frame, restore_indexes),
                         uncommitted,
@@ -48477,12 +48564,11 @@ impl PgHandler {
             self.pending.clear();
         }
         // Every savepoint belongs to the block that is starting or ending.
-        if !nested {
-            self.savepoints
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-        }
+        let unlinks = if nested {
+            Vec::new()
+        } else {
+            self.close_savepoints()
+        };
         let mut guard = self.txn.lock().unwrap_or_else(|e| e.into_inner());
         // A COMMIT of a FAILED transaction is a rollback, and PostgreSQL says
         // so in the command tag: `ROLLBACK`, not `COMMIT`. A client that
@@ -48587,7 +48673,10 @@ impl PgHandler {
                     // it after the deferred triggers).
                     let checked = self
                         .storage
-                        .with_user_transaction(&mut handle, || self.run_deferred_checks())
+                        .with_user_transaction(&mut handle, || {
+                            self.run_deferred_checks()?;
+                            self.drop_unlinked(&unlinks)
+                        })
                         .map_err(|e| Self::storage_err("transaction failed", e))
                         .and_then(|r| r)
                         .and_then(|()| self.persist_holdable_cursors())
@@ -48663,7 +48752,7 @@ impl PgHandler {
                         "no transaction handle for the open block",
                     )
                 })?;
-                if let Err(e) = self.prepare_block(handle, &gid) {
+                if let Err(e) = self.prepare_block(handle, &gid, &unlinks) {
                     // The refused transaction is rolled back and over: the
                     // `ReadyForQuery` after the error says IDLE.
                     self.settle_notifies(false);
@@ -48720,8 +48809,19 @@ impl PgHandler {
     /// makes, in its order, then the storage parks the transaction. On any
     /// error the transaction is rolled back -- a refused PREPARE ends the
     /// block just as an accepted one does.
-    fn prepare_block(&self, mut handle: UserTransactionHandle, gid: &str) -> PgWireResult<()> {
-        if let Err(e) = self.prepare_gate(&mut handle, gid) {
+    fn prepare_block(
+        &self,
+        mut handle: UserTransactionHandle,
+        gid: &str,
+        unlinks: &[String],
+    ) -> PgWireResult<()> {
+        let ready = self.prepare_gate(&mut handle, gid).and_then(|()| {
+            self.storage
+                .with_user_transaction(&mut handle, || self.drop_unlinked(unlinks))
+                .map_err(|e| Self::storage_err("transaction failed", e))
+                .and_then(|r| r)
+        });
+        if let Err(e) = ready {
             self.storage
                 .rollback_user_transaction(&mut handle)
                 .map_err(|e| Self::storage_err("could not roll back", e))?;
@@ -49655,7 +49755,12 @@ impl PgHandler {
             (None, _) if Self::virtual_table(&sel.table).is_some() => {
                 let docs = self
                     .virtual_rows_checked(&sel.table, &sel.filter)?
-                    .expect("checked");
+                    .ok_or_else(|| {
+                        Self::storage_err(
+                            "could not read a system catalog",
+                            format!("\"{}\" gave no rows and no error", sel.table),
+                        )
+                    })?;
                 (docs, Self::virtual_table(&sel.table).expect("checked"))
             }
             // A sequence read as a relation: its one row, built from the
