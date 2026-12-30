@@ -1240,9 +1240,7 @@ fn window_storage(
     let mut st = stores.unwrap_or_else(|| read_stores(docs));
     for (s, d) in st.iter_mut().zip(docs) {
         if let (true, Some(by)) = (computed, by) {
-            let mut read = Vec::new();
-            docstore::paths_read(by, &mut read);
-            for f in &read {
+            for f in docstore::paths_read([by]) {
                 s.read_path(d, f);
             }
             let key = match expressions::evaluate(d, by, vars) {
@@ -1499,8 +1497,7 @@ fn unfolded_constants(expr: &Bson) -> Bson {
 /// into the cache of its storage `s`; the hidden fields that stand for
 /// metadata are no field.
 fn read_by_metadata(s: &mut docstore::Stored, doc: &Document, expr: &Bson) {
-    let mut paths = Vec::new();
-    docstore::paths_read(expr, &mut paths);
+    let paths = docstore::paths_read([expr]);
     for path in paths.iter().filter(|p| !p.starts_with("__secantus_")) {
         s.read_path(doc, path);
     }
@@ -1655,9 +1652,7 @@ fn added_storage(
     let root =
         holds_root("$addFields", &Bson::Document(spec.clone())).then(|| docstore::root_handle(&s));
     for (n, (k, expr)) in spec.iter().enumerate() {
-        let mut read = Vec::new();
-        docstore::paths_read(expr, &mut read);
-        for path in &read {
+        for path in docstore::paths_read([expr]) {
             if n == 0 {
                 s.read_path(input, path);
             } else if let Some((top, rest)) = path.split_once('.') {
@@ -3988,6 +3983,12 @@ fn expression_field_paths(expr: &Bson, out: &mut Vec<String>) -> Option<()> {
         Bson::Document(d) => {
             if d.len() == 1 && d.contains_key("$literal") {
                 return Some(());
+            }
+            // A `$getField` of no `input` reads the document itself.
+            if let Some(arg) = d.get("$getField") {
+                if !matches!(arg, Bson::Document(a) if a.contains_key("input")) {
+                    return None;
+                }
             }
             for (_, value) in d {
                 expression_field_paths(value, out)?;
