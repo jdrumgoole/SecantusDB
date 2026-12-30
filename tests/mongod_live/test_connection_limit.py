@@ -22,7 +22,7 @@ import pytest
 from tests.backlog.conftest import RS_BINARY, mongo_answer
 from tests.mongod_live.conftest import same
 from tests.mongod_reference import MONGOD
-from tests.server_pipes import watch_server
+from tests.server_pipes import drain, watch_server
 
 
 def _binaries() -> tuple[str, str]:
@@ -48,6 +48,9 @@ def _server(binary: str, where: Path, *extra: str) -> Iterator[tuple[Any, pymong
         stderr=subprocess.STDOUT,
     )
     watch_server(proc, None)
+    # Unread, 64 KiB of log fills the pipe and the server blocks on its next
+    # line: a mongod's start and stop alone write 54 KB.
+    drain(proc)
     client: pymongo.MongoClient = pymongo.MongoClient(
         port=port, directConnection=True, serverSelectionTimeoutMS=30_000
     )
@@ -58,7 +61,7 @@ def _server(binary: str, where: Path, *extra: str) -> Iterator[tuple[Any, pymong
         client.close()
         if proc.poll() is None:
             proc.terminate()
-        proc.communicate(timeout=120)
+        proc.wait(timeout=120)
 
 
 def _op_msg(command: dict[str, Any]) -> bytes:
