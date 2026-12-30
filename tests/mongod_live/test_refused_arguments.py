@@ -237,8 +237,12 @@ def test_the_log_keeps_a_megabyte(logged: list[Any]) -> None:
                 db.command({"find": "logged", "filter": {"x": "v" * size}})
             sizes = [len(line) for line in _lines(client)]
             kept = sum(1 for n in sizes if n > size)
-            # 1 MiB of lines, and at least two.
-            assert kept == max(2, (1 << 20) // max(sizes)), (client, size, kept)
+            # 1 MiB of lines, and at least two. Every line counts, those the
+            # server logs of its own between ours too.
+            held = sum(sizes)
+            assert kept >= 2, (client, size, kept)
+            assert held <= 1 << 20 or len(sizes) == 2, (client, size, sizes)
+            assert held + max(sizes) > 1 << 20, (client, size, sizes)
 
 
 def test_drops_of_names_that_never_were(rust_mongo: Any) -> None:
