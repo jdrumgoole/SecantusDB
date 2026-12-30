@@ -413,7 +413,12 @@ impl PgHandler {
                     self.warning(
                         "01000",
                         format!(
-                            "statistics object \"public.{name}\" could not be computed for relation \"public.{table}\""
+                            "statistics object \"{}.{name}\" could not be computed for relation \"{}\"",
+                            object.get_str("schema").unwrap_or("public"),
+                            {
+                                let (s, t) = secantus_pgplan::schemas::split_key(table);
+                                format!("{s}.{t}")
+                            }
                         ),
                     );
                     continue;
@@ -673,8 +678,11 @@ impl PgHandler {
                 } else {
                     format!(" ({})", shown.join(", "))
                 };
-                let text =
-                    format!("CREATE STATISTICS public.{name}{kinds_text} ON {list} FROM {table}");
+                let text = format!(
+                    "CREATE STATISTICS {}{kinds_text} ON {list} FROM {}",
+                    secantus_pgplan::schemas::dotted(d.get_str("schema").unwrap_or("public"), name),
+                    secantus_pgplan::schemas::shown_relation(table),
+                );
                 (Self::statistics_oid(name), text, list, texts)
             })
             .collect()

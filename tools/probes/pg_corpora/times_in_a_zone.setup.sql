@@ -1,0 +1,3 @@
+# reference-version: 15
+DROP SCHEMA IF EXISTS tiz CASCADE
+CREATE SCHEMA tiz

@@ -135,10 +135,7 @@ impl SumState {
             }
         }
         if !self.any_numeric && !self.any_float && !self.other {
-            return Ok(match i64::try_from(self.ints) {
-                Ok(t) => Bson::Int64(t),
-                Err(_) => self.exact().unwrap_or(Bson::Null),
-            });
+            return Ok(integer_sum(item, self.ints));
         }
         if matches!(item.source_type.as_deref(), Some("real" | "float4")) {
             // `float4pl`: a `real` total, rounded at every step.
@@ -166,6 +163,16 @@ impl SumState {
             .and_then(|t| secantus_pgplan::numeric::decimal_arith("/", &t, &self.count.to_string()))
             .and_then(Result::ok)
             .unwrap_or(Bson::Null))
+    }
+}
+
+/// The sum of integers: a `bigint` for the narrower ones, and a `numeric` for
+/// a `bigint` or `numeric` column, so that `sum(b) / 2` keeps its fraction.
+pub(crate) fn integer_sum(item: &AggItem, total: i128) -> Bson {
+    let numeric = secantus_pgplan::sum_result_type(item.source_type.as_deref()) == "numeric";
+    match i64::try_from(total) {
+        Ok(total) if !numeric => Bson::Int64(total),
+        _ => secantus_pgplan::numeric::numeric_bson(&total.to_string()),
     }
 }
 

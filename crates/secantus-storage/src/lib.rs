@@ -72,6 +72,7 @@ pub mod share_locks;
 pub mod spill;
 
 mod adopt;
+pub mod first_rows;
 mod index_build;
 mod ixkeys;
 mod key_upgrade;
@@ -4278,6 +4279,19 @@ fn index_serves_this_thread(opts: &Document) -> bool {
 /// (`indisready` / `indisvalid` false, RP-1454). Absent means ready.
 pub const INDEX_READY_OPT: &str = "ready";
 
+/// The option naming fields an index's key ends with that its `key` as
+/// `listIndexes` answers it leaves out: the PostgreSQL server keys a UNIQUE
+/// timestamp's microseconds, which are a hidden field of their own.
+pub const KEY_TAIL_OPT: &str = "keyTail";
+
+fn key_tail(options: &Document) -> impl Iterator<Item = &str> {
+    options
+        .get_array(KEY_TAIL_OPT)
+        .into_iter()
+        .flatten()
+        .filter_map(Bson::as_str)
+}
+
 /// Whether an index is ready: built, maintained and usable
 /// ([`INDEX_READY_OPT`]).
 pub fn index_ready(opts: &Document) -> bool {
@@ -4417,6 +4431,30 @@ fn residual_subfilters(filter: &Document) -> Vec<Document> {
             sub
         })
         .collect()
+}
+
+/// Whether a partial index leaves out no row but those with a NULL in one of
+/// `fields`: how the PostgreSQL server keeps a UNIQUE constraint's.
+fn only_leaves_out_nulls_of(partial: &Document, fields: &[&str]) -> bool {
+    partial.iter().all(|(k, v)| match (k.as_str(), v) {
+        ("$and", Bson::Array(clauses)) => clauses.iter().all(|c| {
+            c.as_document()
+                .is_some_and(|c| only_leaves_out_nulls_of(c, fields))
+        }),
+        (field, Bson::Document(d)) => {
+            fields.contains(&field) && d.len() == 1 && d.get("$ne") == Some(&Bson::Null)
+        }
+        _ => false,
+    })
+}
+
+/// Whether any clause of `filter` is on a member of `_id`.
+fn mentions_id_member(filter: &Document) -> bool {
+    filter.iter().any(|(k, v)| {
+        k.starts_with("_id.")
+            || matches!((k.as_str(), v), ("$and" | "$or", Bson::Array(cs))
+                if cs.iter().filter_map(Bson::as_document).any(mentions_id_member))
+    })
 }
 
 fn sparse_index_usable(key_spec: &Document, filter: &Document) -> bool {
@@ -6288,6 +6326,10 @@ pub struct Storage {
     /// Idle autocommit sessions for [`Storage::op_session`]; see [`OpPool`].
     /// Closed in [`Storage::close`] with `txn_session_pool`, for its reason.
     op_pool: OpPool,
+    /// As `op_pool`, for an operation that has a transaction running on
+    /// another session: these never wait for room in the cache
+    /// ([`secantus_wt::TransactionScope`]).
+    nested_pool: OpPool,
     /// Per-collection write locks: CRUD on `(db, coll)` serialises here so
     /// writes to different collections run in parallel. Created on first
     /// reference; an entry only the map still holds is pruned once the map
@@ -8133,7 +8175,7 @@ fn unstable_checkpoint(conn: &Connection, drop_pending: &DropPending, position: 
         write_replay_from(conn, position as u64)?;
     }
     let session = conn.open_session()?;
-    drop_pending.checkpoint_with(&session, Some("use_timestamp=false"))?;
+    drop_pending.checkpoint_with(conn, &session, Some(position as u64))?;
     Ok(())
 }
 
@@ -8196,6 +8238,51 @@ fn read_replay_from(session: &Session) -> Result<Option<u64>> {
         Err(e) if e.is_not_found() => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Take the data tables of a standalone that was killed back to the position
+/// its last checkpoint recorded ([`write_replay_from`]).
+///
+/// That checkpoint also holds writes committed after the position, and the
+/// history store with it already ends a version of a key where such a write
+/// replaced it. Replaying the oplog over those would write each of them a
+/// second time, and WiredTiger panics on a version that ends twice. Going back
+/// first is what mongod does before it applies its oplog
+/// (`ReplicationRecovery` recovers to the stable timestamp): each entry is
+/// then applied once, at its own timestamp, over what it was first applied to.
+/// The oldest timestamp is never past the position ([`advance_timestamps`]),
+/// so the history to go back to is there.
+fn roll_back_to_replay_position(conn: &Connection) -> Result<()> {
+    let position = {
+        let session = conn.open_session()?;
+        if stored_data_logging(&session)? != Some(true)
+            || !conn
+                .query_timestamp("get=recovery")?
+                .trim_start_matches('0')
+                .is_empty()
+            || sizes::SizeStorer::clean_close_marker(&session)?.is_some()
+        {
+            return Ok(());
+        }
+        let Some(position) = read_replay_from(&session)?.filter(|p| *p > 0) else {
+            return Ok(());
+        };
+        let Some(entry) = mdb_catalog::entry_of_ns(&session, OPLOG_NS)? else {
+            return Ok(());
+        };
+        let ident = entry
+            .get_str("ident")
+            .map_err(|e| StorageError::Bson(e.to_string()))?;
+        let last =
+            newest_entry_at_or_below(&session, &mdb_catalog::table_uri(ident), i64::MAX as u64)?;
+        // With no entry after it there is nothing to go back from.
+        if last.is_none_or(|last| last <= position) {
+            return Ok(());
+        }
+        position
+    };
+    set_timestamp_forward(conn, "stable", position)?;
+    Ok(conn.rollback_to_stable()?)
 }
 
 /// The newest entry of the oplog at `oplog_uri` at or below `bound` (a
@@ -9081,10 +9168,9 @@ impl Storage {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.op_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        for pool in [&self.op_pool, &self.nested_pool] {
+            pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         // Stop the background oplog pruner first: it opens WT sessions, so it
         // must be gone before the connection closes below. A parked pruner
         // wakes on the notify; a mid-sweep one finishes its bounded sweep.
@@ -9199,12 +9285,16 @@ impl Storage {
                             self.collection_count_at_most("local", "system.replset", 1),
                             Ok(Some(0))
                         );
-                    let config = standalone.then_some("use_timestamp=false");
                     if standalone {
                         self.conn.close_unstable();
                     }
-                    if let Err(e) = self.drop_pending.checkpoint_with(&session, config) {
-                        fail("the final checkpoint", e.into());
+                    let done = self.drop_pending.checkpoint_with(
+                        &self.conn,
+                        &session,
+                        standalone.then_some(0),
+                    );
+                    if let Err(e) = done {
+                        fail("the final checkpoint", e);
                     }
                 }
             }
@@ -9218,10 +9308,9 @@ impl Storage {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        self.op_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        for pool in [&self.op_pool, &self.nested_pool] {
+            pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         match first {
             Some(e) => Err(e),
             None => {
@@ -9350,12 +9439,15 @@ impl Storage {
             Some(store_format::prepare(std::path::Path::new(home))?)
         };
         let mongod_store = kind == Some(store_format::StoreKind::Mongod);
-        // A store whose indexes were keyed before format 16.
+        // A store of an earlier format, which may hold keys of it.
         let rekey = kind == Some(store_format::StoreKind::Upgrade);
         let config = store_format::mongod_log_config(config);
         let config = config.as_str();
         let wt_started = Instant::now();
         let conn = Arc::new(Connection::open(home, config)?);
+        if !in_memory {
+            roll_back_to_replay_position(&conn)?;
+        }
         let wt_open = wt_started.elapsed();
         let wt_messages = conn.take_messages();
         // mongod reads the checkpoint's stable timestamp back right after
@@ -9593,6 +9685,7 @@ impl Storage {
             lock: Mutex::new(()),
             txn_session_pool: Mutex::new(Vec::new()),
             op_pool: Mutex::new(Vec::new()),
+            nested_pool: Mutex::new(Vec::new()),
             coll_locks: Mutex::new(CollLocks {
                 map: HashMap::new(),
                 prune_at: COLL_LOCKS_PRUNE_FLOOR,
@@ -9691,6 +9784,7 @@ impl Storage {
         // Before the oplog is replayed onto the indexes, and before anything
         // is served (`key_upgrade`).
         if rekey {
+            storage.refuse_earlier_sql_tables()?;
             storage.upgrade_index_keys()?;
         }
         if storage.data_nonlogged {
@@ -9745,6 +9839,8 @@ impl Storage {
         // The re-keyed entries are on disk before the store says it has
         // them: a crash before the format file is replaced runs it again.
         if rekey {
+            // One only the oplog had is there now.
+            storage.refuse_earlier_sql_tables()?;
             storage.checkpoint_now()?;
             store_format::mark_opened(std::path::Path::new(home))?;
         }
@@ -10212,6 +10308,7 @@ impl Storage {
         );
         let _noted = op_observer::NotedScope::new();
         let begin = self.statement_begin_config();
+        let _in_txn = secantus_wt::TransactionScope::enter();
         session.begin_transaction(begin)?;
         match f() {
             Ok(v) => {
@@ -11466,7 +11563,7 @@ impl Storage {
             }
         }
         let session = self.conn.open_session()?;
-        self.drop_pending.checkpoint(&session)?;
+        self.drop_pending.checkpoint(&self.conn, &session)?;
         Ok(())
     }
 
@@ -11899,14 +11996,8 @@ impl Storage {
     #[doc(hidden)]
     pub fn reap_dropped_tables(&self) {
         if !self.in_memory {
-            if let Ok(session) = self.conn.open_session() {
-                let _cp = self
-                    .checkpoint_gate
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Err(e) = self.drop_pending.checkpoint(&session) {
-                    eprintln!("secantus-storage: checkpoint before reaping: {e:?}");
-                }
+            if let Err(e) = self.checkpoint() {
+                eprintln!("secantus-storage: checkpoint before reaping: {e:?}");
             }
         }
         reap_drop_pending(&self.conn, &self.drop_pending);
@@ -12931,7 +13022,8 @@ impl Storage {
                                 );
                             }
                         }
-                        let demanded = requested.swap(false, Ordering::AcqRel);
+                        let demanded =
+                            requested.swap(false, Ordering::AcqRel) || drop_pending.crowded();
                         if waited < interval && !demanded {
                             continue;
                         }
@@ -12944,7 +13036,8 @@ impl Storage {
                             let done = {
                                 let _cp = gate.lock().unwrap_or_else(|e| e.into_inner());
                                 conn.open_session()
-                                    .and_then(|s| drop_pending.checkpoint(&s))
+                                    .map_err(StorageError::from)
+                                    .and_then(|s| drop_pending.checkpoint(&conn, &s))
                             };
                             if let Err(e) = done {
                                 eprintln!("secantus-storage: periodic checkpoint failed: {e:?}");
@@ -12975,7 +13068,7 @@ impl Storage {
                                     // replays from (RM-805).
                                     unstable_checkpoint(&conn, &drop_pending, stable)?;
                                 } else {
-                                    drop_pending.checkpoint(&session)?;
+                                    drop_pending.checkpoint(&conn, &session)?;
                                 }
                             }
                             Ok(())
@@ -13028,7 +13121,7 @@ impl Storage {
         // Durable, consistent snapshot first; the backup cursor enumerates the
         // files that make it up and WiredTiger holds them stable for the cursor's
         // lifetime, so we tar them all before it drops.
-        self.drop_pending.checkpoint(&session)?;
+        self.drop_pending.checkpoint(&self.conn, &session)?;
         let manifest = self.pitr_manifest()?;
         let cursor = session.open_cursor("backup:", None)?;
         // Written under a temporary name and renamed once synced, so a
@@ -14124,7 +14217,12 @@ impl Storage {
     /// has installed: a read of the committed catalog.
     fn pooled_session(&self) -> Result<OpSession<'_>> {
         {
-            let idle = self.op_pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let pool = if secantus_wt::in_transaction_scope() {
+                &self.nested_pool
+            } else {
+                &self.op_pool
+            };
+            let idle = pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
             let session = match idle {
                 Some((session, stale)) => {
                     // Counted while no operation was: not this one's.
@@ -14135,7 +14233,7 @@ impl Storage {
                 }
                 None => self.conn.open_session()?,
             };
-            Ok(OpSession::Pooled(Some(session), &self.op_pool))
+            Ok(OpSession::Pooled(Some(session), pool))
         }
     }
 
@@ -14187,11 +14285,16 @@ impl Storage {
     /// Open a dedicated WT session for a new multi-document transaction. The WT
     /// `begin_transaction` is deferred to the first `with_user_transaction`.
     pub fn begin_user_transaction(&self) -> Result<UserTransactionHandle> {
-        let pooled = self
-            .txn_session_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop();
+        // One begun inside another transaction needs a session that does not
+        // wait for that one, and the pool's do.
+        let pooled = if secantus_wt::in_transaction_scope() {
+            None
+        } else {
+            self.txn_session_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+        };
         let session = match pooled {
             Some(s) => s,
             None => {
@@ -14410,6 +14513,7 @@ impl Storage {
             session.begin_transaction(None)?;
             handle.began = true;
         }
+        let _in_txn = secantus_wt::TransactionScope::enter();
         let session_ptr = session as *const Session;
         struct Restore(*const Session, *mut UserTransactionHandle);
         impl Drop for Restore {
@@ -14626,6 +14730,7 @@ impl Storage {
         let wrote_registry = handle.wrote_registry;
         let _registry = RegistryEnd(std::mem::take(&mut handle.wrote_registry));
         if let Some(session) = handle.session.take() {
+            let _in_txn = secantus_wt::TransactionScope::enter();
             // Whatever the outcome, the transaction holds no row after this
             // -- but only AFTER WiredTiger's commit has made its writes
             // visible (`HeldEnd` drops last). Emptied before the commit
@@ -14791,6 +14896,9 @@ impl Storage {
     /// pool is already at its cap. See `txn_session_pool`.
     fn park_txn_session(&self, session: crate::Session) {
         const MAX_IDLE: usize = 64;
+        if session.ignores_cache() {
+            return;
+        }
         let mut pool = self
             .txn_session_pool
             .lock()
@@ -15289,6 +15397,7 @@ impl Storage {
             // PostgreSQL: dropping the handle rolls it back.
             return Err(StorageError::PreparedTransactionExists(gid.to_string()));
         }
+        let _in_txn = secantus_wt::TransactionScope::enter();
         // A prepared transaction's registry rows are part of what it
         // prepares: the collections it holds until commit go in now.
         if !handle.deferred_creates.is_empty() {
@@ -15370,6 +15479,7 @@ impl Storage {
         prepare: bool,
     ) -> Result<i64> {
         let ws = self.conn.open_session()?;
+        let _in_txn = secantus_wt::TransactionScope::enter();
         ws.begin_transaction(None)?;
         let written = self.mint_and_write_ext(&ws, entries, pre_images, true, prepare);
         let ranges = PENDING_MINTED.with(|p| std::mem::take(&mut *p.borrow_mut()));
@@ -15696,6 +15806,7 @@ impl Storage {
         }
         let entry = Self::prepared_end_entry(row, false)?;
         let ws = self.conn.open_session()?;
+        let _in_txn = secantus_wt::TransactionScope::enter();
         ws.begin_transaction(None)?;
         let written = self.write_prepared_end(&ws, entry, true);
         let ranges = PENDING_MINTED.with(|p| std::mem::take(&mut *p.borrow_mut()));
@@ -18683,6 +18794,17 @@ impl Storage {
         key_spec: &Document,
         options: &Document,
     ) -> Result<bool> {
+        let tailed;
+        let key_spec = if options.contains_key(KEY_TAIL_OPT) {
+            let mut key = key_spec.clone();
+            for f in key_tail(options) {
+                key.insert(f, 1_i32);
+            }
+            tailed = key;
+            &tailed
+        } else {
+            key_spec
+        };
         // One operation (RM-746), as the other DDL.
         let _op = self.ddl_scope();
         // Planner writes made here are released once they are visible.
@@ -19692,7 +19814,10 @@ impl Storage {
         } else {
             vec![id_idx]
         };
-        for (name, key_spec, opts) in self.iter_indexes(session, db, coll)? {
+        for (name, mut key_spec, opts) in self.iter_indexes(session, db, coll)? {
+            for f in key_tail(&opts) {
+                key_spec.remove(f);
+            }
             let mut e = Document::new();
             e.insert("v", 2i32);
             e.insert("key", Bson::Document(key_spec));
@@ -25446,6 +25571,15 @@ impl Storage {
             let _c = lock.lock_ix();
             let session = self.op_session()?;
             self.with_statement_txn(&session, || {
+                if !upsert && !collection_registered(&session, db, coll)? {
+                    // Only an upsert makes the collection it writes to.
+                    return Ok(UpdateOutcome {
+                        matched: 0,
+                        modified: 0,
+                        upserted_id: None,
+                        post_image: None,
+                    });
+                }
                 self.create_for_write(&session, db, coll)?;
                 let ns = format!("{db}.{coll}");
                 let (descs, _catalog) = self.write_index_descs(&session, db, coll)?;
@@ -27240,7 +27374,16 @@ impl Storage {
         coll: &str,
         filter: &Document,
     ) -> Result<Option<Vec<RecordId>>> {
-        match self.route_index_id_keys(session, db, coll, filter) {
+        let route = || -> Result<Option<Vec<RecordId>>> {
+            if let Some(ids) = self.try_combined_id_keys(session, db, coll, filter, false)? {
+                return Ok(Some(ids));
+            }
+            match self.route_index_id_keys(session, db, coll, filter)? {
+                None => self.try_combined_id_keys(session, db, coll, filter, true),
+                routed => Ok(routed),
+            }
+        };
+        match route() {
             // The index the plan chose was dropped before it was read (the
             // catalog and the index are read apart, with no lock): the
             // collection is read instead.
@@ -28154,6 +28297,280 @@ impl Storage {
             .any(|(n, key, _)| n == name && key.values().any(|d| direction_of(d) == Some(-1))))
     }
 
+    /// How the PostgreSQL server reads a filter whose clauses bound an index's
+    /// columns TOGETHER, as its btrees do: each column's bounds are what the
+    /// whole filter puts on it (`scan_bounds::for_filter`), its leading
+    /// columns of one value each are a prefix, and the next one's bounds the
+    /// stretch behind it. So `user_id = 7 and created_at >= a and created_at <
+    /// b` reads the rows between, through an index on both, where each
+    /// clause alone (`created_at >= a or created_at = 'infinity'`) reads half
+    /// the table. Its composite primary keys are read the same way
+    /// ([`Self::composite_id_keys`]).
+    ///
+    /// `last`: any narrow bound is taken; before that, only a value of the
+    /// leading column, or a range closed at both ends. The candidates are a
+    /// superset, in RecordId order; the caller rechecks the filter. Never for
+    /// `mongod`'s documents, whose planner this server reproduces.
+    fn try_combined_id_keys(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        filter: &Document,
+        last: bool,
+    ) -> Result<Option<Vec<RecordId>>> {
+        if order::bindata_order() != BinDataOrder::Bytes
+            || filter.is_empty()
+            || self.is_timeseries(session, db, coll)?
+            || is_clustered(session, db, coll)?
+        {
+            return Ok(None);
+        }
+        if mentions_id_member(filter) {
+            if let Some(ids) = self.composite_id_keys(session, db, coll, filter, last)? {
+                return Ok(Some(ids));
+            }
+        }
+        // One predicate to a field: the ordinary routes read those.
+        if !filter.keys().any(|k| k.starts_with('$')) {
+            return Ok(None);
+        }
+        // The best index: most columns of one value, then a closed range.
+        type Route = (Option<IndexDesc>, Vec<Bson>, Option<scan_bounds::Bounds>);
+        let mut best: Option<((usize, bool), Route)> = None;
+        let on_id = scan_bounds::for_filter(filter, "_id", false).filter(|b| !b.broad);
+        if let Some(b) = on_id {
+            let score = (usize::from(b.one_value().is_some()), b.closed());
+            best = Some((score, (None, Vec::new(), Some(b))));
+        }
+        for desc in self.planner_descs(session, db, coll)? {
+            if desc.sparse
+                || !desc
+                    .key_spec
+                    .values()
+                    .all(|v| matches!(direction_of(v), Some(1 | -1)))
+            {
+                continue;
+            }
+            let mut prefix = Vec::new();
+            let mut bounds = None;
+            let mut held: Vec<&str> = Vec::new();
+            for (field, dir) in &desc.key_spec {
+                let b = scan_bounds::for_filter(filter, field, direction_of(dir) == Some(-1))
+                    .filter(|b| !b.broad);
+                if b.as_ref().is_some_and(|b| !b.holds_null()) {
+                    held.push(field);
+                }
+                match b.as_ref().and_then(scan_bounds::Bounds::one_value) {
+                    Some(v) => prefix.push(v.clone()),
+                    None => {
+                        bounds = b;
+                        break;
+                    }
+                }
+            }
+            if prefix.is_empty() && bounds.is_none() {
+                continue;
+            }
+            if let Some(partial) = &desc.partial {
+                if !only_leaves_out_nulls_of(partial, &held)
+                    && !query_implies_partial(filter, partial)
+                {
+                    continue;
+                }
+            }
+            if self.flagged_multikey(session, db, coll, &desc.name)? {
+                continue;
+            }
+            let score = (
+                prefix.len(),
+                bounds.as_ref().is_some_and(scan_bounds::Bounds::closed),
+            );
+            if best.as_ref().is_none_or(|(have, ..)| score > *have) {
+                best = Some((score, (Some(desc), prefix, bounds)));
+            }
+        }
+        let Some((score, (desc, prefix, bounds))) = best else {
+            return Ok(None);
+        };
+        if !last && score == (0, false) {
+            return Ok(None);
+        }
+        let mut ids = match desc {
+            None => {
+                let Some(bounds) = bounds else {
+                    return Ok(None);
+                };
+                match self.id_keys_between(session, db, coll, &bounds)? {
+                    Some(ids) => ids,
+                    None => return Ok(None),
+                }
+            }
+            Some(desc) => {
+                let shape = self.index_shape(session, db, coll, &desc.name)?;
+                let dir = desc
+                    .key_spec
+                    .values()
+                    .nth(prefix.len())
+                    .and_then(direction_of)
+                    .unwrap_or(1);
+                let spans = match &bounds {
+                    None => vec![scan_bounds::Span { lo: None, hi: None }],
+                    Some(b) => match scan_bounds::to_key_spans(b, dir, &shape, prefix.len()) {
+                        Some(spans) => spans,
+                        None => return Ok(None),
+                    },
+                };
+                let lead = shape.prefix(&prefix)?;
+                self.scan_spans(session, db, coll, &desc.name, &spans, &lead, dir)?
+                    .0
+            }
+        };
+        note_unordered();
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(ids))
+    }
+
+    /// The names of a composite `_id`'s members, in their one order for the
+    /// table, read off the index's first entry; none for any other `_id`.
+    fn id_members(&self, session: &Session, db: &str, coll: &str) -> Result<Vec<String>> {
+        let ix = self.id_index(session, db, coll, None)?;
+        let Some(cur) = &ix.cur else {
+            return Ok(Vec::new());
+        };
+        if !seek_ge(cur, &[])? {
+            return Ok(Vec::new());
+        }
+        match ix.shape.decode_id(&cur.get_key_u()?, &cur.get_value_u()?)? {
+            (Bson::Document(first), _) => Ok(first.keys().cloned().collect()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The PostgreSQL server's COMPOSITE primary key: `_id` is a document of
+    /// the key's columns, one shape and one member order for the whole table
+    /// (`TableDef::canonical_key_order`), so the `_id` index is a btree over
+    /// them, read as [`Self::try_combined_id_keys`] reads any. The member
+    /// order is read off the index's first entry.
+    fn composite_id_keys(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        filter: &Document,
+        last: bool,
+    ) -> Result<Option<Vec<RecordId>>> {
+        let ix = self.id_index(session, db, coll, None)?;
+        let Some(cur) = &ix.cur else {
+            return Ok(None);
+        };
+        if !seek_ge(cur, &[])? {
+            return Ok(Some(Vec::new()));
+        }
+        let (first, _) = ix.shape.decode_id(&cur.get_key_u()?, &cur.get_value_u()?)?;
+        let Bson::Document(first) = first else {
+            return Ok(None);
+        };
+        let mut prefixes = vec![Document::new()];
+        let mut bounds: Option<scan_bounds::Bounds> = None;
+        for name in first.keys() {
+            let Some(b) = scan_bounds::for_filter(filter, &format!("_id.{name}"), false)
+                .filter(|b| !b.broad && !b.holds_null())
+            else {
+                break;
+            };
+            // A list of values multiplies the prefixes, once.
+            let points = b.values().filter(|p| p.len() == 1 || prefixes.len() == 1);
+            let Some(points) = points else {
+                bounds = Some(b);
+                break;
+            };
+            prefixes = prefixes
+                .iter()
+                .flat_map(|p| {
+                    points.iter().map(move |v| {
+                        let mut p = p.clone();
+                        p.insert(name.clone(), (*v).clone());
+                        p
+                    })
+                })
+                .collect();
+        }
+        // One value none can be: nothing matches.
+        let equalities = prefixes.first().map_or(1, Document::len);
+        if equalities == 0 && !bounds.as_ref().is_some_and(|b| last || b.closed()) {
+            return Ok(None);
+        }
+        // A document's KeyString ends in a zero byte after its last member:
+        // without it, what every longer key starts with.
+        let open = |d: &Document| -> Result<Vec<u8>> {
+            let mut key = ix.shape.prefix(&[Bson::Document(d.clone())])?;
+            key.pop();
+            Ok(key)
+        };
+        let next = first.keys().nth(equalities);
+        let mut spans: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for p in &prefixes {
+            let lead = open(p)?;
+            // A member's KeyString is its type byte, its name and its value.
+            let end = |e: &Option<scan_bounds::End>, high: bool| -> Result<Vec<u8>> {
+                let mut key = match (e, next) {
+                    (Some(scan_bounds::End::Key(k)), Some(name)) => {
+                        let mut p = p.clone();
+                        p.insert(name.clone(), k.value.clone());
+                        open(&p)?
+                    }
+                    (Some(scan_bounds::End::Floor(r)), _) => {
+                        let mut key = lead.clone();
+                        key.push(scan_bounds::ks_floor_byte(*r));
+                        return Ok(key);
+                    }
+                    _ => lead.clone(),
+                };
+                if high {
+                    key.push(0xFF);
+                }
+                Ok(key)
+            };
+            match &bounds {
+                None => spans.push((end(&None, false)?, end(&None, true)?)),
+                Some(b) => {
+                    for s in &b.stretches {
+                        spans.push((end(&s.lo, false)?, end(&s.hi, true)?));
+                    }
+                }
+            }
+        }
+        note_routed(ID_INDEX_NAME);
+        note_unordered();
+        let mut out = Vec::new();
+        for (lo, hi) in &spans {
+            cur.reset()?;
+            let mut more = seek_ge(cur, lo)?;
+            while more {
+                if deadline::check().is_err() {
+                    return Err(StorageError::MaxTimeExpired);
+                }
+                if cur.with_key_u(|k| k >= hi.as_slice())? {
+                    break;
+                }
+                match ixkeys::id_entry_rid(&cur.get_value_u()?) {
+                    Some(rid) => out.push(RecordId::Long(rid)),
+                    None => {
+                        return Err(StorageError::Internal(
+                            "an _id index entry holds no RecordId".into(),
+                        ))
+                    }
+                }
+                more = cur.next()?;
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(Some(out))
+    }
+
     /// Candidates for a predicate on `_id` that is not a point lookup -- a
     /// range, a negation, a type -- read from the `_id` index between the
     /// predicate's bounds, in the order of the keys (mongod's, under the
@@ -28168,6 +28585,17 @@ impl Storage {
         let Some(bounds) = scan_bounds::for_predicate(spec, false, false) else {
             return Ok(None);
         };
+        self.id_keys_between(session, db, coll, &bounds)
+    }
+
+    /// The rows whose `_id` is within `bounds`, in the order of the keys.
+    fn id_keys_between(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        bounds: &scan_bounds::Bounds,
+    ) -> Result<Option<Vec<RecordId>>> {
         if !wide_read_allowed(bounds.broad) {
             return Ok(None);
         }
@@ -28177,7 +28605,7 @@ impl Storage {
             // which a clustered collection's rows are read as: its table is
             // keyed by the index key alone, so a row's entry key is that and
             // the end byte.
-            let Some(spans) = scan_bounds::to_key_spans(&bounds, 1, &ix.shape, 0) else {
+            let Some(spans) = scan_bounds::to_key_spans(bounds, 1, &ix.shape, 0) else {
                 return Ok(None);
             };
             note_routed("_id_");
@@ -28214,7 +28642,7 @@ impl Storage {
         let Some(cur) = &ix.cur else {
             return Ok(None);
         };
-        let Some(spans) = scan_bounds::to_key_spans(&bounds, 1, &ix.shape, 0) else {
+        let Some(spans) = scan_bounds::to_key_spans(bounds, 1, &ix.shape, 0) else {
             return Ok(None);
         };
         note_routed("_id_");
@@ -28758,43 +29186,43 @@ fn reap_drop_pending(conn: &Connection, pending: &DropPending) {
         }
     };
     let mut kept = Vec::new();
-    for (ident, at) in idents {
+    for d in idents {
+        let ident = &d.ident;
         // `force`, as mongod's ident drop (`force,checkpoint_wait=false`): a
         // session that has only a cached cursor or a cached handle of the
         // table (every pooled session that ever wrote it) must not keep it
         // from going; one with a cursor open on it still does.
-        match session.drop_table(&mdb_catalog::table_uri(&ident), Some("force=true")) {
+        match session.drop_table(&mdb_catalog::table_uri(ident), Some("force=true")) {
             Ok(()) => {}
             Err(e) if e.is_missing_table() || e.is_not_found() => {}
             Err(e) if e.is_busy() => {
-                kept.push((ident, at));
+                kept.push(d);
                 continue;
             }
             Err(e) => {
                 eprintln!("secantus-storage: dropping table {ident}: {e:?}");
-                kept.push((ident, at));
+                kept.push(d);
                 continue;
             }
         }
         // Its rows' tuple headers go after it. Kept for the next attempt if
         // that fails: the drop of a table already gone is not an error.
-        if let Err(e) = tuple_headers::drop_of(&session, &ident) {
+        if let Err(e) = tuple_headers::drop_of(&session, ident) {
             eprintln!("secantus-storage: dropping the tuple headers of {ident}: {e:?}");
-            kept.push((ident, at));
+            kept.push(d);
         }
     }
     pending.put_back(kept);
 }
 
 /// mongod's drop-pending idents: the tables of dropped collections and
-/// indexes, each with the number of checkpoints begun when its drop
-/// committed. A table goes only once a checkpoint begun AFTER its drop has
-/// completed: until then the last checkpoint still holds it, and a read of
-/// that checkpoint (a background `validate`) reads it, as mongod's does
-/// (mongod keeps a drop-pending ident until the checkpoint no longer needs
-/// it). A store without checkpoints (in memory) drops at once.
+/// indexes. A table goes only once what a crash recovers from the last
+/// checkpoint holds its drop: until then that checkpoint still lists it, and
+/// a read of it (a background `validate`, a crash's recovery) wants it, as
+/// mongod's does (mongod keeps a drop-pending ident until the checkpoint no
+/// longer needs it). A store without checkpoints (in memory) drops at once.
 pub(crate) struct DropPending {
-    idents: Mutex<Vec<(String, u64)>>,
+    idents: Mutex<Vec<Dropped>>,
     /// Checkpoints begun.
     started: AtomicU64,
     /// The number (in `started` order) of the latest checkpoint completed.
@@ -28802,22 +29230,39 @@ pub(crate) struct DropPending {
     checkpointless: bool,
 }
 
+struct Dropped {
+    ident: String,
+    /// The checkpoints begun when the drop committed.
+    at: u64,
+    /// The drop's commit timestamp, 0 for one without: a crash after a
+    /// checkpoint goes back to a timestamp, which can be older than the drop
+    /// however late the checkpoint began.
+    ts: u64,
+    /// A completed checkpoint holds the drop.
+    released: bool,
+}
+
 /// [`DropPending::lock`]: idents pushed through it are stamped with the
-/// checkpoints begun so far.
+/// checkpoints begun so far, and with the commit timestamp of the
+/// transaction whose end pushes them.
 pub(crate) struct PendingGuard<'a> {
-    list: std::sync::MutexGuard<'a, Vec<(String, u64)>>,
+    list: std::sync::MutexGuard<'a, Vec<Dropped>>,
     at: u64,
 }
 
 impl PendingGuard<'_> {
     pub(crate) fn push(&mut self, ident: String) {
-        let at = self.at;
-        self.list.push((ident, at));
+        self.extend([ident]);
     }
 
     pub(crate) fn extend(&mut self, idents: impl IntoIterator<Item = String>) {
-        let at = self.at;
-        self.list.extend(idents.into_iter().map(|i| (i, at)));
+        let (at, ts) = (self.at, secantus_wt::ended_commit_timestamp());
+        self.list.extend(idents.into_iter().map(|ident| Dropped {
+            ident,
+            at,
+            ts,
+            released: false,
+        }));
     }
 }
 
@@ -28831,55 +29276,81 @@ impl DropPending {
         }
     }
 
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Dropped>> {
+        self.idents.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn lock(&self) -> PendingGuard<'_> {
         PendingGuard {
             at: self.started.load(Ordering::SeqCst),
-            list: self.idents.lock().unwrap_or_else(|e| e.into_inner()),
+            list: self.list(),
         }
     }
 
-    /// The idents a checkpoint begun after their drop has released.
-    fn take_eligible(&self) -> Vec<(String, u64)> {
-        let completed = self.completed.load(Ordering::SeqCst);
-        let mut list = self.idents.lock().unwrap_or_else(|e| e.into_inner());
+    /// The idents a checkpoint has released.
+    fn take_eligible(&self) -> Vec<Dropped> {
+        let mut list = self.list();
         let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut *list)
             .into_iter()
-            .partition(|(_, at)| self.checkpointless || completed > *at);
+            .partition(|d| self.checkpointless || d.released);
         *list = wait;
         ready
     }
 
     /// Whether a dropped table still waits to be released.
     fn waiting(&self) -> bool {
-        !self
-            .idents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        !self.list().is_empty()
     }
 
-    fn put_back(&self, idents: Vec<(String, u64)>) {
-        self.idents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(idents);
+    /// Whether so many dropped tables wait for a checkpoint that one should
+    /// not wait for its interval. Each holds an open file and some 75 kB of
+    /// the engine's memory until then: a client making and dropping (or
+    /// rolling back) a few tables a second held a gigabyte.
+    fn crowded(&self) -> bool {
+        const TOO_MANY: usize = 256;
+        let completed = self.completed.load(Ordering::SeqCst);
+        let list = self.list();
+        list.len() >= TOO_MANY && list.iter().filter(|d| completed <= d.at).count() >= TOO_MANY
+    }
+
+    fn put_back(&self, idents: Vec<Dropped>) {
+        self.list().extend(idents);
     }
 
     /// Take a checkpoint on `session`, counted: what releases drop-pending
     /// idents.
-    fn checkpoint(&self, session: &Session) -> std::result::Result<(), WtError> {
-        self.checkpoint_with(session, None)
+    fn checkpoint(&self, conn: &Connection, session: &Session) -> Result<()> {
+        self.checkpoint_with(conn, session, None)
     }
 
-    /// [`Self::checkpoint`] with a WiredTiger configuration.
+    /// [`Self::checkpoint`]; with `position`, a standalone's: of every
+    /// committed write (`use_timestamp=false`), beside the position a crash
+    /// takes the store back to ([`roll_back_to_replay_position`]).
     fn checkpoint_with(
         &self,
+        conn: &Connection,
         session: &Session,
-        config: Option<&str>,
-    ) -> std::result::Result<(), WtError> {
+        position: Option<u64>,
+    ) -> Result<()> {
         let n = self.started.fetch_add(1, Ordering::SeqCst) + 1;
-        session.checkpoint(config)?;
+        // A drop after this is not in what a crash recovers. The stable
+        // timestamp is read before the checkpoint, which may be taken at a
+        // later one. With none set, a crash of a standalone goes back to the
+        // position an earlier checkpoint recorded: nothing timestamped is
+        // released.
+        let held = match position {
+            Some(position) => position,
+            None => match conn.query_timestamp("get=stable_timestamp") {
+                Ok(hex) => u64::from_str_radix(&hex, 16).unwrap_or(0),
+                Err(e) if e.is_not_found() => 0,
+                Err(e) => return Err(e.into()),
+            },
+        };
+        session.checkpoint(position.map(|_| "use_timestamp=false"))?;
         self.completed.fetch_max(n, Ordering::SeqCst);
+        for d in self.list().iter_mut() {
+            d.released |= d.at < n && d.ts <= held;
+        }
         Ok(())
     }
 }
@@ -28919,7 +29390,9 @@ fn reconcile_idents(session: &Session) -> Result<()> {
         }
     }
     for uri in orphans {
-        session.drop_table(&uri, None)?;
+        // `force`: a drop is several records of WiredTiger's log, and a kill
+        // between them left this one without its file.
+        session.drop_table(&uri, Some("force=true"))?;
     }
     Ok(())
 }
@@ -33863,6 +34336,65 @@ mod tests {
             id_point_lookup_keys(&Bson::Document(doc! {"$eq": {"$gt": 1i32}})).unwrap(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod drop_pending_tests {
+    use super::*;
+
+    /// A crash takes a set member back to the stable timestamp its last
+    /// checkpoint was taken at, and a standalone to the position it recorded:
+    /// a table dropped after that stays, whenever the checkpoint began.
+    #[test]
+    fn a_dropped_table_outlives_the_moment_a_crash_goes_back_to() {
+        for member in [false, true] {
+            let home =
+                std::env::temp_dir().join(format!("secantus-drop-{}-{member}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let options = StorageOptions {
+                durable: Some(true),
+                data_nonlogged: Some(true),
+                oplog_nonlogged: Some(false),
+                replica_set: member.then_some(true),
+                checkpoint_seconds: Some(3600),
+                ..StorageOptions::default()
+            };
+            let st = Storage::open_with_options(home.to_str().unwrap(), &options).unwrap();
+            let row = bson::to_vec(&bson::doc! {"_id": 1}).unwrap();
+            st.insert_one("app", "c", &row).unwrap();
+            let session = st.conn.open_session().unwrap();
+            let ident = mdb_catalog::all_placements(&session)
+                .unwrap()
+                .into_iter()
+                .find(|(db, _, _)| db == "app")
+                .unwrap()
+                .2
+                .ident;
+            let there = || {
+                let session = st.conn.open_session().unwrap();
+                let cur = session.open_cursor(&mdb_catalog::table_uri(&ident), None);
+                cur.is_ok()
+            };
+            let before =
+                advance_timestamps(&st.conn, &st.oplog, &st.oplog_uri, member).expect("a position");
+            assert!(before > 0);
+            st.drop_collection("app", "c").unwrap();
+            // As a checkpoint thread that chose its moment before the drop.
+            if member {
+                st.drop_pending.checkpoint(&st.conn, &session).unwrap();
+            } else {
+                unstable_checkpoint(&st.conn, &st.drop_pending, before).unwrap();
+            }
+            reap_drop_pending(&st.conn, &st.drop_pending);
+            assert!(there(), "member {member}");
+            st.reap_dropped_tables();
+            assert!(!there(), "member {member}");
+            drop(session);
+            drop(st);
+            std::fs::remove_dir_all(&home).unwrap();
+        }
     }
 }
 

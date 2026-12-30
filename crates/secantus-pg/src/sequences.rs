@@ -17,7 +17,7 @@
 //! statement, are not modelled.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// How many values past what it hands out a logged `nextval` logs.
 const SEQ_LOG_VALS: i64 = 32;
@@ -111,53 +111,75 @@ pub(crate) fn next(state: State, range: Range, cache: i64, checkpointed: bool) -
 
 /// A session's entry for one sequence (`SeqTableData`): the values it has
 /// fetched and not handed out run from past `last` to `cached`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SessionSeq {
-    pub(crate) last: i64,
-    pub(crate) cached: i64,
-    pub(crate) increment: i64,
-    /// The sequence's storage generation when they were fetched: a new
-    /// relfilenode throws them away (`init_sequence`).
-    pub(crate) filenode: u64,
+    last: i64,
+    /// Is `last` a value this session was handed, for `currval`?
+    last_valid: bool,
+    cached: i64,
+    increment: i64,
+    /// The sequence's relfilenode when they were fetched: a new one throws
+    /// them away (`init_sequence`).
+    filenode: i64,
 }
 
 impl SessionSeq {
+    /// The entry `nextval` leaves after a fetch.
+    pub(crate) fn fetched(f: &Fetched, increment: i64, filenode: i64) -> Self {
+        Self {
+            last: f.first,
+            last_valid: true,
+            cached: f.last,
+            increment,
+            filenode,
+        }
+    }
+
     /// The next cached value, if one is left for this filenode.
-    pub(crate) fn take(&mut self, filenode: u64) -> Option<i64> {
+    pub(crate) fn take(&mut self, filenode: i64) -> Option<i64> {
         if self.filenode != filenode || self.last == self.cached {
             return None;
         }
         self.last += self.increment;
         Some(self.last)
     }
+
+    /// Throw away the cached values, and make `value`, when given, the last
+    /// one handed out.
+    pub(crate) fn set(&mut self, value: Option<i64>) {
+        if let Some(v) = value {
+            self.last = v;
+            self.last_valid = true;
+        }
+        self.cached = self.last;
+    }
+
+    /// The last value this session was handed.
+    pub(crate) fn currval(&self) -> Option<i64> {
+        self.last_valid.then_some(self.last)
+    }
 }
 
-/// Each sequence's storage generation, `(store, database, relation)`: what
-/// `pg_class.relfilenode` tells a session's cache. In memory alone, as the
-/// caches are.
-type Filenodes = HashMap<(usize, String, String), u64>;
-
-fn filenodes() -> std::sync::MutexGuard<'static, Filenodes> {
-    static F: OnceLock<Mutex<Filenodes>> = OnceLock::new();
-    F.get_or_init(Default::default)
+/// The lock of a sequence's one row, `(store, database, sequence)`: what the
+/// exclusive lock on a sequence's buffer is to `nextval_internal` and
+/// `do_setval`, which hold it from reading the row to writing it. Held for no
+/// longer than that, and under the relation's lock, so that it is never held
+/// over a wait for another session.
+pub(crate) fn row_lock(store: usize, db: &str, name: &str) -> Arc<Mutex<()>> {
+    type Rows = HashMap<(usize, String, String), Arc<Mutex<()>>>;
+    static ROWS: OnceLock<Mutex<Rows>> = OnceLock::new();
+    let mut rows = ROWS
+        .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-/// The sequence's storage generation.
-pub(crate) fn filenode(store: usize, db: &str, relation: &str) -> u64 {
-    filenodes()
-        .get(&(store, db.to_string(), relation.to_string()))
-        .copied()
-        .unwrap_or(0)
-}
-
-/// The sequence has a new relfilenode (`ResetSequence`, a rewriting ALTER
-/// SEQUENCE): every session's cached values for it are gone.
-pub(crate) fn new_filenode(store: usize, db: &str, relation: &str) {
-    *filenodes()
-        .entry((store, db.to_string(), relation.to_string()))
-        .or_default() += 1;
+        .unwrap_or_else(|e| e.into_inner());
+    if rows.len() >= 1024 {
+        // The ones no session holds or waits for.
+        rows.retain(|_, l| Arc::strong_count(l) > 1);
+    }
+    Arc::clone(
+        rows.entry((store, db.to_string(), name.to_string()))
+            .or_default(),
+    )
 }
 
 /// A store's checkpoints, and how many there had been when each sequence,
@@ -320,6 +342,7 @@ mod tests {
     fn a_session_hands_out_its_cache_until_a_new_filenode() {
         let mut e = SessionSeq {
             last: 1,
+            last_valid: true,
             cached: 3,
             increment: 1,
             filenode: 0,
@@ -328,6 +351,21 @@ mod tests {
         assert_eq!(e.take(1), None);
         assert_eq!(e.take(0), Some(3));
         assert_eq!(e.take(0), None);
+    }
+
+    /// `setval(s, 10)` is this session's `currval`; `setval(s, 10, false)`
+    /// leaves it, and both throw the cache away.
+    #[test]
+    fn a_setval_moves_currval_only_when_it_counts_as_called() {
+        let mut e = SessionSeq::default();
+        e.set(None);
+        assert_eq!(e.currval(), None);
+        let f = next(NEW, range(i64::MAX, false), 5, false).unwrap();
+        e = SessionSeq::fetched(&f, 1, 7);
+        e.set(None);
+        assert_eq!((e.currval(), e.take(7)), (Some(1), None));
+        e.set(Some(10));
+        assert_eq!((e.currval(), e.take(7)), (Some(10), None));
     }
 
     #[test]

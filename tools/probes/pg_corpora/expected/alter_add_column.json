@@ -1,5 +1,5 @@
-{"reference": "14.13 (Homebrew)",
-"volatile": {},
+{"reference": "15.20",
+"volatile": {"18": "reads the clock or the server process"},
 "checks": [
 ["ALTER TABLE ac ADD COLUMN u int UNIQUE", "", "ok", [], []],
 ["ALTER TABLE ac ADD COLUMN c int CHECK (c > 0)", "", "ok", [], []],
@@ -13,5 +13,14 @@
 ["SELECT a, b FROM rc WHERE (a, b) IN (SELECT 1, 2 UNION ALL SELECT 2, 5) ORDER BY 1, 2", "", "ok", [[["num", "1"], ["num", "2"]]], [23, 23]],
 ["SELECT a, b FROM rc WHERE (a, b) NOT IN (SELECT 1, 2) ORDER BY 1, 2", "", "ok", [[["num", "1"], ["num", "3"]], [["num", "2"], ["NoneType", "None"]]], [23, 23]],
 ["SELECT (1, NULL) IN (SELECT 1, 2), (1, 2) NOT IN (SELECT 1, NULL::int), (1,2) IN (SELECT 1, 2 WHERE false)", "", "ok", [[["NoneType", "None"], ["NoneType", "None"], ["bool", false]]], [16, 16, 16]],
-["SELECT a FROM rc WHERE (a, b) IN (SELECT 1)", "", "err", "42601: subquery has too few columns", []]
+["SELECT a FROM rc WHERE (a, b) IN (SELECT 1)", "", "err", "42601: subquery has too few columns", []],
+["CREATE TABLE acg (a int)", "", "ok", [], []],
+["INSERT INTO acg VALUES (1), (2), (NULL)", "", "ok", [], []],
+["ALTER TABLE acg ADD COLUMN b int GENERATED ALWAYS AS (coalesce(a, 0) * 2) STORED NOT NULL", "", "ok", [], []],
+["ALTER TABLE acg ADD COLUMN c int GENERATED ALWAYS AS (a * 2) STORED NOT NULL", "", "err", "23502: column \"c\" of relation \"acg\" contains null values", []],
+["ALTER TABLE acg ADD COLUMN d int NOT NULL DEFAULT nullif(1, 1)", "", "err", "23502: column \"d\" of relation \"acg\" contains null values", []],
+["ALTER TABLE acg ADD COLUMN d int NOT NULL DEFAULT (random() * 0)::int", "", "ok", [], []],
+["ALTER TABLE acg ADD COLUMN e int NOT NULL", "", "err", "23502: column \"e\" of relation \"acg\" contains null values", []],
+["SELECT * FROM acg ORDER BY a", "", "ok", [[["num", "1"], ["num", "2"], ["num", "0"]], [["num", "2"], ["num", "4"], ["num", "0"]], [["NoneType", "None"], ["num", "0"], ["num", "0"]]], [23, 23, 23]],
+["DROP TABLE acg", "", "ok", [], []]
 ]}

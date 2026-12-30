@@ -633,14 +633,14 @@ pub(crate) fn call(name: &str, args: &[Bson], types: &[String], variadic: bool) 
         }
         "int4range_canonical" | "int8range_canonical" | "daterange_canonical" => {
             let ty = name.trim_end_matches("_canonical");
-            let r = crate::range::from_text(&text(&args[0]), ty)?;
+            let r = crate::range::of_value(&text(&args[0]), ty)?;
             Ok(Bson::String(crate::range::render(&r)))
         }
         // `range_merge(a, b)`: the smallest range holding both, gap or no gap.
         "range_merge" if args.len() == 2 => {
             let ty = types.first().map_or("", String::as_str);
-            let a = crate::range::from_text(&text(&args[0]), ty)?;
-            let b = crate::range::from_text(&text(&args[1]), ty)?;
+            let a = crate::range::of_value(&text(&args[0]), ty)?;
+            let b = crate::range::of_value(&text(&args[1]), ty)?;
             let element = crate::range::range_element(ty)
                 .map(|(e, _)| e)
                 .ok_or_else(|| Error::Unsupported(format!("range_merge over {ty}")))?;
@@ -651,7 +651,7 @@ pub(crate) fn call(name: &str, args: &[Bson], types: &[String], variadic: bool) 
         // `range_merge(multirange)`: the smallest range holding every member.
         "range_merge" => {
             let ty = types.first().map_or("", String::as_str);
-            let members = crate::range::multirange_from_text(&text(&args[0]), ty)?;
+            let members = crate::range::multirange_of_value(&text(&args[0]), ty)?;
             let merged = match (members.first(), members.last()) {
                 (Some(first), Some(last)) => crate::range::Range {
                     empty: false,
@@ -849,7 +849,7 @@ pub(crate) fn call(name: &str, args: &[Bson], types: &[String], variadic: bool) 
         }
         "multirange" => {
             let range_type = types.first().map_or("", String::as_str);
-            let range = crate::range::from_text(&text(&args[0]), range_type)?;
+            let range = crate::range::of_value(&text(&args[0]), range_type)?;
             Ok(Bson::String(crate::range::render_multirange(
                 &crate::range::normalise_multirange(vec![range], range_type)?,
             )))

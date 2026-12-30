@@ -128,10 +128,10 @@ impl PgHandler {
         &self,
         schema: &str,
     ) -> pgwire::error::PgWireResult<Vec<(&'static str, String)>> {
-        let prefix = format!("{schema}.");
+        let within = |key: &str| secantus_pgplan::schemas::split_key(key).0 == schema;
         let mut out: Vec<(&'static str, String)> = Vec::new();
         for (v, _) in self.views()? {
-            if v.starts_with(&prefix) {
+            if within(&v) {
                 out.push(("view", v));
             }
         }
@@ -139,12 +139,12 @@ impl PgHandler {
         // holds its rows.
         let matviews: Vec<String> = self.matviews()?.into_iter().map(|(m, _, _)| m).collect();
         for m in &matviews {
-            if m.starts_with(&prefix) {
+            if within(m) {
                 out.push(("materialized view", m.clone()));
             }
         }
         for t in self.all_table_defs()? {
-            if t.name.starts_with(&prefix) && !matviews.contains(&t.name) {
+            if within(&t.name) && !matviews.contains(&t.name) {
                 let kind = if secantus_pgplan::fdw::is_foreign(&t) {
                     "foreign table"
                 } else {
@@ -155,7 +155,7 @@ impl PgHandler {
         }
         for d in self.all_sequence_docs()? {
             if let Ok(id) = d.get_str("_id") {
-                if id.starts_with(&prefix) {
+                if within(id) {
                     out.push(("sequence", id.to_string()));
                 }
             }

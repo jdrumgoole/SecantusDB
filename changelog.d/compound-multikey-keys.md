@@ -23,7 +23,8 @@ documents that mongod accepts.
 
 #### Changed
 
-- **The store format is now 16.** A format-15 store is opened and its affected
+- **The store format is now 16** (17 in the release, which also changes the keys
+  of SQL timestamps). A format-15 store without SQL tables is opened and its affected
   indexes are corrected, once, before it serves anything; this reads every
   document of the collections concerned, in batches, so the memory it takes
   does not grow with the collection. A crash part-way runs it again. After

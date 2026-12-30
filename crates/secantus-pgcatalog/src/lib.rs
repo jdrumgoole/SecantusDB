@@ -75,6 +75,26 @@ pub fn composite_key_field(name: &str) -> String {
     format!("_id.{}", written_bpchar_field(name))
 }
 
+/// The hidden field beside a timestamp's `field` that keeps the microseconds
+/// its millisecond date cannot: `__us_<field>`. A key member's is a member of
+/// the key too (`_id.__us_<name>`), so two instants of one millisecond are
+/// two keys.
+pub const SUBMS_PREFIX: &str = "__us_";
+
+pub fn companion_field(field: &str) -> String {
+    match field.strip_prefix("_id.") {
+        Some(name) => format!("_id.{SUBMS_PREFIX}{name}"),
+        None => format!("{SUBMS_PREFIX}{field}"),
+    }
+}
+
+/// Whether `name` is a [`companion_field`].
+pub fn is_companion_field(name: &str) -> bool {
+    name.strip_prefix("_id.")
+        .unwrap_or(name)
+        .starts_with(SUBMS_PREFIX)
+}
+
 /// The `Column::extra` key of a column's declared array dimensions.
 pub const ATTNDIMS_KEY: &str = "attndims";
 
@@ -237,7 +257,16 @@ impl Column {
     /// Key this column by `key` (`_id`, or a composite key's `_id.<name>`)
     /// as a PRIMARY KEY column: an unsized `bpchar` takes the
     /// written-`bpchar` layout, any other column is stored in `key` itself.
+    /// A timestamp is keyed as a member even when it is the whole key: its
+    /// microseconds are a member beside it.
     pub fn set_key_field(&mut self, key: &str) {
+        let member;
+        let key = if key == "_id" && self.is_timestamp() {
+            member = composite_key_field(&self.name);
+            &member
+        } else {
+            key
+        };
         self.extra.remove(KEY_FIELD_KEY);
         self.field_override = if self.takes_written_bpchar_key() {
             if key != "_id" {
@@ -289,6 +318,14 @@ impl Column {
     /// its name (`written_bpchar_field`; RP-1583).
     pub fn takes_written_bpchar_key(&self) -> bool {
         self.pg_type == "bpchar" && self.typmod <= 4
+    }
+
+    /// Whether this column's values are a date and its [`companion_field`].
+    pub fn is_timestamp(&self) -> bool {
+        matches!(
+            self.pg_type.trim_start_matches("pg_catalog."),
+            "timestamp" | "timestamptz"
+        )
     }
 
     pub fn field(&self) -> String {
@@ -721,9 +758,12 @@ pub fn system_columns() -> Vec<Column> {
 
 impl TableDef {
     /// Whether a row of this table needs `derive_bpchar_keys`: it has a
-    /// `bpchar` PRIMARY KEY column.
+    /// `bpchar` PRIMARY KEY column, or a timestamp's, whose microseconds are
+    /// in the key.
     pub fn has_bpchar_key(&self) -> bool {
-        self.columns.iter().any(|c| c.pk && c.pg_type == "bpchar")
+        self.columns.iter().any(|c| {
+            (c.pk && c.pg_type == "bpchar") || (c.is_timestamp() && c.is_composite_key_member())
+        })
     }
 
     /// Whether `derive_bpchar_keys` may change a row of this table: it has a
@@ -771,12 +811,18 @@ impl TableDef {
     /// Put a composite primary key's `_id.<name>` fields in TABLE-column
     /// order, so the `_id` subdocument they become on write is the same
     /// document however the statement listed its columns: two that differ
-    /// only in field order are different keys.
+    /// only in field order are different keys. A timestamp is followed by its
+    /// microseconds, 0 for none: every row's key has the same members.
     pub fn canonical_key_order(&self, d: &mut Document) {
         for c in self.columns.iter().filter(|c| c.is_composite_key_member()) {
             let f = c.key_field();
+            let companion = companion_field(&f);
+            let rest = d.remove(&companion);
             if let Some(v) = d.remove(&f) {
                 d.insert(f, v);
+                if c.is_timestamp() {
+                    d.insert(companion, rest.unwrap_or(Bson::Int32(0)));
+                }
             }
         }
     }
