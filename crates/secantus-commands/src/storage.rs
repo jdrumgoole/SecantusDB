@@ -154,7 +154,9 @@ pub struct IndexEntry {
 pub struct IndexKeyRow {
     /// The index key of the entry's values with its end byte, no RecordId.
     pub key: Vec<u8>,
-    /// The values; a collated index's strings are the collation's sort keys.
+    /// The values as mongod reads them back, which for one number is another
+    /// one ([`secantus_core::index_key::misread`]); a collated index's strings
+    /// are the collation's sort keys.
     pub values: Vec<Bson>,
     pub rid: RecordId,
     /// The whole table key: where a read goes on from.

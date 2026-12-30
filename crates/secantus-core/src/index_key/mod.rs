@@ -16,6 +16,7 @@ pub(crate) mod note;
 pub(crate) mod number;
 pub(crate) mod raw;
 mod read;
+mod read_back;
 mod record_id;
 mod write;
 
@@ -28,6 +29,7 @@ use std::fmt;
 
 pub use note::note_len;
 pub use read::{fields_len, read_fields};
+pub use read_back::misread;
 pub use record_id::{read_number_id, split_bytes_id, split_number_id};
 pub use write::{class_byte, KeyWriter};
 

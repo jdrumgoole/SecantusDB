@@ -5,7 +5,7 @@ change stream say about it comes from comparing the two documents. For about
 one in ten changes, mostly ones that drop a field, this server logged a
 replacement where mongod logs a description, or a description with other
 fields in it. The comparison is new and gave mongod 8.2.11's answer for each
-of 3,433 updates run on both.
+of 3,433 such changes run on both.
 
 The code that writes and reads index keys, walks a document's arrays for its
 keys, and reads a resume token is new too. For ordinary values the keys are

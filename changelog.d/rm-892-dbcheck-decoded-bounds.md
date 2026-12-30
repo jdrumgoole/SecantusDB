@@ -2,8 +2,8 @@
 
 `extraIndexKeysCheck` reads each batch's keys twice. mongod makes the second
 read's bounds from the batch's decoded keys, which are not always the keys
-the first read found: a `Decimal128` between 2**53 and 2**55 with a fraction
-can decode as another number. The batch's MD5 then covers other keys, or
+the first read found: a `Decimal128` of 2**53 + 1 with a fraction is
+read back one lower. The batch's MD5 then covers other keys, or
 none. This server used the keys themselves as the bounds.
 
 #### Fixed

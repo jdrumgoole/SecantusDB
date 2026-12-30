@@ -1540,7 +1540,7 @@ pub struct IndexRow {
 pub struct IndexKeyRow {
     /// The index key of the entry's values with its end byte, no RecordId.
     pub key: Vec<u8>,
-    /// The values, as the index key and its type note hold them (a collated
+    /// The values as mongod reads them back from the key (`misread`; a collated
     /// index's strings are the collation's sort keys).
     pub values: Vec<Bson>,
     pub rid: RecordId,
@@ -22841,6 +22841,10 @@ impl Storage {
                     })?;
                     (key.to_vec(), values, rid)
                 };
+                let values = values
+                    .into_iter()
+                    .map(|v| index_key::misread(&v).unwrap_or(v))
+                    .collect();
                 keys.push(IndexKeyRow {
                     key,
                     values,

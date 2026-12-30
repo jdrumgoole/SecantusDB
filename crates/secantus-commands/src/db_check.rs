@@ -1773,8 +1773,8 @@ impl CheckedIndex {
 
     /// The bound the hash read makes of a key: its decoded values written
     /// again, as a key prefix. As in mongod 8.2.11 this is not always
-    /// the key read: a `Decimal128` between 2**53 and 2**55 with a fraction
-    /// can decode as another number (RM-892). A collated string is the
+    /// the key read: 2**53 + 1 with a fraction is read back one lower
+    /// (RM-892). A collated string is the
     /// collator's sort key already.
     fn decoded_bound(&self, key: &IndexKeyRow) -> Result<Vec<u8>, CommandError> {
         key_prefix(
