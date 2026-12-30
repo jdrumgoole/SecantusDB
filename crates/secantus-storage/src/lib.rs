@@ -24303,14 +24303,17 @@ impl Storage {
             }
         }
         let indexes = self.read_planner_indexes(db, coll)?;
-        if let Some(generation) = generation {
+        // A collection that is not there has none, not even `_id_`; it is not
+        // kept, or a client naming ever new ones would grow the cache.
+        if let Some(generation) = generation.filter(|_| !indexes.is_empty()) {
             if planner_settled() == Some(generation) {
                 let mut cache = self
                     .planner_cache
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                // One generation's answers at a time.
-                if cache.values().any(|(g, _)| *g != generation) {
+                // One generation's answers at a time: all in it are of the
+                // one the first is of.
+                if cache.values().next().is_some_and(|(g, _)| *g != generation) {
                     cache.clear();
                 }
                 cache.insert(
