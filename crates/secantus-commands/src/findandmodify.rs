@@ -486,6 +486,14 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                 .get("validator")
                 .and_then(Bson::as_document)
                 .cloned()
+                .or_else(|| {
+                    crate::ts_buckets::validator_of(
+                        storage,
+                        crate::ts_buckets::lax(ctx),
+                        &ctx.db_name,
+                        &coll,
+                    )
+                })
         }
     };
 
@@ -828,20 +836,17 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
                     .cloned()
                     .unwrap_or_default();
                 if let Ok(post) = secantus_core::update::apply_update(&matched_doc, &upd, false) {
-                    // A validator no interrupt reaches (RM-313).
-                    let _opaque = secantus_core::deadline::opaque();
-                    if !secantus_core::query::matches(&post, v, &Vars::new(), None).unwrap_or(true)
-                    {
+                    if let Some((errmsg, info)) = crate::crud::validation_failure(v, &post) {
                         return Ok(doc! {
                             "ok": 0.0,
                             "errmsg": crate::util::exec_wrapped(
-                                "Document failed validation".into(),
+                                errmsg,
                                 true,
                                 "findAndModify",
                             ),
                             "code": 121,
                             "codeName": "DocumentValidationFailure",
-                            "errInfo": crate::crud::validation_error_info(v, &post),
+                            "errInfo": info,
                         });
                     }
                 }
@@ -1057,7 +1062,12 @@ fn storage_err_reply(e: StorageError, validator: Option<&Document>) -> Document 
             )
             .into_reply();
             if let Some(v) = validator {
-                r.insert("errInfo", crate::crud::validation_error_info(v, &failing));
+                let (errmsg, info) = crate::crud::validation_report(v, &failing);
+                r.insert(
+                    "errmsg",
+                    crate::util::exec_wrapped(errmsg, true, "findAndModify"),
+                );
+                r.insert("errInfo", info);
             }
             r
         }

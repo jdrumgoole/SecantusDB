@@ -863,7 +863,23 @@ pub fn statement_chain(doc: &bson::Document, db: &str) -> Vec<(Resource, Mode)> 
     }
     if name == "renameCollection" {
         if let Ok(to) = doc.get_str("to") {
-            chain.push((Resource::Collection(to.to_string()), X));
+            // The target's database is locked too when it is another, and
+            // each pair in one order whichever way the rename goes, as
+            // mongod orders its two collection locks: renames of `a` to `b`
+            // and of `b` to `a` each took the first and waited for the
+            // other's, for ever (#2075).
+            let to_db = Resource::Database(to.split('.').next().unwrap_or(db).to_string());
+            let to = Resource::Collection(to.to_string());
+            for (resource, mode) in [(to_db, db_mode), (to, X)] {
+                if !chain.iter().any(|(held, _)| *held == resource) {
+                    chain.push((resource, mode));
+                }
+            }
+            chain[1..].sort_by_key(|(resource, _)| match resource {
+                Resource::Database(name) => (0, name.clone()),
+                Resource::Collection(name) => (1, name.clone()),
+                _ => (2, String::new()),
+            });
         }
     }
     chain
@@ -3099,6 +3115,19 @@ mod tests {
     /// `fsync: {lock: true}` holds the global lock in S: a read's IS is
     /// granted, a write's IX waits until the last of the nested locks is
     /// released, and an unlock with none held is refused.
+    /// Renames in opposite directions waited for each other (#2075).
+    #[test]
+    fn a_rename_locks_its_two_names_in_one_order() {
+        let chain = |from: &str, to: &str| {
+            statement_chain(&bson::doc! {"renameCollection": from, "to": to}, "admin")
+        };
+        assert_eq!(chain("t.x", "t.y"), chain("t.y", "t.x"));
+        assert_eq!(chain("a.z", "b.c"), chain("b.c", "a.z"));
+        assert_eq!(chain("t.x", "t.y").len(), 4);
+        assert_eq!(chain("a.z", "b.c").len(), 5);
+        assert_eq!(chain("t.x", "t.x").len(), 3);
+    }
+
     #[test]
     fn an_fsync_lock_holds_writes_until_the_last_unlock() {
         let lm = std::sync::Arc::new(LockManager::new());

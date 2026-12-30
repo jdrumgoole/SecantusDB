@@ -1312,6 +1312,12 @@ impl CursorRegistry {
             .map(Bson::Document)
     }
 
+    /// The namespace a live cursor names.
+    pub fn namespace_of(&self, cursor_id: i64) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cursors.get(&cursor_id).map(|e| e.namespace.clone())
+    }
+
     /// The session that opened a live cursor: `None` when there is no such
     /// cursor, `Some(None)` when it was opened outside any session.
     pub fn owner(&self, cursor_id: i64) -> Option<Option<CursorOwner>> {

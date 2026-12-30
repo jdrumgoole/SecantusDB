@@ -118,6 +118,12 @@ enum Outcome {
 
 /// `applyOps`.
 pub fn apply_ops(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    apply_list(doc, false, ctx)
+}
+
+/// The entries of an `applyOps` command, or of an `applyOps` entry in one
+/// (`nested`), whose namespaces are read only as each is applied.
+fn apply_list(doc: &Document, nested: bool, ctx: &mut CommandContext) -> HandlerResult {
     let entries = match doc.get("applyOps") {
         Some(Bson::Array(a)) => a,
         Some(other) => {
@@ -149,7 +155,7 @@ pub fn apply_ops(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 ),
             ));
         };
-        check_entry_shape(entry, i)?;
+        check_entry_shape(entry, i, nested)?;
         parsed.push(entry);
     }
     let bypass_validation = doc
@@ -237,7 +243,7 @@ fn check_command_options(doc: &Document) -> Result<(), CommandError> {
 }
 
 /// What mongod reads of each entry before it applies any.
-fn check_entry_shape(entry: &Document, i: usize) -> Result<(), CommandError> {
+fn check_entry_shape(entry: &Document, i: usize, nested: bool) -> Result<(), CommandError> {
     let op = match entry.get("op") {
         Some(Bson::String(s)) => s.as_str(),
         Some(other) => {
@@ -267,6 +273,12 @@ fn check_entry_shape(entry: &Document, i: usize) -> Result<(), CommandError> {
             ))
         }
     };
+    // A NUL in a name reached the storage engine, which panicked.
+    if !nested {
+        if let Some(e) = crate::nul_in_namespace("collection name", ns) {
+            return Err(error(20, e.errmsg));
+        }
+    }
     if op != "n" && !ns.contains('.') {
         return Err(error(73, format!("invalid ns: {ns}")));
     }
@@ -349,6 +361,9 @@ fn apply_entry(
         }
     };
     let ns = entry.get_str("ns").unwrap_or("");
+    if let Some(e) = crate::nul_in_namespace("collection name", ns) {
+        return Err(e);
+    }
     let (db, coll) = split_ns(ns);
     if op == "c" {
         return apply_command(db, o, ctx);
@@ -395,8 +410,21 @@ fn apply_entry(
     let validator = if bypass_validation {
         None
     } else {
-        collection_validator(storage.as_ref(), db, coll)
+        collection_validator(storage.as_ref(), db, coll).or_else(|| {
+            let lax = crate::ts_buckets::lax(ctx);
+            crate::ts_buckets::validator_of(storage.as_ref(), lax, db, coll)
+        })
     };
+    // The bucket catalog hears of a bucket written by hand.
+    if let Some(id) = entry
+        .get_document("o2")
+        .ok()
+        .and_then(|o2| o2.get("_id"))
+        .or_else(|| o.get("_id"))
+    {
+        let written = doc! {"query": {"_id": id.clone()}};
+        crate::ts_bucket_ns::note_write(storage.as_ref(), db, coll, "findAndModify", &written);
+    }
     match op {
         "i" => {
             if !exists {
@@ -483,16 +511,8 @@ fn apply_entry(
             // changes, so the write is logged as an update of those fields.
             if let (Some(diff), true) = (diff, exists_doc) {
                 if let Some(v) = &validator {
-                    let _opaque = secantus_core::deadline::opaque();
-                    if !secantus_core::query::matches(
-                        &post,
-                        v,
-                        &secantus_core::vars::Vars::new(),
-                        None,
-                    )
-                    .unwrap_or(true)
-                    {
-                        return Ok(Outcome::NotApplied);
+                    if let Some(refusal) = crate::crud::validation_failure(v, &post) {
+                        return Err(invalid_update(refusal));
                     }
                 }
                 let update = diff_as_update(diff, &post);
@@ -542,6 +562,14 @@ fn is_timeseries(storage: &dyn crate::Storage, db: &str, coll: &str) -> bool {
         .is_ok_and(|o| o.contains_key("timeseries"))
 }
 
+/// An `u` entry whose document fails the validator ends the command, where an
+/// `i` entry's is only left unapplied (measured 8.2.12, 2026-12-29).
+fn invalid_update((errmsg, info): (String, Document)) -> CommandError {
+    let mut e = error(121, errmsg);
+    e.extra = Some(Box::new(doc! {"errInfo": info}));
+    e
+}
+
 /// The collection's validator, when it is enforced on inserts.
 fn collection_validator(storage: &dyn crate::Storage, db: &str, coll: &str) -> Option<Document> {
     let opts = storage.get_collection_options(db, coll).ok()?;
@@ -582,12 +610,11 @@ fn write_document(
     insert_entry: bool,
 ) -> Result<Outcome, CommandError> {
     if let Some(v) = validator {
-        // A validator no interrupt reaches (RM-313).
-        let _opaque = secantus_core::deadline::opaque();
-        if !secantus_core::query::matches(&doc, v, &secantus_core::vars::Vars::new(), None)
-            .unwrap_or(true)
-        {
-            return Ok(Outcome::NotApplied);
+        if let Some(refusal) = crate::crud::validation_failure(v, &doc) {
+            if insert_entry {
+                return Ok(Outcome::NotApplied);
+            }
+            return Err(invalid_update(refusal));
         }
     }
     let filter = doc! {"_id": id.clone()};
@@ -661,7 +688,7 @@ fn apply_command(
         ));
     }
     if name == "applyOps" {
-        let reply = apply_ops(o, ctx)?;
+        let reply = apply_list(o, true, ctx)?;
         if reply.get("ok").and_then(crate::util::as_i64) == Some(1) {
             return Ok(Outcome::Applied);
         }
@@ -691,6 +718,14 @@ fn apply_command(
             115,
             format!("applyOps of a '{name}' command is not supported"),
         ));
+    }
+    let named = [o.get_str(name), o.get_str("to")];
+    if let Some(e) = named
+        .into_iter()
+        .flatten()
+        .find_map(|n| crate::nul_in_namespace("collection name", n))
+    {
+        return Err(e);
     }
     let (command_db, command) = match name {
         "renameCollection" => ("admin", rename_moving_target_aside(o, ctx)?),

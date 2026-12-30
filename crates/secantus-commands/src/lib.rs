@@ -909,7 +909,7 @@ fn lookup(name: &str) -> Option<Handler> {
         "setClusterParameter" => cluster_params::set_cluster_parameter,
         "invalidateUserCache" => misc_admin::invalidate_user_cache,
         "replSetGetRBID" => misc_admin::repl_set_get_rbid,
-        "replSetFreeze" => misc_admin::repl_set_freeze,
+        "replSetFreeze" => stepdown::replset_freeze,
         "replSetMaintenance" => misc_admin::repl_set_maintenance,
         "dropConnections" => misc_admin::drop_connections,
         "setUserWriteBlockMode" => misc_admin::set_user_write_block_mode,
@@ -2047,7 +2047,7 @@ fn dispatch_inner(
     if let Some(e) = login_refusal(name, ctx) {
         return e.into_reply();
     }
-    if let Ok(coll) = doc.get_str(name) {
+    if let (Ok(coll), true) = (doc.get_str(name), !names::names_a_principal(name)) {
         if let Some(e) = nul_in_namespace("collection name", coll) {
             return e.into_reply();
         }
@@ -2283,7 +2283,16 @@ fn dispatch_inner(
             // A time-series bucket namespace and a view answer here.
             // (A statement of a transaction is refused inside it, in
             // `session`, because the refusal aborts the transaction.)
-            if doc.get("autocommit") != Some(&Bson::Boolean(false)) {
+            if doc.get("autocommit") == Some(&Bson::Boolean(false)) {
+                if let (Some(storage), Ok(coll)) = (ctx.storage.clone(), doc.get_str(name)) {
+                    if matches!(
+                        name,
+                        "update" | "delete" | "findAndModify" | "findandmodify"
+                    ) {
+                        ts_bucket_ns::note_write(storage.as_ref(), &ctx.db_name, coll, name, doc);
+                    }
+                }
+            } else {
                 // `system.buckets.<name>` of a time-series collection.
                 if let Some(reply) = ts_bucket_ns::intercept(name, doc, ctx) {
                     // An `insert` into the buckets ran, and mongod 8.2.11
@@ -3247,7 +3256,9 @@ fn finish_txn_statement(
     result: &mut Document,
 ) {
     let ok = result.ok_number().unwrap_or(0.0) == 1.0;
-    let failed = !ok || result.contains_key("writeErrors");
+    // A `bulkWrite` counts its failed operations, and lists them in its cursor.
+    let failed =
+        !ok || result.contains_key("writeErrors") || util::as_i64_field(result, "nErrors") > 0;
     if !failed {
         return;
     }

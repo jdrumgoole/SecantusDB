@@ -431,6 +431,11 @@ pub fn parse_action(words: &[String]) -> Result<Action, String> {
     };
     let dry_run = rest.iter().any(|w| w == "--dry-run");
     let rest: Vec<String> = rest.iter().filter(|w| *w != "--dry-run").cloned().collect();
+    // A systemd unit is read line by line: a newline in a word would end the
+    // command and start a directive of its own (#2948).
+    if let Some(word) = rest.iter().find(|w| w.contains(char::is_control)) {
+        return Err(format!("a control character in {word:?}"));
+    }
     match verb.as_str() {
         "--help" | "-h" | "help" => Ok(Action::Help),
         "install" => {
@@ -2259,6 +2264,10 @@ mod tests {
         assert!(parse_action(&words(&["install", "--port", "x"])).is_err());
         assert!(parse_action(&words(&["install", "--bogus"])).is_err());
         assert!(parse_action(&words(&["install", "--repair"])).is_err());
+        for path in ["/d\nExecStartPre=/bin/true", "/d\r", "/d\0", "/d\u{7f}"] {
+            let refused = parse_action(&words(&["install", "--storage-path", path]));
+            assert!(refused.unwrap_err().starts_with("a control character"));
+        }
         assert!(parse_action(&words(&["install", "--help"])).is_err());
         assert!(parse_action(&words(&["status", "--port", "1"])).is_err());
         assert!(parse_action(&words(&["status", "--dry-run"])).is_err());

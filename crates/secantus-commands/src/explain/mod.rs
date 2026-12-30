@@ -328,7 +328,8 @@ pub(crate) fn plans_table_scan(
         return Ok(None);
     };
     let canonical = parsed::parsed_query_under(filter, collation);
-    let implies = |partial: &Document| storage.query_implies_partial(filter, partial);
+    let implies =
+        plan::answered_once(|partial: &Document| storage.query_implies_partial(filter, partial));
     let q = Query {
         canonical: &canonical,
         sort: sort.filter(|s| order::plain_sort(s)),
@@ -422,8 +423,9 @@ pub(crate) fn bucket_access(
     // 2026-11-26: `v < 3000, v > 5` is an index scan beside a partial
     // filter of `v > 5`).
     let as_query = as_comparisons(bucket_filter);
-    let implies =
-        |partial: &Document| storage.query_implies_partial(&as_query, &as_comparisons(partial));
+    let implies = plan::answered_once(|partial: &Document| {
+        storage.query_implies_partial(&as_query, &as_comparisons(partial))
+    });
     let q = Query {
         canonical: &canonical,
         sort: None,
@@ -1213,7 +1215,8 @@ fn plan_for(
             }),
         ));
     }
-    let implies = |partial: &Document| storage.query_implies_partial(&s.filter, partial);
+    let implies =
+        plan::answered_once(|partial: &Document| storage.query_implies_partial(&s.filter, partial));
     let hint = resolve_hint(s.hint.as_ref(), &t.catalog).map_err(|e| {
         if e.code == 2 {
             hint_refusal(&ns, s)
@@ -1505,7 +1508,8 @@ fn cache_key_of(
     pipeline: &[Document],
 ) -> Option<cache_key::CacheKey> {
     let full = catalog(storage, db, &s.coll, None).ok()?;
-    let implies = |partial: &Document| storage.query_implies_partial(&s.filter, partial);
+    let implies =
+        plan::answered_once(|partial: &Document| storage.query_implies_partial(&s.filter, partial));
     let sbe = front_runs_in_sbe(storage, db, s, collation, pipeline);
     let group = s.distinct_group.as_ref();
     let (projection, distinct) = match &s.kind {
@@ -1732,7 +1736,8 @@ pub(crate) fn distinct_group_read(
     }
     let catalog = catalog(storage, db, coll, None)?;
     let canonical = parsed::parsed_query_under(&s.filter, collation);
-    let implied = |partial: &Document| storage.query_implies_partial(&s.filter, partial);
+    let implied =
+        plan::answered_once(|partial: &Document| storage.query_implies_partial(&s.filter, partial));
     let planned = distinct_group_with(&s, collation, &catalog, None, None, |asked| {
         hinted_distinct(asked, &canonical, collation, &catalog, &implied)
     });
@@ -1832,6 +1837,7 @@ pub(crate) fn distinct_group_read(
         .cloned()
         .map(Bson::Document)
         .collect();
+    drop(implied);
     Ok(Some(DistinctGroupRead {
         plan,
         root,
@@ -3036,6 +3042,22 @@ struct Request {
 fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> HandlerResult {
     let s = &r.shape;
     let db = ctx.db_name.clone();
+    crate::timeseries::check_dates(ctx.storage()?, &db, &s.coll, &s.filter).map_err(|mut e| {
+        // A delete's filter is no pipeline's.
+        if matches!(s.kind, Kind::Delete { .. }) {
+            if let Some((_, bare)) = e.errmsg.split_once(" :: caused by :: ") {
+                e.errmsg = bare.to_string();
+            }
+        }
+        e
+    })?;
+    for join in &r.pipeline {
+        for name in ["$lookup", "$graphLookup"] {
+            if let Ok(spec) = join.get_document(name) {
+                crate::timeseries::check_join_dates(ctx.storage()?, &db, spec)?;
+            }
+        }
+    }
     let ns = format!("{db}.{}", s.coll);
     let wanted = verbosity != Verbosity::QueryPlanner;
     let source = Bson::String(s.coll.clone());
@@ -5666,6 +5688,7 @@ fn through_view(
 ) -> Result<Request, CommandError> {
     let storage = ctx.storage()?;
     let mut base = s.coll.clone();
+    let written = own.len();
     let mut pipeline = own;
     let mut collation = doc! { "locale": "simple" };
     for _ in 0..20 {
@@ -5690,6 +5713,9 @@ fn through_view(
     shape.hint = s.hint.clone();
     shape.options = s.options.clone();
     let stages: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
+    crate::pipeline_limits::check_written(stages.len() - written)?;
+    crate::pipeline_limits::check_views(storage, &ctx.db_name, &stages)?;
+    crate::pipeline_limits::check_parsed(&stages)?;
     let pipeline: Vec<Document> = hoist::hoist_matches(&shape::desugared(&stages))
         .into_iter()
         .filter_map(|b| match b {
@@ -6006,6 +6032,9 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     };
     if matches!(name.as_str(), "count" | "aggregate") {
         note_views(ctx);
+    }
+    if let (Ok(storage), Ok(pipeline)) = (ctx.storage(), inner.get_array("pipeline")) {
+        crate::pipeline_limits::check_views(storage, &db, pipeline)?;
     }
 
     let lowered = name.to_ascii_lowercase();

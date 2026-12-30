@@ -60,17 +60,43 @@ def _manifest(stage: Path, directory: str) -> tuple[str, str]:
     return package["name"], package["version"]
 
 
-def published(name: str, version: str) -> bool:
+#: The crate whose owners own every other: a name of ours that somebody else
+#: registered first is theirs, whatever version it holds.
+ANCHOR = "secantus-mdb"
+
+
+def _crates_io(path: str) -> dict | None:
+    """crates.io's answer, or None when there is no such thing."""
     req = urllib.request.Request(
-        f"https://crates.io/api/v1/crates/{name}/{version}", headers={"User-Agent": UA}
+        f"https://crates.io/api/v1/crates/{path}", headers={"User-Agent": UA}
     )
     try:
         with urllib.request.urlopen(req) as r:
-            return json.load(r).get("version", {}).get("num") == version
+            return json.load(r)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return False
+            return None
         raise
+
+
+def _owners(name: str) -> set[tuple[str, int]]:
+    users = (_crates_io(f"{name}/owners") or {}).get("users", [])
+    return {(user["kind"], user["id"]) for user in users}
+
+
+def published(name: str, version: str) -> bool:
+    """Whether crates.io has this version, and it is ours. A version somebody
+    else published under one of our names stops the run: skipped as done, the
+    crates after it would be built on it (#2607)."""
+    answer = _crates_io(f"{name}/{version}")
+    if answer is None or answer.get("version", {}).get("num") != version:
+        return False
+    if not _owners(name) & _owners(ANCHOR):
+        raise SystemExit(
+            f"{name} {version} is on crates.io, but no owner of {ANCHOR} owns it: "
+            "nothing more was published"
+        )
+    return True
 
 
 def main() -> int:

@@ -123,7 +123,7 @@ pub(crate) fn finish(
     name: &str,
     doc: &Document,
     reply: &mut Document,
-    ctx: &CommandContext,
+    ctx: &mut CommandContext,
     client_wc: Option<&Document>,
     default_wc: Option<&Document>,
 ) {
@@ -209,6 +209,19 @@ pub(crate) fn finish(
             "find" | "aggregate" | "count" | "distinct" | "getMore"
         )
     {
+        // The documents it had read, which `ctx` holds beside the reply, and
+        // the cursor over the rest go with the reply they were for: an error
+        // has no `cursor` to send them in.
+        ctx.pending_batch = None;
+        let opened = reply
+            .get_document("cursor")
+            .ok()
+            .and_then(|c| c.get("id"))
+            .and_then(crate::util::as_i64)
+            .filter(|id| *id != 0);
+        if let (Some(id), Ok(cursors)) = (opened, ctx.cursors()) {
+            cursors.kill(&[id]);
+        }
         let (code, code_name, _) = error_of(killed);
         let mut out = doc! {
             "ok": 0.0,

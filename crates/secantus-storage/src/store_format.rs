@@ -18,6 +18,7 @@
 //! mongod ignores the file. A store without it but with `storage.bson` was
 //! written by mongod.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -29,7 +30,16 @@ use crate::{Result, StorageError};
 /// The layout version this build writes and reads. Every change to the
 /// on-disk layout moves it on (each phase of the storage-model plan does),
 /// and a store at any other version is refused.
-pub const STORE_FORMAT_VERSION: u32 = 16;
+///
+/// 16: a compound index's keys are mongod's (fields of one array element by
+/// element). 17: a PostgreSQL timestamp's key has its microseconds. A store in
+/// format 15 or 16 is read, and its indexes re-keyed as it opens
+/// ([`StoreKind::Upgrade`]), unless it holds SQL tables: it is then refused.
+pub const STORE_FORMAT_VERSION: u32 = 17;
+
+/// The earliest version this build opens: from it on the layout is this one's,
+/// and without SQL tables only index entries differ.
+pub const REKEYED_FORMAT_VERSION: u32 = 15;
 
 /// The file holding [`STORE_FORMAT_VERSION`] in a SecantusDB-written store.
 pub const FORMAT_FILE: &str = "secantus.format";
@@ -70,6 +80,9 @@ pub enum StoreKind {
     Created,
     /// A store this build wrote, at [`STORE_FORMAT_VERSION`].
     Current,
+    /// A store a build from [`REKEYED_FORMAT_VERSION`] on wrote. The open re-keys
+    /// its indexes and then [`mark_opened`] moves it on.
+    Upgrade,
     /// A store mongod wrote (`storage.bson`, no [`FORMAT_FILE`]) holding
     /// nothing [`catalog_findings`] refuses, or one whose log needs
     /// recovery first (a killed mongod), which is checked once WiredTiger
@@ -136,6 +149,10 @@ pub fn prepare(home: &Path) -> Result<StoreKind> {
         Ok(STORE_FORMAT_VERSION) => {
             fs::create_dir_all(home.join(JOURNAL_DIR)).map_err(|e| io_error(home, e))?;
             Ok(StoreKind::Current)
+        }
+        Ok(REKEYED_FORMAT_VERSION..STORE_FORMAT_VERSION) => {
+            fs::create_dir_all(home.join(JOURNAL_DIR)).map_err(|e| io_error(home, e))?;
+            Ok(StoreKind::Upgrade)
         }
         Ok(other) => Err(StorageError::Internal(format!(
             "the store at {} is in SecantusDB store format {other}; this build reads \
@@ -250,8 +267,9 @@ pub(crate) fn written_by_mongod_since(home: &Path, findings: &[String]) -> Stora
     ))
 }
 
-/// Write [`FORMAT_FILE`] into a store mongod wrote, once this server has
-/// opened it: from then on it is a store of this format.
+/// Write [`FORMAT_FILE`] into a store mongod wrote, or one of
+/// [`REKEYED_FORMAT_VERSION`], once this server has opened it: from then on
+/// it is a store of this format.
 pub fn mark_opened(home: &Path) -> Result<()> {
     write_atomically(
         &home.join(FORMAT_FILE),
@@ -347,6 +365,22 @@ pub(crate) fn catalog_findings(session: &secantus_wt::Session) -> Result<Vec<Str
     catalog_findings_after(session, &crate::adopt::Replayed::default())
 }
 
+/// Whether `ident` is one mongod gives a table of `kind`, `collection` or
+/// `index`: `<kind>-<unique>`, in a directory of its database's under
+/// `directoryPerDB`, or `<kind>/<unique>` under `directoryForIndexes`. A row
+/// that names another table, the catalog itself for one, had the server read
+/// and write that table as the collection (#2960).
+fn is_table_of(ident: &str, kind: &str) -> bool {
+    let mut parts = ident.rsplit('/');
+    let last = parts.next().unwrap_or("");
+    let unique = match last.strip_prefix(kind).and_then(|r| r.strip_prefix('-')) {
+        Some(unique) => unique,
+        None if parts.next() == Some(kind) => last,
+        None => return false,
+    };
+    !unique.is_empty() && !ident.contains(['\0', ':', '\\']) && !ident.contains("..")
+}
+
 /// [`catalog_findings`] of the catalog as crash recovery's replay leaves it:
 /// an index or collection an oplog entry after the recovery point drops is
 /// not judged, as mongod's restart replays the drop before it serves
@@ -357,6 +391,7 @@ pub(crate) fn catalog_findings_after(
 ) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut idents: Vec<(String, String)> = Vec::new();
+    let mut named: HashSet<String> = HashSet::new();
     let cur = session.open_cursor("table:_mdb_catalog", None)?;
     let mut more = cur.next()?;
     while more {
@@ -368,7 +403,25 @@ pub(crate) fn catalog_findings_after(
         };
         let ns = md.get_str("ns").unwrap_or("").to_string();
         if let Ok(ident) = entry.get_str("ident") {
-            idents.push((ns.clone(), ident.to_string()));
+            if !is_table_of(ident, "collection") {
+                out.push(format!("{ns}'s table {ident:?}, which is no collection's"));
+            } else if !named.insert(ident.to_string()) {
+                out.push(format!("{ns}'s table {ident:?}, which is another's too"));
+            } else {
+                idents.push((ns.clone(), ident.to_string()));
+            }
+        }
+        for (name, ident) in entry.get_document("idxIdent").into_iter().flatten() {
+            let ident = ident.as_str().unwrap_or("");
+            if !is_table_of(ident, "index") {
+                out.push(format!(
+                    "{ns}'s index {name}'s table {ident:?}, which is no index's"
+                ));
+            } else if !named.insert(ident.to_string()) {
+                out.push(format!(
+                    "{ns}'s index {name}'s table {ident:?}, which is another's too"
+                ));
+            }
         }
         if replayed.drops_collection(&ns) {
             continue;
@@ -519,6 +572,78 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// mongod does not start on a catalog row that names another table; this
+    /// server took the catalog itself for the collection (#2960).
+    #[test]
+    fn a_row_that_names_another_table_is_a_finding() {
+        let home = std::env::temp_dir().join(format!("secantus-idents-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let conn = secantus_wt::Connection::open(&home.to_string_lossy(), "create").unwrap();
+        let session = conn.open_session().unwrap();
+        session
+            .create("table:_mdb_catalog", "key_format=q,value_format=u")
+            .unwrap();
+        let cur = session.open_cursor("table:_mdb_catalog", None).unwrap();
+        for (key, (coll, ident, index)) in [
+            ("good", "collection-1", "index-1"),
+            ("the_catalog", "_mdb_catalog", "index-2"),
+            ("shared", "collection-1", "index-3"),
+            ("bad_index", "collection-4", "sizeStorer"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ns = format!("app.{coll}");
+            let row = bson::doc! {
+                "md": {"ns": &ns, "options": {}, "indexes": []},
+                "idxIdent": {"_id_": index}, "ns": &ns, "ident": ident,
+            };
+            cur.set_key_q(key as i64 + 1);
+            cur.set_value_u(&bson::to_vec(&row).unwrap());
+            cur.insert().unwrap();
+        }
+        drop(cur);
+        assert_eq!(
+            catalog_findings(&session).unwrap(),
+            [
+                "app.the_catalog's table \"_mdb_catalog\", which is no collection's",
+                "app.shared's table \"collection-1\", which is another's too",
+                "app.bad_index's index _id_'s table \"sizeStorer\", which is no index's",
+            ]
+        );
+        drop(session);
+        drop(conn);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn only_a_collections_table_is_a_collections() {
+        for ident in [
+            "collection-0-12",
+            "collection-6f1e",
+            "db/collection-1",
+            "collection/7-8",
+            "db/collection/7-8",
+        ] {
+            assert!(is_table_of(ident, "collection"), "{ident}");
+            assert!(!is_table_of(ident, "index"), "{ident}");
+        }
+        for ident in [
+            "_mdb_catalog",
+            "sizeStorer",
+            "secantus_docs",
+            "",
+            "collection-",
+            "index-1",
+            "x/_mdb_catalog",
+            "../collection-1",
+            "collection-1\0",
+        ] {
+            assert!(!is_table_of(ident, "collection"), "{ident}");
+        }
+    }
+
     #[test]
     fn storage_bson_is_mongods() {
         // 114 bytes, as mongod 8.2.11 writes it (phase 0b fixture).
@@ -603,7 +728,15 @@ mod tests {
     }
 
     #[test]
-    fn the_previous_layouts_are_refused_and_this_one_is_format_16() {
+    fn the_previous_layouts_are_refused_and_this_one_is_format_17() {
+        // Format 16 kept a PostgreSQL timestamp key as its milliseconds alone;
+        // format 17 has its microseconds in the key, and writes the bounds of
+        // a `tstzrange` with their `+00`. A store with no SQL table in it is
+        // opened (`Storage::upgrade_index_keys`).
+        // Format 15 keyed a compound index over fields of one array with
+        // the product of their values; format 16 keys them element by
+        // element as mongod does. The layout is the same, so a format-15
+        // store is opened and re-keyed rather than refused.
         // Format 14 keyed no document that holds nothing under the wildcard
         // field of a compound wildcard index, where mongod keys one whose
         // other fields are there (RM-1115); format 15 does, so a read
@@ -637,20 +770,29 @@ mod tests {
         // bytes and the clean-close marker in this server's own table.
         // Format 6 held a document in its table as `[id_key length][id_key]
         // [BSON]`; format 7 stores the document alone, as mongod does.
-        // Format 15 kept a PostgreSQL timestamp key as its milliseconds alone;
-        // format 16 has its microseconds in the key, and writes the bounds of
-        // a `tstzrange` with their `+00`.
-        assert_eq!(STORE_FORMAT_VERSION, 16);
-        for old in [
-            "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
-        ] {
+        assert_eq!(STORE_FORMAT_VERSION, 17);
+        for old in ["4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"] {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("WiredTiger.wt"), b"").unwrap();
             fs::write(dir.path().join(STORAGE_BSON), mongod_storage_bson()).unwrap();
             fs::write(dir.path().join(FORMAT_FILE), format!("{old}\n")).unwrap();
             let err = prepare(dir.path()).unwrap_err().to_string();
             assert!(err.contains(&format!("store format {old}")), "{err}");
-            assert!(err.contains("format 16 only"), "{err}");
+            assert!(err.contains("format 17 only"), "{err}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("WiredTiger.wt"), b"").unwrap();
+        fs::write(dir.path().join(STORAGE_BSON), mongod_storage_bson()).unwrap();
+        for old in ["15\n", "16\n"] {
+            fs::write(dir.path().join(FORMAT_FILE), old).unwrap();
+            assert_eq!(prepare(dir.path()).unwrap(), StoreKind::Upgrade);
+            // Only the open that finished re-keying moves it on.
+            assert_eq!(
+                fs::read_to_string(dir.path().join(FORMAT_FILE)).unwrap(),
+                old
+            );
+            mark_opened(dir.path()).unwrap();
+            assert_eq!(prepare(dir.path()).unwrap(), StoreKind::Current);
         }
     }
 }

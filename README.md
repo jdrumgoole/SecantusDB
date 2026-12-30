@@ -67,7 +67,7 @@ The wheel also puts `secantusd-mdb` and `secantusd-pg` on your `PATH`.
 **From crates.io**, built from source with a Rust toolchain:
 
 ```bash
-cargo install secantus-mdb --version 0.5.3-beta.202   # MongoDB: the `secantusd-mdb` daemon
+cargo install secantus-mdb --version 0.5.3-beta.203   # MongoDB: the `secantusd-mdb` daemon
 cargo install secantus-pg --version 0.1.0-beta.22      # PostgreSQL: the `secantusd-pg` daemon
 secantusd-mdb --port 27017 --storage-path ./secantus-data
 ```
@@ -211,7 +211,7 @@ Python launcher. It needs Python 3.10 or newer and is published for:
 - Windows x86_64 (both servers from 0.5.3b201)
 
 On any other platform,
-install from crates.io: `cargo install secantus-mdb --version 0.5.3-beta.202`
+install from crates.io: `cargo install secantus-mdb --version 0.5.3-beta.203`
 and `cargo install secantus-pg --version 0.1.0-beta.22`. Each needs a Rust
 toolchain and builds WiredTiger as part of the crate. Standalone archives of
 `secantusd-mdb` (Linux x86_64, macOS arm64, Windows x86_64) and `secantusd-pg`
