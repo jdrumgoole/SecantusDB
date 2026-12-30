@@ -3,18 +3,19 @@
 Each statement of an `update`, `delete` or `bulkWrite` is listed by
 `currentOp` in place of the command, and this server copied the whole
 command's listing back after every one: 8,000 updates took 23 s where mongod
-8.2.11 took 0.14 s (2026-12-29). Eight times the statements may take a good
-deal more than eight times as long on a busy machine, but not the sixty-four
-times that copying makes it.
+8.2.11 took 0.14 s (2026-12-29). Eight times the statements may cost a good
+deal more than eight times the CPU time, but not the sixty-four times that
+copying makes it.
 """
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable
 from typing import Any
 
 import pytest
+
+from tests.mongod_live.server_cost import TICK, cost
 
 _FEW, _MANY = 1000, 8000
 _AT_MOST = 24
@@ -41,15 +42,6 @@ def _bulk_write(db: Any, n: int) -> None:
     assert reply["nMatched"] == n
 
 
-def _fastest(run: Callable[[Any, int], None], db: Any, n: int) -> float:
-    took = []
-    for _ in range(3):
-        start = time.perf_counter()
-        run(db, n)
-        took.append(time.perf_counter() - start)
-    return min(took)
-
-
 @pytest.mark.parametrize("run", [_updates, _deletes, _bulk_write])
 def test_a_long_batch_costs_in_step_with_its_statements(
     run: Callable[[Any, int], None], rust_mongo: Any, mongod: Any
@@ -58,5 +50,5 @@ def test_a_long_batch_costs_in_step_with_its_statements(
         client.drop_database("long_batches")
         db = client.long_batches
         db.c.insert_many([{"_id": i} for i in range(100)])
-        few, many = _fastest(run, db, _FEW), _fastest(run, db, _MANY)
-        assert many < _AT_MOST * few, f"{_FEW}: {few:.3f} s, {_MANY}: {many:.3f} s"
+        few, many = (cost(client, lambda db=db, n=n: run(db, n)) for n in (_FEW, _MANY))
+        assert many.cpu < _AT_MOST * (few.cpu + TICK), f"{_FEW}: {few}, {_MANY}: {many}"
