@@ -160,11 +160,7 @@ fn takes_sort(group: &Document) -> bool {
 pub(crate) fn absorb_sort(pipeline: &mut Vec<Bson>, fields: &Fields) {
     let ahead = pipeline
         .iter()
-        .take_while(|s| match (stage_name(s), spec(s)) {
-            ("$match", _) => true,
-            ("$project", _) => true,
-            _ => false,
-        })
+        .take_while(|s| matches!(stage_name(s), "$match" | "$project"))
         .count();
     let Some(Bson::Document(sort)) = pipeline
         .get(ahead)
