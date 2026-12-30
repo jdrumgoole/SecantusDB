@@ -354,27 +354,35 @@ impl RunningServer {
         // A `dbCheck` in progress reads and writes the store: each ends
         // between two documents, and none starts after this.
         self.shared.server_params.db_checks().shutdown();
-        // Every connection is closed, as mongod closes them: a thread writing
-        // a reply to a client that does not read waits in the write, where
-        // the flag cannot reach it, and held up the store's close for the
-        // whole wait below (#1743). One that registers after this sees the
-        // flag before it reads.
-        for conn in self
-            .shared
-            .conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-        {
-            // It fails only for a socket that is already closed.
-            let _ = conn.shutdown(Shutdown::Both);
-        }
+        // An idle connection is in a read: ending its read side wakes it now
+        // rather than when READ_POLL lapses. The write side stays open, so a
+        // command about to answer sends its reply. One that registers after
+        // this sees the flag before it reads.
+        self.shut_connections(Shutdown::Read);
+        self.shared.active.wait_for_none(REPLY_GRACE);
+        // What is left is closed whole: a thread writing a reply to a client
+        // that does not read waits in the write, where neither the flag nor
+        // the end of the reads reaches it, and held up the store's close for
+        // the whole wait below (#1743).
+        self.shut_connections(Shutdown::Both);
         // Connection threads notice the flag within READ_POLL at most, or
         // wake from a tailable getMore's ~1s oplog wait, then drop their storage
         // ref. Wait until none remain; bounded so a wedged thread can't hang stop.
         self.shared.active.wait_for_none(Duration::from_secs(10));
     }
+
+    fn shut_connections(&self, how: Shutdown) {
+        let conns = self.shared.conns.lock().unwrap_or_else(|e| e.into_inner());
+        for conn in conns.values() {
+            // It fails only for a socket that is already closed.
+            let _ = conn.shutdown(how);
+        }
+    }
 }
+
+/// How long a stopping server lets the replies under way go out before it
+/// closes the connections.
+const REPLY_GRACE: Duration = Duration::from_millis(500);
 
 /// How many threads hold the store (connections, the periodic jobs, the
 /// FTDC collector), and a wait for there to be none.
