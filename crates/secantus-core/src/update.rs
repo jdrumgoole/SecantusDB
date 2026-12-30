@@ -1039,7 +1039,7 @@ fn traverse_problem(doc: &Document, path: &str) -> Option<Fallback> {
 /// The operators that test one value. A `$pull` condition that opens with one
 /// of them is asked of each element; any other document is a filter the
 /// element must match as a document.
-const VALUE_OPERATORS: [&str; 26] = [
+const VALUE_OPERATORS: [&str; 25] = [
     "$eq",
     "$ne",
     "$gt",
@@ -1056,7 +1056,6 @@ const VALUE_OPERATORS: [&str; 26] = [
     "$size",
     "$all",
     "$elemMatch",
-    "$not",
     "$bitsAllSet",
     "$bitsAnySet",
     "$bitsAllClear",
@@ -2366,13 +2365,22 @@ pub fn update_path_fault(update: &Document) -> Option<UpdatePathFault> {
                     return Some(UpdatePathFault::Invalid(code, message));
                 }
             }
-            if let Some(problem) = operator_argument_error(op, field, value) {
-                return Some(UpdatePathFault::Invalid(2, problem));
-            }
             if let ("$pull", Bson::Document(criterion)) = (op.as_str(), value) {
-                if let Some((code, problem)) = pull_criterion_error(criterion) {
+                // The condition is read after an empty name, a leading `$` and a
+                // second `$` in the path are refused, before a leading
+                // `$[<id>]` is (measured 8.2.11, 2026-12-30).
+                let parts = || field.split('.');
+                let path_first = parts().any(str::is_empty)
+                    || parts().next() == Some("$")
+                    || parts().filter(|part| *part == "$").count() > 1;
+                if let Some((code, problem)) =
+                    pull_criterion_error(criterion).filter(|_| !path_first)
+                {
                     return Some(UpdatePathFault::Invalid(code, problem));
                 }
+            }
+            if let Some(problem) = operator_argument_error(op, field, value) {
+                return Some(UpdatePathFault::Invalid(2, problem));
             }
             let mut paths = vec![field.clone()];
             if op == "$rename" {
@@ -2427,9 +2435,10 @@ pub fn update_path_fault(update: &Document) -> Option<UpdatePathFault> {
 /// whatever documents it is given (measured 8.2.11, 2026-12-29).
 fn pull_criterion_error(criterion: &Document) -> Option<(i32, String)> {
     let parsed = if tests_the_value(criterion) {
-        crate::query::filter_parses(&doc! { "": criterion.clone() }, &|_| Ok(()))
+        let on_value = doc! { "": criterion.clone() };
+        crate::query::without_schemas(|| crate::query::filter_parses(&on_value, &|_| Ok(())))
     } else {
-        crate::query::inner_filter_parses(criterion, None)
+        crate::query::without_schemas(|| crate::query::inner_filter_parses(criterion, None))
     };
     parsed
         .err()
