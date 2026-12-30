@@ -213,6 +213,14 @@ fn serve(argv: &[String], hooks: Hooks) -> u8 {
             return 2;
         }
     };
+    // What the server creates from here on -- its store, its spill files,
+    // its log -- is its user's alone unless told otherwise, as mongod's is.
+    // The process's own, so set by the binary and never by the library.
+    #[cfg(unix)]
+    if let Some(mask) = secantus_commands::params::startup_umask(&cli.startup_parameters) {
+        // SAFETY: `umask` only swaps the process's mask, and cannot fail.
+        unsafe { libc::umask(mask as libc::mode_t) };
+    }
 
     // mongod's `--logpath`: the output goes to the file from here on. As
     // mongod sets up its log before it acts on a service option, an

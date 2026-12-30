@@ -13,8 +13,16 @@ server's own data directory, which only the user running the server can read.
 Some of it used to go to the system's temporary directory, readable by other
 users of the machine.
 
+The server now keeps every file it creates to its own user, as MongoDB does.
+Its data files, and its log, could be read by any user of the machine.
+
 #### Changed
 
+- `secantusd-mdb` sets its umask to `077` as it starts, so new files are
+  `0600` and new directories `0700`. `--setParameter honorSystemUmask=true`
+  keeps the umask it was started with, and `--setParameter processUmask=027`
+  sets another, both as in `mongod`. Files that exist keep their mode, and a
+  server embedded in another program leaves that program's umask alone.
 - A `$group` with `$first` or `$last` straight behind a `$sort` of a
   time-series collection no longer sorts: it keeps the first or last document
   of each group, as `mongod` does.
@@ -32,4 +40,6 @@ users of the machine.
   `mongod`'s order.
 - Spill files, those of an index build included, are created private to the
   server's user, under `<dbpath>/_tmp`.
-- Tests: `tests/mongod_live/test_memory_budgets.py`.
+- `--setParameter` given twice for one parameter, with two values, is refused.
+- Tests: `tests/mongod_live/test_memory_budgets.py`,
+  `tests/mongod_live/test_private_files.py`.

@@ -898,6 +898,17 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
         // (RM-360).
         ("internalQueryExecYieldPeriodMS", true, Bson::Int32(10)),
         ("internalQueryExecYieldIterations", true, Bson::Int32(-1)),
+        // Who may read the files the server creates, set only at startup.
+        (
+            crate::params::HONOR_SYSTEM_UMASK,
+            false,
+            Bson::Boolean(false),
+        ),
+        (
+            crate::params::PROCESS_UMASK,
+            false,
+            Bson::Int32(crate::params::DEFAULT_UMASK),
+        ),
         // The bounds on a request's nesting and on a pipeline's length,
         // both set only at startup.
         (
