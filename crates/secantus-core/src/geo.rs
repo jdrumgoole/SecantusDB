@@ -18,10 +18,13 @@
 //! * malformed / unrecognised query shapes — Python raises the proper
 //!   `QueryError`.
 
+use crate::geoshape::{Geom, Shape};
 use crate::query::Fallback;
 use bson::{Bson, Document};
 use geo::{BoundingRect, Coord, Geometry, LineString, MultiLineString, MultiPoint};
 use geo::{MultiPolygon, Point, Polygon};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 type R = Result<bool, Fallback>;
 
@@ -192,11 +195,42 @@ fn parse_center_sphere(b: &Bson) -> Option<QGeom> {
     })
 }
 
+/// A query's geometry as it was parsed for the last document: a filter reads
+/// the same one for each, and checking a polygon of many rings costs far more
+/// than comparing it.
+struct Last<T>(Option<(String, Bson, Rc<T>)>);
+
+impl<T> Last<T> {
+    fn get(&self, op: &str, arg: &Bson) -> Option<Rc<T>> {
+        let (last_op, last, parsed) = self.0.as_ref()?;
+        (last_op == op && last == arg).then(|| parsed.clone())
+    }
+}
+
+thread_local! {
+    static WITHIN: RefCell<Last<Shape>> = const { RefCell::new(Last(None)) };
+    static INTERSECTS: RefCell<Last<Geom>> = const { RefCell::new(Last(None)) };
+}
+
+fn parsed_once<T>(
+    last: &'static std::thread::LocalKey<RefCell<Last<T>>>,
+    op: &str,
+    arg: &Bson,
+    parse: impl FnOnce() -> Result<T, Fallback>,
+) -> Result<Rc<T>, Fallback> {
+    if let Some(parsed) = last.with(|l| l.borrow().get(op, arg)) {
+        return Ok(parsed);
+    }
+    let parsed = Rc::new(parse()?);
+    last.with(|l| l.borrow_mut().0 = Some((op.to_string(), arg.clone(), parsed.clone())));
+    Ok(parsed)
+}
+
 /// `$geoWithin` (and its old name `$within`): whether some value of the
 /// field is a geometry inside the query's shape. The shape is parsed, and
 /// refused as mongod refuses it, whether or not there is a value to test.
 pub fn op_geo_within(values: &[crate::query::Cand], arg: &Bson, op: &str) -> R {
-    let shape = crate::geoshape::within_shape(op, arg)?;
+    let shape = parsed_once(&WITHIN, op, arg, || crate::geoshape::within_shape(op, arg))?;
     Ok(values
         .iter()
         .filter_map(|c| c.value)
@@ -207,7 +241,9 @@ pub fn op_geo_within(values: &[crate::query::Cand], arg: &Bson, op: &str) -> R {
 /// `$geoIntersects`: whether some value of the field is a geometry with a
 /// point in common with the query's.
 pub fn op_geo_intersects(values: &[crate::query::Cand], arg: &Bson) -> R {
-    let query = crate::geoshape::intersects_shape("$geoIntersects", arg)?;
+    let query = parsed_once(&INTERSECTS, "", arg, || {
+        crate::geoshape::intersects_shape("$geoIntersects", arg)
+    })?;
     Ok(values
         .iter()
         .filter_map(|c| c.value)

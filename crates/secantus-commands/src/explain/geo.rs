@@ -240,6 +240,12 @@ pub(crate) fn trailing_intervals(
     filter: &Document,
     multikey: &[bool],
 ) -> Option<Vec<Trailing>> {
+    // A `2d` index bounds no field but the geo one: it holds the values of
+    // an array as one, which a bound would miss, and mongod filters its
+    // entries by the predicate instead (measured 8.2.12).
+    if !index.is_sphere() {
+        return Some(vec![Trailing::Full; index.fields.len()]);
+    }
     let cl = clauses(filter);
     let mut out = Vec::with_capacity(index.fields.len());
     for (at, field) in index.fields.iter().enumerate() {
@@ -460,7 +466,8 @@ impl Scan {
         for (_, blob) in &rows {
             keys.push(self.index.keys(&decode(blob)?));
         }
-        let order = secantus_core::geoorder::scan_order(&keys, &self.bounds);
+        let order =
+            secantus_core::geoorder::scan_order(&keys, &self.bounds, &self.index.descending);
         Some(arrange(rows, order, !self.selects))
     }
 }
@@ -503,6 +510,15 @@ pub(crate) fn near_index(
     Ok(usable.into_iter().next())
 }
 
+/// The predicates of `filter` the ring scans of a `2d` index test their
+/// entries by; a `2dsphere` index's scans have bounds instead.
+pub(crate) fn on_entries(index: &GeoIndex, filter: &Document) -> Vec<(String, Document)> {
+    if index.is_sphere() || index.fields.len() < 2 {
+        return Vec::new();
+    }
+    super::plan::decided_on_flat_entries(&index.fields, index.geo_at, filter)
+}
+
 /// The documents of the collection a `$near` search reads, decoded. `None`
 /// past [`NEAR_COLLECTION`] documents.
 fn collection(
@@ -541,7 +557,7 @@ pub(crate) fn near_search(
     {
         return Ok(None);
     }
-    Ok(Measure::new(index, near).map(|m| (m, base)))
+    Ok(Measure::new(index, near).map(|m| (m.filtering(on_entries(index, filter)), base)))
 }
 
 /// `rows` (the documents a `$near` matched) in mongod's order, or `Err`
@@ -566,8 +582,8 @@ pub(crate) fn near_rows(
     // (the matched rows); the stage itself fetches every document its rings
     // reach, inside the bounds of the index's other fields.
     let docs: Vec<Document> = all.iter().map(|(_, d)| d.clone()).collect();
-    let passes = vec![true; docs.len()];
-    let Some(order) = near_order(index, &base, &near.near, &docs, &passes) else {
+    let on_entries = on_entries(index, filter);
+    let Some(order) = near_order(index, &base, &near.near, &docs, on_entries) else {
         return Ok(Err(rows));
     };
     let place: std::collections::HashMap<RecordId, usize> = order
@@ -599,11 +615,11 @@ pub(crate) fn geo_near_order(
     query: Option<&Document>,
     docs: &[Document],
 ) -> Option<Vec<usize>> {
-    let passes = vec![true; docs.len()];
     if docs.len() > NEAR_COLLECTION {
         return None;
     }
     let empty = Document::new();
-    let base = trailing_bounds(index, query.unwrap_or(&empty), multikey)?;
-    near_order(index, &base, near, docs, &passes)
+    let query = query.unwrap_or(&empty);
+    let base = trailing_bounds(index, query, multikey)?;
+    near_order(index, &base, near, docs, on_entries(index, query))
 }
