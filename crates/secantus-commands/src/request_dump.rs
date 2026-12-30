@@ -47,17 +47,20 @@ pub(crate) fn value(v: &Bson) -> String {
 /// `updateUser` has its `pwd` replaced by `"xxx"` (mongod's
 /// `snipForLogging`, `auth::redactPasswordData`), so a password reaches no
 /// `Slow query` line, no `currentOp` listing and no `Unauthorized` message.
-/// Measured 8.2.11 (2026-12-20): `pwd: "xxx"` in all three.
+/// Measured 8.2.11 (2026-12-20): `pwd: "xxx"` in all three. A `saslStart` or
+/// `saslContinue` has its `payload` replaced the same way: `PLAIN`'s is the
+/// password itself (measured 8.2.12, 2026-12-29).
 pub(crate) fn snipped(request: &Document) -> std::borrow::Cow<'_, Document> {
-    let named = matches!(
-        request.keys().next().map(String::as_str),
-        Some("createUser" | "updateUser")
-    );
-    if !named || !request.contains_key("pwd") {
+    let secret = match request.keys().next().map(String::as_str) {
+        Some("createUser" | "updateUser") => "pwd",
+        Some("saslStart" | "saslContinue") => "payload",
+        _ => return std::borrow::Cow::Borrowed(request),
+    };
+    if !request.contains_key(secret) {
         return std::borrow::Cow::Borrowed(request);
     }
     let mut out = request.clone();
-    out.insert("pwd", "xxx");
+    out.insert(secret, "xxx");
     std::borrow::Cow::Owned(out)
 }
 

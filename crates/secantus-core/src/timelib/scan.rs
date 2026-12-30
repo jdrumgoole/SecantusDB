@@ -478,7 +478,7 @@ impl Scanner {
                 self.time.i = 0;
                 self.time.s = 0;
                 self.time.us = 0;
-                self.time.relative.s += i;
+                self.time.relative.s = self.time.relative.s.wrapping_add(i);
                 if rule == Rule::TimestampMs {
                     self.time.relative.us = us;
                 }
@@ -991,7 +991,8 @@ impl Scanner {
                     self.unhave_time();
                 }
                 let r = &mut self.time.relative;
-                r.d += (if amount > 0 { amount - 1 } else { amount }) * 7;
+                let weeks = if amount > 0 { amount - 1 } else { amount };
+                r.d = r.d.wrapping_add(weeks.wrapping_mul(7));
                 r.weekday = multiplier;
                 r.weekday_behavior = behavior;
             }
