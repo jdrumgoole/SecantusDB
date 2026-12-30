@@ -3,8 +3,8 @@
 //! A `$geoWithin` or `$geoIntersects` on a field with a `2d` or `2dsphere`
 //! index is an index scan of the query's covering, and a hint to a geo
 //! index a scan of all of it; either way the documents come in the order of
-//! the index's keys ([`secantus_core::geoorder::scan_order`]). A `$near` is
-//! mongod's ring search ([`secantus_core::geoorder::near`]). The keys,
+//! the index's keys ([`secantus_core::geoindex::scan_order`]). A `$near` is
+//! a ring search ([`secantus_core::geoindex::near`]). The keys,
 //! coverings and the search are transcriptions of mongod's own, so the
 //! order is mongod's; this module only decides which index mongod reads,
 //! and with what bounds on its other fields.
@@ -20,8 +20,7 @@ use super::bounds::{render_bounds, sort_key, Interval};
 use crate::near::Found;
 use crate::storage::{RecordId, Storage, StorageError};
 use bson::{Bson, Document};
-use secantus_core::geoorder::near::{near_order, Measure};
-use secantus_core::geoorder::{FieldBounds, GeoIndex};
+use secantus_core::geoindex::{near_order, FieldBounds, GeoIndex, Measure};
 
 type Rows = Vec<(RecordId, Vec<u8>)>;
 
@@ -253,11 +252,12 @@ pub(crate) fn trailing_intervals(
             out.push(Trailing::Full);
             continue;
         }
-        let preds: Vec<&Bson> = cl
+        let kept: Vec<Bson> = cl
             .iter()
             .filter(|(k, _)| k == field)
-            .map(|(_, v)| *v)
+            .filter_map(|(_, v)| without_negations(v))
             .collect();
+        let preds: Vec<&Bson> = kept.iter().collect();
         if multikey.get(at).copied().unwrap_or(false) && !preds.is_empty() {
             out.push(multikey_bounds(field, &preds)?);
             continue;
@@ -272,17 +272,44 @@ pub(crate) fn trailing_intervals(
             {
                 range_bounds(d, false)?
             }
-            [v] => equality_bounds(v)?,
-            _ => return None,
+            [v] => equality_bounds(v, false)?,
+            // Several clauses on the field: what they all allow.
+            several => {
+                let mut all = Vec::with_capacity(several.len());
+                for v in several {
+                    all.push(match v {
+                        Bson::Document(d) if d.keys().any(|k| k.starts_with('$')) => (*d).clone(),
+                        Bson::RegularExpression(_) => return None,
+                        other => bson::doc! { "$eq": (*other).clone() },
+                    });
+                }
+                ranges_of(all.iter().flatten(), false)?
+            }
         };
         out.push(bound);
     }
     Some(out)
 }
 
-/// The bounds of an equality on a trailing field: one value, never an
-/// array, a document, a regex or null.
-fn equality_bounds(v: &Bson) -> Option<Trailing> {
+/// A predicate without its negations, which bound no field of a geo index
+/// (measured 8.2.11): `None` when nothing is left.
+fn without_negations(pred: &Bson) -> Option<Bson> {
+    let Bson::Document(d) = pred else {
+        return Some(pred.clone());
+    };
+    if !d.keys().any(|k| k.starts_with('$')) {
+        return Some(pred.clone());
+    }
+    let left: Document = d
+        .iter()
+        .filter(|(op, _)| !matches!(op.as_str(), "$ne" | "$nin" | "$not"))
+        .map(|(op, arg)| (op.clone(), arg.clone()))
+        .collect();
+    (!left.is_empty()).then_some(Bson::Document(left))
+}
+
+/// The bounds of an equality on a trailing field, never to a regex.
+fn equality_bounds(v: &Bson, multikey: bool) -> Option<Trailing> {
     let value = match v {
         Bson::Document(d) if d.keys().any(|k| k.starts_with('$')) => {
             if d.len() == 1 {
@@ -293,11 +320,13 @@ fn equality_bounds(v: &Bson) -> Option<Trailing> {
         }
         other => other,
     };
-    if matches!(
-        value,
-        Bson::Array(_) | Bson::Document(_) | Bson::RegularExpression(_) | Bson::Null
-    ) {
-        return None;
+    match value {
+        Bson::RegularExpression(_) => return None,
+        // Not always one value of the index: the planner's intervals.
+        Bson::Array(_) | Bson::Document(_) | Bson::Null => {
+            return range_bounds(&bson::doc! { "$eq": value.clone() }, multikey);
+        }
+        _ => {}
     }
     // A value with no key bounds nothing.
     secantus_core::sortkey::encode_value(value, None).ok()?;
@@ -331,7 +360,7 @@ fn multikey_bounds(field: &str, preds: &[&Bson]) -> Option<Trailing> {
             Bson::Document(d) if d.keys().any(|k| k.starts_with('$')) && !d.contains_key("$eq") => {
                 range_bounds(d, true)
             }
-            v => equality_bounds(v),
+            v => equality_bounds(v, true),
         };
         if found.is_some() {
             return found;
@@ -343,6 +372,14 @@ fn multikey_bounds(field: &str, preds: &[&Bson]) -> Option<Trailing> {
 /// The bounds a trailing field's operators make, each operator's
 /// intervals intersected: `None` for one the bounds do not cover.
 fn range_bounds(pred: &Document, multikey: bool) -> Option<Trailing> {
+    ranges_of(pred, multikey)
+}
+
+/// [`range_bounds`] of the operators of one or more predicates.
+fn ranges_of<'a>(
+    operators: impl IntoIterator<Item = (&'a String, &'a Bson)>,
+    multikey: bool,
+) -> Option<Trailing> {
     let ctx = super::bounds::Ctx {
         multikey,
         sparse: false,
@@ -351,7 +388,7 @@ fn range_bounds(pred: &Document, multikey: bool) -> Option<Trailing> {
         keys_only: false,
     };
     let mut list: Option<Vec<Interval>> = None;
-    for (op, arg) in pred {
+    for (op, arg) in operators {
         let (part, _) = super::bounds::leaf_bounds(&bson::doc! { op.clone(): arg.clone() }, ctx)?;
         list = Some(match list {
             None => part,
@@ -467,7 +504,7 @@ impl Scan {
             keys.push(self.index.keys(&decode(blob)?));
         }
         let order =
-            secantus_core::geoorder::scan_order(&keys, &self.bounds, &self.index.descending);
+            secantus_core::geoindex::scan_order(&keys, &self.bounds, &self.index.descending);
         Some(arrange(rows, order, !self.selects))
     }
 }
@@ -511,9 +548,14 @@ pub(crate) fn near_index(
 }
 
 /// The predicates of `filter` the ring scans of a `2d` index test their
-/// entries by; a `2dsphere` index's scans have bounds instead.
-pub(crate) fn on_entries(index: &GeoIndex, filter: &Document) -> Vec<(String, Document)> {
-    if index.is_sphere() || index.fields.len() < 2 {
+/// entries by; a `2dsphere` index's scans have bounds instead, and those of
+/// an index some document has several entries in (`several`) test nothing.
+pub(crate) fn on_entries(
+    index: &GeoIndex,
+    filter: &Document,
+    several: bool,
+) -> Vec<(String, Document)> {
+    if several || index.is_sphere() || index.fields.len() < 2 {
         return Vec::new();
     }
     super::plan::decided_on_flat_entries(&index.fields, index.geo_at, filter)
@@ -557,7 +599,8 @@ pub(crate) fn near_search(
     {
         return Ok(None);
     }
-    Ok(Measure::new(index, near).map(|m| (m.filtering(on_entries(index, filter)), base)))
+    let several = multikey[index.geo_at];
+    Ok(Measure::new(index, near, on_entries(index, filter, several)).map(|m| (m, base)))
 }
 
 /// `rows` (the documents a `$near` matched) in mongod's order, or `Err`
@@ -582,7 +625,8 @@ pub(crate) fn near_rows(
     // (the matched rows); the stage itself fetches every document its rings
     // reach, inside the bounds of the index's other fields.
     let docs: Vec<Document> = all.iter().map(|(_, d)| d.clone()).collect();
-    let on_entries = on_entries(index, filter);
+    let several = multikey[index.geo_at];
+    let on_entries = on_entries(index, filter, several);
     let Some(order) = near_order(index, &base, &near.near, &docs, on_entries) else {
         return Ok(Err(rows));
     };
@@ -621,5 +665,11 @@ pub(crate) fn geo_near_order(
     let empty = Document::new();
     let query = query.unwrap_or(&empty);
     let base = trailing_bounds(index, query, multikey)?;
-    near_order(index, &base, near, docs, on_entries(index, query))
+    near_order(
+        index,
+        &base,
+        near,
+        docs,
+        on_entries(index, query, multikey[index.geo_at]),
+    )
 }

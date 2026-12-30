@@ -3165,6 +3165,7 @@ fn counted_tried(
             sparse: false,
             partial: None,
             multikey_paths: vec![vec![]],
+            several_points: false,
             version: 2,
             collation: None,
             plain: true,

@@ -16,8 +16,7 @@ use bson::{Bson, Document};
 use secantus_core::array_keys;
 use secantus_core::collation::Collation;
 use secantus_core::fallback::Fallback;
-use secantus_core::geoorder::near::{Candidate, IntervalCounts, NearSearch, Source};
-use secantus_core::geoorder::FieldBounds;
+use secantus_core::geoindex::{Candidate, FieldBounds, RingCounts, Search, Source};
 use secantus_core::heap::Heap;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -372,7 +371,7 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
         // A geo index's entries: the cells (or geohashes) of its geo
         // field, and the other fields' keys.
         if let Some(geo) = &index.geo {
-            use secantus_core::geoorder::KeyPart;
+            use secantus_core::geoindex::KeyPart;
             let mut keys: Vec<Vec<Vec<u8>>> = geo
                 .keys(doc)
                 .into_iter()
@@ -1181,7 +1180,7 @@ struct Run<'a> {
 
 /// A `$near`'s search, what it reads, and the bounds its scans have on the
 /// index's other fields, as explain prints them.
-struct Near(NearSearch<()>, Docs, Vec<Trailing>);
+struct Near(Search<()>, Docs, Vec<Trailing>, bool);
 
 /// The collection as a `$near` search reads it, unchanging.
 struct Docs(Vec<Candidate<()>>);
@@ -1230,15 +1229,17 @@ fn near_search(
         _ => trailing_intervals(geo, env.query.unwrap_or(clause), &multikey)?,
     };
     let base = trailing_keys(&others)?;
-    let measure = secantus_core::geoorder::near::Measure::new(geo, &found.near)?
-        .filtering(super::geo::on_entries(geo, env.query.unwrap_or(clause)));
+    let on_keys = super::geo::on_entries(geo, env.query.unwrap_or(clause), index.is_multikey());
+    let measure = secantus_core::geoindex::Measure::new(geo, &found.near, on_keys)?;
     let docs = env
         .docs
         .iter()
         .enumerate()
-        .map(|(i, d)| measure.candidate(i as i64, d, true, ()))
+        .map(|(i, d)| measure.candidate(i as i64, d, ()))
         .collect();
-    Some(Near(NearSearch::new(measure, base), Docs(docs), others))
+    // Distances in the plane are checked against the ring on each document.
+    let checked = !found.near.spherical;
+    Some(Near(measure.search(base), Docs(docs), others, checked))
 }
 
 impl<'a> Run<'a> {
@@ -1394,10 +1395,10 @@ impl<'a> Run<'a> {
             // mongod's ring search, ring by ring (RM-707).
             Node::GeoNear { .. } if self.near.is_some() => {
                 let near = self.near.as_mut()?;
-                let Near(search, docs, _) = &mut **near;
+                let Near(search, docs, ..) = &mut **near;
                 let row = search.next(docs).unwrap_or_else(|e| match e {});
-                self.keys = search.keys_examined;
-                self.docs = search.docs_examined;
+                self.keys = search.counts().keys_examined;
+                self.docs = search.counts().docs_examined;
                 row.map(|(rid, ())| rid as usize)
             }
             // A search this does not replay: the documents in storage order.
@@ -1710,12 +1711,12 @@ impl<'a> Run<'a> {
         ) = (self.node, &self.near)
         {
             let search = &near.0;
-            let c = &search.counts;
+            let c = search.counts();
             work = Some(WorkCounts {
                 works: c.works,
                 advanced: c.advanced,
                 need_time: c.need_time,
-                eof: c.eof,
+                eof: c.is_eof,
                 ..WorkCounts::default()
             });
             near_extra(
@@ -1724,10 +1725,24 @@ impl<'a> Run<'a> {
                 scan_filter.as_ref(),
                 search,
                 &near.2,
+                near.3,
                 &mut extra,
             );
         }
         let children: Vec<Stats> = self.inputs.iter().map(Run::stats).collect();
+        // A FETCH works once for each work of the near search under it, and
+        // needs time for a document its filter drops.
+        if let (Node::Fetch { .. }, Some(Stats { work: Some(cw), .. })) =
+            (self.node, children.first())
+        {
+            work = Some(WorkCounts {
+                works: cw.works,
+                advanced: self.returned,
+                need_time: cw.need_time + cw.advanced - self.returned,
+                eof: cw.eof,
+                ..WorkCounts::default()
+            });
+        }
         // mongod's LimitStage passes each work of its input through and
         // answers one more, its EOF, once it has returned `n` (RM-714).
         if let (Node::Limit(n, _), Some(Stats { work: Some(cw), .. })) =
@@ -1762,20 +1777,21 @@ fn near_extra(
     index: &IndexInfo,
     sphere: bool,
     scan_filter: Option<&Document>,
-    search: &NearSearch<()>,
+    search: &Search<()>,
     others: &[Trailing],
+    checked: bool,
     extra: &mut Document,
 ) {
-    let rings = &search.counts.intervals;
+    let rings = search.rings();
     // A ring is listed from when it is buffered, the one being handed out
     // with what it has returned so far.
     let intervals: Vec<Bson> = rings
         .iter()
         .map(|i| {
             Bson::Document(bson::doc! {
-                "minDistance": i.min,
-                "maxDistance": i.max,
-                "maxInclusive": i.inclusive_max,
+                "minDistance": i.lo,
+                "maxDistance": i.hi,
+                "maxInclusive": i.closed,
                 "nBuffered": num(i.buffered),
                 "nReturned": num(i.returned),
             })
@@ -1783,16 +1799,7 @@ fn near_extra(
         .collect();
     let mut stages: Vec<Bson> = rings
         .iter()
-        .map(|i| {
-            Bson::Document(ring_stages(
-                index,
-                sphere,
-                scan_filter,
-                search.counts.multikey,
-                others,
-                i,
-            ))
-        })
+        .map(|i| Bson::Document(ring_stages(index, sphere, scan_filter, others, checked, i)))
         .collect();
     extra.insert("searchIntervals", intervals);
     // mongod lists a stage's children as an array only when it has several:
@@ -1825,9 +1832,9 @@ fn ring_stages(
     index: &IndexInfo,
     sphere: bool,
     scan_filter: Option<&Document>,
-    multikey: bool,
     others: &[Trailing],
-    ring: &IntervalCounts,
+    checked: bool,
+    ring: &RingCounts,
 ) -> Document {
     let s = &ring.scan;
     let mut scan = bson::doc! { "stage": "IXSCAN" };
@@ -1837,16 +1844,7 @@ fn ring_stages(
     common(&mut scan, s.advanced, s.works, s.advanced, s.need_time);
     scan.insert("keyPattern", index.key.clone());
     scan.insert("indexName", index.name.clone());
-    // A `2d` index is multikey when a document has several entries, not
-    // for the array a point is (`[x, y]`).
-    scan.insert(
-        "isMultiKey",
-        if sphere {
-            index.is_multikey()
-        } else {
-            multikey
-        },
-    );
+    scan.insert("isMultiKey", index.is_multikey());
     if sphere {
         let mut paths = Document::new();
         for (at, field) in index.key.keys().enumerate() {
@@ -1885,19 +1883,19 @@ fn ring_stages(
     scan.insert("dupsTested", 0_i32);
     scan.insert("dupsDropped", 0_i32);
     let mut fetch = bson::doc! { "stage": "FETCH" };
-    if !sphere {
+    if !sphere && checked {
         fetch.insert("filter", bson::doc! { "$TwoDPtInAnnulusExpression": true });
     }
     // The FETCH works as often as its scan; the last work finds the end.
-    let fetch_need = s.works - ring.fetch_advanced - 1;
+    let fetch_need = s.works - ring.let_through - 1;
     common(
         &mut fetch,
-        ring.fetch_advanced,
+        ring.let_through,
         s.works,
-        ring.fetch_advanced,
+        ring.let_through,
         fetch_need,
     );
-    fetch.insert("docsExamined", num(ring.docs));
+    fetch.insert("docsExamined", num(s.advanced));
     fetch.insert("alreadyHasObj", 0_i32);
     fetch.insert("inputStage", scan);
     fetch

@@ -1031,7 +1031,13 @@ fn catalog(
         let name = spec.get_str("name").unwrap_or("").to_string();
         let plain = key.values().all(|v| matches!(as_i64(v), Some(1 | -1)))
             && !key.values().any(|v| matches!(v, Bson::String(_)));
-        let multikey_paths = if key.values().any(|v| v.as_str() == Some("2d")) {
+        let two_d = key.values().any(|v| v.as_str() == Some("2d"));
+        let several_points = two_d
+            && storage
+                .index_multikey_paths(db, coll, &name)?
+                .iter()
+                .any(|p| !p.is_empty());
+        let multikey_paths = if two_d {
             vec![vec![]; key.len()]
         } else if let Some(mut paths) = stored_paths {
             paths.resize(key.len(), vec![]);
@@ -1101,6 +1107,7 @@ fn catalog(
             sparse: secantus_core::index_keys::spec_flag(spec, "sparse"),
             partial: spec.get_document("partialFilterExpression").ok().cloned(),
             multikey_paths,
+            several_points,
             version: spec.get("v").and_then(as_i64).unwrap_or(2) as i32,
             // The `_id` index of a collection with a default collation
             // carries it, as `listIndexes` shows (RM-376).
@@ -1116,7 +1123,7 @@ fn catalog(
             // A wildcard index is not read as a plain one: its keys have a
             // `$_path` slot its field does not name.
             plain: plain && !is_wildcard,
-            geo: secantus_core::geoorder::GeoIndex::from_spec(spec),
+            geo: secantus_core::geoindex::GeoIndex::from_spec(spec),
             key: key.clone(),
             name,
         }));
