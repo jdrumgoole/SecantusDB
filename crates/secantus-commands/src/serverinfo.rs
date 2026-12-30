@@ -871,6 +871,11 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             Bson::Int64(104_857_600),
         ),
         (
+            "internalQueryCacheMaxSizeBytesBeforeStripDebugInfo",
+            true,
+            Bson::Int64(512 << 20),
+        ),
+        (
             "internalQueryMaxAddToSetBytes",
             true,
             Bson::Int64(104_857_600),

@@ -505,23 +505,23 @@ pub(crate) fn bucket_access(
 /// an ascending, bounded scan of a plain index whose keys are its values.
 fn union_of(node: &Node) -> Option<Vec<crate::ts_buckets::UnionScan>> {
     let (top, or) = match node {
-        Node::Fetch { filter, input } => (filter.clone(), &**input),
+        Node::Fetch { filter, input } => (filter.as_deref(), &**input),
         other => (None, other),
     };
     let Node::Or(children) = or else { return None };
     children
         .iter()
-        .map(|child| bounded_scan(child, top.clone()))
+        .map(|child| bounded_scan(child, top))
         .collect()
 }
 
 /// One ascending, bounded scan of a plain index whose keys are its values
 /// (under a FETCH that may recheck), as a bucket read goes through it, with
 /// `top` rechecked on what it returns too.
-fn bounded_scan(child: &Node, top: Option<Document>) -> Option<crate::ts_buckets::UnionScan> {
+fn bounded_scan(child: &Node, top: Option<&Document>) -> Option<crate::ts_buckets::UnionScan> {
     use crate::ts_buckets::{EncodedInterval, UnionScan};
     let (own, scan) = match child {
-        Node::Fetch { filter, input } => (filter.clone(), &**input),
+        Node::Fetch { filter, input } => (filter.as_deref(), &**input),
         other => (None, other),
     };
     let Node::IxScan(ix) = scan else { return None };
@@ -555,7 +555,7 @@ fn bounded_scan(child: &Node, top: Option<Document>) -> Option<crate::ts_buckets
         contiguous: exec::contiguous(&ix.bounds),
         seeks: seeked_apart(&ix.bounds),
         key_filter: ix.filter.clone(),
-        filters: [own, top].into_iter().flatten().collect(),
+        filters: [own, top].into_iter().flatten().cloned().collect(),
     })
 }
 
@@ -3303,7 +3303,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     range: Some(r),
                     filter,
                     ..
-                } if front.lookups.is_empty() => Some((r.clone(), filter.clone())),
+                } if front.lookups.is_empty() => Some((r.clone(), filter.as_deref().cloned())),
                 _ => None,
             };
             let parsed = match &range {
@@ -4337,8 +4337,8 @@ fn fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    index_seek(ix, described.clone(), Some(filter.clone()), true)
-        .or_else(|| generic_seek(ix, described, Some(filter.clone()), true))
+    index_seek(ix, described.clone(), Some(Document::clone(filter)), true)
+        .or_else(|| generic_seek(ix, described, Some(Document::clone(filter)), true))
 }
 
 /// The `ixscan_generic` mongod 8.2.11 builds when the intervals are not
@@ -4606,8 +4606,8 @@ fn find_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     described.remove("stage");
     // Bounds that cannot be seeked one by one (`$ne`, a range on two
     // fields) are an `ixscan_generic` under the `FETCH` too (RM-543).
-    let mut seek = index_seek(ix, described.clone(), filter.clone(), true)
-        .or_else(|| generic_seek(ix, described, filter.clone(), true))?;
+    let mut seek = index_seek(ix, described.clone(), filter.as_deref().cloned(), true)
+        .or_else(|| generic_seek(ix, described, filter.as_deref().cloned(), true))?;
     seek.skip_under = Some(skip_under);
     Some(seek)
 }

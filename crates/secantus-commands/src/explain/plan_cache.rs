@@ -32,7 +32,8 @@
 
 use bson::{doc, Bson, Document};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::cache_key::CacheKey;
 
@@ -55,20 +56,87 @@ pub(crate) struct Entry {
     /// keys and documents its trial read.
     pub reads: bool,
     pub created: bson::DateTime,
-    pub created_from: Document,
     /// The cached plan's structure (`plan::signature`).
     pub signature: String,
     /// The cached solution (`plan::solution`), which `explain` marks
     /// `isCached`.
     pub solution: String,
-    pub cached_plan: Document,
-    pub creation: Vec<Document>,
-    pub scores: Vec<f64>,
     pub index_filter_set: bool,
-    /// `estimatedSizeBytes` (`super::entry_size`); `None` where this server
-    /// does not reproduce mongod's figure, and the field is left out.
+    /// `estimatedSizeBytes` (`super::entry_size`) without the `DebugInfo`;
+    /// `None` where this server does not reproduce mongod's figure, and the
+    /// field is left out.
     pub estimated_size: Option<i64>,
     pub solution_hash: i64,
+    /// What only `$planCacheStats` reads; an entry made while the caches
+    /// hold [`DEBUG_INFO_LIMIT`] bytes or more goes without.
+    pub debug: Option<Arc<DebugInfo>>,
+}
+
+/// mongod's `DebugInfo`: the query an entry was made for and the trial that
+/// made it. It repeats the filter for every candidate plan, so it is kept as
+/// BSON, a small part of what the same documents take in memory.
+#[derive(Debug, Default)]
+pub(crate) struct DebugInfo {
+    pub created_from: Vec<u8>,
+    pub cached_plan: Vec<u8>,
+    pub creation: Vec<Vec<u8>>,
+    pub scores: Vec<f64>,
+    /// Its part of `estimatedSizeBytes`.
+    pub estimated_size: Option<i64>,
+}
+
+impl Entry {
+    /// `estimatedSizeBytes`.
+    fn estimated(&self) -> Option<i64> {
+        let debug = match &self.debug {
+            Some(d) => d.estimated_size?,
+            None => 0,
+        };
+        Some(self.estimated_size? + debug)
+    }
+
+    /// What the entry counts towards [`DEBUG_INFO_LIMIT`]: mongod's
+    /// estimate, or where there is none the bytes it holds.
+    fn counted(&self) -> u64 {
+        let held = || {
+            let debug = self.debug.as_ref().map_or(0, |d| {
+                d.created_from.len()
+                    + d.cached_plan.len()
+                    + d.creation.iter().map(Vec::len).sum::<usize>()
+            });
+            size_of::<Entry>()
+                + self.key.len()
+                + self.command_shape.len()
+                + self.signature.len()
+                + self.solution.len()
+                + debug
+        };
+        self.estimated()
+            .and_then(|n| u64::try_from(n).ok())
+            .unwrap_or_else(|| held() as u64)
+    }
+}
+
+/// `internalQueryCacheMaxSizeBytesBeforeStripDebugInfo`, 0.5 GB unless set:
+/// an entry made while every collection's cache together is at or past it
+/// keeps no `DebugInfo`, and entries made before keep theirs (measured
+/// 8.2.12, 2026-12-30).
+static DEBUG_INFO_LIMIT: AtomicU64 = AtomicU64::new(512 << 20);
+
+pub(crate) fn set_debug_info_limit(bytes: i64) {
+    DEBUG_INFO_LIMIT.store(u64::try_from(bytes).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Whether an entry made now for `place` keeps its [`DebugInfo`].
+pub(crate) fn keeps_debug_info(place: &Place) -> bool {
+    let guard = CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let held: u64 = guard
+        .iter()
+        .flatten()
+        .filter(|((store, ..), _)| *store == place.store)
+        .map(|(_, c)| c.counted)
+        .sum();
+    held < DEBUG_INFO_LIMIT.load(Ordering::Relaxed)
 }
 
 /// One collection's cache, and the collection and indexes it was made for.
@@ -77,6 +145,8 @@ struct Collection {
     catalog: String,
     /// The latest used first.
     entries: Vec<Entry>,
+    /// What `entries` count towards [`DEBUG_INFO_LIMIT`].
+    counted: u64,
     /// The entry each sub-pipeline query of a `$lookup` keeps, whose plan
     /// cache is forced on (`forced_active`): whether it is active, and its
     /// works. By the hash of its key, which holds the query's text and can
@@ -155,6 +225,7 @@ fn with<T>(place: &Place, f: impl FnOnce(&mut Collection) -> T) -> T {
         uuid: place.uuid.clone(),
         catalog: place.catalog.clone(),
         entries: Vec::new(),
+        counted: 0,
         forced: HashMap::new(),
         used: 0,
     });
@@ -163,6 +234,7 @@ fn with<T>(place: &Place, f: impl FnOnce(&mut Collection) -> T) -> T {
         cache.uuid = place.uuid.clone();
         cache.catalog = place.catalog.clone();
         cache.entries.clear();
+        cache.counted = 0;
         cache.forced.clear();
     }
     f(cache)
@@ -216,17 +288,21 @@ pub(crate) fn set(place: &Place, mut new: Entry) {
         }
         c.entries.insert(0, new);
         c.entries.truncate(MAX_ENTRIES);
+        c.counted = c.entries.iter().map(Entry::counted).sum();
     });
 }
 
 /// `planCacheClear`: every entry, or those of one command shape.
 pub(crate) fn clear(place: &Place, command_shape: Option<&str>) {
-    with(place, |c| match command_shape {
-        None => {
-            c.entries.clear();
-            c.forced.clear();
+    with(place, |c| {
+        match command_shape {
+            None => {
+                c.entries.clear();
+                c.forced.clear();
+            }
+            Some(shape) => c.entries.retain(|e| e.command_shape != shape),
         }
-        Some(shape) => c.entries.retain(|e| e.command_shape != shape),
+        c.counted = c.entries.iter().map(Entry::counted).sum();
     });
 }
 
@@ -385,13 +461,17 @@ pub(crate) fn to_doc(e: &Entry) -> Document {
         "works": e.works,
         "worksType": if e.reads { "reads" } else { "works" },
         "timeOfCreation": e.created,
-        "createdFromQuery": e.created_from.clone(),
-        "cachedPlan": e.cached_plan.clone(),
-        "creationExecStats": e.creation.iter().cloned().map(Bson::Document).collect::<Vec<_>>(),
-        "candidatePlanScores": e.scores.clone(),
-        "indexFilterSet": e.index_filter_set,
     };
-    if let Some(size) = e.estimated_size {
+    if let Some(debug) = &e.debug {
+        let read = |bytes: &[u8]| Document::from_reader(bytes).unwrap_or_default();
+        let creation: Vec<Bson> = debug.creation.iter().map(|c| read(c).into()).collect();
+        d.insert("createdFromQuery", read(&debug.created_from));
+        d.insert("cachedPlan", read(&debug.cached_plan));
+        d.insert("creationExecStats", creation);
+        d.insert("candidatePlanScores", debug.scores.clone());
+    }
+    d.insert("indexFilterSet", e.index_filter_set);
+    if let Some(size) = e.estimated() {
         d.insert("estimatedSizeBytes", size);
     }
     d.insert("solutionHash", e.solution_hash);
@@ -681,15 +761,12 @@ mod tests {
             works,
             reads: false,
             created: bson::DateTime::now(),
-            created_from: Document::new(),
             signature: String::new(),
             solution: String::new(),
-            cached_plan: Document::new(),
-            creation: vec![],
-            scores: vec![],
             index_filter_set: false,
             estimated_size: None,
             solution_hash: 0,
+            debug: None,
         }
     }
 

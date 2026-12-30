@@ -1138,38 +1138,57 @@ impl plan::CacheHook for ReadCache<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        // A branch is created from its own clause, with the sort it was
-        // planned with and the query's projection (RM-982).
-        let mut created_from = if l.branch {
-            let sort = q.sort.cloned().unwrap_or_default();
-            doc! { "query": q.canonical.clone(), "sort": sort, "projection": projection }
-        } else {
-            doc! {
-                "query": self.ask.filter.clone(),
-                "sort": self.ask.sort.cloned().unwrap_or_default(),
-                "projection": projection,
-            }
-        };
-        if let Some(c) = q.collation {
-            created_from.insert("collation", c.spec().clone());
-        }
-        if let (false, Some(key)) = (l.branch, self.ask.asked.distinct) {
-            created_from.insert("distinct", doc! { "key": key });
-        }
-        let creation: Vec<Document> = d
-            .ranked
-            .iter()
-            .map(|(node, _, stats)| {
-                let (keys, docs) = stats.totals();
+        let layout = super::entry_size::LAYOUT.as_ref();
+        let debug = super::plan_cache::keeps_debug_info(&self.place).then(|| {
+            // A branch is created from its own clause, with the sort it was
+            // planned with and the query's projection (RM-982).
+            let mut created_from = if l.branch {
+                let sort = q.sort.cloned().unwrap_or_default();
+                doc! { "query": q.canonical.clone(), "sort": sort, "projection": projection }
+            } else {
                 doc! {
+                    "query": self.ask.filter.clone(),
+                    "sort": self.ask.sort.cloned().unwrap_or_default(),
+                    "projection": projection,
+                }
+            };
+            if let Some(c) = q.collation {
+                created_from.insert("collation", c.spec().clone());
+            }
+            if let (false, Some(key)) = (l.branch, self.ask.asked.distinct) {
+                created_from.insert("distinct", doc! { "key": key });
+            }
+            let bytes = |d: &Document| bson::to_vec(d).ok();
+            let mut creation = Vec::with_capacity(d.ranked.len());
+            let mut sizes = Some(Vec::with_capacity(d.ranked.len()));
+            for (node, _, stats) in &d.ranked {
+                let (keys, docs) = stats.totals();
+                let one = doc! {
                     "nReturned": super::node::num(stats.n_returned),
                     "executionTimeMillisEstimate": 0_i32,
                     "totalKeysExamined": super::node::num(keys),
                     "totalDocsExamined": super::node::num(docs),
                     "executionStages": cached_stages(node.to_doc(Some(stats))),
+                };
+                match layout.and_then(|l| super::entry_size::candidate(l, &one)) {
+                    Some(size) => sizes.iter_mut().for_each(|s| s.push(size)),
+                    None => sizes = None,
                 }
-            })
-            .collect();
+                creation.push(bytes(&one)?);
+            }
+            let estimated_size = layout
+                .zip(sizes)
+                .and_then(|(l, s)| super::entry_size::debug_info(l, &created_from, &s))
+                .and_then(|n| i64::try_from(n).ok());
+            Some(Arc::new(super::plan_cache::DebugInfo {
+                created_from: bytes(&created_from)?,
+                cached_plan: bytes(&cached_stages(winner.to_doc(None)))?,
+                creation,
+                scores: d.ranked.iter().map(|(_, s, _)| *s).collect(),
+                estimated_size,
+            }))
+        });
+        let debug = debug.flatten();
         let e = super::cache_key::parse(q.canonical);
         let command_shape = e
             .map(|e| {
@@ -1183,7 +1202,7 @@ impl plan::CacheHook for ReadCache<'_> {
             .unwrap_or_default();
         let signature = plan::signature(winner);
         let solution = plan::solution(winner);
-        let estimated_size = estimated_size(q, winner, &self.catalog, &created_from, &creation);
+        let estimated_size = estimated_size(q, winner, &self.catalog);
         super::plan_cache::set(
             &self.place,
             super::plan_cache::Entry {
@@ -1195,32 +1214,23 @@ impl plan::CacheHook for ReadCache<'_> {
                 works: d.works,
                 reads: q.sbe,
                 created: bson::DateTime::now(),
-                created_from,
                 solution_hash: super::plan_cache::solution_hash(&solution),
                 signature,
                 solution,
-                cached_plan: cached_stages(winner.to_doc(None)),
-                creation,
-                scores: d.ranked.iter().map(|(_, s, _)| *s).collect(),
                 index_filter_set: self.index_filter_set,
                 estimated_size,
+                debug,
             },
         );
     }
 }
 
-/// The entry's `estimatedSizeBytes` as mongod's build for this platform
-/// estimates it (`super::entry_size`). `None` -- and no field -- where no
+/// The entry's `estimatedSizeBytes`, its `DebugInfo` aside, as mongod's build
+/// for this platform estimates it (`super::entry_size`). `None` -- and no field -- where no
 /// build of the platform is measured, or for a plan whose
 /// `PlanCacheIndexTree` this does not build: one reading anything but one
 /// index, or a query with a clause outside `entry_size::tagged_tree`.
-fn estimated_size(
-    q: &Query,
-    winner: &Node,
-    catalog: &[Arc<super::IndexInfo>],
-    created_from: &Document,
-    creation: &[Document],
-) -> Option<i64> {
+fn estimated_size(q: &Query, winner: &Node, catalog: &[Arc<super::IndexInfo>]) -> Option<i64> {
     use super::entry_size::{ClauseTag, IndexCopy};
     let layout = super::entry_size::LAYOUT?;
     let copy = |index: &super::IndexInfo| -> Option<IndexCopy> {
@@ -1250,7 +1260,7 @@ fn estimated_size(
                 entry: Some(copy(&ix.index)?),
                 ..Default::default()
             };
-            let size = super::entry_size::estimate(&layout, created_from, creation, &tree)?;
+            let size = super::entry_size::estimate(&layout, &tree)?;
             return i64::try_from(size).ok();
         }
     }
@@ -1278,7 +1288,7 @@ fn estimated_size(
         }
     }
     let tree = super::entry_size::tagged_tree(q.canonical, &clauses, &tags)?;
-    let size = super::entry_size::estimate(&layout, created_from, creation, &tree)?;
+    let size = super::entry_size::estimate(&layout, &tree)?;
     i64::try_from(size).ok()
 }
 
