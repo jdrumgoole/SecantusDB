@@ -121,6 +121,10 @@ pub struct ServerConfig {
     /// mongod's is, an embedded server's included (Joe, 2026-12-01).
     /// `None` (`--nounixsocket`) listens on none. Ignored off Unix.
     pub unix_socket: Option<UnixSocketOptions>,
+    /// `--maxConns` (mongod's `net.maxIncomingConnections`): how many
+    /// connections may be open at once. `None`, a negative number and one
+    /// past what the open-file limit allows all mean that allowance.
+    pub max_conns: Option<i32>,
 }
 
 impl Default for ServerConfig {
@@ -136,6 +140,7 @@ impl Default for ServerConfig {
             tls: None,
             message_read_timeout: Some(DEFAULT_MESSAGE_READ_TIMEOUT),
             unix_socket: Some(UnixSocketOptions::default()),
+            max_conns: None,
         }
     }
 }
@@ -172,6 +177,10 @@ struct Shared {
     /// removes it.
     socket_file: Mutex<Option<SocketFile>>,
     next_conn_id: AtomicI64,
+    /// How many connections may be open at once (`config::max_connections`).
+    max_conns: usize,
+    /// The connections closed for being over `max_conns`.
+    rejected_conns: AtomicI64,
     next_reply_id: AtomicI64,
     stop: AtomicBool,
     /// Wakes the accept loop from its wait in the listeners when `stop` is
@@ -318,6 +327,21 @@ impl RunningServer {
         // A `dbCheck` in progress reads and writes the store: each ends
         // between two documents, and none starts after this.
         self.shared.server_params.db_checks().shutdown();
+        // Every connection is closed, as mongod closes them: a thread writing
+        // a reply to a client that does not read waits in the write, where
+        // the flag cannot reach it, and held up the store's close for the
+        // whole wait below (#1743). One that registers after this sees the
+        // flag before it reads.
+        for conn in self
+            .shared
+            .conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            // It fails only for a socket that is already closed.
+            let _ = conn.shutdown(Shutdown::Both);
+        }
         // Connection threads notice the flag within READ_POLL (plain reads) or
         // wake from a tailable getMore's ~1s oplog wait, then drop their storage
         // ref. Poll until none remain; bounded so a wedged thread can't hang stop.
@@ -720,6 +744,7 @@ pub fn bind(
     // pools each global lock takes from (RM-355).
     locks.set_execution(server_params.start_execution_control(Some(logs.clone())));
     transactions.set_locks(locks.clone());
+    let max_conns = config::max_connections(config.max_conns);
     let shared = Arc::new(Shared {
         config,
         storage,
@@ -738,6 +763,8 @@ pub fn bind(
         advertised_host,
         socket_file: Mutex::new(socket_file),
         next_conn_id: AtomicI64::new(1),
+        max_conns,
+        rejected_conns: AtomicI64::new(0),
         next_reply_id: AtomicI64::new(1),
         stop: AtomicBool::new(false),
         accept_wake: transport::Waker::new()?,
@@ -1549,13 +1576,18 @@ fn handle_connection(tcp: Conn, shared: Arc<Shared>) -> io::Result<()> {
     // isn't killable (better than refusing it). The clone shares the OS socket,
     // so a `shutdown` on it tears down this connection (TLS included, since the
     // underlying TCP is what closes).
-    if let Ok(kill_handle) = tcp.try_clone() {
-        shared
-            .conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(conn_id, kill_handle);
-    }
+    let over = {
+        let mut conns = shared.conns.lock().unwrap_or_else(|e| e.into_inner());
+        let open = conns.len();
+        if open < shared.max_conns {
+            if let Ok(kill_handle) = tcp.try_clone() {
+                conns.insert(conn_id, kill_handle);
+            }
+            None
+        } else {
+            Some(open)
+        }
+    };
     // The accept, and on the way out the end, as mongod logs them (measured
     // 8.2.11, 2026-10-24): the peer, a UUID for the connection, its id and
     // how many are open.
@@ -1569,6 +1601,25 @@ fn handle_connection(tcp: Conn, shared: Arc<Shared>) -> io::Result<()> {
         }},
         "connectionId": conn_id,
     };
+    // mongod closes a connection over its limit unanswered (measured 8.2.12,
+    // 2026-12-30): it uses up an id, and counts as rejected, not created.
+    if let Some(open) = over {
+        shared.rejected_conns.fetch_add(1, Ordering::SeqCst);
+        let mut refused = connection;
+        refused.insert("connectionCount", open as i64);
+        shared.logs.log(
+            LogEntry::new(
+                "I",
+                "NETWORK",
+                22942,
+                "listener",
+                "Connection refused because there are too many open connections",
+            )
+            .attr(refused),
+        );
+        refuse_unanswered(tcp);
+        return Ok(());
+    }
     let open =
         |conns: &Mutex<HashMap<i64, Conn>>| conns.lock().map(|c| c.len() as i64).unwrap_or(0);
     let mut accepted = connection.clone();
@@ -2246,9 +2297,16 @@ fn make_context(
         .with_cluster_params(shared.cluster_params.clone())
         // `next_conn_id` starts at 1 and is bumped per accepted connection, so
         // it is the lifetime total plus one; `conns` holds the live sockets.
-        .with_conn_stats(secantus_commands::ConnStats {
-            current: shared.conns.lock().map(|c| c.len() as i64).unwrap_or(0),
-            total_created: shared.next_conn_id.load(Ordering::SeqCst) - 1,
+        // A refused connection took an id and is not among the created.
+        .with_conn_stats({
+            let current = shared.conns.lock().map(|c| c.len() as i64).unwrap_or(0);
+            let rejected = shared.rejected_conns.load(Ordering::SeqCst);
+            secantus_commands::ConnStats {
+                current,
+                available: shared.max_conns as i64 - current,
+                total_created: shared.next_conn_id.load(Ordering::SeqCst) - 1 - rejected,
+                rejected,
+            }
         });
     ctx.server_address = Some((shared.advertised_host.clone(), shared.address.port()));
     ctx.listen_host = Some(shared.address.ip().to_string());

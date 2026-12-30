@@ -4080,7 +4080,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 }
                 if let Some(n) = stage_counts.get(i) {
                     let input = &r.pipeline[..taken + i];
-                    sub_stages::fill(ctx, &source, input, &s.options, stage, &mut listed);
+                    sub_stages::fill(ctx, &source, input, &s.options, stage, &mut listed)?;
                     counted(&mut listed, *n);
                 }
                 stages.push(Bson::Document(listed));
@@ -5642,7 +5642,7 @@ fn sbe_reply(
             }
             if let Some(n) = p.stage_counts.get(i) {
                 let input = &r.pipeline[..taken + i];
-                sub_stages::fill(ctx, &source, input, &s.options, stage, &mut listed);
+                sub_stages::fill(ctx, &source, input, &s.options, stage, &mut listed)?;
                 counted(&mut listed, *n);
             }
             stages.push(Bson::Document(listed));
@@ -6606,7 +6606,7 @@ fn own_source_reply(
             }
             if let Some(n) = counts.get(offset + i) {
                 let input = &run[..run_head.len() + i];
-                sub_stages::fill(ctx, target, input, &Document::new(), stage, &mut listed);
+                sub_stages::fill(ctx, target, input, &Document::new(), stage, &mut listed)?;
                 counted(&mut listed, *n);
             }
             stages.push(Bson::Document(listed));
