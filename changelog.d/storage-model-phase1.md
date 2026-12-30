@@ -1,7 +1,7 @@
 ### Stores are written by WiredTiger as mongod builds it
 
 SecantusDB's two Rust servers now write their stores with WiredTiger built
-the way mongod builds it, compressing with mongod's own snappy, and keep the
+the way mongod builds it, compressing with snappy, and keep the
 WiredTiger log in `journal/` beside mongod's `storage.bson`, as a mongod data
 directory does. This is the first step of moving the on-disk layout to
 mongod's, so that a mongod can open a SecantusDB store and SecantusDB can open

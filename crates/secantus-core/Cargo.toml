@@ -37,7 +37,7 @@ snap = "1"
 # pattern matching at each length; `regex` only offers leftmost-first. Already
 # in the lock tree as a dependency of `regex`.
 regex-automata = "0.4"
-# Collation: the ICU 57.1 mongod links, built from mongo's own copy
+# Collation: the ICU 57.1 mongod links, built from its release
 # (`vendor/icu4c-57.1`). A sort key is written to disk
 # (`collation::KEY_FORMAT`), and this is the collator that makes its bytes.
 secantus-icu = { version = "=0.5.3-beta.204", path = "../secantus-icu" }

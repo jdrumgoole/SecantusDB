@@ -79,7 +79,7 @@ jobs:
       - name: Package and build from the tarball, outside the repo
         shell: bash
         run: |
-          # Beside it, secantus-compressors (mongo's snappy, zstd and zlib, with
+          # Beside it, secantus-compressors (snappy, zstd and zlib, with
           # the vendored sources a packaged crate carries): it is not on
           # crates.io until a release publishes it, so the packaged crate's
           # verify build is pointed at this copy.

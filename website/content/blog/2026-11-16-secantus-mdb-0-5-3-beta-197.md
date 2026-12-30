@@ -52,7 +52,7 @@ About 320 changes since 0.5.3-beta.196, nearly all of them closing a
 difference from `mongod` 8.2 found by sending the same operation to both.
 The larger ones:
 
-- **Collation with `mongod`'s own ICU.** Strings under a collation now
+- **Collation with `mongod`'s ICU release.** Strings under a collation now
   compare with ICU 57.1, the version `mongod` 8.2 links, built from
   `mongod`'s own copy and data. Sort order and matching under a collation
   follow `mongod` character for character.

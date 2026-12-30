@@ -30,7 +30,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 # rather than the host means the result needs nothing beyond libc (a macOS
 # binary once linked Homebrew's liblz4 by absolute path and would not start
 # elsewhere). lz4 is compiled here from `lz4/lz4.c` alone -- see build.rs.
-# snappy, zstd and zlib, mongo's own copies: WiredTiger is built with all
+# snappy, zstd and zlib, vendored: WiredTiger is built with all
 # three as BUILTIN extensions, as mongod's is, because mongod's catalog,
 # collections and journal are snappy-compressed, its time-series buckets
 # zstd-compressed, and it offers zlib on every platform

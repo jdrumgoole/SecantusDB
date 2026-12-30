@@ -176,7 +176,7 @@ jobs:
         with:
           # liblz4-dev is here for its liblz4.a: the standalone binary links
           # lz4 STATICALLY (see the env step below) so the archive needs
-          # nothing but libc at runtime. zlib is mongo's copy, compiled in by
+          # nothing but libc at runtime. zlib is vendor/zlib, compiled in by
           # secantus-compressors (RM-10013); zlib1g-dev is no longer linked.
           packages: swig clang libclang-dev llvm-dev ninja-build liblz4-dev zlib1g-dev
 
@@ -263,7 +263,7 @@ jobs:
         # WiredTiger builds lz4 as a BUILTIN extension, so
         # libwiredtiger_static references it. Left a shared object the
         # published archive needs liblz4.so.1 on the host, which a slim
-        # container image may not have. (zlib, snappy and zstd are mongo's
+        # container image may not have. (zlib, snappy and zstd are the vendored
         # copies, compiled in by secantus-compressors.)
         #
         # THIS STEP'S POSITION IS LOAD-BEARING. It has to sit AFTER the
@@ -691,9 +691,9 @@ jobs:
           # ICU 57.1 is linked in (crates/secantus-icu); its licence asks
           # for its notice to travel with the binary.
           cp vendor/icu4c-57.1/LICENSE "$stem/LICENSE-ICU"
-          # So are mongo's snappy and zstd (crates/secantus-compressors).
-          cp vendor/snappy/dist/COPYING "$stem/LICENSE-snappy"
-          cp vendor/zstandard/zstd/LICENSE "$stem/LICENSE-zstd"
+          # So are snappy and zstd (crates/secantus-compressors).
+          cp vendor/snappy/COPYING "$stem/LICENSE-snappy"
+          cp vendor/zstandard/LICENSE "$stem/LICENSE-zstd"
 
           # `shasum` ships with macOS/Linux runners but not Git Bash on Windows,
           # which has `sha256sum` instead. Pick whichever exists rather than

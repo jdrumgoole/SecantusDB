@@ -2142,6 +2142,7 @@ name = "secantus-icu"
 version = "0.5.3-beta.204"
 dependencies = [
  "cc",
+ "serde_json",
 ]
 
 [[package]]

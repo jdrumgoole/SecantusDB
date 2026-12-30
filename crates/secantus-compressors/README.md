@@ -1,9 +1,9 @@
 # secantus-compressors
 
-The snappy 1.1.10, zstd 1.5.5 and zlib 1.3.2 libraries that mongod 8.2
-links, compiled from mongo r8.2.11's own copies (`vendor/snappy`,
-`vendor/zstandard`, `vendor/zlib`) with the source lists of mongo's
-`BUILD.bazel`. WiredTiger's builtin snappy, zstd and zlib compressor
+The snappy 1.1.10, zstd 1.5.5 and zlib 1.3.2 libraries,
+the releases mongod 8.2 has, compiled from `vendor/snappy`,
+`vendor/zstandard` and `vendor/zlib`, whose READMEs say where the sources
+came from. WiredTiger's builtin snappy, zstd and zlib compressor
 extensions call them, so SecantusDB stores are compressed exactly as
 mongod's are, on every platform.
 

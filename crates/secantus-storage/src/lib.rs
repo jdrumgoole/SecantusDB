@@ -3466,7 +3466,7 @@ pub fn wt_config(
 // newly created tables get lz4, and a mixed store is fine.
 //
 // **Windows** WiredTiger is built without lz4 (mongod 8.2.11 there refuses it
-// too), but with snappy, zstd and zlib, which are compiled from mongo's copies
+// too), but with snappy, zstd and zlib, which are compiled from `vendor/`
 // everywhere (zlib since 2026-12-14, RM-10013).
 // RecordId keying: the doc table is keyed by (db, coll, RecordId:i64) — the
 // monotonic per-collection insertion seq — not by id_key. This puts the table in
@@ -3474,7 +3474,7 @@ pub fn wt_config(
 // maps `_id` -> RecordId. See tasks/rust-recordid-plan.md.
 //
 // **snappy, everywhere** (2026-11-19): mongod's own collection compressor,
-// built into WiredTiger on every platform from mongo's copy
+// built into WiredTiger on every platform from `vendor/zlib`
 // (crates/secantus-compressors), so a store's tables are the ones mongod
 // writes (tasks/mongod-storage-model-plan.md). lz4 and zlib stay linked for
 // the reasons above; no table this build creates uses them.

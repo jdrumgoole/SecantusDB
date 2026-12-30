@@ -1,7 +1,7 @@
 """Collation through ICU 57.1, on the Rust server and on mongod 8.2 (RM-091,
 RM-095).
 
-The Rust server links the ICU mongod links, from mongo's own copy and data,
+The Rust server links the ICU mongod links, from its release,
 and asks it what mongod asks: which locales and `@collation=` types exist,
 what each option defaults to for a locale, how strings order. Each test runs
 the same commands on both servers and compares the answers exactly.

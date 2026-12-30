@@ -1,245 +1,248 @@
-//! Build script for `secantus-compressors`.
-//!
-//! Compiles the snappy, zstd and zlib that `mongod` 8.2 links -- mongo's own
-//! copies, `vendor/snappy`, `vendor/zstandard` and `vendor/zlib` (from
-//! `mongodb/mongo` r8.2.11, `src/third_party/`) -- into three static
-//! libraries, with the source lists, include directories and defines of
-//! mongo's `BUILD.bazel` files.
-//!
-//! Publishes the include directories to dependants (`links =
-//! "secantus_compressors"`): `secantus-wiredtiger-sys` configures WiredTiger's
-//! builtin snappy, zstd and zlib extensions with them.
-use std::env;
+//! Builds snappy, zstd and zlib as three static libraries, and tells dependent build scripts
+//! where the headers are: DEP_SECANTUS_COMPRESSORS_{SNAPPY,ZSTD,ZLIB}_INCLUDE.
+
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
-/// mongo's `snappy` srcs (`vendor/snappy/BUILD.bazel`), the `.cc` files.
-const SNAPPY_SOURCES: &[&str] = &[
-    "dist/snappy.cc",
-    "dist/snappy-c.cc",
-    "dist/snappy-sinksource.cc",
-];
+struct Target {
+    os: String,
+    env: String,
+    arch: String,
+    big_endian: bool,
+}
 
-/// mongo's `zstd` srcs (`vendor/zstandard/BUILD.bazel`), the `.c` files.
-const ZSTD_SOURCES: &[&str] = &[
-    "zstd/lib/common/entropy_common.c",
-    "zstd/lib/common/error_private.c",
-    "zstd/lib/common/fse_decompress.c",
-    "zstd/lib/common/pool.c",
-    "zstd/lib/common/threading.c",
-    "zstd/lib/common/xxhash.c",
-    "zstd/lib/common/zstd_common.c",
-    "zstd/lib/compress/fse_compress.c",
-    "zstd/lib/compress/hist.c",
-    "zstd/lib/compress/huf_compress.c",
-    "zstd/lib/compress/zstd_compress.c",
-    "zstd/lib/compress/zstd_compress_literals.c",
-    "zstd/lib/compress/zstd_compress_sequences.c",
-    "zstd/lib/compress/zstd_compress_superblock.c",
-    "zstd/lib/compress/zstd_double_fast.c",
-    "zstd/lib/compress/zstd_fast.c",
-    "zstd/lib/compress/zstd_lazy.c",
-    "zstd/lib/compress/zstd_ldm.c",
-    "zstd/lib/compress/zstd_opt.c",
-    "zstd/lib/compress/zstdmt_compress.c",
-    "zstd/lib/decompress/huf_decompress.c",
-    "zstd/lib/decompress/zstd_ddict.c",
-    "zstd/lib/decompress/zstd_decompress.c",
-    "zstd/lib/decompress/zstd_decompress_block.c",
-    "zstd/lib/deprecated/zbuff_common.c",
-    "zstd/lib/deprecated/zbuff_compress.c",
-    "zstd/lib/deprecated/zbuff_decompress.c",
-    "zstd/lib/dictBuilder/cover.c",
-    "zstd/lib/dictBuilder/divsufsort.c",
-    "zstd/lib/dictBuilder/fastcover.c",
-    "zstd/lib/dictBuilder/zdict.c",
-];
-
-/// mongo's `z` srcs (`vendor/zlib/BUILD.bazel`), the `.c` files.
-const ZLIB_SOURCES: &[&str] = &[
-    "adler32.c",
-    "compress.c",
-    "crc32.c",
-    "deflate.c",
-    "gzclose.c",
-    "gzlib.c",
-    "gzread.c",
-    "gzwrite.c",
-    "infback.c",
-    "inffast.c",
-    "inflate.c",
-    "inftrees.c",
-    "trees.c",
-    "uncompr.c",
-    "zutil.c",
-];
-
-/// mongo's `z` copts off Windows (`vendor/zlib/BUILD.bazel`'s
-/// `@//bazel/config:not_windows`).
-const ZLIB_COPTS: &[&str] = &[
-    "-Wno-deprecated-non-prototype",
-    "-Wno-unused-variable",
-    "-Wno-implicit-function-declaration",
-    "-Wno-implicit-fallthrough",
-];
+impl Target {
+    fn msvc(&self) -> bool {
+        self.env == "msvc"
+    }
+}
 
 fn main() {
-    // docs.rs only runs rustdoc, which links nothing.
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
     if env::var_os("DOCS_RS").is_some() {
         return;
     }
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let var = |n: &str| env::var(n).unwrap_or_default();
+    let target = Target {
+        os: var("CARGO_CFG_TARGET_OS"),
+        env: var("CARGO_CFG_TARGET_ENV"),
+        arch: var("CARGO_CFG_TARGET_ARCH"),
+        big_endian: var("CARGO_CFG_TARGET_ENDIAN") == "big",
+    };
+    snappy(&source("snappy"), &target);
+    zstd(&source("zstandard").join("lib"), &target);
+    zlib(&source("zlib"), &target);
+    link_cpp_runtime(&target);
+}
 
-    let snappy = vendored(&manifest, "snappy");
-    let zstd = vendored(&manifest, "zstandard");
-    let zlib = vendored(&manifest, "zlib");
-    println!("cargo:rerun-if-changed={}", snappy.display());
-    println!("cargo:rerun-if-changed={}", zstd.display());
-    println!("cargo:rerun-if-changed={}", zlib.display());
-
-    // On glibc Linux, link the C++ runtime statically, as secantus-icu does
-    // (and mongod): a released binary must not need the host's libstdc++.
-    let static_stdcxx = if target_os == "linux" && target_env == "gnu" {
-        static_libstdcxx_dir()
+fn source(name: &str) -> PathBuf {
+    let here = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let packaged = here.join(name);
+    let shared = here.join("../../vendor").join(name);
+    let dir = if packaged.is_dir() {
+        packaged
+    } else if shared.is_dir() {
+        // Dependents read this path from another directory, and it should look like one.
+        let root = here.parent().and_then(Path::parent).unwrap_or(&here);
+        root.join("vendor").join(name)
     } else {
-        None
+        panic!(
+            "no {name} sources at {} or {}",
+            packaged.display(),
+            shared.display()
+        )
     };
+    println!("cargo:rerun-if-changed={}", dir.display());
+    dir
+}
 
-    // snappy: mongo's `includes` are `dist`, `platform/build_all` and the
-    // target's platform directory, with `HAVE_CONFIG_H` defined.
-    let platform = match (target_os.as_str(), target_arch.as_str()) {
-        ("linux", "aarch64") => "build_linux_aarch64",
-        ("linux", "x86_64") => "build_linux_x86_64",
-        ("linux", "powerpc64") => "build_linux_ppc64le",
-        ("linux", "s390x") => "build_linux_s390x",
-        ("macos", "x86_64") => "build_macOS_x86_64",
-        ("macos", "aarch64") => "build_macOS_aarch64",
-        ("windows", _) => "build_windows",
-        _ => "build_posix",
-    };
-    let snappy_includes = [
-        snappy.join("dist"),
-        snappy.join("platform/build_all"),
-        snappy.join("platform").join(platform),
-    ];
+fn base() -> cc::Build {
     let mut b = cc::Build::new();
-    // Do NOT copy rustc's flags onto the C/C++ compile: `cc` would turn the
-    // release build's `-Cprofile-generate` / `-Cprofile-use` into clang's
-    // `-fprofile-*`, which Apple clang and rustc's LLVM do not share a format
-    // for (see secantus-wiredtiger-sys's lz4 build).
+    // The Rust flags may ask for PGO, and its profile runtime must not reach this code.
     b.inherit_rustflags(false)
-        .cpp(true)
-        .std("c++17")
-        .files(SNAPPY_SOURCES.iter().map(|s| snappy.join(s)))
-        .includes(&snappy_includes)
-        .define("HAVE_CONFIG_H", None)
         .opt_level(2)
-        .warnings(false);
-    if static_stdcxx.is_some() {
-        // main() links the static archive instead.
-        b.cpp_link_stdlib(None);
-    }
-    if target_arch == "x86_64" && !b.get_compiler().is_like_msvc() {
-        // mongo's x86-64 config.h turns on the SSSE3 and CRC32 (SSE4.2)
-        // paths, which need the instructions enabled: mongod 8.2 itself
-        // requires a CPU with them.
-        b.flag("-msse4.2");
-    }
-    if target_os == "linux" && target_arch == "aarch64" {
-        // mongo's Linux arm64 config.h turns on the NEON CRC32 path, whose
-        // instructions GCC's default armv8-a leaves off (RM-921).
-        b.flag("-march=armv8-a+crc");
-    }
+        .debug(false)
+        .warnings(false)
+        .cpp_link_stdlib(None)
+        .define("NDEBUG", None);
     if b.get_compiler().is_like_msvc() {
-        b.flag_if_supported("/wd4018");
+        b.flag("/w");
     } else {
-        for f in [
-            "-Wno-sign-compare",
-            "-Wno-unused-function",
-            "-Wno-ignored-attributes",
-        ] {
-            b.flag_if_supported(f);
+        b.flag("-w");
+    }
+    b
+}
+
+fn snappy(dir: &Path, t: &Target) {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("snappy");
+    fs::create_dir_all(&out).unwrap();
+    let write = |name: &str, text: String| fs::write(out.join(name), text).unwrap();
+    write("config.h", snappy_config(dir, t));
+    write("snappy-stubs-public.h", snappy_public(dir, t));
+
+    let mut b = base();
+    b.cpp(true)
+        .std("c++17")
+        .define("HAVE_CONFIG_H", None)
+        .include(&out)
+        .include(dir);
+    if !t.msvc() {
+        b.flag("-fno-exceptions").flag("-fno-rtti");
+        match (t.arch.as_str(), t.os.as_str()) {
+            ("x86_64", _) => _ = b.flag("-mssse3").flag("-msse4.2"),
+            ("aarch64", "linux") => _ = b.flag("-march=armv8-a+crc"),
+            _ => {}
         }
+    }
+    for f in [
+        "snappy.cc",
+        "snappy-c.cc",
+        "snappy-sinksource.cc",
+        "snappy-stubs-internal.cc",
+    ] {
+        b.file(dir.join(f));
     }
     b.compile("secantus_snappy");
+    println!("cargo:snappy_include={}", dir.display());
+}
 
-    // zstd: mongo's `includes` is `zstd/lib`; the x86-64 Huffman decoder in
-    // assembly is compiled everywhere but Windows, as mongo's select does.
-    let zstd_lib = zstd.join("zstd/lib");
-    let mut z = cc::Build::new();
-    z.inherit_rustflags(false)
-        .files(ZSTD_SOURCES.iter().map(|s| zstd.join(s)))
-        .include(&zstd_lib)
-        .opt_level(2)
-        .warnings(false);
-    if target_os != "windows" {
-        z.file(zstd.join("zstd/lib/decompress/huf_decompress_amd64.S"));
-    }
-    z.compile("secantus_zstd");
-
-    // zlib: mongo exposes the headers from a copy of the directory, defines
-    // nothing, and off Windows passes its `copts`. They are not cosmetic:
-    // `gzlib.c` calls `lseek` with no `<unistd.h>` (zlib's own build would
-    // generate a zconf.h that includes it), which GCC 14 and clang 16 make
-    // an error unless `-Wno-implicit-function-declaration` demotes it. It is
-    // the zlib on every platform, Windows included (RM-10013).
-    let mut zl = cc::Build::new();
-    zl.inherit_rustflags(false)
-        .files(ZLIB_SOURCES.iter().map(|s| zlib.join(s)))
-        .include(&zlib)
-        .opt_level(2)
-        .warnings(false);
-    if target_os != "windows" {
-        for f in ZLIB_COPTS {
-            zl.flag_if_supported(f);
+// What snappy's CMake build would find on the target, from its own template. The compressed
+// bytes do not depend on these: see patches/0001 in the snappy directory.
+fn snappy_config(dir: &Path, t: &Target) -> String {
+    let unix = env::var_os("CARGO_CFG_UNIX").is_some();
+    let x86 = t.arch == "x86_64";
+    let arm = t.arch == "aarch64" && !t.msvc();
+    let value = |name: &str| match name {
+        "HAVE_ATTRIBUTE_ALWAYS_INLINE" | "HAVE_BUILTIN_CTZ" | "HAVE_BUILTIN_EXPECT" => !t.msvc(),
+        "HAVE_FUNC_MMAP"
+        | "HAVE_FUNC_SYSCONF"
+        | "HAVE_SYS_MMAN_H"
+        | "HAVE_SYS_RESOURCE_H"
+        | "HAVE_SYS_TIME_H"
+        | "HAVE_SYS_UIO_H"
+        | "HAVE_UNISTD_H" => unix,
+        "HAVE_WINDOWS_H" => t.os == "windows",
+        // For snappy's own benchmarks.
+        "HAVE_LIBLZO2" | "HAVE_LIBZ" | "HAVE_LIBLZ4" => false,
+        "SNAPPY_HAVE_SSSE3" | "SNAPPY_HAVE_X86_CRC32" => x86,
+        // Not every x86-64 with SSE4.2 has it.
+        "SNAPPY_HAVE_BMI2" => false,
+        "SNAPPY_HAVE_NEON" => arm && !t.big_endian,
+        // arm64 Macs all have the CRC extension; elsewhere only the flag above promises it.
+        "SNAPPY_HAVE_NEON_CRC32" => arm && matches!(t.os.as_str(), "linux" | "macos"),
+        "SNAPPY_IS_BIG_ENDIAN" => t.big_endian,
+        other => panic!("snappy's config.h.in has {other}, which this build does not know"),
+    };
+    let mut text = String::new();
+    for line in read(&dir.join("cmake/config.h.in")).lines() {
+        match line.strip_prefix("#cmakedefine01 ") {
+            Some(name) => {
+                let on = u8::from(value(name.trim()));
+                text += &format!("#define {} {on}\n", name.trim());
+            }
+            None => text += &format!("{line}\n"),
         }
     }
-    zl.compile("secantus_zlib");
-
-    if let Some(dir) = &static_stdcxx {
-        println!("cargo:rustc-link-search=native={}", dir.display());
-        println!("cargo:rustc-link-lib=static=stdc++");
-    }
-
-    // For dependants' build scripts: DEP_SECANTUS_COMPRESSORS_SNAPPY_INCLUDE
-    // (the directory holding snappy-c.h), ..._ZSTD_INCLUDE (zstd.h) and
-    // ..._ZLIB_INCLUDE (zlib.h).
-    println!("cargo:snappy_include={}", snappy.join("dist").display());
-    println!("cargo:zstd_include={}", zstd_lib.display());
-    println!("cargo:zlib_include={}", zlib.display());
+    text
 }
 
-/// The vendored tree: packaged into the crate (`<name>/`) or, in a SecantusDB
-/// checkout, the repository's `vendor/<name>`.
-fn vendored(manifest: &Path, name: &str) -> PathBuf {
-    let packaged = manifest.join(name);
-    if packaged.join("BUILD.bazel").exists() {
-        return packaged;
-    }
-    let repo = manifest.join("../../vendor").join(name);
+fn snappy_public(dir: &Path, t: &Target) -> String {
+    let uio = if t.os == "windows" { "0" } else { "1" };
+    let text = read(&dir.join("snappy-stubs-public.h.in"))
+        .replace("${HAVE_SYS_UIO_H_01}", uio)
+        .replace("${PROJECT_VERSION_MAJOR}", "1")
+        .replace("${PROJECT_VERSION_MINOR}", "1")
+        .replace("${PROJECT_VERSION_PATCH}", "10");
     assert!(
-        repo.join("BUILD.bazel").exists(),
-        "neither {} nor {} holds mongo's {name}",
-        packaged.display(),
-        repo.display()
+        !text.contains("${"),
+        "snappy-stubs-public.h.in has a variable left"
     );
-    repo
+    text
 }
 
-/// The directory holding the C++ compiler's `libstdc++.a`, if it has one.
-fn static_libstdcxx_dir() -> Option<PathBuf> {
-    let compiler = cc::Build::new().cpp(true).get_compiler();
-    let out = std::process::Command::new(compiler.path())
+fn zstd(lib: &Path, t: &Target) {
+    let mut b = base();
+    b.include(lib)
+        .define("ZSTD_LEGACY_SUPPORT", "0")
+        // zstd carries xxhash; the prefix keeps it apart from any other copy.
+        .define("XXH_NAMESPACE", "ZSTD_");
+    for part in [
+        "common",
+        "compress",
+        "decompress",
+        "dictBuilder",
+        "deprecated",
+    ] {
+        b.files(c_files(&lib.join(part)));
+    }
+    if t.os == "windows" {
+        b.define("ZSTD_DISABLE_ASM", "1");
+    } else {
+        // Empty on anything but x86-64.
+        b.file(lib.join("decompress/huf_decompress_amd64.S"));
+    }
+    b.compile("secantus_zstd");
+    println!("cargo:zstd_include={}", lib.display());
+}
+
+fn zlib(dir: &Path, t: &Target) {
+    let mut b = base();
+    b.include(dir).files(c_files(dir));
+    if t.os != "windows" {
+        b.define("HAVE_UNISTD_H", "1").define("HAVE_STDARG_H", "1");
+        b.define("_LARGEFILE64_SOURCE", "1");
+    }
+    b.compile("secantus_zlib");
+    println!("cargo:zlib_include={}", dir.display());
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+// Sorted, so that the archive does not depend on the file system.
+fn c_files(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    let mut files: Vec<_> = entries.map(|e| e.unwrap().path()).collect();
+    files.retain(|p| p.extension().is_some_and(|e| e == "c"));
+    files.sort();
+    files
+}
+
+// snappy is C++. The static libstdc++ on glibc Linux when the compiler has one, so that the
+// binary runs where no or an older libstdc++ is installed.
+fn link_cpp_runtime(t: &Target) {
+    if t.msvc() {
+        return;
+    }
+    match (t.os.as_str(), t.env.as_str()) {
+        ("linux", "gnu") => {
+            match static_libstdcxx() {
+                Some(dir) => {
+                    println!("cargo:rustc-link-search=native={}", dir.display());
+                    println!("cargo:rustc-link-lib=static:-bundle=stdc++");
+                }
+                None => println!("cargo:rustc-link-lib=stdc++"),
+            }
+            println!("cargo:rustc-link-lib=dl");
+        }
+        ("macos" | "ios" | "freebsd" | "openbsd", _) => println!("cargo:rustc-link-lib=c++"),
+        _ => println!("cargo:rustc-link-lib=stdc++"),
+    }
+}
+
+fn static_libstdcxx() -> Option<PathBuf> {
+    let cxx = cc::Build::new()
+        .cpp(true)
+        .inherit_rustflags(false)
+        .get_compiler();
+    let out = cxx
+        .to_command()
         .arg("-print-file-name=libstdc++.a")
         .output()
         .ok()?;
     let path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
-    // An unknown file name is echoed back bare, not as a path.
-    if path.is_absolute() && path.is_file() {
-        path.parent().map(Path::to_path_buf)
-    } else {
-        None
-    }
+    // A compiler without the file prints the bare name back.
+    (path.is_absolute() && path.is_file()).then(|| path.parent().unwrap().to_path_buf())
 }

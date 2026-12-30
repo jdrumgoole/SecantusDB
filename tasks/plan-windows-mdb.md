@@ -496,8 +496,8 @@ account question was settled by measurement and Joe (see "Done on
 ## Done on `win-zlib` (2026-12-14)
 
 - **Phase 4, compressors (RM-10013):** WiredTiger's zlib extension is built
-  in on every platform, Windows included, against mongod's own zlib 1.3.2
-  (mongo r8.2.11 `src/third_party/zlib`, vendored as `vendor/zlib`; Joe's
+  in on every platform, Windows included, against zlib 1.3.2, the
+  release mongod has (vendored as `vendor/zlib`; Joe's
   decision of 2026-12-14, the option that links mongod's copy everywhere
   rather than on Windows alone). All four builds take it: the cargo builds
   (`secantus-compressors`), the wheel (`CMakeLists.txt`'s

@@ -1,11 +1,10 @@
 //! Collation: string comparison by language rules, as `mongod` does it.
 //!
 //! `mongod` hands every collated comparison to ICU 57.1, and so does this
-//! module: `secantus-icu` builds mongo's own copy of ICU and its trimmed data
-//! (`vendor/icu4c-57.1`, from mongo r8.2.11). Which locales exist, what each
+//! module: `secantus-icu` builds that release and its locale data
+//! (`vendor/icu4c-57.1`). Which locales exist, what each
 //! option defaults to, how strings order and the bytes of a sort key are
-//! therefore ICU's answers, reached through the calls mongod makes
-//! (`collator_factory_icu.cpp`, `collator_interface_icu.cpp`).
+//! therefore ICU's answers.
 //!
 //! Three things live here:
 //!

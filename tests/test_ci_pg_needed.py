@@ -38,7 +38,7 @@ def test_anything_the_postgres_server_links_runs_pg_oracle() -> None:
         "crates/secantus-core/src/sorter.rs",
         "crates/secantus-storage/src/lib.rs",
         "crates/Cargo.lock",
-        "vendor/icu4c-57.1/source/common/uchar.cpp",
+        "vendor/icu4c-57.1/source/common/uloc.cpp",
         ".github/workflows/test.yml",
         "tests/backlog/conftest.py",
         "some/new/dir/file.rs",

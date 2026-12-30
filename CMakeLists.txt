@@ -183,49 +183,65 @@ endif()
 # refuses lz4 as well); only stores of an older format, which the format
 # number refuses, used it.
 #
-# snappy, zstd and zlib are mongod's: its catalog, collections and journal are
-# snappy-compressed, its time-series buckets zstd-compressed, and it offers
+# snappy, zstd and zlib are what mongod's stores use: its catalog, collections
+# and journal are snappy-compressed, its time-series buckets zstd-compressed, and it offers
 # zlib on every platform, and SecantusDB's stores move to that layout
 # (tasks/mongod-storage-model-plan.md; RM-10013 for zlib, which until
-# 2026-12-14 was the system's and absent on Windows). They are mongo r8.2.11's
-# own copies (vendor/snappy, vendor/zstandard, vendor/zlib), compiled here as
-# static libraries with the source lists of mongo's BUILD.bazel files, and
+# 2026-12-14 was the system's and absent on Windows). They are the releases
+# mongod 8.2.11 has (snappy 1.1.10, zstd 1.5.5, zlib 1.3.2; each directory's
+# README.md says where it came from), compiled here as static libraries and
 # builtin on EVERY platform, Windows included. WiredTiger's SWIG module links
-# them, and with them the C++ runtime snappy needs.
+# them, and with them the C++ runtime snappy needs. The settings are those of
+# crates/secantus-compressors/build.rs.
 set(SNAPPY_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/snappy)
-set(ZSTD_LIB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstandard/zstd/lib)
+set(ZSTD_LIB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstandard/lib)
 set(ZLIB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/zlib)
-if(WIN32)
-    set(_snappy_platform build_windows)
-elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-    set(_snappy_platform build_macOS_aarch64)
-elseif(APPLE)
-    set(_snappy_platform build_macOS_x86_64)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-    set(_snappy_platform build_linux_aarch64)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    set(_snappy_platform build_linux_x86_64)
-else()
-    set(_snappy_platform build_posix)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    set(SNAPPY_HAVE_SSSE3 1)
+    set(SNAPPY_HAVE_X86_CRC32 1)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64" AND NOT MSVC)
+    set(SNAPPY_HAVE_NEON 1)
+    set(SNAPPY_HAVE_NEON_CRC32 1)
 endif()
+if(NOT MSVC)
+    set(HAVE_ATTRIBUTE_ALWAYS_INLINE 1)
+    set(HAVE_BUILTIN_CTZ 1)
+    set(HAVE_BUILTIN_EXPECT 1)
+endif()
+if(WIN32)
+    set(HAVE_WINDOWS_H 1)
+    set(HAVE_SYS_UIO_H_01 0)
+else()
+    foreach(_have FUNC_MMAP FUNC_SYSCONF SYS_MMAN_H SYS_RESOURCE_H SYS_TIME_H
+            SYS_UIO_H UNISTD_H)
+        set(HAVE_${_have} 1)
+    endforeach()
+    set(HAVE_SYS_UIO_H_01 1)
+endif()
+set(_snappy_gen ${CMAKE_CURRENT_BINARY_DIR}/snappy-gen)
+configure_file(${SNAPPY_DIR}/cmake/config.h.in ${_snappy_gen}/config.h)
+function(_snappy_public_header)
+    set(PROJECT_VERSION_MAJOR 1)
+    set(PROJECT_VERSION_MINOR 1)
+    set(PROJECT_VERSION_PATCH 10)
+    configure_file(${SNAPPY_DIR}/snappy-stubs-public.h.in
+        ${_snappy_gen}/snappy-stubs-public.h)
+endfunction()
+_snappy_public_header()
 add_library(secantus_snappy STATIC
-    ${SNAPPY_DIR}/dist/snappy.cc
-    ${SNAPPY_DIR}/dist/snappy-c.cc
-    ${SNAPPY_DIR}/dist/snappy-sinksource.cc)
-target_include_directories(secantus_snappy PRIVATE
-    ${SNAPPY_DIR}/dist ${SNAPPY_DIR}/platform/build_all
-    ${SNAPPY_DIR}/platform/${_snappy_platform})
+    ${SNAPPY_DIR}/snappy.cc
+    ${SNAPPY_DIR}/snappy-c.cc
+    ${SNAPPY_DIR}/snappy-sinksource.cc
+    ${SNAPPY_DIR}/snappy-stubs-internal.cc)
+target_include_directories(secantus_snappy PRIVATE ${_snappy_gen} ${SNAPPY_DIR})
 target_compile_definitions(secantus_snappy PRIVATE HAVE_CONFIG_H)
 set_target_properties(secantus_snappy PROPERTIES
     POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17)
-# mongo's x86-64 config.h turns on the SSSE3 and CRC32 (SSE4.2) paths, which
-# need the instructions enabled: mongod 8.2 itself requires a CPU with them.
-if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    target_compile_options(secantus_snappy PRIVATE -msse4.2)
+if(NOT MSVC AND SNAPPY_HAVE_X86_CRC32)
+    target_compile_options(secantus_snappy PRIVATE -mssse3 -msse4.2)
 endif()
-# mongo's Linux arm64 config.h turns on the NEON CRC32 path, whose
-# instructions GCC's default armv8-a leaves off (RM-921).
-if(UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+# GCC's default armv8-a leaves the CRC instructions off (RM-921).
+if(UNIX AND NOT APPLE AND SNAPPY_HAVE_NEON_CRC32)
     target_compile_options(secantus_snappy PRIVATE -march=armv8-a+crc)
 endif()
 file(GLOB _zstd_sources
@@ -238,29 +254,17 @@ if(NOT WIN32)
 endif()
 add_library(secantus_zstd STATIC ${_zstd_sources})
 target_include_directories(secantus_zstd PRIVATE ${ZSTD_LIB_DIR})
+target_compile_definitions(secantus_zstd PRIVATE
+    ZSTD_LEGACY_SUPPORT=0 XXH_NAMESPACE=ZSTD_ $<$<BOOL:${WIN32}>:ZSTD_DISABLE_ASM=1>)
 set_target_properties(secantus_zstd PROPERTIES POSITION_INDEPENDENT_CODE ON)
-# mongo's `z` srcs and, off Windows, its copts (vendor/zlib/BUILD.bazel); it
-# defines nothing. The copts are not cosmetic: gzlib.c calls lseek with no
-# <unistd.h>, which GCC 14 and clang 16 make an error unless
-# -Wno-implicit-function-declaration demotes it.
-add_library(secantus_zlib STATIC
-    ${ZLIB_DIR}/adler32.c ${ZLIB_DIR}/compress.c ${ZLIB_DIR}/crc32.c
-    ${ZLIB_DIR}/deflate.c ${ZLIB_DIR}/gzclose.c ${ZLIB_DIR}/gzlib.c
-    ${ZLIB_DIR}/gzread.c ${ZLIB_DIR}/gzwrite.c ${ZLIB_DIR}/infback.c
-    ${ZLIB_DIR}/inffast.c ${ZLIB_DIR}/inflate.c ${ZLIB_DIR}/inftrees.c
-    ${ZLIB_DIR}/trees.c ${ZLIB_DIR}/uncompr.c ${ZLIB_DIR}/zutil.c)
+file(GLOB _zlib_sources ${ZLIB_DIR}/*.c)
+add_library(secantus_zlib STATIC ${_zlib_sources})
 target_include_directories(secantus_zlib PRIVATE ${ZLIB_DIR})
 set_target_properties(secantus_zlib PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(NOT WIN32)
-    include(CheckCCompilerFlag)
-    foreach(_zflag -Wno-deprecated-non-prototype -Wno-unused-variable
-            -Wno-implicit-function-declaration -Wno-implicit-fallthrough)
-        string(MAKE_C_IDENTIFIER "HAVE_C_FLAG${_zflag}" _zvar)
-        check_c_compiler_flag(${_zflag} ${_zvar})
-        if(${_zvar})
-            target_compile_options(secantus_zlib PRIVATE ${_zflag})
-        endif()
-    endforeach()
+    # What zlib's own configure finds.
+    target_compile_definitions(secantus_zlib PRIVATE
+        HAVE_UNISTD_H=1 HAVE_STDARG_H=1 _LARGEFILE64_SOURCE=1)
 endif()
 
 if(WIN32)
@@ -274,7 +278,7 @@ set(WT_COMPRESSOR_ARG
     -DWT_STANDALONE_BUILD=OFF
     -DENABLE_SNAPPY=OFF -DHAVE_BUILTIN_EXTENSION_SNAPPY=ON
     -DHAVE_LIBSNAPPY=$<TARGET_FILE:secantus_snappy>
-    -DHAVE_LIBSNAPPY_INCLUDES=${SNAPPY_DIR}/dist
+    -DHAVE_LIBSNAPPY_INCLUDES=${SNAPPY_DIR}
     -DENABLE_ZSTD=OFF -DHAVE_BUILTIN_EXTENSION_ZSTD=ON
     -DHAVE_LIBZSTD=$<TARGET_FILE:secantus_zstd>
     -DHAVE_LIBZSTD_INCLUDES=${ZSTD_LIB_DIR}
