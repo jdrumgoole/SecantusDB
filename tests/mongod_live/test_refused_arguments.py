@@ -293,10 +293,11 @@ def test_an_error_longer_than_a_message(rust_mongo_direct: Any, mongod_rs: Any, 
 LEGACY = [
     *(
         ("t.$cmd", {name: 1})
-        for name in (
-            "hello isMaster ismaster buildInfo buildinfo Hello ISMASTER ping find insert "
-            'saslStart saslContinue authenticate listDatabases explain a\n"b'
-        ).split(" ")
+        for name in [
+            *("hello", "isMaster", "ismaster", "buildInfo", "buildinfo", "Hello", "ISMASTER"),
+            *("ping", "find", "insert", "saslStart", "saslContinue", "authenticate"),
+            *("listDatabases", "explain", 'a\n"b'),
+        ]
     ),
     ("t.$cmd", {}),
     ("t.$cmd", {"$query": {"hello": 1}}),
