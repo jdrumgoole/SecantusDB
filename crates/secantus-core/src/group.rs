@@ -2939,15 +2939,9 @@ fn run_group(
         .filter(|st| st.len() == docs.len());
     // The paths the key and the accumulators read of each document: a read
     // inside a document a field holds is made on the storage it shares.
-    let read_paths: Vec<String> = {
-        let mut paths = Vec::new();
-        crate::docstore::paths_read(id_expr, &mut paths);
-        for c in &compiled {
-            crate::docstore::paths_read(c.arg, &mut paths);
-        }
-        paths.retain(|p| p.contains('.'));
-        paths
-    };
+    let mut read_paths =
+        crate::docstore::paths_read(std::iter::once(id_expr).chain(compiled.iter().map(|c| c.arg)));
+    read_paths.retain(|p| p.contains('.'));
     // The input document each group began with.
     let mut first_of: Vec<usize> = Vec::new();
     OUTPUT_SHARED.with(|o| o.borrow_mut().clear());
