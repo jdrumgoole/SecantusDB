@@ -18,7 +18,7 @@ have. `pip install SecantusDB` also installs a prebuilt `secantusd-pg` (and
 
 ```toml
 [dev-dependencies]
-secantus-pg = { version = "0.1.0-beta", default-features = false }  # library only
+secantus-pg = { version = "0.1.0-beta.23", default-features = false }  # library only
 ```
 
 ```rust,ignore
