@@ -3,7 +3,8 @@
 //! mongod validates every document of a message before it runs the command,
 //! so a malformed one is never stored, and nothing of its batch is.
 //! [`describe`] walks the bytes as that validator does and gives the fault it
-//! stops at (22, `InvalidBSON`), with the path of the element. The checks,
+//! stops at (22, `InvalidBSON`; 378, `NonConformantBSON`, for a compressed
+//! column that is not one), with the path of the element. The checks,
 //! their order and the messages follow mongod 8.2.11, compared on 2026-12-28
 //! over single elements of every kind and random corruptions.
 //!
@@ -24,6 +25,14 @@ pub struct Malformed {
 }
 
 impl Malformed {
+    /// mongod's code for it, and the code's name.
+    pub fn code(&self) -> (i32, &'static str) {
+        match self.fault.as_str() {
+            BAD_COLUMN => (378, "NonConformantBSON"),
+            _ => (22, "InvalidBSON"),
+        }
+    }
+
     /// mongod's message, given the `_id` as mongod prints it.
     pub fn message(&self, id: Option<&str>) -> String {
         format!(
@@ -38,6 +47,10 @@ impl Malformed {
 const PAST_END: &str = "BSON size is larger than buffer size";
 const NO_NUL: &str = "Not null terminated string";
 const BAD_LENGTH: &str = "incorrect BSON length";
+const BAD_COLUMN: &str = "Invalid BSON column";
+
+/// The binary subtype of a compressed column.
+const COLUMN: u8 = 7;
 
 /// The validator's cursor. It is held to the end of the document, not of the
 /// container it is in: that is compared where the container ends.
@@ -103,6 +116,8 @@ struct State<'a> {
     name: &'a [u8],
     /// The top-level `_id`, its element whole.
     id: Option<&'a [u8]>,
+    /// A value held in a compressed column is being read.
+    in_column: bool,
 }
 
 impl<'a> State<'a> {
@@ -129,6 +144,10 @@ impl<'a> State<'a> {
             entered.end = start + len as usize;
         }
         self.kept[level] = name;
+        // A document's own nesting was checked before this walk.
+        if self.in_column && level > crate::depth::MAX_BSON_DEPTH {
+            return Err(BAD_COLUMN.into());
+        }
         Ok(())
     }
 }
@@ -183,63 +202,123 @@ fn walk<'a>(r: &mut Reader<'a>, state: &mut State<'a>) -> Result<(), String> {
                     None => return Ok(()),
                     // The code around a scope ends with it.
                     Some(_) if state.open.last().is_some_and(|o| o.code) => {}
+                    // The value a column holds is whole: the walk is over it
+                    // alone.
+                    Some(_) if state.in_column && state.open.is_empty() => return Ok(()),
                     Some(_) => break,
                 }
             }
             continue;
         }
         state.name = r.c_string()?;
-        match kind {
-            0x03 | 0x04 => {
-                state.enter(r, state.name, false)?;
-                continue;
-            }
-            0x0F => {
-                state.enter(r, state.name, true)?;
-                r.string()?;
-                // The scope has no name: mongod prints the bytes that stand
-                // where one would.
-                let rest = &r.doc[r.at..];
-                state.name = rest.split(|b| *b == 0).next().unwrap_or_default();
-                state.enter(r, b"", false)?;
-                continue;
-            }
-            0x02 | 0x0D | 0x0E => r.string()?,
-            0x05 => {
-                r.sized(1)?;
-            }
-            0x06 | 0x0A | 0x7F | 0xFF => {}
-            0x07 => {
-                r.skip(12)?;
-            }
-            0x08 => {
-                if r.skip(1)?[0] > 1 {
-                    return Err("BSON bool is neither false nor true".into());
-                }
-            }
-            0x01 | 0x09 | 0x11 | 0x12 => {
-                r.skip(8)?;
-            }
-            0x0B => {
-                r.c_string()?;
-                r.c_string()?;
-            }
-            0x0C => {
-                r.string()?;
-                r.skip(12)?;
-            }
-            0x10 => {
-                r.skip(4)?;
-            }
-            0x13 => {
-                r.skip(16)?;
-            }
-            _ => return Err(format!("Unrecognized BSON type {kind}")),
+        let open = state.open.len();
+        value(r, state, kind)?;
+        if state.open.len() > open {
+            continue;
         }
         if state.open.is_empty() && state.name == b"_id" {
             state.id = Some(&r.doc[element..r.at]);
         }
     }
+}
+
+/// The value of an element of type `kind`; a container is only entered.
+fn value<'a>(r: &mut Reader<'a>, state: &mut State<'a>, kind: u8) -> Result<(), String> {
+    match kind {
+        0x03 | 0x04 => {
+            state.enter(r, state.name, false)?;
+        }
+        0x0F => {
+            state.enter(r, state.name, true)?;
+            r.string()?;
+            // The scope has no name: mongod prints the bytes that stand
+            // where one would.
+            let rest = &r.doc[r.at..];
+            state.name = rest.split(|b| *b == 0).next().unwrap_or_default();
+            state.enter(r, b"", false)?;
+        }
+        0x02 | 0x0D | 0x0E => r.string()?,
+        0x05 => {
+            let len = r.length()? as u32 as usize;
+            let subtype = r.skip(len.saturating_add(1))?;
+            if subtype[0] == COLUMN && (state.in_column || !column_is_valid(&subtype[1..])) {
+                return Err(BAD_COLUMN.into());
+            }
+        }
+        0x06 | 0x0A | 0x7F | 0xFF => {}
+        0x07 => {
+            r.skip(12)?;
+        }
+        0x08 => {
+            if r.skip(1)?[0] > 1 {
+                return Err("BSON bool is neither false nor true".into());
+            }
+        }
+        0x01 | 0x09 | 0x11 | 0x12 => {
+            r.skip(8)?;
+        }
+        0x0B => {
+            r.c_string()?;
+            r.c_string()?;
+        }
+        0x0C => {
+            r.string()?;
+            r.skip(12)?;
+        }
+        0x10 => {
+            r.skip(4)?;
+        }
+        0x13 => {
+            r.skip(16)?;
+        }
+        _ => return Err(format!("Unrecognized BSON type {kind}")),
+    }
+    Ok(())
+}
+
+/// Whether `bytes`, a binary of the column subtype, are laid out as a
+/// compressed column: literals whose bytes are BSON and blocks of deltas that
+/// are all there, up to a terminator that is the last byte. What the deltas
+/// say is not looked at, no column holds another, and a value nests no deeper
+/// than a document may (measured 8.2.11, 2026-12-29).
+fn column_is_valid(bytes: &[u8]) -> bool {
+    let mut r = Reader { doc: bytes, at: 0 };
+    let mut interleaved = false;
+    loop {
+        let Ok(&[control]) = r.skip(1) else {
+            return false;
+        };
+        let literal = control & 0xE0 == 0 || control == 0x7F || control == 0xFF;
+        let read = match control {
+            0 if interleaved => {
+                interleaved = false;
+                true
+            }
+            0 => return r.at == bytes.len(),
+            0xF0..=0xF2 if interleaved => false,
+            0xF0..=0xF2 => {
+                interleaved = true;
+                one_value(&mut r, 0x03)
+            }
+            // Nor code with scope, since mongod 8.2.12.
+            0x0F => false,
+            _ if literal => r.c_string().is_ok_and(<[u8]>::is_empty) && one_value(&mut r, control),
+            // The low bits are how many blocks follow, less one.
+            _ => r.skip(8 * (usize::from(control & 0x0F) + 1)).is_ok(),
+        };
+        if !read {
+            return false;
+        }
+    }
+}
+
+/// Read one value of type `kind` whole, as a column holds it.
+fn one_value(r: &mut Reader<'_>, kind: u8) -> bool {
+    let mut state = State {
+        in_column: true,
+        ..State::default()
+    };
+    value(r, &mut state, kind).is_ok() && (state.open.is_empty() || walk(r, &mut state).is_ok())
 }
 
 #[cfg(test)]

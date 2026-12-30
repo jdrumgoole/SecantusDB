@@ -24,6 +24,7 @@ pub mod absl_hash;
 pub mod aggregate;
 pub mod bsoncolumn;
 pub mod bsondoc;
+pub mod buckets;
 pub mod collation;
 pub mod deadline;
 pub mod depth;

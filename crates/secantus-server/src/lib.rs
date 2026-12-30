@@ -2677,7 +2677,8 @@ fn send_bad_value<S: Write>(
         }
         WireError::Malformed(fault) => {
             let id = printed_id(fault.id.as_deref());
-            (22, "InvalidBSON", fault.message(id.as_deref()))
+            let (code, name) = fault.code();
+            (code, name, fault.message(id.as_deref()))
         }
         _ => (2, "BadValue", format!("invalid BSON in body: {err}")),
     };

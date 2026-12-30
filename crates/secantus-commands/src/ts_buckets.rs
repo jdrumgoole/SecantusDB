@@ -77,24 +77,6 @@ impl Layout {
     }
 }
 
-/// `v` with the keys of every document in it sorted, as `mongod` keeps a
-/// meta value: `{b: 1, a: 2}` and `{a: 2, b: 1}` are one series.
-pub(crate) fn sorted_keys(v: &Bson) -> Bson {
-    match v {
-        Bson::Document(d) => {
-            let mut keys: Vec<&String> = d.keys().collect();
-            keys.sort();
-            let mut out = Document::new();
-            for k in keys {
-                out.insert(k.clone(), sorted_keys(&d[k]));
-            }
-            Bson::Document(out)
-        }
-        Bson::Array(a) => Bson::Array(a.iter().map(sorted_keys).collect()),
-        other => other.clone(),
-    }
-}
-
 /// What a bucket's measurements have held at each path, as `mongod`'s
 /// bucket catalog tracks it (`timeseries::bucket_catalog::Schema`, 8.2): a
 /// scalar by its canonical type (every number is one type, so is every
@@ -215,45 +197,6 @@ impl Schema {
     }
 }
 
-/// Fold `v` into a bucket's running minimum (or maximum) for one field.
-/// Documents fold field by field and arrays element by element, as `mongod`
-/// computes `control.min` / `control.max`; anything else is compared whole.
-pub(crate) fn fold(acc: Option<Bson>, v: &Bson, want_max: bool) -> Bson {
-    let Some(acc) = acc else {
-        return v.clone();
-    };
-    match (acc, v) {
-        (Bson::Document(mut a), Bson::Document(b)) => {
-            for (k, bv) in b {
-                let folded = fold(a.remove(k), bv, want_max);
-                a.insert(k.clone(), folded);
-            }
-            Bson::Document(a)
-        }
-        (Bson::Array(a), Bson::Array(b)) => {
-            let mut a = a.into_iter();
-            let mut out = Vec::new();
-            for bv in b {
-                out.push(fold(a.next(), bv, want_max));
-            }
-            out.extend(a);
-            Bson::Array(out)
-        }
-        (acc, v) => {
-            let wanted = if want_max {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
-            if secantus_core::order::cmp(v, &acc) == wanted {
-                v.clone()
-            } else {
-                acc
-            }
-        }
-    }
-}
-
 /// The collection `coll` names when it is the bucket namespace of a
 /// time-series collection: `(name, options)`.
 pub(crate) fn bucketed(
@@ -336,6 +279,9 @@ pub(crate) struct BucketScan {
     /// The rows of the last bucket read that a full buffer left for the
     /// next (the block-to-row stage hands a block over a row at a time).
     pending: Vec<Vec<u8>>,
+    /// The measurements still to come of a bucket too large to unpack into
+    /// one buffer.
+    rest: Option<crate::ts_store::Unpacked>,
     /// The rows earlier buffers took.
     rows_taken: usize,
 }
@@ -532,12 +478,13 @@ impl BucketScan {
         else {
             return Ok(None);
         };
-        let filter = crate::timeseries::bucket_filter(
+        let filter = crate::timeseries::read_bucket_filter(
             filter,
             &layout.time,
             layout.meta.as_deref(),
             layout.span_ms / 1000,
-        );
+            crate::ts_store::extended_range(storage, db, coll)?,
+        )?;
         Ok(Some(BucketScan {
             db: db.to_string(),
             coll: coll.to_string(),
@@ -555,6 +502,7 @@ impl BucketScan {
             limit: None,
             rows: None,
             pending: Vec::new(),
+            rest: None,
             rows_taken: 0,
         }))
     }
@@ -793,6 +741,9 @@ impl BucketScan {
                 return Ok(out);
             }
         }
+        if self.take_rest(&mut out, max_bytes)? {
+            return Ok(self.indexed_buffer(out, 0, want));
+        }
         for raw in rows {
             let document = secantus_core::bsondoc::from_bytes(&raw[..])
                 .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
@@ -837,17 +788,8 @@ impl BucketScan {
                 continue;
             }
             let before = out.docs.len();
-            for m in crate::ts_store::unpack(&document, &self.layout)? {
-                if let Some(filters) = &self.rows {
-                    if !row_passes(&m, filters)? {
-                        continue;
-                    }
-                }
-                out.docs.push(
-                    crate::bsondoc::to_vec(&m)
-                        .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?,
-                );
-            }
+            let rows = crate::ts_store::unpack(&document, &self.layout, (&self.db, &self.coll))?;
+            self.take_rows(rows, &mut out, max_bytes)?;
             // The slot-based plan skips a bucket none of whose measurements
             // pass.
             if by_rows && out.docs.len() == before {
@@ -857,6 +799,10 @@ impl BucketScan {
             count += 1;
             out.sizes.push(out.docs.len() - before);
             out.mins.push(self.control_min(&document));
+            if self.rest.is_some() {
+                out.exhausted = false;
+                break;
+            }
         }
         if by_rows && out.docs.len() > want {
             let excess = out.docs.len() - want;
@@ -891,6 +837,51 @@ pub(crate) fn row_passes(m: &Document, filters: &[Document]) -> Result<bool, Com
 }
 
 impl BucketScan {
+    /// Add a bucket's measurements to `out`. A bucket that comes to more
+    /// than `max_bytes` unpacked, which only one written by hand does by
+    /// much, leaves the others in `rest` for the next buffer.
+    fn take_rows(
+        &mut self,
+        mut rows: crate::ts_store::Unpacked,
+        out: &mut Buffered,
+        max_bytes: usize,
+    ) -> Result<(), CommandError> {
+        let mut bytes = 0;
+        while bytes <= max_bytes {
+            let Some(m) = rows.next().transpose()? else {
+                return Ok(());
+            };
+            if let Some(filters) = &self.rows {
+                if !row_passes(&m, filters)? {
+                    continue;
+                }
+            }
+            let raw = crate::bsondoc::to_vec(&m)
+                .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
+            bytes += raw.len();
+            out.docs.push(raw);
+        }
+        self.rest = Some(rows);
+        Ok(())
+    }
+
+    /// Go on with the bucket the last buffer left part-read; whether `out`
+    /// is a buffer to give back.
+    fn take_rest(&mut self, out: &mut Buffered, max_bytes: usize) -> Result<bool, CommandError> {
+        if self.rest.is_some() && out.docs.is_empty() {
+            let rows = self.rest.take().expect("checked");
+            self.take_rows(rows, out, max_bytes)?;
+            if !out.docs.is_empty() {
+                out.sizes.push(out.docs.len());
+                out.mins.push(0);
+            }
+        } else if self.rest.is_none() {
+            return Ok(false);
+        }
+        out.exhausted &= out.docs.is_empty();
+        Ok(!out.docs.is_empty())
+    }
+
     /// The bucket's `control.min` time, in milliseconds.
     fn control_min(&self, bucket: &Document) -> i64 {
         bucket
@@ -933,6 +924,9 @@ impl BucketScan {
                 self.rows_taken += out.docs.len();
                 return Ok(out);
             }
+        }
+        if self.take_rest(&mut out, max_bytes)? {
+            return Ok(self.indexed_buffer(out, 0, want));
         }
         loop {
             let full = if by_rows {
@@ -1026,19 +1020,11 @@ impl BucketScan {
                     continue;
                 }
                 let before = out.docs.len();
-                for m in crate::ts_store::unpack(&document, &self.layout)? {
-                    if let Some(filters) = &self.rows {
-                        if !row_passes(&m, filters)? {
-                            continue;
-                        }
-                    }
-                    out.docs.push(
-                        crate::bsondoc::to_vec(&m)
-                            .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?,
-                    );
-                }
-                // The slot-based plan skips a bucket none of whose
-                // measurements pass.
+                let rows =
+                    crate::ts_store::unpack(&document, &self.layout, (&self.db, &self.coll))?;
+                self.take_rows(rows, &mut out, max_bytes)?;
+                // The slot-based plan skips a bucket none of whose measurements
+                // pass.
                 if by_rows && out.docs.len() == before {
                     continue;
                 }
@@ -1046,6 +1032,10 @@ impl BucketScan {
                 count += 1;
                 out.sizes.push(out.docs.len() - before);
                 out.mins.push(self.control_min(&document));
+                if self.rest.is_some() {
+                    stopped = true;
+                    break;
+                }
             }
             if stopped {
                 return Ok(self.indexed_buffer(out, count, want));
@@ -1201,6 +1191,40 @@ pub(crate) fn view_definitions(
 /// `ts` unpacks its buckets with.
 pub(crate) fn unpack_stage(ts: &Document) -> Document {
     secantus_core::viewdefs::unpack_stage(ts)
+}
+
+pub(crate) use secantus_core::buckets::{fold, sorted_keys};
+
+/// Turns [`strict_validator`] off, for the schema alone ([`validator`]).
+pub(crate) const LAX_VALIDATOR: &str = "timeseriesDisableStrictBucketValidator";
+
+/// Whether the server parameter that does so is set.
+pub(crate) fn lax(ctx: &crate::CommandContext) -> bool {
+    ctx.server_params
+        .as_ref()
+        .is_some_and(|p| p.flag(LAX_VALIDATOR, false))
+}
+
+/// What a bucket written by hand into `coll` is held to, when that is the
+/// buckets of a time-series collection: its own contents, as `mongod` 8.2.12
+/// checks them, or with `lax` the bucket schema alone.
+pub(crate) fn validator_of(
+    storage: &dyn crate::storage::Storage,
+    lax: bool,
+    db: &str,
+    coll: &str,
+) -> Option<Document> {
+    let (_, options) = bucketed(storage, db, coll)?;
+    let layout = Layout::of(&options)?;
+    if lax {
+        return Some(validator(&layout.time));
+    }
+    Some(secantus_core::buckets::strict_validator(
+        &layout.time,
+        layout.rounding_ms,
+        layout.span_ms,
+        options.get_document("collation").ok(),
+    ))
 }
 
 /// The validator `mongod` gives `system.buckets.<name>`.

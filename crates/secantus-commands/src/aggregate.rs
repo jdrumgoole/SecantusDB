@@ -1661,8 +1661,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     )
     .map_err(|mut e| {
         // A `$out` / `$merge` refused by a user write block is the
-        // executor's error, as on mongod (8.2.11).
-        if e.code == 371 && !e.errmsg.starts_with("Executor error") {
+        // executor's error, as on mongod (8.2.11), and so is a measurement
+        // that no column holds (8.2.12).
+        if matches!(e.code, 364 | 371) && !e.errmsg.starts_with("Executor error") {
             e.errmsg = format!(
                 "Executor error during aggregate command on namespace: {ns} :: caused by :: {}",
                 e.errmsg
@@ -5045,6 +5046,21 @@ fn apply_storage_stage(
             ));
         }
     }
+    // Optimized for each outer document, what a join reads of a time-series
+    // collection fails as the executor's error.
+    if matches!(name, "$lookup" | "$graphLookup") && !docs.is_empty() {
+        if let Some(join) = spec.and_then(Bson::as_document) {
+            crate::timeseries::check_join_dates(storage, db, join).map_err(|mut e| {
+                e.errmsg = format!(
+                    "Executor error during aggregate command on namespace: {db}.{} :: caused by \
+                     :: {}",
+                    coll.unwrap_or_default(),
+                    e.errmsg
+                );
+                e
+            })?;
+        }
+    }
     match name {
         "$lookup" => {
             // The pipeline is optimized for each outer document, so a constant
@@ -8113,11 +8129,18 @@ fn apply_merge(
         }
         // A write round per document, as mongod takes them.
         let _rounds = crate::lock_manager::write_rounds(&merge.db, &merge.coll, chunk.len());
-        let reply =
-            match crate::crud::update_in(&command, &merge.db, storage, false, None, Err(false)) {
-                Ok(reply) => reply,
-                Err(e) => return Err(during(e)),
-            };
+        let reply = match crate::crud::update_in(
+            &command,
+            &merge.db,
+            storage,
+            false,
+            false,
+            None,
+            Err(false),
+        ) {
+            Ok(reply) => reply,
+            Err(e) => return Err(during(e)),
+        };
         if reply.ok_number().unwrap_or(0.0) != 1.0 {
             return Err(during(write_error_of(&reply)));
         }

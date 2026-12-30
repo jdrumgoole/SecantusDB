@@ -2621,6 +2621,17 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         // asked, which `listIndexes` of its buckets shows as `originalSpec`
         // (mongod 8.2.11): the fields as given, then `key` and `v` (RM-548).
         if ts_fields.is_some() && s.contains_key("partialFilterExpression") {
+            if let (Ok(filter), Some(layout)) = (
+                s.get_document("partialFilterExpression"),
+                crate::ts_store::layout_of(storage, &ctx.db_name, &coll),
+            ) {
+                crate::timeseries::index_bucket_filter(
+                    filter,
+                    &layout.time,
+                    layout.meta.as_deref(),
+                    layout.span_ms,
+                )?;
+            }
             let mut original: Document = s
                 .iter()
                 .filter(|(k, _)| k.as_str() != "key" && k.as_str() != "v")

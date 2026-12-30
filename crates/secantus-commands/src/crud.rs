@@ -53,6 +53,99 @@ pub(crate) fn validation_error_info(validator: &Document, doc: &Document) -> Doc
     info
 }
 
+/// The refusal of a document that fails `validator`: its message and its
+/// `errInfo`. A bucket's own check says what is wrong and shows the bucket.
+pub(crate) fn validation_report(validator: &Document, doc: &Document) -> (String, Document) {
+    match secantus_core::buckets::strict_verdict(validator, doc, &crate::request_dump::value) {
+        Some(Some(why)) => (why, doc.clone()),
+        _ => (
+            "Document failed validation".to_string(),
+            validation_error_info(validator, doc),
+        ),
+    }
+}
+
+/// [`validation_report`] when `doc` does fail `validator`.
+pub(crate) fn validation_failure(
+    validator: &Document,
+    doc: &Document,
+) -> Option<(String, Document)> {
+    // A validator no interrupt reaches (RM-313).
+    let _opaque = secantus_core::deadline::opaque();
+    match secantus_core::buckets::strict_verdict(validator, doc, &crate::request_dump::value) {
+        Some(verdict) => verdict.map(|why| (why, doc.clone())),
+        None if secantus_core::query::matches(doc, validator, &Vars::new(), None)
+            .unwrap_or(true) =>
+        {
+            None
+        }
+        None => Some(validation_report(validator, doc)),
+    }
+}
+
+/// How mongod opens the failure of a whole time-series insert.
+pub(crate) const TS_INSERT_FAILED: &str = "time-series insert failed: ";
+
+/// What an insert holds its documents to.
+struct InsertChecks {
+    validator: Option<Document>,
+    /// The time field, for an insert into a time-series collection's buckets.
+    bucket_time: Option<String>,
+    /// Whether a bucket is looked at only for the time it is stored under.
+    key_only: bool,
+}
+
+impl InsertChecks {
+    fn any(&self) -> bool {
+        self.validator.is_some() || self.bucket_time.is_some()
+    }
+
+    /// Tell the bucket catalog of a bucket whose time an ObjectId cannot
+    /// hold: mongod reads the collection's dates otherwise from then on.
+    fn note_date(&self, raw: &[u8], db: &str, coll: &str, storage: &dyn crate::Storage) {
+        let Some(time) = &self.bucket_time else {
+            return;
+        };
+        let start = bson::RawDocument::from_bytes(raw)
+            .ok()
+            .and_then(|d| d.get_document("control").ok()?.get_document("min").ok())
+            .and_then(|min| min.get_datetime(time).ok())
+            .map(|t| t.timestamp_millis().div_euclid(1000));
+        // A bucket with no such date, stored unvalidated, says nothing.
+        if start.is_some_and(|s| !(0..=0x7FFF_FFFF).contains(&s)) {
+            if let (Some(catalog), Ok(uuid)) =
+                (storage.bucket_catalog(), storage.collection_uuid(db, coll))
+            {
+                catalog.set_extended(&uuid);
+            }
+        }
+    }
+
+    /// The write error `d` earns, if it may not be stored.
+    fn refusal(&self, d: &Document, index: usize) -> Option<Document> {
+        let index = index as i32;
+        if let Some((code, why)) = self
+            .bucket_time
+            .as_ref()
+            .filter(|_| self.key_only)
+            .and_then(|t| secantus_core::buckets::key_problem(d, t))
+        {
+            return Some(doc! {"index": index, "code": code, "errmsg": why});
+        }
+        let validator = self.validator.as_ref()?;
+        // A bucket is checked by its `_id`, which an insert gives a document
+        // without one first.
+        let with_id = (secantus_core::buckets::is_strict(validator) && !d.contains_key("_id"))
+            .then(|| {
+                let mut out = doc! {"_id": bson::oid::ObjectId::new()};
+                out.extend(d.clone());
+                out
+            });
+        let (errmsg, info) = validation_failure(validator, with_id.as_ref().unwrap_or(d))?;
+        Some(doc! {"index": index, "code": 121, "errmsg": errmsg, "errInfo": info})
+    }
+}
+
 use crate::argtypes;
 use crate::util::{as_i64, bool_field, coll_arg, command_error, doc_field, write_error};
 use crate::{CommandContext, CommandError, HandlerResult, StorageError, UpdateOutcome};
@@ -758,7 +851,7 @@ fn insert_raw_path(
     coll: &str,
     raw_docs: Vec<Vec<u8>>,
     ordered: bool,
-    validator: Option<&Document>,
+    checks: &InsertChecks,
     fill_timestamps: bool,
     storage: &dyn crate::Storage,
 ) -> HandlerResult {
@@ -781,27 +874,22 @@ fn insert_raw_path(
             }
             continue;
         }
-        if let Some(v) = validator {
+        if checks.any() {
             // The one case the raw path must decode: match against the validator.
             // Wire-validated BSON always decodes; if it somehow doesn't, fall through
             // and let storage surface the error rather than dropping the doc.
-            if let Ok(d) = secantus_core::bsondoc::from_bytes(&raw[..]) {
-                // Where no interrupt reaches it, as mongod runs it (RM-313).
-                let _opaque = secantus_core::deadline::opaque();
-                if !secantus_core::query::matches(&d, v, &Vars::new(), None).unwrap_or(true) {
-                    pre_errors.push(doc! {
-                        "index": index as i32,
-                        "code": 121,
-                        "errmsg": "Document failed validation",
-                        "errInfo": validation_error_info(v, &d),
-                    });
-                    if ordered {
-                        break;
-                    }
-                    continue;
+            if let Some(refusal) = secantus_core::bsondoc::from_bytes(&raw[..])
+                .ok()
+                .and_then(|d| checks.refusal(&d, index))
+            {
+                pre_errors.push(refusal);
+                if ordered {
+                    break;
                 }
+                continue;
             }
         }
+        checks.note_date(&raw, db, coll, storage);
         let raw = if fill_timestamps && raw_has_empty_timestamp(&raw) {
             match secantus_core::bsondoc::from_bytes(&raw[..])
                 .ok()
@@ -1243,6 +1331,26 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             opts.get("validator").and_then(Bson::as_document).cloned()
         }
     };
+    // The buckets of a time-series collection carry a validator of their own.
+    let bucketed = crate::ts_buckets::bucketed(storage, &db, &coll);
+    let checks = InsertChecks {
+        validator: match &bucketed {
+            Some(_) if !bypass => {
+                crate::ts_buckets::validator_of(storage, crate::ts_buckets::lax(ctx), &db, &coll)
+            }
+            _ => validator,
+        },
+        // mongod looks for a bucket's time only until the collection is known
+        // to hold dates outside an ObjectId's range (measured 8.2.12,
+        // 2026-12-29).
+        key_only: match &bucketed {
+            Some((base, _)) => bypass && !crate::ts_store::extended_range(storage, &db, base)?,
+            None => false,
+        },
+        bucket_time: bucketed
+            .and_then(|(_, o)| crate::ts_buckets::Layout::of(&o))
+            .map(|layout| layout.time),
+    };
 
     // A time-series collection checks every measurement's time field, so its
     // documents take the decoded path however they arrived.
@@ -1278,7 +1386,7 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 &coll,
                 raw_docs,
                 ordered,
-                validator.as_ref(),
+                &checks,
                 fill_timestamps,
                 storage,
             );
@@ -1391,21 +1499,12 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // Collection validator (code 121, DocumentValidationFailure). mongod
         // attaches an `errInfo` (failingDocumentId + per-operator details) that
         // drivers' errorResponse tests read; mirror it.
-        if let Some(v) = &validator {
-            // Where no interrupt reaches it, as mongod runs it (RM-313).
-            let _opaque = secantus_core::deadline::opaque();
-            if !secantus_core::query::matches(d, v, &Vars::new(), None).unwrap_or(true) {
-                pre_errors.push(doc! {
-                    "index": index as i32,
-                    "code": 121,
-                    "errmsg": "Document failed validation",
-                    "errInfo": validation_error_info(v, d),
-                });
-                if ordered {
-                    break;
-                }
-                continue;
+        if let Some(refusal) = checks.refusal(d, index) {
+            pre_errors.push(refusal);
+            if ordered {
+                break;
             }
+            continue;
         }
         let filled = if fill_timestamps {
             fill_empty_timestamps(d, storage)
@@ -1416,6 +1515,9 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             Some(filled) => encode_doc(&filled)?,
             None => encode_doc(d)?,
         });
+        if let Some(raw) = surviving.last() {
+            checks.note_date(raw, &db, &coll, storage);
+        }
         survivor_to_orig.push(index);
         if let Some(f) = &ts_fields {
             times.push(match d.get(&f.time) {
@@ -1443,6 +1545,18 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
             measurements.push(crate::bucket_catalog::Measurement { index, doc });
         }
+        // Code with scope has no place in a column, and mongod fails the whole
+        // command over one: an ordered insert stores nothing, an unordered
+        // one what it had already placed (measured 8.2.12, 2026-12-29).
+        let unstorable = measurements.iter().position(|m| {
+            m.doc.iter().any(|(k, v)| {
+                matches!(v, Bson::JavaScriptCodeWithScope(_))
+                    && ts_fields.as_ref().and_then(|f| f.meta.as_ref()) != Some(k)
+            })
+        });
+        if let Some(at) = unstorable {
+            measurements.truncate(if ordered { 0 } else { at });
+        }
         let batches = if ordered && !pre_errors.is_empty() {
             measurements.into_iter().map(|m| vec![m]).collect()
         } else {
@@ -1460,7 +1574,24 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 max_count: held("timeseriesIdleBucketExpiryMaxCountPerAttempt", 3),
             }
         };
-        let outcomes = crate::ts_store::insert(storage, &db, &coll, batches, expiry)?;
+        let outcomes = crate::ts_store::insert(
+            storage,
+            &db,
+            &coll,
+            batches,
+            expiry,
+            crate::ts_buckets::lax(ctx),
+        )?;
+        if unstorable.is_some() {
+            return Err(CommandError::new(
+                364,
+                "InvalidBSONColumn",
+                format!(
+                    "{TS_INSERT_FAILED}{db}.{coll} :: caused by :: {}",
+                    secantus_core::bsoncolumn::NO_CODE_WITH_SCOPE
+                ),
+            ));
+        }
         let mut inserted = 0usize;
         let mut errors: Vec<Document> = Vec::new();
         for index in 0..surviving.len() {
@@ -2570,6 +2701,7 @@ pub fn update(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         &ctx.db_name,
         ctx.storage()?,
         notablescan,
+        crate::ts_buckets::lax(ctx),
         ctx.top_stats.as_deref(),
         cluster_time.ok_or(ctx.replica_set_name.is_none()),
     )
@@ -2588,6 +2720,7 @@ pub(crate) fn update_in(
     db_name: &str,
     storage: &dyn crate::Storage,
     notablescan: bool,
+    lax_buckets: bool,
     status_counters: Option<&crate::topstats::TopStats>,
     cluster_time: Result<bson::Timestamp, bool>,
 ) -> HandlerResult {
@@ -2641,6 +2774,12 @@ pub(crate) fn update_in(
         } else {
             opts.get("validator").and_then(Bson::as_document).cloned()
         }
+    };
+    // The buckets of a time-series collection carry a validator of their own.
+    let validator = if bool_field(doc, "bypassDocumentValidation", false) {
+        validator
+    } else {
+        validator.or_else(|| crate::ts_buckets::validator_of(storage, lax_buckets, db_name, &coll))
     };
     // `validationLevel: "moderate"` applies the validator to inserts and to
     // updates of documents that ALREADY satisfy it, but exempts documents that
@@ -3484,7 +3623,9 @@ pub(crate) fn update_in(
                 let stop = ordered || is_interruption(&e);
                 let mut we = interrupted_in_plan(write_error(index, e, "update"), "update");
                 if let (Some(d), Some(v)) = (failing, &validator) {
-                    we.insert("errInfo", validation_error_info(v, &d));
+                    let (errmsg, info) = validation_report(v, &d);
+                    we.insert("errmsg", crate::util::exec_wrapped(errmsg, true, "update"));
+                    we.insert("errInfo", info);
                 }
                 write_errors.push(Bson::Document(we));
                 if stop {

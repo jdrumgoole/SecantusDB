@@ -3036,6 +3036,22 @@ struct Request {
 fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> HandlerResult {
     let s = &r.shape;
     let db = ctx.db_name.clone();
+    crate::timeseries::check_dates(ctx.storage()?, &db, &s.coll, &s.filter).map_err(|mut e| {
+        // A delete's filter is no pipeline's.
+        if matches!(s.kind, Kind::Delete { .. }) {
+            if let Some((_, bare)) = e.errmsg.split_once(" :: caused by :: ") {
+                e.errmsg = bare.to_string();
+            }
+        }
+        e
+    })?;
+    for join in &r.pipeline {
+        for name in ["$lookup", "$graphLookup"] {
+            if let Ok(spec) = join.get_document(name) {
+                crate::timeseries::check_join_dates(ctx.storage()?, &db, spec)?;
+            }
+        }
+    }
     let ns = format!("{db}.{}", s.coll);
     let wanted = verbosity != Verbosity::QueryPlanner;
     let source = Bson::String(s.coll.clone());
