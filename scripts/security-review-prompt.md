@@ -64,9 +64,22 @@ companion files it names: `MEMORY-SAFETY-AND-BINARY.md`,
 `PROTOCOLS-RPC-AND-MESSAGING.md`, `RESOURCE-EXHAUSTION-AND-AVAILABILITY.md`,
 `WEB-PROTOCOL-AND-AUTH.md` (authentication), `SUPPLY-CHAIN-AND-RELEASE.md`.
 
-Finish the skill's six phases, including both validators
-(`node .claude/skills/security-audit/validate-findings.cjs` and
-`validate-coverage-ledger.cjs`). Then do sections 3–5 of this prompt, which
+Finish the skill's six phases. These parts are required every night, however
+small the day's diff is and even when nothing is found:
+
+- **At least two hunters, the coverage critic, and an independent verifier
+  for each candidate**, each delegated with the Task tool. Reading the diff
+  yourself does not replace them. When the diff is small, point the hunters
+  at the surfaces of section 2 that the recent reports covered least.
+- **`findings.json` and `coverage-ledger.json`** in `.security-audit/run-1`,
+  both accepted by their validators
+  (`node .claude/skills/security-audit/validate-findings.cjs <file>` and
+  `validate-coverage-ledger.cjs <file>`) **before** you write the report. An
+  empty findings list is valid; a missing file is not.
+
+`scripts/check_security_review.py` checks both after you stop, and the run
+fails without them: naming the omission as a deviation in the report does not
+excuse it. The earlier reports that did so are not a precedent. Then do sections 3–5 of this prompt, which
 the skill does not cover, and fold everything into one report (section 6).
 
 ## 2. Threat model — what matters here

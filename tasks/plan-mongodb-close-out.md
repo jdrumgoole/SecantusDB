@@ -22,6 +22,8 @@ No new issue since 2026-12-19 is no evidence that there is none: from
 2026-12-20 the nightly security review has run for two minutes with no
 hunting agent and no validator, where it ran for 18 to 40 before. The workflow
 pins no model, and the default changed that day from Sonnet 5 to Sonnet 5.5.
+The model is pinned to Sonnet 5 again and the job now checks that the review
+was done (Joe, 2026-12-30).
 
 ## 1. What was open (measured 2026-12-28, before Phase 1)
 
