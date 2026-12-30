@@ -24,6 +24,8 @@ const MAX_THREADS: u32 = 4096;
 /// How much likelier than the gateway a worker is to be stopped when the host
 /// itself runs out of memory.
 const OOM_SCORE: &CStr = c"800";
+/// How many groups this process has named, whichever `Limits` they are for.
+static MADE: AtomicU64 = AtomicU64::new(0);
 
 /// A directory in which each worker's group is made, and what is written to
 /// that group's files.
@@ -35,7 +37,6 @@ struct Parent {
 pub struct Limits {
     memory: u64,
     parents: Vec<Parent>,
-    made: AtomicU64,
     /// Groups whose worker had not quite gone when it was let go.
     left: Mutex<Vec<PathBuf>>,
 }
@@ -170,15 +171,21 @@ impl Limits {
                 log::warn!("no control groups: {e}");
                 Vec::new()
             }),
-            made: AtomicU64::new(0),
             left: Mutex::default(),
         };
         // One made and removed says whether the rest can be.
         limits.take_over();
-        if let Err(e) = limits.groups() {
-            log::warn!("no control groups: {e}");
-            limits.parents.clear();
+        match limits.groups() {
+            Ok((mut dirs, _)) => {
+                let left = limits.left.get_mut().unwrap_or_else(|e| e.into_inner());
+                left.append(&mut dirs);
+            }
+            Err(e) => {
+                log::warn!("no control groups: {e}");
+                limits.parents.clear();
+            }
         }
+        limits.sweep();
         if limits.parents.is_empty() {
             log::warn!(
                 "a database's memory is bounded, but one can take processor time from the others: \
@@ -200,8 +207,19 @@ impl Limits {
             // A directory that cannot be read is found by the group made next.
             for entry in fs::read_dir(&parent.dir).into_iter().flatten().flatten() {
                 let name = entry.file_name();
-                let made_by = name.to_str().and_then(maker);
-                if made_by.is_some_and(|pid| !another_gateway(pid)) {
+                let Some((pid, n)) = name.to_str().and_then(maker) else {
+                    continue;
+                };
+                // A gateway before this one may have had this one's process
+                // id: its groups bear numbers this one has not reached. Read
+                // after the group was listed, and a number is taken before
+                // its group is made.
+                let running = if pid == std::process::id() {
+                    n < MADE.load(Ordering::SeqCst)
+                } else {
+                    another_gateway(pid)
+                };
+                if !running {
                     left.push(entry.path());
                 }
             }
@@ -229,7 +247,7 @@ impl Limits {
     /// Groups for one more worker: their directories, and the file in each
     /// that a process enters it by.
     fn groups(&self) -> io::Result<(Vec<PathBuf>, Vec<File>)> {
-        let n = self.made.fetch_add(1, Ordering::Relaxed);
+        let n = MADE.fetch_add(1, Ordering::SeqCst);
         let name = format!("{NAME}{}-{n}", std::process::id());
         let (mut dirs, mut procs) = (Vec::new(), Vec::new());
         let made = self.parents.iter().try_for_each(|parent| {
@@ -276,17 +294,18 @@ impl Limits {
     }
 }
 
-/// The gateway that made a worker's group, from the group's name.
-fn maker(group: &str) -> Option<u32> {
-    group.strip_prefix(NAME)?.split('-').next()?.parse().ok()
+/// The gateway that made a worker's group and the group's number, from its
+/// name.
+fn maker(group: &str) -> Option<(u32, u64)> {
+    let (pid, n) = group.strip_prefix(NAME)?.split_once('-')?;
+    Some((pid.parse().ok()?, n.parse().ok()?))
 }
 
 /// Whether `pid` is a gateway that runs beside this one. A group it has just
 /// made is as empty as one that was left.
 fn another_gateway(pid: u32) -> bool {
     let program = |pid: u32| fs::read(format!("/proc/{pid}/comm")).ok();
-    pid != std::process::id()
-        && program(pid).is_some_and(|p| Some(p) == program(std::process::id()))
+    program(pid).is_some_and(|p| Some(p) == program(std::process::id()))
 }
 
 impl Entry {
@@ -359,7 +378,6 @@ mod tests {
             Arc::new(Limits {
                 memory: 128 << 20,
                 parents: Vec::new(),
-                made: AtomicU64::new(0),
                 left: Mutex::default(),
             }),
         ] {
@@ -394,7 +412,7 @@ mod tests {
         let mut line = [0; 1];
         std::io::Read::read_exact(other.stdout.as_mut().unwrap(), &mut line).unwrap();
         let group = format!("{NAME}{}-7", other.id());
-        assert_eq!(maker(&group), Some(other.id()));
+        assert_eq!(maker(&group), Some((other.id(), 7)));
         let dirs: Vec<_> = Limits::new(128 << 20, None)
             .parents
             .iter()
@@ -407,5 +425,27 @@ mod tests {
         other.wait().unwrap();
         drop(Limits::new(128 << 20, None));
         assert!(dirs.iter().all(|d| !d.exists()));
+    }
+
+    /// A gateway that has the process id of one before it takes over that
+    /// one's groups, and leaves those it has made itself.
+    #[test]
+    fn a_group_of_this_process_is_left_alone() {
+        let limits = Limits::new(128 << 20, None);
+        // The group it tried with is gone.
+        assert!(limits.left.lock().unwrap().is_empty());
+        let (_entry, member) = limits.admit().unwrap();
+        let mine = std::process::id();
+        let before: Vec<_> = limits
+            .parents
+            .iter()
+            .map(|p| p.dir.join(format!("{NAME}{mine}-{}", u64::MAX)))
+            .collect();
+        before.iter().for_each(|d| fs::create_dir(d).unwrap());
+        drop(Limits::new(128 << 20, None));
+        assert!(member.dirs.iter().all(|d| d.exists()));
+        assert!(before.iter().all(|d| !d.exists()));
+        drop(member);
+        limits.sweep();
     }
 }
