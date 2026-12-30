@@ -432,15 +432,111 @@ impl PgHandler {
         let Some(index) = Self::plan_expr_index(def, ix)? else {
             return Ok(());
         };
-        let rows = self
-            .storage
-            .find_matching(self.db(), &def.name, &Document::new())
-            .map_err(|e| Self::storage_err("could not read", e))?;
-        for raw in rows {
+        for raw in self.rows_to_index(&def.name)? {
             let row = decode_doc(&raw).map_err(|e| Self::storage_err("could not read a row", e))?;
             index.value(&row)?;
         }
         Ok(())
+    }
+
+    /// The rows an index of `table` is built over: every row the table holds,
+    /// also those committed since the transaction's snapshot
+    /// ([`secantus_storage::latest_rows`]).
+    pub(crate) fn rows_to_index(&self, table: &str) -> PgWireResult<Vec<Vec<u8>>> {
+        let failed = |e| Self::storage_err("could not read", e);
+        match self.storage.latest_rows(self.db(), table).map_err(failed)? {
+            Some(rows) => Ok(rows.all),
+            None => self
+                .storage
+                .find_matching(self.db(), table, &Document::new())
+                .map_err(failed),
+        }
+    }
+
+    /// [`Self::rows_to_index`], decoded.
+    pub(crate) fn docs_to_index(&self, table: &str) -> PgWireResult<Vec<Document>> {
+        let latest = self
+            .storage
+            .latest_rows(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        let Some(rows) = latest else {
+            return self.table_docs(table);
+        };
+        rows.all
+            .iter()
+            .map(|raw| decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e)))
+            .collect()
+    }
+
+    /// Give the rows of `def` the transaction's snapshot does not see the
+    /// fields of `indexes`, before an index over them is built. The
+    /// transaction cannot write a row newer than its snapshot, so they are
+    /// written and committed apart from it. If it rolls back, they keep a
+    /// field no index reads, which a later index of the same name computes
+    /// again. Answers the `_id`s of the rows the transaction cannot write:
+    /// those, and the ones deleted since its snapshot.
+    pub(crate) fn fill_unseen_rows(
+        &self,
+        def: &TableDef,
+        indexes: &[ExprIndex],
+    ) -> PgWireResult<Vec<Bson>> {
+        if indexes.iter().all(|ix| ix.check_only) {
+            return Ok(Vec::new());
+        }
+        let Some(rows) = self
+            .storage
+            .latest_rows(self.db(), &def.name)
+            .map_err(|e| Self::storage_err("could not read", e))?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut unseen = Vec::new();
+        for raw in &rows.deleted {
+            let row = decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+            unseen.extend(crate::stored_row_id(&row));
+        }
+        if rows.unseen.is_empty() {
+            return Ok(unseen);
+        }
+        // One transaction of their own, and not a write each: a row another
+        // transaction holds is then this statement's write conflict, waited
+        // for as any other is, where a write outside a transaction would be
+        // tried again for as long as the row is held.
+        let failed = |e| Self::storage_err("could not write the index's keys", e);
+        self.storage.outside_user_transaction(|| {
+            let mut apart = self.storage.begin_user_transaction().map_err(failed)?;
+            let written = self
+                .storage
+                .with_user_transaction(&mut apart, || {
+                    rows.unseen
+                        .iter()
+                        .map(|raw| self.write_expr_fields(&def.name, indexes, raw))
+                        .collect::<PgWireResult<Vec<Option<Bson>>>>()
+                })
+                .map_err(failed)
+                .and_then(|written| written);
+            match written {
+                Ok(ids) => {
+                    self.storage
+                        .commit_user_transaction(&mut apart)
+                        .map_err(failed)?;
+                    unseen.extend(ids.into_iter().flatten());
+                    Ok(unseen)
+                }
+                Err(e) => {
+                    self.storage
+                        .rollback_user_transaction(&mut apart)
+                        .map_err(failed)?;
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    /// [`Self::fill_unseen_rows`] for the index `ix` describes.
+    pub(crate) fn fill_unseen_rows_of(&self, def: &TableDef, ix: &Document) -> PgWireResult<()> {
+        let index = Self::plan_expr_index(def, ix)?;
+        self.fill_unseen_rows(def, index.as_slice()).map(|_| ())
     }
 
     /// Set (or clear) every expression index's fields on `row`.
@@ -594,40 +690,65 @@ impl PgHandler {
         if indexes.is_empty() {
             return Ok(());
         }
+        // The transaction's own writes below are of rows its snapshot sees
+        // as they are.
+        let unseen = if filter.is_empty() {
+            self.fill_unseen_rows(&def, &indexes)?
+        } else {
+            Vec::new()
+        };
         let rows = self
             .storage
             .find_matching(self.db(), table, filter)
             .map_err(|e| Self::storage_err("could not read", e))?;
         for raw in rows {
-            let old = decode_doc(&raw).map_err(|e| Self::storage_err("could not read a row", e))?;
-            let mut new = old.clone();
-            Self::fill_expr_fields(&indexes, &mut new)?;
-            let mut set = Document::new();
-            let mut unset = Vec::new();
-            for field in indexes.iter().flat_map(ExprIndex::stored_fields) {
-                match (old.get(field), new.get(field)) {
-                    (a, Some(b)) if a != Some(b) => {
-                        set.insert(field.clone(), b.clone());
-                    }
-                    (Some(_), None) => unset.push(field.clone()),
-                    _ => {}
+            if !unseen.is_empty() {
+                let row =
+                    decode_doc(&raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+                if crate::stored_row_id(&row).is_some_and(|id| unseen.contains(&id)) {
+                    continue;
                 }
             }
-            if set.is_empty() && unset.is_empty() {
-                continue;
+            self.write_expr_fields(table, &indexes, &raw)?;
+        }
+        Ok(())
+    }
+
+    /// Recompute the fields of `indexes` on the stored row `raw` of `table`,
+    /// writing it if one changes. Answers the row's `_id`.
+    fn write_expr_fields(
+        &self,
+        table: &str,
+        indexes: &[ExprIndex],
+        raw: &[u8],
+    ) -> PgWireResult<Option<Bson>> {
+        let old = decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+        let Some(id) = crate::stored_row_id(&old) else {
+            return Ok(None);
+        };
+        let mut new = old.clone();
+        Self::fill_expr_fields(indexes, &mut new)?;
+        let mut set = Document::new();
+        let mut unset = Vec::new();
+        for field in indexes.iter().flat_map(ExprIndex::stored_fields) {
+            match (old.get(field), new.get(field)) {
+                (a, Some(b)) if a != Some(b) => {
+                    set.insert(field.clone(), b.clone());
+                }
+                (Some(_), None) => unset.push(field.clone()),
+                _ => {}
             }
-            let Some(id) = crate::stored_row_id(&old) else {
-                continue;
-            };
+        }
+        if !set.is_empty() || !unset.is_empty() {
             self.update_rows_raw(
                 table,
-                &bson::doc! { "_id": { "$eq": id } },
+                &bson::doc! { "_id": { "$eq": id.clone() } },
                 &set,
                 &unset,
                 Some(&new),
             )?;
         }
-        Ok(())
+        Ok(Some(id))
     }
 
     /// Recompute every expression index's fields in this database: rows
