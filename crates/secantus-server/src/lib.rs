@@ -2335,7 +2335,37 @@ fn write_op_msg<S: Write>(
 ) -> io::Result<()> {
     let body_bytes = cursor_or_plain_body(reply, batch)?;
     let frame = build_op_msg_reply(req.request_id, next_reply_id(shared), &body_bytes, 0);
+    if frame.len() > MAX_REPLY_MESSAGE {
+        let refused = oversized_reply(reply, frame.len());
+        let body_bytes = cursor_or_plain_body(&refused, None)?;
+        let frame = build_op_msg_reply(req.request_id, next_reply_id(shared), &body_bytes, 0);
+        return send_frame(stream, req, shared, &frame);
+    }
     send_frame(stream, req, shared, &frame)
+}
+
+/// The largest message mongod answers with. Past 48,000,000 bytes a driver
+/// drops the connection.
+const MAX_REPLY_MESSAGE: usize = 33_619_968;
+
+/// What mongod answers in place of a `reply` whose message would be `size`
+/// bytes: `top` and an error's text have no bound of their own (measured
+/// 8.2.12, 2026-12-30).
+fn oversized_reply(reply: &Document, size: usize) -> Document {
+    let mut refused = doc! {
+        "ok": 0.0,
+        "errmsg": format!(
+            "Building Message failed. Size {size} exceeds maximum {MAX_REPLY_MESSAGE}"
+        ),
+        "code": 10334,
+        "codeName": "BSONObjectTooLarge",
+    };
+    for time in ["$clusterTime", "operationTime"] {
+        if let Some(v) = reply.get(time) {
+            refused.insert(time, v.clone());
+        }
+    }
+    refused
 }
 
 /// The reply body bytes: when a `PendingBatch` is present the batch blobs are

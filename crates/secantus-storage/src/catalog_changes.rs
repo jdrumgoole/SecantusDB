@@ -46,6 +46,39 @@ type Key = (usize, String, String);
 static MARKS: LazyLock<Mutex<HashMap<Key, (u32, u64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// How many marks are kept. Past it the older half goes, and a transaction
+/// older than those changes conflicts wherever it writes ([`FORGOTTEN`]): a
+/// client that creates and drops collections under ever new names must not
+/// grow this map for as long as the server runs.
+const MAX_MARKS: usize = 10_000;
+
+/// The database and collection of a store's mark for every change whose own
+/// mark is gone.
+const FORGOTTEN: (&str, &str) = ("", "");
+
+/// Drop the older half of `marks`, keeping the latest change of each store's
+/// among them as its [`FORGOTTEN`] mark.
+fn forget_older_half(marks: &mut HashMap<Key, (u32, u64)>) {
+    let is_floor = |k: &Key| (k.1.as_str(), k.2.as_str()) == FORGOTTEN;
+    let mut done: Vec<u64> = marks.values().map(|(_, done)| *done).collect();
+    done.sort_unstable();
+    let last = done[done.len() / 2];
+    let mut floors: HashMap<usize, u64> = HashMap::new();
+    marks.retain(|k, (inflight, done)| {
+        if *inflight > 0 || *done > last || is_floor(k) {
+            return true;
+        }
+        let floor = floors.entry(k.0).or_default();
+        *floor = (*floor).max(*done);
+        false
+    });
+    for (store, floor) in floors {
+        let key = (store, FORGOTTEN.0.to_string(), FORGOTTEN.1.to_string());
+        let mark = marks.entry(key).or_default();
+        mark.1 = mark.1.max(floor);
+    }
+}
+
 /// The counter, read just before a transaction's snapshot is taken.
 pub(crate) fn catalog_epoch() -> u64 {
     CATALOG_CHANGES_DONE.load(Ordering::SeqCst)
@@ -123,7 +156,15 @@ impl Drop for CatalogChange {
                     if let Some(d) = done {
                         m.1 = m.1.max(d);
                     }
+                    // A change that failed leaves nothing to remember: a
+                    // `drop` of a name that never existed must not keep it.
+                    if *m == (0, 0) {
+                        marks.remove(k);
+                    }
                 }
+            }
+            if marks.len() > MAX_MARKS {
+                forget_older_half(&mut marks);
             }
         }
         CATALOG_CHANGES_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
@@ -139,9 +180,9 @@ pub(crate) fn changed_since(store: usize, epoch: u64, db: &str, coll: &str) -> b
         return false;
     }
     let marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
-    [coll, ""].iter().any(|c| {
+    [(db, coll), (db, ""), FORGOTTEN].iter().any(|(d, c)| {
         marks
-            .get(&(store, db.to_string(), c.to_string()))
+            .get(&(store, d.to_string(), c.to_string()))
             .is_some_and(|(inflight, done)| *inflight > 0 || *done > epoch)
     })
 }
@@ -177,6 +218,36 @@ mod tests {
         assert!(changed_since(STORE, epoch, "rm320_unit_b", "c"));
         drop(change);
         assert!(!changed_since(STORE, epoch, "rm320_unit_b", "c"));
+        let key = (STORE, "rm320_unit_b".to_string(), "c".to_string());
+        assert!(
+            !MARKS.lock().unwrap().contains_key(&key),
+            "the name is kept"
+        );
+    }
+
+    #[test]
+    fn a_failed_change_keeps_the_mark_of_an_earlier_one() {
+        let epoch = catalog_epoch();
+        CatalogChange::begin(STORE, &[("rm320_unit_f", "c")]).committed();
+        drop(CatalogChange::begin(STORE, &[("rm320_unit_f", "c")]));
+        assert!(changed_since(STORE, epoch, "rm320_unit_f", "c"));
+    }
+
+    #[test]
+    fn the_older_half_is_forgotten_and_still_conflicts() {
+        let mut marks: HashMap<Key, (u32, u64)> = (1..=10)
+            .map(|n| ((STORE, "d".to_string(), format!("c{n}")), (0, n)))
+            .collect();
+        marks.insert((STORE, "d".into(), "busy".into()), (1, 2));
+        forget_older_half(&mut marks);
+        assert!(marks.len() < 9, "{marks:?}");
+        assert!(marks.contains_key(&(STORE, "d".into(), "busy".into())));
+        assert!(marks.contains_key(&(STORE, "d".into(), "c10".into())));
+        let floor = marks[&(STORE, String::new(), String::new())].1;
+        let highest_gone = (1..=10u64)
+            .filter(|n| !marks.contains_key(&(STORE, "d".into(), format!("c{n}"))))
+            .max();
+        assert_eq!(Some(floor), highest_gone);
     }
 
     #[test]

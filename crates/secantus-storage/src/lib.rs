@@ -6075,6 +6075,8 @@ struct CollLocks {
     /// key built for a lock already there (every write asks, RP-014).
     map: HashMap<String, HashMap<String, Arc<CollLock>>>,
     prune_at: usize,
+    /// The bytes of names added since the last pruning.
+    name_bytes: usize,
 }
 
 impl CollLocks {
@@ -6183,6 +6185,10 @@ impl Drop for CollGuard<'_> {
 
 /// The fewest entries at which `coll_lock` prunes.
 const COLL_LOCKS_PRUNE_FLOOR: usize = 1024;
+
+/// The bytes of names at which it prunes too: a read of a collection that
+/// does not exist takes its lock, and its name may be megabytes long.
+const COLL_LOCKS_NAME_BYTES: usize = 16 << 20;
 
 /// A capped collection's size and count, kept from one insert to the next so
 /// that bringing it back within bounds does not read the whole collection
@@ -9683,6 +9689,7 @@ impl Storage {
             coll_locks: Mutex::new(CollLocks {
                 map: HashMap::new(),
                 prune_at: COLL_LOCKS_PRUNE_FLOOR,
+                name_bytes: 0,
             }),
             log_tail: Mutex::new(None),
             ddl_generation: AtomicU64::new(0),
@@ -9978,13 +9985,16 @@ impl Storage {
         // one holds, so a server that has seen millions of collections does
         // not keep a mutex for each (RM-194). The threshold doubles past what
         // is still held, which keeps the pruning amortised.
-        if reg.len() >= reg.prune_at {
+        let bytes = db.len() + coll.len();
+        if reg.len() >= reg.prune_at || reg.name_bytes + bytes > COLL_LOCKS_NAME_BYTES {
             for colls in reg.map.values_mut() {
                 colls.retain(|_, lock| Arc::strong_count(lock) > 1);
             }
             reg.map.retain(|_, colls| !colls.is_empty());
             reg.prune_at = (reg.len() * 2).max(COLL_LOCKS_PRUNE_FLOOR);
+            reg.name_bytes = 0;
         }
+        reg.name_bytes += bytes;
         reg.map
             .entry(db.to_string())
             .or_default()
@@ -17448,8 +17458,14 @@ impl Storage {
         let _op = self.ddl_scope();
         let options = {
             let session = self.conn.open_session()?;
-            coll_options(&session, db, coll)?.filter(defines_view)
+            coll_options(&session, db, coll)?
         };
+        // A name that is no collection is not locked: the lock would keep
+        // the name, which a client may make any length.
+        if options.is_none() && !self.in_user_txn() {
+            return Ok(false);
+        }
+        let options = options.filter(defines_view);
         if options.is_some() {
             self.refuse_blocked_view_ddl(db)?;
         }

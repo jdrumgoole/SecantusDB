@@ -964,6 +964,15 @@ struct StripeMem {
     /// Archived buckets, and the root leaf's slots (`absl::btree_map`).
     archived: usize,
     archived_slots: usize,
+    /// What the entries of `keys` allocate ([`KeyMem::bytes`]), kept as they
+    /// change: every bucket opened asks for the whole account.
+    keys_bytes: i64,
+}
+
+impl KeyMem {
+    fn bytes(&self) -> i64 {
+        BYKEY_NODE + self.set.bytes() + self.meta_bytes
+    }
 }
 
 impl StripeMem {
@@ -975,6 +984,7 @@ impl StripeMem {
             keys: HashMap::new(),
             archived: 0,
             archived_slots: 0,
+            keys_bytes: 0,
         }
     }
 
@@ -1068,10 +1078,7 @@ impl MemState {
             n += ERA_NODE;
         }
         for s in &self.stripes {
-            n += s.by_id.bytes() + s.by_key.bytes() + s.archived_bytes();
-            for k in s.keys.values() {
-                n += BYKEY_NODE + k.set.bytes() + k.meta_bytes;
-            }
+            n += s.by_id.bytes() + s.by_key.bytes() + s.archived_bytes() + s.keys_bytes;
         }
         n
     }
@@ -1099,8 +1106,10 @@ impl MemState {
             set: Table::new(8, 8),
             meta_bytes: m.meta_bytes,
         });
+        let before = if fresh { 0 } else { k.bytes() };
         k.open += 1;
         k.set.fit(k.open);
+        s.keys_bytes += k.bytes() - before;
         if fresh {
             let n = s.keys.len();
             s.by_key.fit(n);
@@ -1117,6 +1126,7 @@ impl MemState {
         if let Some(k) = s.keys.get_mut(&m.series) {
             k.open = k.open.saturating_sub(1);
             if k.open == 0 {
+                s.keys_bytes -= k.bytes();
                 s.keys.remove(&m.series);
             }
         }
