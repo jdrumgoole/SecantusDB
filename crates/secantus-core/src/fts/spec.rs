@@ -265,7 +265,7 @@ fn plain_fields(doc: &Document, fields: &[String]) -> Result<Vec<Bson>, KeyProbl
     fields
         .iter()
         .map(|field| {
-            if crate::hashed::array_along_path(doc, field).is_some() {
+            if crate::hashed::array_on_path(doc, field).is_some() {
                 return Err((
                     201,
                     format!(

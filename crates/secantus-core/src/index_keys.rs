@@ -1,5 +1,5 @@
-//! The keys a document gives a B-tree index: mongod's
-//! `BtreeKeyGenerator` ([`crate::btree_keys`]).
+//! The keys a document gives an ordinary index, and why one is refused, on
+//! top of the walk in [`crate::array_keys`].
 //!
 //! Measured on 8.2.11 (`$_internalIndexKey`, 2026-12-29):
 //!
@@ -16,6 +16,36 @@
 //!   element carrying the same name is refused, 16746).
 
 use bson::{Bson, Document};
+
+use crate::array_keys::{ambiguous_message, keys, Refusal};
+
+/// How a refusal's message prints a value this engine holds in a form of its
+/// own ([`crate::bsondoc`]); `None` for any other.
+pub(crate) fn print_own(v: &Bson) -> Option<String> {
+    (crate::bsondoc::as_invalid_utf8(v).is_some() || crate::bsondoc::as_raw_text(v).is_some())
+        .then(|| crate::query::bson_value_repr(v))
+}
+
+/// mongod's code and message for a document an index refuses.
+pub fn index_refusal(refusal: &Refusal) -> (i32, String) {
+    let code = match refusal {
+        Refusal::TwoArrays { .. } => 171,
+        Refusal::Ambiguous { .. } => 16746,
+    };
+    (code, refusal.index_message(&print_own))
+}
+
+/// mongod's code and message for a document a sort refuses: the same
+/// documents as an index on the sort's paths, two arrays worded differently.
+pub fn sort_refusal(refusal: &Refusal) -> (i32, String) {
+    match refusal {
+        Refusal::TwoArrays { .. } => (2, SORT_OF_TWO_ARRAYS.to_string()),
+        Refusal::Ambiguous { part, array } => (16746, ambiguous_message(part, array, &print_own)),
+    }
+}
+
+/// The message of a sort whose paths meet two different arrays.
+pub const SORT_OF_TWO_ARRAYS: &str = "cannot sort with keys that are parallel arrays";
 
 /// Whether an index spec's flag (`sparse`, `unique`, `hidden`,
 /// `prepareUnique`) is set. mongod's catalog keeps `sparse` and
@@ -46,12 +76,12 @@ pub struct FieldKeys {
 /// The keys `doc` gives an index on `path` alone; `sparse` for a sparse
 /// index (its elements that lack the leaf give no null). The values of one
 /// field of a COMPOUND index are not these, combined: paths that share an
-/// array are keyed together ([`crate::btree_keys`]).
+/// array are keyed together ([`crate::array_keys::keys`]).
 pub fn field_keys(doc: &Document, path: &str, sparse: bool) -> FieldKeys {
-    let (mut mongod, multikey): (Vec<Bson>, bool) = match crate::btree_keys(doc, &[path], sparse) {
+    let (mut mongod, multikey): (Vec<Bson>, bool) = match keys(doc, &[path], sparse) {
         Ok(k) => (
             k.keys.iter().map(|key| key[0].clone()).collect(),
-            !k.multikey[0].is_empty(),
+            !k.spread[0].is_empty(),
         ),
         // A position that is also an element's field name (16746): the
         // write of such a document is refused.
@@ -63,7 +93,7 @@ pub fn field_keys(doc: &Document, path: &str, sparse: bool) -> FieldKeys {
     FieldKeys { mongod, multikey }
 }
 
-/// The keys of a document [`crate::btree_keys`] refuses that an index holds
+/// The keys of a document [`crate::array_keys::keys`] refuses that an index holds
 /// all the same -- one the PostgreSQL server wrote, whose array columns are
 /// values: every value of each path with every value of the others. `None`
 /// when that is more than `limit` keys: none is dropped to fit.
@@ -73,13 +103,13 @@ pub fn combined_keys(
     sparse: bool,
     limit: usize,
 ) -> Option<Vec<Vec<Bson>>> {
-    let mut keys: Vec<Vec<Bson>> = vec![Vec::new()];
+    let mut combined: Vec<Vec<Bson>> = vec![Vec::new()];
     for path in paths {
         let values = field_keys(doc, path, sparse).mongod;
-        if keys.len().saturating_mul(values.len()) > limit {
+        if combined.len().saturating_mul(values.len()) > limit {
             return None;
         }
-        keys = keys
+        combined = combined
             .into_iter()
             .flat_map(|k| {
                 values.iter().map(move |v| {
@@ -90,14 +120,14 @@ pub fn combined_keys(
             })
             .collect();
     }
-    Some(keys)
+    Some(combined)
 }
 
 /// The keys `doc` gives an index on `paths`, one value per path: mongod's,
 /// or [`combined_keys`] of a document its generator refuses (none past
 /// 100,000, which no index holds).
 pub fn key_tuples(doc: &Document, paths: &[&str], sparse: bool) -> Vec<Vec<Bson>> {
-    match crate::btree_keys(doc, paths, sparse) {
+    match keys(doc, paths, sparse) {
         Ok(k) => k
             .keys
             .into_iter()
@@ -110,13 +140,14 @@ pub fn key_tuples(doc: &Document, paths: &[&str], sparse: bool) -> Vec<Vec<Bson>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::array_keys::refusal;
     use bson::doc;
 
     /// `d`'s keys under `paths`, as the arrays mongod's
     /// `$_internalIndexKey` answered them as (8.2.11), repeats once.
     fn compound(d: Document, paths: &[&str], sparse: bool) -> Vec<Vec<Bson>> {
         let mut out: Vec<Vec<Bson>> = Vec::new();
-        for key in crate::btree_keys(&d, paths, sparse).unwrap().keys {
+        for key in crate::array_keys::keys(&d, paths, sparse).unwrap().keys {
             let key: Vec<Bson> = key.into_iter().cloned().collect();
             if !out.contains(&key) {
                 out.push(key);
@@ -190,9 +221,9 @@ mod tests {
             compound(d.clone(), &["a.0", "a.x"], false),
             vec![vec![element.clone(), i(1)], vec![element, i(3)]]
         );
-        let k = crate::btree_keys(&d, &["a.0.x", "a.y"], false).unwrap();
-        assert!(k.multikey[0].is_empty());
-        assert_eq!(k.multikey[1].iter().copied().collect::<Vec<_>>(), [0]);
+        let k = crate::array_keys::keys(&d, &["a.0.x", "a.y"], false).unwrap();
+        assert!(k.spread[0].is_empty());
+        assert_eq!(k.spread[1].iter().copied().collect::<Vec<_>>(), [0]);
         // An array read at a position is one key, whole.
         assert_eq!(
             compound(doc! {"a": [[1, 2], [3, 4]]}, &["a.0"], false),
@@ -210,8 +241,8 @@ mod tests {
     #[test]
     fn a_nested_array_read_past_its_position_is_recorded() {
         let at = |d: Document, path: &str| -> Vec<usize> {
-            let k = crate::btree_keys(&d, &[path], false).unwrap();
-            k.multikey[0].iter().copied().collect()
+            let k = crate::array_keys::keys(&d, &[path], false).unwrap();
+            k.spread[0].iter().copied().collect()
         };
         assert_eq!(at(doc! {"a": [[{"x": 1}]]}, "a.0.x"), [1]);
         assert_eq!(at(doc! {"a": [[{}, [1, 0]]]}, "a.0.x"), [1]);
@@ -223,9 +254,9 @@ mod tests {
     fn two_arrays_are_refused() {
         let d = doc! {"a": [{"x": [1, 2], "y": [3, 4]}]};
         assert_eq!(
-            crate::btree_keys(&d, &["a.x", "a.y"], false).err(),
-            Some(crate::KeyWalkRefusal::Parallel {
-                found: "y",
+            crate::array_keys::keys(&d, &["a.x", "a.y"], false).err(),
+            Some(Refusal::TwoArrays {
+                second: "y",
                 first: "x"
             })
         );
@@ -269,5 +300,157 @@ mod tests {
             vec![Bson::Int32(1), Bson::Array(vec![Bson::Int32(2)])]
         );
         assert!(t.multikey);
+    }
+
+    /// What mongod 8.2.1 answers for a sort over each document, measured
+    /// 2026-11-08 (RM-332): `P` is 2 "parallel arrays", `A` is 16746, `-`
+    /// is a sort.
+    #[test]
+    fn the_refusals_of_a_sort_are_mongods() {
+        let cases: Vec<(bson::Document, Vec<&str>, char)> = vec![
+            (doc! {"a": [1, 2], "b": [3, 4]}, vec!["a", "b"], 'P'),
+            (doc! {"a": [1, 2], "b": 3}, vec!["a", "b"], '-'),
+            (doc! {"a": [], "b": [3, 4]}, vec!["a", "b"], 'P'),
+            (doc! {"a": [], "b": []}, vec!["a", "b"], 'P'),
+            (
+                doc! {"a": [{"x": 1, "y": 2}, {"x": 3, "y": 0}]},
+                vec!["a.x", "a.y"],
+                '-',
+            ),
+            (doc! {"a": {"b": [1], "c": [2]}}, vec!["a.b", "a.c"], 'P'),
+            (
+                doc! {"a": [{"b": [1, 2], "c": [3, 4]}]},
+                vec!["a.b", "a.c"],
+                'P',
+            ),
+            (doc! {"a": [{"b": [1, 2], "c": 3}]}, vec!["a.b", "a.c"], '-'),
+            (doc! {"a": [{"b": 1}], "c": [1]}, vec!["a.b", "c"], 'P'),
+            (doc! {"a": [[1, 2], [3]], "b": [1]}, vec!["a", "b"], 'P'),
+            (doc! {"a": [1, 2], "b": [3, 4]}, vec!["a.0", "b"], 'P'),
+            (
+                doc! {"a": [{"b": {"c": [1, 2], "d": [3]}}]},
+                vec!["a.b.c", "a.b.d"],
+                'P',
+            ),
+            (doc! {"a": [1], "b": 2, "c": [3]}, vec!["a", "b", "c"], 'P'),
+            (doc! {"a": [{"b": 1}]}, vec!["a", "a.b"], '-'),
+            (doc! {"a": {"b": [1]}}, vec!["a", "a.b"], '-'),
+            (
+                doc! {"a": [{"b": [1]}, {"c": [2]}]},
+                vec!["a.b", "a.c"],
+                '-',
+            ),
+            (doc! {"b": [1]}, vec!["a", "b"], '-'),
+            (doc! {"a": null, "b": [1]}, vec!["a", "b"], '-'),
+            (doc! {"a": [1, 2], "b": [3, 4]}, vec!["a"], '-'),
+            (doc! {"a": [{"x": [1], "y": 2}]}, vec!["a.x", "a.y"], '-'),
+            (
+                doc! {"a": [{"x": 1}, [{"x": 2}]], "b": 1},
+                vec!["a.x", "b"],
+                '-',
+            ),
+            (doc! {"a": [[1, 2], [3, 4]]}, vec!["a.0", "a.1"], 'P'),
+            (doc! {"a": [[1, 2]]}, vec!["a.0", "a.1"], '-'),
+            (
+                doc! {"a": [{"c": [1], "d": [2]}]},
+                vec!["a.0.c", "a.0.d"],
+                'P',
+            ),
+            (
+                doc! {"a": [{"c": [1], "d": [2]}]},
+                vec!["a.0.c", "a.c"],
+                '-',
+            ),
+            (
+                doc! {"a": [{"c": [1]}, {"c": [2]}]},
+                vec!["a.0.c", "a.c"],
+                'P',
+            ),
+            (
+                doc! {"a": [{"c": [1]}, {"c": [2]}]},
+                vec!["a.1.c", "a.c"],
+                'P',
+            ),
+            (doc! {"a": [{"0": 1}, 2], "b": [1]}, vec!["a.0", "b"], 'P'),
+            (
+                doc! {"a": [{"0": 1, "x": [1], "y": [2]}]},
+                vec!["a.0", "a.x", "a.y"],
+                'A',
+            ),
+            (
+                doc! {"a": [{"0": 1, "x": [1], "y": [2]}]},
+                vec!["a.x", "a.y", "a.0"],
+                'P',
+            ),
+            (doc! {"a": [5, 6], "b": 1}, vec!["a.0", "a.1"], '-'),
+            (doc! {"a": [[{"x": [1]}]], "b": [2]}, vec!["a.x"], '-'),
+            (doc! {"a": [[[1], [2]]]}, vec!["a.0.0", "a.0.1"], 'P'),
+            (doc! {"a": [[1, 2], [3]]}, vec!["a.0", "a"], '-'),
+            (
+                doc! {"a": [{"x": [1]}, {"x": [2]}]},
+                vec!["a.0.x", "a.1.x"],
+                'P',
+            ),
+            // The ambiguity half (8.2.11, 2026-09-09).
+            (doc! {"x": [{"a": 5}, {"0": 6}]}, vec!["x.0"], 'A'),
+            (doc! {"x": [{"1": 5}]}, vec!["x.1"], '-'),
+            (doc! {"x": [{"00": 5}]}, vec!["x.0"], '-'),
+            (doc! {"x": [[5]]}, vec!["x.0"], '-'),
+        ];
+        for (doc, paths, want) in cases {
+            let got = match refusal(&doc, &paths) {
+                None => '-',
+                Some(Refusal::TwoArrays { .. }) => 'P',
+                Some(Refusal::Ambiguous { .. }) => 'A',
+            };
+            assert_eq!(got, want, "{doc} sorted by {paths:?}");
+        }
+    }
+
+    /// The names an index's `cannot index parallel arrays [found] [first]`
+    /// prints, measured on mongod 8.2.11 (2026-12-10, RM-1110).
+    #[test]
+    fn parallel_arrays_message_names_the_fields_as_mongod_does() {
+        let cases: Vec<(bson::Document, Vec<&str>, &str)> = vec![
+            (
+                doc! {"a": [1, 2], "b": [3, 4]},
+                vec!["a", "b"],
+                "cannot index parallel arrays [b] [a]",
+            ),
+            (
+                doc! {"a": [1, 2], "b": [3, 4]},
+                vec!["b", "a"],
+                "cannot index parallel arrays [a] [b]",
+            ),
+            (
+                doc! {"x": {"y": [1]}, "z": [2]},
+                vec!["x.y", "z"],
+                "cannot index parallel arrays [z] [y]",
+            ),
+            (
+                doc! {"x": [{"y": 1}], "z": [{"w": 2}]},
+                vec!["x.y", "z.w"],
+                "cannot index parallel arrays [z] [x]",
+            ),
+            (
+                doc! {"a": [{"b": [1], "c": [2]}]},
+                vec!["a.b", "a.c"],
+                "cannot index parallel arrays [c] [b]",
+            ),
+        ];
+        for (doc, paths, want) in cases {
+            let got = refusal(&doc, &paths).map(|r| index_refusal(&r));
+            assert_eq!(
+                got,
+                Some((171, want.to_string())),
+                "{doc} indexed by {paths:?}"
+            );
+        }
+        // Not parallel: one array met twice, a scalar beside an array.
+        assert_eq!(
+            refusal(&doc! {"a": [{"x": 1, "y": 2}]}, &["a.x", "a.y"]),
+            None
+        );
+        assert_eq!(refusal(&doc! {"a": [1], "b": 2}, &["a", "b"]), None);
     }
 }

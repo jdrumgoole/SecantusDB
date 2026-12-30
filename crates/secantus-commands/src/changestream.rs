@@ -20,6 +20,7 @@
 use std::sync::Arc;
 
 use bson::{doc, Bson, Document};
+use secantus_core::resume_token::{self, Refused, Token};
 
 use crate::argtypes::render_stage_value;
 use crate::cursors::{CursorProducer, TailableOptions};
@@ -413,18 +414,7 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
     // `resumeAfter` cannot point at an invalidate event's token -- the stream it
     // came from is over; mongod requires `startAfter` for that (InvalidResumeToken,
     // 260). `startAfter` with the same token is allowed.
-    let token_info = |tok: &Document| storage.resume_token_info(tok);
-    if let Some(tok) = cs_spec.get("resumeAfter").and_then(Bson::as_document) {
-        if token_info(tok).is_some_and(|i| i.from_invalidate) {
-            return Ok(CommandError::new(
-                260,
-                "InvalidResumeToken",
-                "Attempting to resume a change stream using 'resumeAfter' is not allowed \
-                 from an invalidate notification",
-            )
-            .into_reply());
-        }
-    }
+    // The token's own checks come first, then the stream's of the token.
     let resume_token = cs_spec
         .get("resumeAfter")
         .or_else(|| cs_spec.get("startAfter"))
@@ -440,37 +430,21 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
     let mut expect_token = None;
     let mut resumed_at = None;
     let position = if let Some(tok) = resume_token {
-        // The token's time, as a position, and whether its event is expected.
-        let (at, expects, from_invalidate) = match token_info(tok) {
-            Some(info) => {
-                if info.event && !info.has_uuid && matches!(scope, ChangeStreamScope::Coll { .. }) {
-                    return Err(unreadable_token_error(tok, &scope));
-                }
-                (info.position, info.event, info.from_invalidate)
-            }
-            None => {
-                // A token in mongod's own format of another version that
-                // decodes: mongod reads its oplog from the token's time and
-                // requires the token's event to be the first it finds
-                // (8.2.11). None of this server's events is that event, so
-                // the first found fails the resume with 280, as on mongod;
-                // with none yet, the stream waits for one.
-                let foreign = match crate::resume_keystring::mongod_verdict(tok) {
-                    crate::resume_keystring::Verdict::Decoded { has_uuid, event } => {
-                        has_uuid || !event || !matches!(scope, ChangeStreamScope::Coll { .. })
-                    }
-                    _ => false,
-                };
-                let at = crate::resume_keystring::cluster_time(tok).filter(|_| foreign);
-                let Some(at) = at else {
-                    return Err(unreadable_token_error(tok, &scope));
-                };
-                (crate::storage::ts_position(at), true, false)
-            }
-        };
+        // A token of an event this server never had, but one mongod reads, is
+        // read as mongod reads it: from the token's time, where the token's
+        // event must be the first found (8.2.11). None of this server's is, so
+        // the first found fails the resume with 280, as on mongod; with none
+        // yet, the stream waits for one.
+        let token = usable_token(
+            tok,
+            matches!(scope, ChangeStreamScope::Coll { .. }),
+            cs_spec.contains_key("resumeAfter"),
+            opts.split_large_events,
+        )?;
+        let at = crate::storage::ts_position(token.time);
         resumed_at = Some(at);
         start = Start::Token(tok.clone());
-        if from_invalidate {
+        if token.from_invalidate {
             // The stream ended at the entry: it starts after it.
             opts.start_ts = Some(crate::storage::position_ts(at.saturating_add(1)));
             at.min(tail)
@@ -479,13 +453,13 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
             // time is none (the stream may be resumed from a time not
             // reached yet).
             opts.start_ts = Some(crate::storage::position_ts(at));
-            if expects {
+            if token.event {
                 expect_token = tok.get_str("_data").ok().map(str::to_string);
                 // An event inside an `applyOps` entry: the entry is read
                 // again from its start and what precedes the token's event in
                 // it is passed over.
-                if let Some(x) = token_info(tok).map(|i| i.op_index).filter(|x| *x > 0) {
-                    opts.resume_skip = Some((at, x));
+                if token.position > 0 {
+                    opts.resume_skip = Some((at, i64::from(token.position)));
                 }
             }
             (at - 1).min(tail)
@@ -676,7 +650,7 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
     let last_sent_at = last_sent_id
         .as_ref()
         .and_then(Bson::as_document)
-        .and_then(crate::resume_keystring::cluster_time)
+        .and_then(resume_token::leading_time)
         .map(crate::storage::ts_position);
     let open_pbrt = if held_back {
         last_sent_id.or_else(start_pbrt)
@@ -886,35 +860,20 @@ fn spec_problem(spec: &Document) -> Option<CommandError> {
     None
 }
 
-/// The error for a resume token this server cannot read: mongod's, where
-/// mongod would fail to read it too ([`crate::resume_keystring`]), and
-/// otherwise this server's own 40647.
-fn unreadable_token_error(tok: &Document, scope: &ChangeStreamScope) -> CommandError {
-    use crate::resume_keystring::{mongod_verdict, Verdict};
-    match mongod_verdict(tok) {
-        Verdict::Error(code, name, msg) => {
-            let name = if name == "Location" {
-                format!("Location{code}")
-            } else {
-                name.to_string()
-            };
-            CommandError::new(code, name, msg)
-        }
-        Verdict::Decoded {
-            has_uuid: false,
-            event: true,
-        } if matches!(scope, ChangeStreamScope::Coll { .. }) => CommandError::new(
-            260,
-            "InvalidResumeToken",
-            "Attempted to resume a single-collection stream, but the resume token does not \
-                 include a UUID",
-        ),
-        Verdict::Decoded { .. } | Verdict::Unmodelled => CommandError::new(
-            40647,
-            "Location40647",
-            "resumeAfter / startAfter resume token is not valid",
-        ),
-    }
+/// A resume token as the stream it is given to can use it, or mongod's error:
+/// for a token that cannot be read, or one that does not fit the stream.
+fn usable_token(
+    tok: &Document,
+    one_collection: bool,
+    resume_after: bool,
+    splits: bool,
+) -> Result<Token, CommandError> {
+    let usable = || {
+        let token = secantus_core::engine_text::read_resume_token(tok)?;
+        resume_token::for_stream(&token, one_collection, resume_after, splits)?;
+        Ok(token)
+    };
+    usable().map_err(|r: Refused| CommandError::new(r.code, r.name, r.message))
 }
 
 /// Apply the user change-stream pipeline to a batch of projected event bytes:

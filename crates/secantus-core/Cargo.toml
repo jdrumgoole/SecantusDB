@@ -1,6 +1,6 @@
 [package]
 name = "secantus-core"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 edition = "2021"
 description = "Pure-Rust operator engines for SecantusDB (sort keys, query matcher, update operators, aggregation-expression evaluator, projection, change-stream diff, aggregation pipeline)."
 license = "GPL-2.0-only"
@@ -40,14 +40,15 @@ regex-automata = "0.4"
 # Collation: the ICU 57.1 mongod links, built from mongo's own copy
 # (`vendor/icu4c-57.1`). A sort key is written to disk
 # (`collation::KEY_FORMAT`), and this is the collator that makes its bytes.
-secantus-icu = { version = "=0.5.3-beta.203", path = "../secantus-icu" }
+secantus-icu = { version = "=0.5.3-beta.204", path = "../secantus-icu" }
 # Backtracking regex with lookaround + backreference support (Python `re`-style),
 # used only when the linear `regex` engine above can't compile a pattern — e.g.
 # the negative-lookahead `^(?!system\.)` pymongo emits for listCollections name
 # filters. The standalone server has no Python to defer to, so it evaluates here.
 fancy-regex = "0.20"
 # A text index keys a term longer than 224 bytes by its MD5 (`fts/index_key.rs`),
-# as mongod does. The digest `secantus-auth` already carries.
+# as mongod does, and a hashed index holds a part of its digest. The one
+# `secantus-auth` already carries.
 md-5 = "0.10"
 # `$rand` — a uniform random double in [0, 1). Inherently non-deterministic, so
 # it's NOT byte-pinned to the Python evaluator (no parity corpus case); both
@@ -74,6 +75,8 @@ chrono = { version = "0.4", default-features = false, features = ["alloc", "cloc
 libc = "0.2"
 
 [dev-dependencies]
+# Raw BSON in `tests/fixtures/mongod_recorded/hashed_keys.jsonl`.
+base64 = "0.22"
 # Reads `tests/fixtures/storage_model/mongod-8.2.11-layout.json` (already in the
 # workspace lock through `bson`).
 serde_json = "1"

@@ -380,7 +380,7 @@ impl Cx<'_> {
 
 /// The key of `meta`'s index that `doc` gives whose every field `agrees`
 /// names is the entry's (`parts`, each field's ascending key): mongod's keys
-/// (`secantus_core::btree_keys`).
+/// (`secantus_core::array_keys`).
 fn entry_values(
     meta: &IndexMeta,
     doc: &Document,

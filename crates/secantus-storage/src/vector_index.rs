@@ -200,17 +200,17 @@ impl VectorIndex {
         };
         let mut key = row.to_be_bytes().to_vec();
         key.extend_from_slice(&vector);
-        let mut type_bits = ENTRY_MARK.to_vec();
-        type_bits.push(self.metric as u8);
-        type_bits.extend((self.m as u16).to_le_bytes());
-        type_bits.extend((self.ef_construction as u16).to_le_bytes());
-        Ok(Some(EntryKey { key, type_bits }))
+        let mut note = ENTRY_MARK.to_vec();
+        note.push(self.metric as u8);
+        note.extend((self.m as u16).to_le_bytes());
+        note.extend((self.ef_construction as u16).to_le_bytes());
+        Ok(Some(EntryKey { key, note }))
     }
 
     /// The row, vector and definition [`Self::entry`] put in `entry`.
     fn read_entry(entry: &EntryKey) -> Option<(i64, &[u8], VectorIndex)> {
         let (row, vector) = entry.key.split_first_chunk::<8>()?;
-        let [metric, m0, m1, ef0, ef1] = *entry.type_bits.strip_prefix(ENTRY_MARK)? else {
+        let [metric, m0, m1, ef0, ef1] = *entry.note.strip_prefix(ENTRY_MARK)? else {
             return None;
         };
         let metric = Metric::ALL.into_iter().find(|x| *x as u8 == metric)?;
@@ -314,7 +314,7 @@ pub fn vector_at<'a>(row: &'a bson::RawDocument, path: &str) -> Option<(Element,
 }
 
 pub(crate) fn is_vector_entry(entry: &EntryKey) -> bool {
-    entry.type_bits.starts_with(ENTRY_MARK)
+    entry.note.starts_with(ENTRY_MARK)
 }
 
 /// How `CREATE INDEX` builds a vector index on this thread

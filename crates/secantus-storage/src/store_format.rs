@@ -477,7 +477,7 @@ pub(crate) fn catalog_findings_after(
                 bson::Bson::Double(d) => Some(*d as i64),
                 _ => None,
             });
-            // Version 1 is keyed in KeyString V0, which this server writes
+            // Version 1 is keyed in version 1 keys, which this server writes
             // too, except for `_id_`, whose keys it reads as version 2's.
             let keyed = match version {
                 Some(2) => true,

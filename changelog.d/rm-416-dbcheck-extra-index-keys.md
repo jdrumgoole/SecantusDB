@@ -2,7 +2,7 @@
 
 `dbCheck` with `validateMode: "extraIndexKeysCheck"` walks the named index
 as mongod 8.2's primary does, instead of refusing it (115). Each `batch`
-oplog entry carries the MD5 of its keys in mongod's KeyString V1 encoding,
+oplog entry carries the MD5 of its keys as mongod's index holds them,
 and batches end only where the key changes. `batchStart`, `batchEnd` and
 `lastKeyChecked` are what mongod writes. This covers every BSON type except
 Decimal128, ascending, descending, compound, multikey, sparse, partial and

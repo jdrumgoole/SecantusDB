@@ -14,7 +14,7 @@
 //! Here, as in mongod, a collection's documents are in a table of its own
 //! (`collection-<UUID>`, keyed by RecordId) and each of its indexes' entries,
 //! the `_id` index's and the unique indexes' among them, in a table of its
-//! own (`index-<UUID>`, keyed by KeyString). Those are the files `compact`
+//! own (`index-<UUID>`, keyed by index key). Those are the files `compact`
 //! compacts, so what it gives back is the free space in the collection's own
 //! files, and `bytesFreed` is what those files shrank by. That is mongod's
 //! measure (file sizes before and after) over the files the collection is

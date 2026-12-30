@@ -196,7 +196,11 @@ def _get_more_cursor(client: Any) -> tuple[list, list]:
         over.set()
         thread.join()
     assert len(rows) == 1, rows
-    return list(rows[0]["cursor"]), list(rows[0])
+    # An operation that held its read ticket past the delinquency interval has
+    # a `delinquencyInfo` too, and one that did not has none: which of the two
+    # servers' reads did is the machine's load (mongod's alone, CI,
+    # 2026-12-30). `test_execution_admission.py` checks the field and its place.
+    return list(rows[0]["cursor"]), [name for name in rows[0] if name != "delinquencyInfo"]
 
 
 @pytest.mark.backlog_fixed("RM-216")

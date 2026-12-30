@@ -1,6 +1,6 @@
 [package]
 name = "secantus-cloud"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 edition = "2021"
 description = "The gateway of a many-databases host: routes, authenticates and relays MongoDB and PostgreSQL connections, and wakes the database behind each."
 license = "GPL-2.0-only"
@@ -19,11 +19,11 @@ path = "src/main.rs"
 
 [dependencies]
 bson = { workspace = true }
-secantus-wire = { version = "=0.5.3-beta.203", path = "../secantus-wire" }
-secantus-auth = { version = "=0.5.3-beta.203", path = "../secantus-auth" }
+secantus-wire = { version = "=0.5.3-beta.204", path = "../secantus-wire" }
+secantus-auth = { version = "=0.5.3-beta.204", path = "../secantus-auth" }
 # `hello`, `buildInfo` and the refusals before a login, from the code the
 # MongoDB server itself answers them with.
-secantus-commands = { version = "=0.5.3-beta.203", path = "../secantus-commands" }
+secantus-commands = { version = "=0.5.3-beta.204", path = "../secantus-commands" }
 secantus-volume = { version = "=0.1.0-alpha.0", path = "../secantus-volume" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "process", "signal", "io-util", "fs"] }
 # TLS, on the library and crypto backend both servers use.

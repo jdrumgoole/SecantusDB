@@ -25,7 +25,7 @@ use bson::{Bson, Document};
 use secantus_commands::storage::RecordId;
 use secantus_commands::storage::{
     ChangeStreamBatch, ChangeStreamOptions, ChangeStreamScope, Collation, DuplicateKey, IdKeyRows,
-    MatchedRows, RawHint, ResumeTokenInfo, Storage as CmdStorage, StorageError, UpdateOutcome,
+    MatchedRows, RawHint, Storage as CmdStorage, StorageError, UpdateOutcome,
 };
 use secantus_commands::storage::{
     NewSearchIndex, SearchIndex, SearchIndexVersion, VectorField, VectorQuery, VectorSimilarity,
@@ -560,17 +560,6 @@ impl CmdStorage for StorageAdapter {
             Ok(true) => 0,
             _ => self.inner.oplog_floor_seq().unwrap_or(0),
         }
-    }
-
-    fn resume_token_info(&self, token: &Document) -> Option<ResumeTokenInfo> {
-        let data = changestreams::parse_resume_token(token).ok()?;
-        Some(ResumeTokenInfo {
-            position: data.position(),
-            op_index: data.op_index,
-            event: data.is_event(),
-            from_invalidate: data.from_invalidate,
-            has_uuid: data.uuid.is_some(),
-        })
     }
 
     fn coll_mod_recording(

@@ -4065,7 +4065,7 @@ pub(crate) fn window_stage_field_type_problem(
 fn graph_lookup_field_problem(field: &str, value: &Bson) -> Option<(i32, String)> {
     match (field, value) {
         ("maxDepth", _) => {
-            let Some(depth) = secantus_core::hashed::safe_number_long(value) else {
+            let Some(depth) = secantus_core::hashed::whole_number(value) else {
                 return Some((
                     40100,
                     format!(

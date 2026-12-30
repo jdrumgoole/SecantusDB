@@ -1,6 +1,6 @@
 //! Uniqueness lives in the index tables (storage-model plan, phase 4e), as
 //! mongod's does for an index whose entries carry the RecordId in their key:
-//! an insert claims the KeyString of its value alone (inserted with
+//! an insert claims the index key of its value alone (inserted with
 //! `overwrite=false`, so WiredTiger itself refuses it to a concurrent writer
 //! of the value, and removed again in the same transaction) and then looks for
 //! an entry that starts with it under another RecordId. There is no table of
@@ -57,7 +57,7 @@ fn a_unique_index_is_a_formatversion_14_table_holding_its_entries_only() {
         let rows = st.index_table_rows("app", "c", "e_1").unwrap();
         assert_eq!(rows.len(), 2);
         for (key, _) in &rows {
-            let (_, rid) = secantus_core::keystring::without_record_id_long_at_end(key).unwrap();
+            let (_, rid) = secantus_core::index_key::split_number_id(key).unwrap();
             assert!(rid == 1 || rid == 2, "{rid}");
         }
         // A rejected insert leaves nothing behind either.

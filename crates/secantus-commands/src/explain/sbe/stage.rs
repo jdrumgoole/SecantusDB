@@ -6,6 +6,7 @@
 use super::bounds_checker::GenericBounds;
 use super::corr;
 use super::expr::{compare, Env, Expr, Slot, Value};
+use crate::index_bytes::Edge;
 use bson::{Bson, Document};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1015,7 +1016,7 @@ impl IndexKeys {
                         .zip(&self.fields)
                         .map(|(v, (_, descending))| (v, *descending))
                         .collect();
-                    let bytes = crate::key_string::encode_key(&parts, None).ok()?;
+                    let bytes = crate::index_bytes::key(&parts, Edge::Exact, None).ok()?;
                     Some((bytes, key))
                 })
                 .collect();

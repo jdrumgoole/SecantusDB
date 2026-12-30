@@ -67,7 +67,7 @@ impl<'a> Spec<'a> {
             as_field: text("as")?,
             max_depth: spec
                 .get("maxDepth")
-                .and_then(secantus_core::hashed::safe_number_long),
+                .and_then(secantus_core::hashed::whole_number),
             depth_field: spec.get_str("depthField").ok(),
             restrict: spec
                 .get_document("restrictSearchWithMatch")

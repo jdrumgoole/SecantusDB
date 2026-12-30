@@ -1,18 +1,22 @@
-//! KeyString against a real mongod 8.2.11.
+//! Index keys against a real mongod 8.2.11.
 //!
 //! `tests/fixtures/storage_model/mongod-8.2.11-layout.json` is the store a
 //! mongod 8.2.11 wrote (`tools/probes/mongod_store_layout.py`). Each index
 //! table there is a list of (key, value) rows as the storage engine holds them:
-//! for an ordinary index the key is the KeyString of the indexed values plus
-//! the RecordId and the value is the TypeBits; for `_id_` the key is the
-//! KeyString of `_id` alone and the value is the RecordId then the TypeBits.
+//! for an ordinary index the key is the indexed values plus the RecordId and
+//! the value is the note of their types; for `_id_` the key is `_id` alone and
+//! the value is the RecordId then the note.
 //! Every row below is rebuilt from the documents and compared byte for byte,
-//! keys AND TypeBits, so a single changed byte fails the test.
+//! keys AND notes, so a single changed byte fails the test.
 
 use bson::{
     doc, oid::ObjectId, spec::BinarySubtype, Binary, Bson, DateTime, Decimal128, Regex, Timestamp,
 };
-use secantus_core::keystring::{self, Builder, Ordering, TypeBits, Version};
+use secantus_core::engine_text::EngineText;
+use secantus_core::index_key::{
+    fields_len, read_fields, split_bytes_id, split_number_id, Directions, Edge, KeyVersion,
+    KeyWriter,
+};
 use std::collections::BTreeMap;
 
 fn fixture() -> serde_json::Value {
@@ -125,21 +129,43 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn record_id(rid: i64) -> Vec<u8> {
-    let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-    b.append_record_id_long(rid).unwrap();
-    b.finish().unwrap().0
+fn key_of(directions: Directions, values: &[&Bson]) -> KeyWriter {
+    let mut w = KeyWriter::new(KeyVersion::Two, directions);
+    for v in values {
+        w.field(v, &EngineText::PLAIN).unwrap();
+    }
+    w
+}
+
+fn values_of(fields: &[u8], directions: Directions, note: &[u8]) -> Vec<Bson> {
+    read_fields(
+        fields,
+        KeyVersion::Two,
+        directions,
+        note,
+        &EngineText::PLAIN,
+    )
+    .unwrap()
 }
 
 /// One index row of an ordinary index: the key (with RecordId) and the value.
-fn index_row(ordering: Ordering, values: &[&Bson], rid: i64) -> (String, String) {
-    let mut b = Builder::new(Version::V1, ordering);
-    for v in values {
-        b.append_bson_element(v).unwrap();
-    }
-    b.append_record_id_long(rid).unwrap();
-    let (key, tb) = b.finish().unwrap();
-    (hex(&key), hex(&tb.serialize()))
+fn index_row(directions: Directions, values: &[&Bson], rid: i64) -> (String, String) {
+    let (key, note) = key_of(directions, values).finish_with_number(rid).unwrap();
+    (hex(&key), hex(&note))
+}
+
+/// One row of an `_id_` index: the key of `_id` alone, and the RecordId and
+/// the note of its type.
+fn id_row(id: &Bson, rid: i64) -> (String, String) {
+    let (key, note) = key_of(Directions::ASCENDING, &[id]).finish(Edge::Exact);
+    let alone = key_of(Directions::ASCENDING, &[])
+        .finish_with_number(rid)
+        .unwrap()
+        .0;
+    // What follows the end byte of a key without fields.
+    let mut value = alone[1..].to_vec();
+    value.extend_from_slice(&note);
+    (hex(&key), hex(&value))
 }
 
 fn assert_table(name: &str, expected: BTreeMap<String, String>, fx: &serde_json::Value) {
@@ -148,23 +174,23 @@ fn assert_table(name: &str, expected: BTreeMap<String, String>, fx: &serde_json:
     for (k, v) in &expected {
         match actual.get(k) {
             None => panic!(
-                "{name}: key {k} (TypeBits {v}) is not in mongod's table; mongod has {actual:#?}"
+                "{name}: key {k} (note {v}) is not in mongod's table; mongod has {actual:#?}"
             ),
-            Some(av) => assert_eq!(av, v, "{name}: TypeBits of key {k}"),
+            Some(av) => assert_eq!(av, v, "{name}: note of key {k}"),
         }
     }
     assert_eq!(actual, expected, "{name}");
 }
 
-fn ks_expected(ordering: Ordering) -> BTreeMap<String, String> {
+fn ks_expected(directions: Directions) -> BTreeMap<String, String> {
     let values = keystring_values();
     let mut rows = BTreeMap::new();
     for (i, (label, v)) in values.iter().enumerate() {
-        let (k, tb) = index_row(ordering, &[v], i as i64 + 1);
+        let (k, tb) = index_row(directions, &[v], i as i64 + 1);
         assert!(rows.insert(k, tb).is_none(), "{label}: duplicate key");
     }
     // `{_id: 1000, label: "missing"}` has no `v`: an index key of null.
-    let (k, tb) = index_row(ordering, &[&Bson::Null], values.len() as i64 + 1);
+    let (k, tb) = index_row(directions, &[&Bson::Null], values.len() as i64 + 1);
     rows.insert(k, tb);
     rows
 }
@@ -172,34 +198,25 @@ fn ks_expected(ordering: Ordering) -> BTreeMap<String, String> {
 #[test]
 fn ks_ascending_index_matches_mongod_byte_for_byte() {
     let fx = fixture();
-    assert_table("app.ks/v_1", ks_expected(Ordering::all_ascending()), &fx);
+    assert_table("app.ks/v_1", ks_expected(Directions::ASCENDING), &fx);
 }
 
 #[test]
 fn ks_descending_index_matches_mongod_byte_for_byte() {
     let fx = fixture();
-    assert_table(
-        "app.ks/v_-1",
-        ks_expected(Ordering::from_directions(&[-1])),
-        &fx,
-    );
+    assert_table("app.ks/v_-1", ks_expected(Directions::new(&[-1])), &fx);
 }
 
 #[test]
 fn id_index_matches_mongod_byte_for_byte() {
     let fx = fixture();
     // `_id` = list position, RecordId = insert order from 1; the key is the
-    // KeyString of `_id` alone (with the end byte), the value is RecordId then
-    // TypeBits (empty for an int).
+    // key of `_id` alone (with the end byte), the value is RecordId then the
+    // note (empty for an int).
     let n = keystring_values().len() as i64;
     let mut expected = BTreeMap::new();
     for (id, rid) in (0..n).map(|i| (i, i + 1)).chain([(1000, n + 1)]) {
-        let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-        b.append_bson_element(&Bson::Int32(id as i32)).unwrap();
-        let (key, tb) = b.finish().unwrap();
-        let mut value = record_id(rid);
-        value.extend_from_slice(&tb.serialize());
-        expected.insert(hex(&key), hex(&value));
+        expected.extend([id_row(&Bson::Int32(id as i32), rid)]);
     }
     assert_table("app.ks/_id_", expected, &fx);
 }
@@ -207,16 +224,15 @@ fn id_index_matches_mongod_byte_for_byte() {
 #[test]
 fn every_ks_key_decodes_back_to_its_value() {
     let fx = fixture();
-    for (name, ordering) in [
-        ("app.ks/v_1", Ordering::all_ascending()),
-        ("app.ks/v_-1", Ordering::from_directions(&[-1])),
+    for (name, directions) in [
+        ("app.ks/v_1", Directions::ASCENDING),
+        ("app.ks/v_-1", Directions::new(&[-1])),
     ] {
         let values = keystring_values();
-        for (key_hex, tb_hex) in table(&fx, name) {
+        for (key_hex, note_hex) in table(&fx, name) {
             let key = unhex(&key_hex);
-            let (rest, rid) = keystring::without_record_id_long_at_end(&key).unwrap();
-            let tb = TypeBits::from_buffer(Version::V1, &unhex(&tb_hex)).unwrap();
-            let got = keystring::to_bson(rest, ordering, &tb).unwrap();
+            let (rest, rid) = split_number_id(&key).unwrap();
+            let got = values_of(rest, directions, &unhex(&note_hex));
             assert_eq!(got.len(), 1, "{name} {key_hex}");
             let want = if rid as usize > values.len() {
                 Bson::Null
@@ -229,8 +245,11 @@ fn every_ks_key_decodes_back_to_its_value() {
                 got[0],
                 want
             );
-            // The whole-key size agrees with the key without its RecordId.
-            assert_eq!(keystring::get_key_size(&key, ordering).unwrap(), rest.len());
+            // The length of the fields agrees with the key without its RecordId.
+            assert_eq!(
+                fields_len(&key, KeyVersion::Two, directions).unwrap(),
+                rest.len()
+            );
         }
     }
 }
@@ -242,7 +261,7 @@ fn same_bson(a: &Bson, b: &Bson) -> bool {
             (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
         }
         (Bson::Decimal128(x), Bson::Decimal128(y)) => {
-            // Same value; the exponent is carried by the TypeBits, so it is
+            // Same value; the exponent is carried by the note, so it is
             // compared too (bytes).
             x.bytes() == y.bytes() || (x.to_string() == "NaN" && y.to_string() == "NaN")
         }
@@ -277,18 +296,18 @@ fn compound_unique_multikey_partial_and_ttl_indexes_match() {
     let docs = c_docs();
 
     // a_1_b_-1: ascending then descending.
-    let ord = Ordering::from_directions(&[1, -1]);
+    let ord = Directions::new(&[1, -1]);
     let exp: BTreeMap<_, _> = docs
         .iter()
         .map(|(rid, d)| index_row(ord, &[field(d, "a"), field(d, "b")], *rid))
         .collect();
     assert_table("app.c/a_1_b_-1", exp, &fx);
 
-    // b_unique: the same key shape, value = TypeBits only (a unique index with
+    // b_unique: the same key shape, value = the note only (a unique index with
     // no duplicates keeps its RecordId in the key here, as the fixture shows).
     let exp: BTreeMap<_, _> = docs
         .iter()
-        .map(|(rid, d)| index_row(Ordering::all_ascending(), &[field(d, "b")], *rid))
+        .map(|(rid, d)| index_row(Directions::ASCENDING, &[field(d, "b")], *rid))
         .collect();
     assert_table("app.c/b_unique", exp, &fx);
 
@@ -298,12 +317,12 @@ fn compound_unique_multikey_partial_and_ttl_indexes_match() {
         match d.get("t") {
             Some(Bson::Array(a)) => {
                 for e in a {
-                    let (k, v) = index_row(Ordering::all_ascending(), &[e], *rid);
+                    let (k, v) = index_row(Directions::ASCENDING, &[e], *rid);
                     exp.insert(k, v);
                 }
             }
             _ => {
-                let (k, v) = index_row(Ordering::all_ascending(), &[&Bson::Null], *rid);
+                let (k, v) = index_row(Directions::ASCENDING, &[&Bson::Null], *rid);
                 exp.insert(k, v);
             }
         }
@@ -314,28 +333,21 @@ fn compound_unique_multikey_partial_and_ttl_indexes_match() {
     let exp: BTreeMap<_, _> = docs
         .iter()
         .filter(|(_, d)| d.get_i32("a").unwrap() > 0)
-        .map(|(rid, d)| index_row(Ordering::all_ascending(), &[field(d, "a")], *rid))
+        .map(|(rid, d)| index_row(Directions::ASCENDING, &[field(d, "a")], *rid))
         .collect();
     assert_table("app.c/a_partial", exp, &fx);
 
     // ttl_idx on `created`, which no document has: a null key each.
     let exp: BTreeMap<_, _> = docs
         .iter()
-        .map(|(rid, _)| index_row(Ordering::all_ascending(), &[&Bson::Null], *rid))
+        .map(|(rid, _)| index_row(Directions::ASCENDING, &[&Bson::Null], *rid))
         .collect();
     assert_table("app.c/ttl_idx", exp, &fx);
 
     // _id_ of app.c.
     let exp: BTreeMap<_, _> = docs
         .iter()
-        .map(|(rid, d)| {
-            let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-            b.append_bson_element(field(d, "_id")).unwrap();
-            let (key, tb) = b.finish().unwrap();
-            let mut value = record_id(*rid);
-            value.extend_from_slice(&tb.serialize());
-            (hex(&key), hex(&value))
-        })
+        .map(|(rid, d)| id_row(field(d, "_id"), *rid))
         .collect();
     assert_table("app.c/_id_", exp, &fx);
 }
@@ -344,12 +356,8 @@ fn compound_unique_multikey_partial_and_ttl_indexes_match() {
 fn clustered_collection_indexes_use_string_record_ids() {
     let fx = fixture();
     // app.clustered: _id 1 (int), "s" (string), ObjectId(65..02) -- the
-    // RecordId is the KeyString of `_id` without its end byte.
-    let rid_of = |id: &Bson| {
-        let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-        b.append_bson_element(id).unwrap();
-        b.buffer().to_vec()
-    };
+    // RecordId is the key of `_id` without its end byte.
+    let rid_of = |id: &Bson| key_of(Directions::ASCENDING, &[id]).fields().to_vec();
     let ids = [
         Bson::Int32(1),
         Bson::String("s".into()),
@@ -360,21 +368,19 @@ fn clustered_collection_indexes_use_string_record_ids() {
     let rows = table(&fx, "app.clustered/x_1");
     assert_eq!(rows.len(), 3);
     let mut rebuilt = BTreeMap::new();
-    for (key_hex, tb_hex) in &rows {
+    for (key_hex, note_hex) in &rows {
         let key = unhex(key_hex);
-        let (rest, rid) = keystring::without_record_id_str_at_end(&key).unwrap();
-        let tb = TypeBits::from_buffer(Version::V1, &unhex(tb_hex)).unwrap();
-        let x = keystring::to_bson(rest, Ordering::all_ascending(), &tb).unwrap();
+        let (rest, rid) = split_bytes_id(&key).unwrap();
+        let x = values_of(rest, Directions::ASCENDING, &unhex(note_hex));
         assert_eq!(x.len(), 1);
         assert!(
             ids.iter().any(|id| rid_of(id) == rid),
             "unknown clustered RecordId {rid:?}"
         );
-        let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-        b.append_bson_element(&x[0]).unwrap();
-        b.append_record_id_bytes(rid).unwrap();
-        let (k, t) = b.finish().unwrap();
-        rebuilt.insert(hex(&k), hex(&t.serialize()));
+        let (k, t) = key_of(Directions::ASCENDING, &[&x[0]])
+            .finish_with_bytes(rid)
+            .unwrap();
+        rebuilt.insert(hex(&k), hex(&t));
     }
     assert_eq!(rebuilt, rows);
 }
@@ -393,11 +399,10 @@ fn long_record_ids_round_trip_in_every_length() {
         1 << 55,
         i64::MAX,
     ] {
-        let mut b = Builder::new(Version::V1, Ordering::all_ascending());
-        b.append_bson_element(&Bson::Int32(1)).unwrap();
-        b.append_record_id_long(rid).unwrap();
-        let (key, _) = b.finish().unwrap();
-        let (_, got) = keystring::without_record_id_long_at_end(&key).unwrap();
+        let (key, _) = key_of(Directions::ASCENDING, &[&Bson::Int32(1)])
+            .finish_with_number(rid)
+            .unwrap();
+        let (_, got) = split_number_id(&key).unwrap();
         assert_eq!(got, rid);
     }
 }

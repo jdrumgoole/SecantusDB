@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-auth"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-commands"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "base64 0.22.1",
  "bson",
@@ -2243,14 +2243,14 @@ dependencies = [
 
 [[package]]
 name = "secantus-compressors"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "secantus-core"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "bson",
  "chrono",
@@ -2267,14 +2267,14 @@ dependencies = [
 
 [[package]]
 name = "secantus-icu"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "secantus-mdb"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "bson",
  "secantus-commands",
@@ -2285,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-pg"
-version = "0.1.0-beta.22"
+version = "0.1.0-beta.23"
 dependencies = [
  "aes",
  "async-trait",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-pg-query"
-version = "0.1.0-beta.22"
+version = "0.1.0-beta.23"
 dependencies = [
  "bindgen",
  "cc",
@@ -2335,14 +2335,14 @@ dependencies = [
 
 [[package]]
 name = "secantus-pgcatalog"
-version = "0.1.0-beta.22"
+version = "0.1.0-beta.23"
 dependencies = [
  "bson",
 ]
 
 [[package]]
 name = "secantus-pgplan"
-version = "0.1.0-beta.22"
+version = "0.1.0-beta.23"
 dependencies = [
  "aes",
  "blowfish 0.9.1",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-pgwire"
-version = "0.1.0-beta.22"
+version = "0.1.0-beta.23"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-server"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "bson",
  "libc",
@@ -2429,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-storage"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "bson",
  "flate2",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-storage-adapter"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "bson",
  "secantus-commands",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-vector"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "libc",
  "memmap2",
@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wire"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "bson",
  "flate2",
@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wiredtiger-sys"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "cc",
  "cmake",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wt"
-version = "0.5.3-beta.203"
+version = "0.5.3-beta.204"
 dependencies = [
  "secantus-compressors",
  "secantus-wiredtiger-sys",

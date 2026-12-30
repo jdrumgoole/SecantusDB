@@ -3097,17 +3097,9 @@ pub fn sort_key_values(d: &Document, fields: &[(String, bool)]) -> R<Vec<Bson>> 
     // or name an array index that an element also carries as a key -- per
     // document, at execution time, so it belongs under the executor wrapper.
     let refusal_paths: Vec<&str> = fields.iter().map(|(p, _)| p.as_str()).collect();
-    match paths::sort_key_refusal(d, &refusal_paths) {
-        None => {}
-        Some(paths::SortKeyRefusal::ParallelArrays) => {
-            return Err(Fallback::mongo(2, paths::PARALLEL_ARRAYS_MESSAGE).with_folded(false));
-        }
-        Some(paths::SortKeyRefusal::Ambiguous(part, items)) => {
-            return Err(
-                Fallback::mongo(16746, paths::ambiguous_sort_message(part, items))
-                    .with_folded(false),
-            );
-        }
+    if let Some(refusal) = crate::array_keys::refusal(d, &refusal_paths) {
+        let (code, message) = crate::index_keys::sort_refusal(&refusal);
+        return Err(Fallback::mongo(code, message).with_folded(false));
     }
     let mut keys = Vec::with_capacity(fields.len());
     for (path, rev) in fields {

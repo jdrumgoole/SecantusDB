@@ -1,8 +1,8 @@
 """Change-stream resume tokens in mongod 8.2's own form (storage-model 4b-4).
 
-A token's `_data` is the KeyString of `{clusterTime, version, tokenType,
+A token's `_data` is the index key of `{clusterTime, version, tokenType,
 txnOpIndex, fromInvalidate, uuid, eventIdentifier, fragmentNum?}` and
-`_typeBits` is that KeyString's type bits. The same writes on both servers
+`_typeBits` is that key's note of its types. The same writes on both servers
 therefore make tokens equal in every byte except the two things that name a
 server's own state, the cluster time and the collection UUIDs; masking those,
 `_data` and `_typeBits` are compared whole, so a field out of place, a number
@@ -297,7 +297,56 @@ def test_resume_from_a_fragment_continues_after_it(rust_mongo: Any, mongod_rs: A
     same(after(rust_mongo), after(mongod_rs))
 
 
+def test_resume_from_a_fragment_without_the_split_stage_is_refused(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    def refusal(client: Any) -> Any:
+        fragment = _split(client)[1]["_id"]
+        coll = client["live_rt_split"].c
+
+        def resume() -> None:
+            with coll.watch(resume_after=fragment):
+                pass
+
+        return mongo_answer(resume)
+
+    ours, theirs = refusal(rust_mongo), refusal(mongod_rs)
+    assert "280" in str(theirs), theirs
+    same(ours, theirs)
+
+
 # ------------------------------------------------------ high-water marks
+
+
+def test_a_mark_of_an_older_token_version_resumes_from_its_time(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """The key's second field is the token's version. A mark of version 1
+    (`2B02`) resumes as this version's does; one of version 0 (`29`) does not
+    have the fields this one has and is refused."""
+
+    def after(client: Any) -> list:
+        db = _fresh(client, "live_rt_old_mark")
+        db.create_collection("c")
+        with db.c.watch(max_await_time_ms=500) as s:
+            s.try_next()
+            mark = s.resume_token["_data"]
+        db.c.insert_one({"_id": 1})
+        assert mark[18:22] == "2B04", mark
+        out = []
+        for version in ("2B04", "2B02", "29"):
+            token = {"_data": mark[:18] + version + mark[22:]}
+
+            def read(token: dict = token) -> list:
+                with db.c.watch(resume_after=token, max_await_time_ms=500) as s:
+                    return [e["documentKey"] for e in _read(s, 1)]
+
+            out.append(mongo_answer(read))
+        return out
+
+    ours, theirs = after(rust_mongo), after(mongod_rs)
+    assert theirs[:2] == [("ok", [{"_id": 1}])] * 2
+    same(ours, theirs)
 
 
 def test_high_water_marks_are_a_time_and_nothing_else(rust_mongo: Any, mongod_rs: Any) -> None:

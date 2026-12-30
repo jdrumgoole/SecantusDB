@@ -34,6 +34,7 @@ use super::expr::{BinOp, Env, Expr, Slot, Value};
 use super::group::Slots;
 use super::lookup::{frames_taken, limit_one, outer_keys};
 use super::stage::{Agg, AggFn, Counted, Row, Stage};
+use crate::index_bytes::Edge;
 use bson::{Bson, Document};
 use secantus_core::collation::Collation;
 use std::sync::Arc;
@@ -141,9 +142,9 @@ fn index_entries(
                 .zip(key.values())
                 .map(|(k, spec)| (k, is_desc(spec)))
                 .collect();
-            // A key the KeyString encoder cannot write (a regex that is not UTF-8) is not
+            // A key that cannot be written (a regex that is not UTF-8) is not
             // one this plan can seek.
-            let bytes = crate::key_string::encode_key(&values, collation).ok()?;
+            let bytes = crate::index_bytes::key(&values, Edge::Exact, collation).ok()?;
             if !seen.contains(&bytes) {
                 seen.push(bytes.clone());
                 entries.push((bytes, i as i64 + 1));
@@ -714,7 +715,7 @@ pub(crate) fn seekable_keys(docs: &[Document], path: &str) -> bool {
             .0
             .into_iter()
             .all(|v| {
-                let writes = |x: &Bson| crate::key_string::encode_key(&[(x, false)], None).is_ok();
+                let writes = |x: &Bson| crate::index_bytes::prefix(&[(x, false)], None).is_ok();
                 writes(v)
                     && match v {
                         Bson::Array(items) => items.iter().all(writes),
@@ -1038,12 +1039,11 @@ pub(super) fn run(stage: &Stage, docs: &[Document], demand: Option<usize>) -> (V
             } else {
                 b.clone()
             };
-            let Ok(mut prefix) =
-                crate::key_string::encode_key(&[(&value, f.first_desc)], f.collation.as_ref())
+            let Ok(prefix) =
+                crate::index_bytes::prefix(&[(&value, f.first_desc)], f.collation.as_ref())
             else {
                 continue;
             };
-            prefix.pop();
             let from = f
                 .entries
                 .partition_point(|(k, _)| k.as_slice() < prefix.as_slice());

@@ -1255,7 +1255,9 @@ def test_a_db_check_makes_mongods_interrupt_checks(
                 def sleeping() -> bool:
                     for r in _rows(client, **everything):
                         done = r.get("progress", {}).get("done")
-                        if not r["active"] and r["locks"] == {"Global": "r"} and done not in at:
+                        # mongod lists a row without `locks` for a moment as the
+                        # run changes state (once in CI, 2026-12-30): not the sleep.
+                        if not r["active"] and r.get("locks") == {"Global": "r"} and done not in at:
                             at[done] = r["numInterruptChecks"]
                             return True
                     return False

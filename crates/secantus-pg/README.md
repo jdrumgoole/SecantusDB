@@ -18,7 +18,7 @@ have. `pip install SecantusDB` also installs a prebuilt `secantusd-pg` (and
 
 ```toml
 [dev-dependencies]
-secantus-pg = { version = "0.1.0-beta", default-features = false }  # library only
+secantus-pg = { version = "0.1.0-beta.23", default-features = false }  # library only
 ```
 
 ```rust,ignore
@@ -45,7 +45,7 @@ the libpq key/value form, `.url()` the `postgresql://` form.
 ## The binary
 
 ```sh
-cargo install secantus-pg --version 0.1.0-beta.22   # a pre-release: cargo needs the version
+cargo install secantus-pg --version 0.1.0-beta.23   # a pre-release: cargo needs the version
 secantusd-pg ./pg-data 127.0.0.1:5433   # storage path, bind address
 ```
 
