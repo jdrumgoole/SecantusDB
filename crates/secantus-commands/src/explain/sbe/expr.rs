@@ -8,6 +8,7 @@
 
 use bson::{Bson, Document};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// One SBE value; `None` is `Nothing`.
@@ -966,9 +967,10 @@ pub(crate) struct SpecField {
 /// closed spec a scalar (an array's included) is dropped (`RetNothing`),
 /// under an open one it is kept (`RetInput`).
 fn make_obj(fields: &[SpecField], open: bool, d: Document) -> Document {
+    let named: HashMap<&str, &SpecField> = fields.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut out = Document::new();
     for (k, v) in d {
-        match fields.iter().find(|f| f.name == k) {
+        match named.get(k.as_str()).copied() {
             None if open => {
                 out.insert(k, v);
             }

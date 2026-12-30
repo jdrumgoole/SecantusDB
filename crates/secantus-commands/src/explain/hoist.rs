@@ -3,9 +3,6 @@
 
 use bson::{doc, Bson, Document};
 
-/// The field paths a filter clause reads, or `None` when it may read the
-/// whole document (`$where`, `$jsonSchema`, `$$ROOT`, an operator this does
-/// not know).
 /// The field paths an aggregation expression reads, or `None` when it reads
 /// the whole document (`$$ROOT`, `$$CURRENT`).
 pub(crate) fn expr_paths(v: &Bson, out: &mut Vec<String>) -> Option<()> {
@@ -25,6 +22,15 @@ pub(crate) fn expr_paths(v: &Bson, out: &mut Vec<String>) -> Option<()> {
         }
         Bson::Array(items) => items.iter().try_for_each(|i| expr_paths(i, out)),
         Bson::Document(d) if d.contains_key("$literal") => Some(()),
+        // A `$getField` of no `input` reads the document itself.
+        Bson::Document(d) if d.len() == 1 && d.contains_key("$getField") => {
+            match d.get("$getField") {
+                Some(Bson::Document(args)) if args.contains_key("input") => {
+                    args.values().try_for_each(|i| expr_paths(i, out))
+                }
+                _ => None,
+            }
+        }
         // `distinct` through a view reads its key by name.
         Bson::Document(d) if d.len() == 1 && d.contains_key("$_internalFindAllValuesAtPath") => {
             match d.get("$_internalFindAllValuesAtPath") {
@@ -40,6 +46,9 @@ pub(crate) fn expr_paths(v: &Bson, out: &mut Vec<String>) -> Option<()> {
     }
 }
 
+/// The field paths a filter clause reads, or `None` when it may read the
+/// whole document (`$where`, `$jsonSchema`, `$$ROOT`, an operator this does
+/// not know).
 fn clause_paths(key: &str, value: &Bson, out: &mut Vec<String>) -> Option<()> {
     match key {
         "$and" | "$or" | "$nor" => value
@@ -508,6 +517,12 @@ fn expr_rewritten(v: &Bson, path_to: &dyn Fn(&str) -> Option<String>) -> Option<
             .map(Bson::Array),
         Bson::Document(d) if d.contains_key("$literal") => Some(v.clone()),
         Bson::Document(d) if d.contains_key("$rand") => None,
+        // A `$getField` of no `input` reads the document as this stage has it.
+        Bson::Document(d)
+            if d.contains_key("$getField") && expr_paths(v, &mut vec![]).is_none() =>
+        {
+            None
+        }
         Bson::Document(d) if d.contains_key("$_internalFindAllValuesAtPath") => {
             let mut read = Vec::new();
             expr_paths(v, &mut read)?;

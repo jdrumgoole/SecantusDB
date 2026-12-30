@@ -1043,6 +1043,19 @@ fn undefined_operand() -> Fallback {
     Fallback::mongo(2, "cannot compare to undefined")
 }
 
+/// A list holds no `undefined`. A hashed list ([`InSets`]) holds plain
+/// scalars alone, so it needs no look: this one is as long as the list, and
+/// is made for every document.
+fn no_undefined(list: &[Bson]) -> Result<(), Fallback> {
+    if list.iter().any(|e| matches!(e, Bson::Undefined)) {
+        return Err(Fallback::mongo(
+            2,
+            "Cannot insert undefined into InListData",
+        ));
+    }
+    Ok(())
+}
+
 fn op_matches(
     values: &[Cand],
     op: &str,
@@ -1074,16 +1087,6 @@ fn op_matches(
     {
         return Err(undefined_operand());
     }
-    if matches!(op, "$in" | "$nin") {
-        if let Bson::Array(a) = arg {
-            if a.iter().any(|e| matches!(e, Bson::Undefined)) {
-                return Err(Fallback::mongo(
-                    2,
-                    "Cannot insert undefined into InListData",
-                ));
-            }
-        }
-    }
     match op {
         "$eq" => eq_with_array(values, arg, coll, descend),
         "$ne" => Ok(!eq_with_array(values, arg, coll, descend)?),
@@ -1111,6 +1114,7 @@ fn op_matches(
             if let Some(hit) = in_set_lookup(arr, values, coll, descend) {
                 return Ok(hit);
             }
+            no_undefined(arr)?;
             in_elements_ok(arr)?;
             for cand in arr {
                 if in_candidate_matches(values, cand, coll, descend)? {
@@ -1126,6 +1130,7 @@ fn op_matches(
             if let Some(hit) = in_set_lookup(arr, values, coll, descend) {
                 return Ok(!hit);
             }
+            no_undefined(arr)?;
             in_elements_ok(arr)?;
             for cand in arr {
                 if in_candidate_matches(values, cand, coll, descend)? {

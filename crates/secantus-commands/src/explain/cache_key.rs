@@ -672,76 +672,118 @@ fn encode_sort(sort: Option<&Document>, out: &mut String) {
     }
 }
 
-/// The fields a projection needs (`projection_ast`'s required fields, in
-/// order), or `None` when it needs the whole document: no projection, an
-/// exclusion, or an expression over the document itself.
-pub(crate) fn required_fields(projection: Option<&Document>) -> Option<BTreeSet<String>> {
-    let projection = projection.filter(|p| !p.is_empty())?;
-    let mut fields = BTreeSet::new();
-    let mut id = true;
-    let mut inclusion = false;
-    for (field, value) in projection {
-        if field == "_id" {
+/// What a projection needs of a document, as [`required_fields`] reads it.
+struct Needs {
+    fields: BTreeSet<String>,
+    /// The `_id` is kept though the projection does not name it, or a part.
+    id: bool,
+    inclusion: bool,
+}
+
+impl Needs {
+    /// Reads `spec`, the fields below `above`; `None` for one that needs the
+    /// whole document. A nested spec is the paths it spells
+    /// (`{a: {b: 1}}` is `{"a.b": 1}`).
+    fn read(&mut self, above: &str, spec: &Document) -> Option<()> {
+        for (name, value) in spec {
+            let path = format!("{above}{name}");
+            let root = path.split('.').next().unwrap_or_default();
+            if root == "_id" {
+                self.id = false;
+            }
             match value {
-                Bson::Boolean(false) => id = false,
-                Bson::Int32(0) | Bson::Int64(0) => id = false,
-                Bson::Double(d) if *d == 0.0 => id = false,
-                // `{_id: 1}` alone is an inclusion of the `_id` (measured
-                // 8.2.11, 2026-12-10: its shape hash is not the hash of the
-                // same query with no projection).
-                Bson::Boolean(true) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => {
-                    inclusion = true;
-                }
-                _ => {}
-            }
-            continue;
-        }
-        match value {
-            Bson::Boolean(false) | Bson::Int32(0) | Bson::Int64(0) => return None,
-            Bson::Double(d) if *d == 0.0 => return None,
-            Bson::Boolean(true) | Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => {
-                inclusion = true;
-                fields.insert(field.trim_end_matches(".$").to_string());
-            }
-            Bson::Document(d) if d.contains_key("$slice") && d.len() == 1 => {
-                // A `$slice` alone is an exclusion projection's.
-                fields.insert(field.clone());
-            }
-            Bson::Document(d) if d.contains_key("$elemMatch") || d.contains_key("$meta") => {
-                if d.contains_key("$elemMatch") {
-                    inclusion = true;
-                    fields.insert(field.clone());
-                }
-            }
-            other => {
-                inclusion = true;
-                let mut paths = Vec::new();
-                super::hoist::expr_paths(other, &mut paths)?;
-                for p in paths {
-                    if p.is_empty() || p == "$$ROOT" || p == "$$CURRENT" {
+                Bson::Boolean(_)
+                | Bson::Int32(_)
+                | Bson::Int64(_)
+                | Bson::Double(_)
+                | Bson::Decimal128(_) => {
+                    if secantus_core::query::true_value(value) {
+                        // The array the query matched in is looked for in
+                        // the whole document.
+                        if path.ends_with(".$") {
+                            return None;
+                        }
+                        self.inclusion = true;
+                        self.fields.insert(path);
+                    } else if path != "_id" {
                         return None;
                     }
-                    if p == "_id" || p.starts_with("_id.") {
-                        id = true;
+                }
+                Bson::Document(d) if d.contains_key("$meta") => {
+                    if root != path {
+                        self.fields.insert(root.to_string());
                     }
-                    fields.insert(p);
+                }
+                Bson::Document(d) if d.get("$slice").is_some_and(find_slice) => return None,
+                Bson::Document(d) if d.contains_key("$elemMatch") => return None,
+                Bson::Document(d) if d.keys().next().is_some_and(|k| !k.starts_with('$')) => {
+                    self.read(&format!("{path}."), d)?;
+                }
+                computed => {
+                    self.inclusion = true;
+                    let mut paths = Vec::new();
+                    super::hoist::expr_paths(computed, &mut paths)?;
+                    if paths.iter().any(|p| p.is_empty()) {
+                        return None;
+                    }
+                    self.fields.extend(paths);
+                    // A field computed inside another is put into what that
+                    // one holds.
+                    if root != path {
+                        self.fields.insert(root.to_string());
+                    }
                 }
             }
         }
+        Some(())
     }
-    if !inclusion {
+}
+
+/// The fields a projection needs (`projection_ast`'s required fields, in
+/// order), or `None` when it needs the whole document: no projection, an
+/// exclusion, a `$slice`, `$elemMatch` or positional field, or an expression
+/// over the document itself (measured 8.2.12, 2026-12-30).
+pub(crate) fn required_fields(projection: Option<&Document>) -> Option<BTreeSet<String>> {
+    let projection = projection.filter(|p| !p.is_empty())?;
+    let mut needs = Needs {
+        fields: BTreeSet::new(),
+        id: true,
+        inclusion: false,
+    };
+    needs.read("", projection)?;
+    if !needs.inclusion {
         return None;
     }
-    if id {
-        fields.insert("_id".into());
+    if needs.id {
+        needs.fields.insert("_id".into());
     }
-    Some(fields)
+    // One that needs no field is encoded as none at all.
+    Some(needs.fields).filter(|f| !f.is_empty())
+}
+
+/// Whether a `$slice`'s argument is a projection's (`2`, `[1, 2]`) and not
+/// the expression's, which begins with the array it cuts.
+fn find_slice(arg: &Bson) -> bool {
+    let number = |v: &Bson| {
+        matches!(
+            v,
+            Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_)
+        )
+    };
+    match arg {
+        Bson::Array(a) => a.first().is_some_and(number),
+        other => number(other),
+    }
 }
 
 fn encode_projection(fields: Option<&BTreeSet<String>>, out: &mut String) {
     out.push('|');
     let Some(fields) = fields else { return };
-    for (i, f) in fields.iter().enumerate() {
+    // In path order: a path's levels come before a name that goes on
+    // (`a.b` before `a-b`).
+    let mut fields: Vec<&String> = fields.iter().collect();
+    fields.sort_by(|a, b| a.split('.').cmp(b.split('.')));
+    for (i, f) in fields.into_iter().enumerate() {
         if i > 0 {
             out.push('-');
         }
@@ -1210,5 +1252,19 @@ mod tests {
             f(doc! {"x": "$a"}),
             Some(vec!["_id".to_string(), "a".to_string()])
         );
+        let listed = |p: Document| f(p).map(|v| v.join(" "));
+        for (spec, needs) in [
+            (doc! {"a": {"b": 1}, "a.c": 1}, Some("_id a.b a.c")),
+            (doc! {"a.x": "$b", "a.y": 1}, Some("_id a a.y b")),
+            (doc! {"_id": "$b"}, Some("b")),
+            (doc! {"_id.x": "$b"}, Some("_id b")),
+            (doc! {"_id.x": 1, "b": 1}, Some("_id.x b")),
+            (doc! {"a": {"b": 0}}, None),
+            (doc! {"a.$": 1, "b": 1}, None),
+            (doc! {"a": {"$slice": 1}, "c": 1}, None),
+            (doc! {"a": {"$elemMatch": {"q": 1}}}, None),
+        ] {
+            assert_eq!(listed(spec.clone()).as_deref(), needs, "{spec}");
+        }
     }
 }
