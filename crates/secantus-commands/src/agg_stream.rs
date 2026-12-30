@@ -84,6 +84,9 @@ const JOINED_AT_ONCE: usize = 4 * 1024 * 1024;
 /// where counting runs its stages again over copies of them.
 const MOST_COUNTED: i64 = 8 << 20;
 
+/// What a document in memory takes beside its bytes, at the least.
+const PER_DOCUMENT: i64 = 256;
+
 /// Whether a stage reads metadata this cursor rewrites into stages of its
 /// own (`agg_meta`), which mongod's pipeline does not have.
 fn metas_or_sort_keys(stages: &[Bson]) -> bool {
@@ -2215,6 +2218,7 @@ fn build_read(
                 // A find layer in front: the rows it hands over are the
                 // plan's local rows.
                 local: lookup_at.filter(|at| *at > 0).map(|_| Vec::new()),
+                local_bytes: 0,
                 spec,
                 allow_disk_use: !matches!(
                     ask.command.get("allowDiskUse"),
@@ -4942,6 +4946,8 @@ struct Joined {
     /// The rows the find layer handed over so far, when one is in front of
     /// the `$lookup`; else the plan reads the whole collection.
     local: Option<Vec<Document>>,
+    /// What those rows come to.
+    local_bytes: i64,
     allow_disk_use: bool,
     returned: usize,
     /// The rows the plan has handed the cursor stage, which pulls them in
@@ -5677,7 +5683,7 @@ impl AggStream {
             let sizes = storage
                 .collection_sizes(&self.db, coll)
                 .map_err(crate::util::command_error)?;
-            if sizes.data_size > MOST_COUNTED {
+            if sizes.data_size + sizes.records * PER_DOCUMENT > MOST_COUNTED {
                 secantus_core::deadline::yields_unmodelled();
                 return Ok(());
             }
@@ -6071,7 +6077,17 @@ impl AggStream {
         let read = self.read_feed_from(storage, left, max_bytes)?;
         if let Some(joined) = self.joined.as_mut() {
             joined.pulled += read.docs.len();
-            if let Some(local) = joined.local.as_mut() {
+            // Kept for the counts [`check_joined`](Self::check_joined) makes,
+            // which are of no more than `MOST_COUNTED`.
+            joined.local_bytes += read
+                .docs
+                .iter()
+                .map(|d| d.len() as i64 + PER_DOCUMENT)
+                .sum::<i64>();
+            if joined.local.is_some() && joined.local_bytes > MOST_COUNTED {
+                self.joined = None;
+                self.declined = true;
+            } else if let Some(local) = joined.local.as_mut() {
                 local.extend(crate::util::decode_docs(read.docs.clone())?);
             }
         }
@@ -6458,6 +6474,16 @@ impl AggStream {
                     let ticks: Vec<Pull> = items.iter().map(|(_, t)| t.clone()).collect();
                     let docs = items.into_iter().map(|(d, _)| d).collect();
                     let mut one = vec![self.stages[i].clone()];
+                    if stage_name(&one[0]) == "$lookup" {
+                        // In the engine it is of, which has a limit of its own.
+                        let engine = self.stages[..i]
+                            .iter()
+                            .rfind(|s| stage_name(s) == secantus_core::sbe::ENGINE_STAGE);
+                        one.splice(0..0, engine.cloned());
+                        if crate::pipe::unwound_join(&self.stages, i).is_some() {
+                            crate::aggregate::unwound_next();
+                        }
+                    }
                     let made = self.run_stages(storage, docs, &mut one, i)?;
                     // The counted stages pass each document on.
                     if made.len() != ticks.len() {
@@ -6643,7 +6669,7 @@ impl AggStream {
         // log line prints no count.
         let mut bytes = 0i64;
         if docs.iter().any(|d| {
-            bytes += crate::doc_size::object(d).unwrap_or(0) as i64;
+            bytes += crate::doc_size::object(d).unwrap_or(0) as i64 + PER_DOCUMENT;
             bytes > MOST_COUNTED
         }) {
             self.counted = false;
@@ -6700,10 +6726,28 @@ impl AggStream {
             collation: self.collation.clone(),
             command: self.command.clone(),
             budgets: self.budgets,
+            facet: None,
         };
-        self.large = Some(Box::new(Pipe::new(env, &self.stages, None, None)));
+        // What is left of the pipeline, its `$skip`s and `$limit`s counted
+        // down.
+        let stages: Vec<Bson> = (self.start..self.stages.len())
+            .map(|i| match (self.counts[i], stage_name(&self.stages[i])) {
+                (Some(left), name @ ("$skip" | "$limit")) => {
+                    let mut stage = Document::new();
+                    stage.insert(name, left);
+                    Bson::Document(stage)
+                }
+                _ => self.stages[i].clone(),
+            })
+            .collect();
+        self.large = Some(Box::new(Pipe::new(env, &stages, None, None)));
         self.counted = false;
         self.read_extra.clear();
+    }
+
+    /// Whether a stage can make several documents of one, or a large one.
+    fn expands(&self) -> bool {
+        !self.nested && self.stages.iter().any(crate::pipe::multiplies)
     }
 
     fn next_large(
@@ -6718,7 +6762,7 @@ impl AggStream {
         let (mut keys, mut examined) = std::mem::take(&mut self.large_read);
         let batch = pipe.next_batch(
             storage,
-            &mut |storage| loop {
+            &mut |storage: &dyn Storage| loop {
                 if !self.read.is_empty() {
                     return Ok(Some(crate::pipe::chunk_of(&mut self.read)));
                 }
@@ -6873,6 +6917,7 @@ impl StreamCursor for AggStream {
                 let pull = self.out_calls.pop_front().unwrap_or_default();
                 self.tick(pull.ticks as usize)?;
                 self.run_pull(storage, &pull)?;
+                crate::pipe::fits(blob.len(), &self.ns)?;
                 if !out.is_empty() && bytes + blob.len() > max_bytes {
                     self.out.push_front(blob);
                     self.out_calls.push_front(Pull::default());
@@ -6965,7 +7010,14 @@ impl StreamCursor for AggStream {
                 // The cursor stage's call for each bucket is made as the
                 // blocking stage pulls the measurements out.
                 self.chunk_extra = std::mem::take(&mut self.read_extra).into();
+                let kept = (self.expands() && self.unions.is_empty())
+                    .then(|| (self.read.clone(), self.counts.clone()));
                 let all = crate::util::decode_docs(self.read.drain(..).collect())?;
+                // Its stages are given what they make a part at a time once
+                // that is too much to hold.
+                let limit = kept
+                    .is_some()
+                    .then(|| secantus_core::memlimit::limit_made(crate::explain::stream::LARGE));
                 if self.group_rows {
                     let mut matches: Vec<Bson> = self
                         .stages
@@ -6981,15 +7033,29 @@ impl StreamCursor for AggStream {
                     };
                     self.block_tick(rows + 1)?;
                 }
-                if let (true, Some(at)) = (self.ticking(), self.blocking) {
-                    self.drain_blocking(storage, all, at)?;
-                    continue;
+                let ran = match (self.ticking(), self.blocking) {
+                    (true, Some(at)) => self.drain_blocking(storage, all, at),
+                    _ => self
+                        .run_stages(storage, all, &mut self.stages.clone(), 0)
+                        .and_then(|ran| {
+                            self.out_calls
+                                .extend(std::iter::repeat_n(Pull::default(), ran.len()));
+                            crate::util::check_results(&ran, &self.ns)?;
+                            self.out.extend(crate::util::encode_docs(ran)?);
+                            Ok(())
+                        }),
+                };
+                let hit = limit.as_ref().is_some_and(|limit| limit.hit());
+                drop(limit);
+                match (ran, kept) {
+                    (Err(_), Some((read, counts))) if hit => {
+                        (self.read, self.counts) = (read, counts);
+                        self.pull();
+                        (self.large_read.0, self.large_read.1) = (keys, examined);
+                        return self.next_large(storage, want, max_bytes);
+                    }
+                    (ran, _) => ran?,
                 }
-                let ran = self.run_stages(storage, all, &mut self.stages.clone(), 0)?;
-                self.out_calls
-                    .extend(std::iter::repeat_n(Pull::default(), ran.len()));
-                crate::util::check_results(&ran, &self.ns)?;
-                self.out.extend(crate::util::encode_docs(ran)?);
                 continue;
             }
             // As many read documents as the batch still wants (one at a
@@ -7006,21 +7072,39 @@ impl StreamCursor for AggStream {
                 .read_extra
                 .drain(..take.min(self.read_extra.len()))
                 .collect();
+            let kept = self.expands().then(|| (chunk.clone(), self.counts.clone()));
+            let limit = kept
+                .is_some()
+                .then(|| secantus_core::memlimit::limit_made(crate::explain::stream::LARGE));
             let docs = crate::util::decode_docs(chunk)?;
-            if self.ticking() {
-                let ran = self.run_counted(storage, docs)?;
-                self.out_calls
-                    .extend(ran.iter().map(|(_, pull)| pull.clone()));
-                let ran: Vec<Document> = ran.into_iter().map(|(d, _)| d).collect();
-                crate::util::check_results(&ran, &self.ns)?;
-                self.out.extend(crate::util::encode_docs(ran)?);
+            let ran = if self.ticking() {
+                self.run_counted(storage, docs)
             } else {
-                let ran = self.run(storage, docs)?;
-                self.out_calls
-                    .extend(std::iter::repeat_n(Pull::default(), ran.len()));
-                crate::util::check_results(&ran, &self.ns)?;
-                self.out.extend(crate::util::encode_docs(ran)?);
-            }
+                self.run(storage, docs)
+                    .map(|ran| ran.into_iter().map(|d| (d, Pull::default())).collect())
+            };
+            let hit = limit.as_ref().is_some_and(|limit| limit.hit());
+            drop(limit);
+            let ran = match (ran, kept) {
+                (Err(_), Some((chunk, counts))) if hit => {
+                    self.counts = counts;
+                    for blob in chunk.into_iter().rev() {
+                        self.read.push_front(blob);
+                    }
+                    self.pull();
+                    if let Some(pipe) = self.large.as_mut() {
+                        pipe.begun = out;
+                    }
+                    (self.large_read.0, self.large_read.1) = (keys, examined);
+                    return self.next_large(storage, want, max_bytes);
+                }
+                (ran, _) => ran?,
+            };
+            self.out_calls
+                .extend(ran.iter().map(|(_, pull)| pull.clone()));
+            let ran: Vec<Document> = ran.into_iter().map(|(d, _)| d).collect();
+            crate::util::check_results(&ran, &self.ns)?;
+            self.out.extend(crate::util::encode_docs(ran)?);
             self.joined(take);
         }
         if self.block_rows {

@@ -18,6 +18,7 @@
 mod cache;
 mod clean;
 mod codec;
+pub mod disk;
 mod error;
 mod index;
 mod proxy;

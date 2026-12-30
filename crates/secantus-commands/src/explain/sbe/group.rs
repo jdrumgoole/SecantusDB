@@ -1263,7 +1263,6 @@ pub(super) fn build_with(
             // 2026-12-16).
             if (whole_document && !fields.is_empty())
                 || !paths.is_empty()
-                || fields.contains("_id")
                 || front.seek.as_ref().is_some_and(|s| !s.fetched)
                 || front.range.is_some()
             {

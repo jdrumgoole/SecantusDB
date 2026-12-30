@@ -1,5 +1,6 @@
 """One database that asks for more than its share gets an error, and nobody else does."""
 
+import os
 from pathlib import Path
 
 import psycopg
@@ -128,3 +129,47 @@ def test_a_sort_that_would_fill_the_disk_is_refused(start):
         assert beside.execute("select 1").fetchone() == (1,)
     with gateway.pg(greedy) as client:
         assert client.execute("select count(*) from t").fetchone() == (1000,)
+
+
+def test_a_mongodb_operation_that_would_fill_the_disk_is_refused(start):
+    gateway = start("--worker-disk-mb", "512")
+    with gateway.mongo(gateway.create("mongodb")) as client:
+        for at in range(0, 200_000, 5_000):
+            made = [
+                {"_id": i, "k": i * 7919 % 200_003, "p": os.urandom(2000)}
+                for i in range(at, at + 5_000)
+            ]
+            client.t.c.insert_many(made)
+        whole = {"$group": {"_id": "$k", "d": {"$first": "$$ROOT"}}}
+        greedy = (
+            [{"$sort": {"k": 1}}],
+            [{"$_internalInhibitOptimization": {}}, whole],
+            [{"$setWindowFields": {"output": {"n": {"$sum": 1}}}}],
+            [{"$bucketAuto": {"groupBy": "$k", "buckets": 2, "output": {"d": {"$last": "$p"}}}}],
+        )
+        for pipeline in greedy:
+            with pytest.raises(pymongo.errors.OperationFailure) as refused:
+                client.t.c.aggregate([*pipeline, {"$skip": 1_000_000}], allowDiskUse=True).to_list()
+            assert refused.value.code == 14031, (pipeline, refused.value)
+            assert client.t.c.find_one({"_id": 7})["k"] == 7 * 7919 % 200_003
+    assert crashes(gateway) == 0, gateway.log.read_text()
+
+
+def test_an_explain_of_a_collection_larger_than_memory_is_answered(start):
+    gateway = start()
+    with gateway.mongo(gateway.create("mongodb")) as client:
+        many = 450_000
+        for at in range(0, many, 10_000):
+            made = [
+                {"_id": i, "k": i * 7919 % 600_011, "p": "x" * 2500} for i in range(at, at + 10_000)
+            ]
+            client.t.c.insert_many(made)
+        for pipeline in (
+            [{"$sort": {"k": 1}}],
+            [{"$group": {"_id": "$k", "d": {"$first": "$$ROOT"}}}],
+        ):
+            command = {"aggregate": "c", "pipeline": pipeline, "cursor": {}, "allowDiskUse": True}
+            plan = client.t.command("explain", command, verbosity="executionStats")
+            text = str(plan)
+            assert f"'totalDocsExamined': {many}" in text and "'usedDisk': True" in text, text
+    assert crashes(gateway) == 0, gateway.log.read_text()

@@ -1185,9 +1185,8 @@ pub(super) fn specific_stats(st: &Stage, counted: &Counted, out: &mut Document) 
             out.insert("projections", p);
         }
         Stage::Sort { keys, outputs, .. } => {
-            // `SortStats`: the in-memory sort mongod runs under its default
-            // 100 MiB limit, never spilling here.
-            out.insert("memLimit", 104_857_600_i32);
+            // `SortStats`; what it spilled is put here by the reply.
+            out.insert("memLimit", super::super::node::mem_limit());
             out.insert("totalDataSizeSorted", 0_i32);
             out.insert("usedDisk", false);
             out.insert("spills", 0_i32);

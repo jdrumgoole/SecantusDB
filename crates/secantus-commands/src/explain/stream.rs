@@ -3478,6 +3478,26 @@ impl Stream {
         }
     }
 
+    /// [`Self::read_all`], handing over what each batch of no more than
+    /// [`LARGE`] bytes holds, until `take` wants no more: the keys and the
+    /// documents examined.
+    pub(crate) fn read_through(
+        &mut self,
+        storage: &dyn Storage,
+        mut take: impl FnMut(Batch) -> Result<bool, StorageError>,
+    ) -> Result<(i64, i64), StorageError> {
+        let (mut keys, mut docs) = (0, 0);
+        loop {
+            let batch = self.batch(storage, CHUNK, LARGE, false, None)?;
+            keys += batch.keys_examined;
+            docs += batch.docs_examined;
+            let exhausted = batch.exhausted;
+            if !take(batch)? || exhausted {
+                return Ok((keys, docs));
+            }
+        }
+    }
+
     /// [`Self::read_all`], stopping past [`LARGE`] bytes: what it read, and
     /// whether that is all of it.
     pub(crate) fn read_held(

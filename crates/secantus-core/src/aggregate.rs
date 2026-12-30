@@ -187,33 +187,15 @@ pub fn apply_pipeline(
             // mongod runs the stage behind a `$sort` on its partition and
             // `sortBy`, which its budget holds like any other (RM-315).
             let before = &pipeline[..i];
-            // The sort key the command layer writes in front (RM-520) is
-            // that `$sort`'s, no stage of mongod's.
-            let first = before.iter().all(|st| {
-                matches!(
-                    stage_name_of(st),
-                    "$match" | "$_secantusSortKey" | crate::sbe::ENGINE_STAGE
-                )
-            });
-            // A computed partition is an `$addFields` in front of the sort,
-            // which the sort cannot go ahead of.
-            let by = spec.as_document().and_then(|s| s.get("partitionBy"));
-            let computed = by.is_some_and(|by| {
-                !matches!(by, Bson::String(p) if p.starts_with('$') && !p.starts_with("$$"))
-                    && !is_constant_expression(by, &[])
-            });
-            let source = match leading {
-                _ if computed => Some(crate::sorter::SortSource::Modified),
-                Some((false, _)) if first => None,
-                Some((true, _)) if first => Some(crate::sorter::SortSource::QueryLayer),
-                _ => Some(sort_source(before)),
-            };
+            let computed = computed_partition(spec);
+            let source = window_sort_source(before, leading, computed);
             let mut sizes = window_storage(
                 spec,
                 &docs,
                 before,
                 source,
                 computed,
+                true,
                 vars,
                 stores.take(),
                 &read_stores,
@@ -1013,44 +995,24 @@ fn window_sort_budget(
     fields: Option<&std::collections::BTreeSet<String>>,
     sizes: Option<&[usize]>,
 ) -> R<Option<Vec<usize>>> {
-    let Some(spec) = spec.as_document() else {
+    let Some(keys) = WindowKeys::of(spec)? else {
         return Ok(None);
     };
-    let by = spec.get("partitionBy");
-    let sort = match spec.get("sortBy") {
-        Some(Bson::Document(d)) => sort_fields(&Bson::Document(d.clone()))?,
-        _ => Vec::new(),
-    };
-    if by.is_none() && sort.is_empty() {
-        return Ok(None);
-    }
     let mut items: Vec<(Vec<Bson>, Document)> = Vec::with_capacity(docs.len());
     for d in docs {
-        let mut keys = Vec::with_capacity(sort.len() + 1);
-        if let Some(by) = by {
-            keys.push(crate::expressions::evaluate(d, by, vars).unwrap_or(Bson::Null));
-        }
-        keys.extend(sort_key_values(d, &sort)?);
-        items.push((keys, d.clone()));
+        items.push((keys.of_doc(d, vars)?, d.clone()));
     }
-    let offset = usize::from(by.is_some());
-    let cmp = |ka: &[Bson], kb: &[Bson]| {
-        if offset == 1 {
-            let c = order::cmp(&ka[0], &kb[0]);
-            if c != Ordering::Equal {
-                return c;
-            }
-        }
-        for (i, (_, rev)) in sort.iter().enumerate() {
-            let c = order::cmp(&ka[i + offset], &kb[i + offset]);
-            let c = if *rev { c.reverse() } else { c };
-            if c != Ordering::Equal {
-                return c;
-            }
-        }
-        Ordering::Equal
-    };
-    let sizing = crate::sorter::Sizing {
+    let cmp = |a: &[Bson], b: &[Bson]| keys.cmp(a, b);
+    let sizing = window_sizing(source, fields, sizes);
+    crate::sorter::blocking_sort_order(items, &cmp, &sizing).map(Some)
+}
+
+fn window_sizing<'a>(
+    source: crate::sorter::SortSource,
+    fields: Option<&'a std::collections::BTreeSet<String>>,
+    sizes: Option<&'a [usize]>,
+) -> crate::sorter::Sizing<'a> {
+    crate::sorter::Sizing {
         made: Some(&crate::sorter::NOTHING_MADE),
         beside: None,
         sizes,
@@ -1058,8 +1020,231 @@ fn window_sort_budget(
         fields,
         budget: crate::memlimit::budgets().sort,
         added: None,
-    };
-    crate::sorter::blocking_sort_order(items, &cmp, &sizing).map(Some)
+    }
+}
+
+/// What a `$setWindowFields` sorts by: its partition, then its `sortBy`.
+struct WindowKeys {
+    by: Option<Bson>,
+    sort: Vec<(String, bool)>,
+}
+
+impl WindowKeys {
+    /// `None`: nothing.
+    fn of(spec: &Bson) -> R<Option<WindowKeys>> {
+        let Some(spec) = spec.as_document() else {
+            return Ok(None);
+        };
+        let by = spec.get("partitionBy").cloned();
+        let sort = match spec.get("sortBy") {
+            Some(by @ Bson::Document(_)) => sort_fields(by)?,
+            _ => Vec::new(),
+        };
+        Ok((by.is_some() || !sort.is_empty()).then_some(WindowKeys { by, sort }))
+    }
+
+    fn of_doc(&self, d: &Document, vars: &Vars) -> R<Vec<Bson>> {
+        let mut keys = Vec::with_capacity(self.sort.len() + 1);
+        if let Some(by) = &self.by {
+            keys.push(crate::expressions::evaluate(d, by, vars).unwrap_or(Bson::Null));
+        }
+        keys.extend(sort_key_values(d, &self.sort)?);
+        Ok(keys)
+    }
+
+    fn cmp(&self, a: &[Bson], b: &[Bson]) -> Ordering {
+        let offset = usize::from(self.by.is_some());
+        if offset == 1 {
+            let c = order::cmp(&a[0], &b[0]);
+            if c != Ordering::Equal {
+                return c;
+            }
+        }
+        for (i, (_, rev)) in self.sort.iter().enumerate() {
+            let c = order::cmp(&a[i + offset], &b[i + offset]);
+            let c = if *rev { c.reverse() } else { c };
+            if c != Ordering::Equal {
+                return c;
+            }
+        }
+        Ordering::Equal
+    }
+}
+
+/// Whether a `$setWindowFields`' partition is computed: an `$addFields` in
+/// front of its sort, which the sort cannot go ahead of.
+fn computed_partition(spec: &Bson) -> bool {
+    let by = spec.as_document().and_then(|s| s.get("partitionBy"));
+    by.is_some_and(|by| {
+        !matches!(by, Bson::String(p) if p.starts_with('$') && !p.starts_with("$$"))
+            && !is_constant_expression(by, &[])
+    })
+}
+
+/// The sorter of the `$sort` in front of a `$setWindowFields` behind the
+/// stages `before`; `None`: the documents come in order.
+fn window_sort_source(
+    before: &[Bson],
+    leading: Option<(bool, bool)>,
+    computed: bool,
+) -> Option<crate::sorter::SortSource> {
+    // The sort key the command layer writes in front (RM-520) is that
+    // `$sort`'s, no stage of mongod's.
+    let first = before.iter().all(|st| {
+        matches!(
+            stage_name_of(st),
+            "$match" | "$_secantusSortKey" | crate::sbe::ENGINE_STAGE
+        )
+    });
+    match leading {
+        _ if computed => Some(crate::sorter::SortSource::Modified),
+        Some((false, _)) if first => None,
+        Some((true, _)) if first => Some(crate::sorter::SortSource::QueryLayer),
+        _ => Some(sort_source(before)),
+    }
+}
+
+/// The `$sort` in front of a `$setWindowFields`, over an input pulled a few
+/// documents at a time ([`crate::pulled`]).
+pub struct WindowSort {
+    keys: WindowKeys,
+    spec: Bson,
+    before: Vec<Bson>,
+    source: crate::sorter::SortSource,
+    computed: bool,
+    /// What the pipeline reads of each document it scans.
+    scanned: Option<std::collections::BTreeSet<String>>,
+    /// No query layer is there to run the sort of a `$facet`'s pipeline.
+    in_facet: bool,
+}
+
+impl WindowSort {
+    /// Of the stage at `at` of `pipeline`. `leading` as [`leading_sort`]
+    /// takes it. `None`: the documents are taken as they come.
+    pub fn of_stage(
+        pipeline: &[Bson],
+        at: usize,
+        leading: Option<(bool, bool)>,
+    ) -> R<Option<WindowSort>> {
+        let spec = pipeline[at]
+            .as_document()
+            .and_then(|d| d.get("$setWindowFields"))
+            .ok_or(Fallback::Defer)?;
+        let before = &pipeline[..at];
+        let computed = computed_partition(spec);
+        let (Some(keys), Some(source)) = (
+            WindowKeys::of(spec)?,
+            window_sort_source(before, leading, computed),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(WindowSort {
+            keys,
+            spec: spec.clone(),
+            before: before.to_vec(),
+            source,
+            computed,
+            scanned: group::downstream_fields(pipeline),
+            in_facet: false,
+        }))
+    }
+
+    /// It sorts in a `$facet`, whose documents are of the fields all its
+    /// pipelines read: `None`, all of them.
+    pub fn in_facet(&mut self, reads: Option<std::collections::BTreeSet<String>>) {
+        self.scanned = reads;
+        self.in_facet = true;
+    }
+
+    /// What each of `docs` counts for the sort and for the window's cache,
+    /// where a stage before them changed its storage (`stores`) or the sort
+    /// sets its key ([`window_storage`]).
+    fn sizes(
+        &self,
+        docs: &[Document],
+        stores: Option<Vec<docstore::Stored>>,
+        vars: &Vars,
+    ) -> Option<(Vec<usize>, Vec<usize>)> {
+        let read = |docs: &[Document]| {
+            docs.iter()
+                .map(|d| {
+                    docstore::Stored::read(match &self.scanned {
+                        Some(f) => memlimit::fields_size(d, f) - memlimit::DOCUMENT_OVERHEAD,
+                        None => memlimit::bson_len(d),
+                    })
+                })
+                .collect()
+        };
+        window_storage(
+            &self.spec,
+            docs,
+            &self.before,
+            Some(self.source),
+            self.computed,
+            !self.in_facet,
+            vars,
+            stores,
+            &read,
+        )
+    }
+
+    pub fn compare(&self, a: &[Bson], b: &[Bson]) -> Ordering {
+        self.keys.cmp(a, b)
+    }
+
+    /// Its sorter. `cmp`: [`Self::compare`].
+    pub fn sorter<'a>(
+        &'a self,
+        cmp: &'a dyn Fn(&[Bson], &[Bson]) -> Ordering,
+    ) -> crate::sorter::Sorter<'a> {
+        let fields = match self.source {
+            crate::sorter::SortSource::QueryLayer => None,
+            _ => self.scanned.as_ref(),
+        };
+        crate::sorter::Sorter::packing(cmp, window_sizing(self.source, fields, None), None)
+    }
+
+    /// Give `docs` to its `sorter`.
+    pub fn add(
+        &self,
+        sorter: &mut crate::sorter::Sorter,
+        docs: Vec<Document>,
+        stores: Option<Vec<docstore::Stored>>,
+        vars: &Vars,
+    ) -> R<()> {
+        let sizes = self.sizes(&docs, stores, vars);
+        for (at, doc) in docs.into_iter().enumerate() {
+            if let Some(by) = &self.keys.by {
+                expressions::evaluate(&doc, by, vars)?;
+            }
+            let size = sizes.as_ref().map(|(sort, _)| sort[at]);
+            let key = self.keys.of_doc(&doc, vars)?;
+            sorter.add(key, crate::sorter::Body::Doc(doc), size)?;
+        }
+        Ok(())
+    }
+
+    /// The next document of what its sorter gave, and what the window's
+    /// cache counts for it, where that is not read off it.
+    pub fn next(
+        &self,
+        sorted: &mut crate::sorter::Sorted,
+        vars: &Vars,
+    ) -> R<Option<(Document, Option<usize>)>> {
+        let Some((_, body, _)) = sorted.next(&|a, b| self.compare(a, b))? else {
+            return Ok(None);
+        };
+        let doc = match body {
+            crate::sorter::Body::Doc(doc) => doc,
+            crate::sorter::Body::Raw(bytes) | crate::sorter::Body::Packed(bytes, _) => {
+                crate::bsondoc::from_bytes(&bytes).map_err(|_| Fallback::Defer)?
+            }
+        };
+        let size = self
+            .sizes(std::slice::from_ref(&doc), None, vars)
+            .and_then(|(_, cache)| cache.first().copied());
+        Ok(Some((doc, size)))
+    }
 }
 
 /// The order of `docs`, about to reach the first `$unwind` (at `at`), once
@@ -1168,6 +1353,7 @@ fn window_storage(
     before: &[Bson],
     source: Option<crate::sorter::SortSource>,
     computed: bool,
+    hoists: bool,
     vars: &Vars,
     stores: Option<Vec<docstore::Stored>>,
     read_stores: &dyn Fn(&[Document]) -> Vec<docstore::Stored>,
@@ -1179,7 +1365,7 @@ fn window_storage(
         .filter(|by| !is_constant_expression(by, &[]));
     let sort_by = spec.get_document("sortBy").ok();
     let sorts = by.is_some() || sort_by.is_some();
-    let hoisted = !computed && hoists_to_front(before, by, sort_by);
+    let hoisted = hoists && !computed && hoists_to_front(before, by, sort_by);
     let pipeline_sort = sorts
         && !hoisted
         && matches!(
@@ -3638,7 +3824,92 @@ fn set_nested(doc: &mut Document, path: &str, value: Bson) {
     }
 }
 
+thread_local! {
+    /// The place in its whole array of the first element the next `$unwind`
+    /// is given ([`unwind_from`]).
+    static UNWIND_FROM: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The next `$unwind` to run is given the elements of its array from `at` on.
+pub fn unwind_from(at: usize) {
+    UNWIND_FROM.with(|f| f.set(at as i64));
+}
+
+/// A document whose array an `$unwind` is given some of at a time.
+pub struct Slices {
+    base: Document,
+    path: String,
+    rest: std::vec::IntoIter<Bson>,
+    at: usize,
+    /// How many are given at once.
+    each: usize,
+}
+
+impl Slices {
+    /// `doc`, if the documents an `$unwind` by `spec` makes of it come to
+    /// more than `bytes`; else `doc` back. Its array begins at `at` of the
+    /// whole one.
+    pub fn of(mut doc: Document, spec: &Bson, bytes: usize, at: usize) -> Result<Slices, Document> {
+        let Ok((path, _, _)) = unwind_spec(spec) else {
+            return Err(doc);
+        };
+        let n = match nested(&doc, &path) {
+            Some(Bson::Array(items)) if items.len() > 1 => items.len(),
+            _ => return Err(doc),
+        };
+        let whole = crate::memlimit::bson_len(&doc);
+        if whole.saturating_mul(n) <= bytes {
+            return Err(doc);
+        }
+        let Some(Bson::Array(items)) = nested_mut(&mut doc, &path).map(std::mem::take) else {
+            return Err(doc);
+        };
+        let each = crate::memlimit::bson_len(&doc) + whole / n;
+        Ok(Slices {
+            base: doc,
+            path,
+            rest: items.into_iter(),
+            at,
+            each: (bytes / each).max(1),
+        })
+    }
+
+    /// The place of the next element ([`unwind_from`]).
+    pub fn given(&self) -> usize {
+        self.at
+    }
+
+    /// The document with the next of its array's elements.
+    pub fn next_slice(&mut self) -> Option<Document> {
+        let items: Vec<Bson> = self.rest.by_ref().take(self.each).collect();
+        if items.is_empty() {
+            return None;
+        }
+        self.at += items.len();
+        let mut doc = match self.rest.len() {
+            0 => std::mem::take(&mut self.base),
+            _ => self.base.clone(),
+        };
+        if let Some(place) = nested_mut(&mut doc, &self.path) {
+            *place = Bson::Array(items);
+        }
+        Some(doc)
+    }
+}
+
+/// [`nested`], to change.
+fn nested_mut<'a>(doc: &'a mut Document, path: &str) -> Option<&'a mut Bson> {
+    match path.split_once('.') {
+        None => doc.get_mut(path),
+        Some((head, rest)) => match doc.get_mut(head)? {
+            Bson::Document(d) => nested_mut(d, rest),
+            _ => None,
+        },
+    }
+}
+
 fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
+    let from = UNWIND_FROM.with(|f| f.replace(0));
     let (path, preserve_null, include_index) = unwind_spec(spec)?;
     let mut out: Vec<Document> = Vec::new();
     for mut doc in docs {
@@ -3666,13 +3937,21 @@ fn unwind_stage(docs: Vec<Document>, spec: &Bson) -> R<Vec<Document>> {
                 // for each of its own elements would be the square of its
                 // length.
                 let arr = arr.clone();
+                let whole = match crate::memlimit::made_is_limited() {
+                    true => crate::memlimit::bson_len(&doc),
+                    false => 0,
+                };
                 set_nested(&mut doc, &path, Bson::Null);
+                if whole > 0 {
+                    let each = crate::memlimit::bson_len(&doc);
+                    crate::memlimit::made(each.saturating_mul(arr.len()).saturating_add(whole))?;
+                }
                 out.reserve(arr.len());
                 for (i, elem) in arr.into_iter().enumerate() {
                     let mut new = doc.clone();
                     set_nested(&mut new, &path, elem);
                     if let Some(idx) = &include_index {
-                        set_nested(&mut new, idx, Bson::Int64(i as i64));
+                        set_nested(&mut new, idx, Bson::Int64(from + i as i64));
                     }
                     out.push(new);
                 }

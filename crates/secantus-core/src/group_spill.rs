@@ -236,6 +236,7 @@ pub(crate) fn spill(
     if ids.is_empty() {
         return Ok(());
     }
+    memlimit::room_to_spill()?;
     if crate::sbe::active() {
         spills.sbe = true;
         return spill_sbe(ids, states, spills, held);

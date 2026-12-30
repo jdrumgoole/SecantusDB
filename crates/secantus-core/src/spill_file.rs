@@ -977,6 +977,11 @@ impl Writer {
         Ok(())
     }
 
+    /// The bytes it takes on disk so far.
+    pub(crate) fn stored(&self) -> i64 {
+        self.written.stored
+    }
+
     /// `writeChunk`.
     fn write_chunk(&mut self) -> R<()> {
         let size = self.buffer.len();

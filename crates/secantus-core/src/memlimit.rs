@@ -326,6 +326,15 @@ pub struct Budgets {
     pub sort: usize,
     /// `internalDocumentSourceBucketAutoMaxMemoryBytes`: `$bucketAuto`'s sort.
     pub bucket_auto: usize,
+    /// `internalDocumentSourceGraphLookupMaxMemoryBytes`: what a
+    /// `$graphLookup` has found for one document.
+    pub graph: usize,
+    /// `internalGraphLookupStageIntermediateDocumentMaxSizeBytes`: the array
+    /// it makes of that.
+    pub graph_document: usize,
+    /// `internalQuerySpillingMinAvailableDiskSpaceBytes`: what a stage must
+    /// find free on the disk to spill to it ([`room_to_spill`]).
+    pub spill_room: usize,
 }
 
 impl Default for Budgets {
@@ -342,13 +351,19 @@ impl Default for Budgets {
             facet: MAX_BYTES,
             sort: MAX_BYTES,
             bucket_auto: MAX_BYTES,
+            graph: MAX_BYTES,
+            graph_document: MAX_BYTES,
+            spill_room: SPILL_ROOM,
         }
     }
 }
 
 impl Budgets {
     /// The parameter names, each with the field it sets.
-    pub const PARAMETERS: [&'static str; 11] = [
+    pub const PARAMETERS: [&'static str; 14] = [
+        "internalDocumentSourceGraphLookupMaxMemoryBytes",
+        "internalGraphLookupStageIntermediateDocumentMaxSizeBytes",
+        "internalQuerySpillingMinAvailableDiskSpaceBytes",
         "internalQueryMaxBlockingSortMemoryUsageBytes",
         "internalDocumentSourceBucketAutoMaxMemoryBytes",
         "internalDocumentSourceGroupMaxMemoryBytes",
@@ -378,6 +393,9 @@ impl Budgets {
             "internalQueryFacetMaxOutputDocSizeBytes" => &mut self.facet,
             "internalQueryMaxBlockingSortMemoryUsageBytes" => &mut self.sort,
             "internalDocumentSourceBucketAutoMaxMemoryBytes" => &mut self.bucket_auto,
+            "internalQuerySpillingMinAvailableDiskSpaceBytes" => &mut self.spill_room,
+            "internalDocumentSourceGraphLookupMaxMemoryBytes" => &mut self.graph,
+            "internalGraphLookupStageIntermediateDocumentMaxSizeBytes" => &mut self.graph_document,
             _ => return false,
         };
         *slot = bytes;
@@ -417,6 +435,9 @@ thread_local! {
         facet: MAX_BYTES,
         sort: MAX_BYTES,
         bucket_auto: MAX_BYTES,
+        graph: MAX_BYTES,
+            graph_document: MAX_BYTES,
+            spill_room: SPILL_ROOM,
     }) };
     static ALLOW_DISK_USE: Cell<bool> = const { Cell::new(true) };
     static REPORT: RefCell<SpillReport> = RefCell::new(SpillReport::default());
@@ -447,6 +468,16 @@ pub struct SpillReport {
     pub sort_total_data_size: i64,
     /// The keys the sorts sorted (mongod's `keysSorted`).
     pub keys_sorted: i64,
+    /// The place of the row at which a sort that may not spill had more
+    /// than it may hold.
+    pub sort_refused_at: Option<i64>,
+    /// A `$graphLookup`'s search went past its budget.
+    pub graph_over: bool,
+    /// What `$bucketAuto`'s sorter wrote.
+    pub bucket_spills: i64,
+    pub bucket_spilled_records: i64,
+    pub bucket_spilled_bytes: i64,
+    pub bucket_spilled_data_storage_size: i64,
     /// Each `$group` that finished, in the order they did (RM-328).
     pub groups: Vec<GroupStats>,
     /// Each `$setWindowFields` that finished, in the order they did.
@@ -497,6 +528,13 @@ impl SpillReport {
                 - before.sort_spilled_data_storage_size,
             sort_total_data_size: self.sort_total_data_size - before.sort_total_data_size,
             keys_sorted: self.keys_sorted - before.keys_sorted,
+            sort_refused_at: self.sort_refused_at,
+            graph_over: self.graph_over && !before.graph_over,
+            bucket_spills: self.bucket_spills - before.bucket_spills,
+            bucket_spilled_records: self.bucket_spilled_records - before.bucket_spilled_records,
+            bucket_spilled_bytes: self.bucket_spilled_bytes - before.bucket_spilled_bytes,
+            bucket_spilled_data_storage_size: self.bucket_spilled_data_storage_size
+                - before.bucket_spilled_data_storage_size,
             groups: self.groups[before.groups.len().min(self.groups.len())..].to_vec(),
             windows: self.windows[before.windows.len().min(self.windows.len())..].to_vec(),
         }
@@ -640,11 +678,29 @@ pub(crate) fn record_sort_spill(records: i64, bytes: i64, storage: i64, chunks: 
 /// chunks as every sorter's (mongod 8.2.11: `metrics.query.sort` counts
 /// what the sorter's file writer writes, whichever stage it sorts for).
 pub(crate) fn record_bucket_auto_spill(records: i64, bytes: i64, storage: i64, chunks: i64) {
-    REPORT.with(|r| r.borrow_mut().used_disk = true);
+    REPORT.with(|r| {
+        let mut r = r.borrow_mut();
+        r.used_disk = true;
+        r.bucket_spills += 1;
+        r.bucket_spilled_records += records;
+        r.bucket_spilled_bytes += bytes;
+        r.bucket_spilled_data_storage_size += storage;
+    });
     if metered() {
         BUCKET_AUTO_METRICS.add(1, records, bytes, storage);
     }
     count_sorter_file(chunks, storage);
+}
+
+/// A `$graphLookup`'s search went past its budget, where mongod's writes
+/// what it holds to disk.
+pub fn note_graph_over() {
+    REPORT.with(|r| r.borrow_mut().graph_over = true);
+}
+
+/// A sort that may not spill had more than it may hold at the row at `at`.
+pub(crate) fn note_sort_refused(at: i64) {
+    REPORT.with(|r| r.borrow_mut().sort_refused_at = Some(at));
 }
 
 /// `$setWindowFields` spilled its partition cache.
@@ -811,6 +867,30 @@ fn metered() -> bool {
 /// make: none of what they sort and spill is counted, for the operation or
 /// for the server.
 pub fn rehearsed<T>(f: impl FnOnce() -> T) -> T {
+    rehearsal(f).0
+}
+
+/// [`rehearsed`], `f` being the next batch of a cursor whose earlier ones an
+/// explain took a report of: a stage's own counts come with its last
+/// document, and a report of a cursor is of all its batches.
+pub fn rehearsed_on<T>(f: impl FnOnce() -> T) -> T {
+    let (out, more) = rehearsal(f);
+    REPORT.with(|r| {
+        let mut r = r.borrow_mut();
+        r.groups.extend(more.groups);
+        r.windows.extend(more.windows);
+        r.graph_over |= more.graph_over;
+        if more.bucket_spills > r.bucket_spills {
+            r.bucket_spills = more.bucket_spills;
+            r.bucket_spilled_records = more.bucket_spilled_records;
+            r.bucket_spilled_bytes = more.bucket_spilled_bytes;
+            r.bucket_spilled_data_storage_size = more.bucket_spilled_data_storage_size;
+        }
+    });
+    out
+}
+
+fn rehearsal<T>(f: impl FnOnce() -> T) -> (T, SpillReport) {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -821,7 +901,7 @@ pub fn rehearsed<T>(f: impl FnOnce() -> T) -> T {
     // A stage run apart from those after it holds more of each document than
     // it does in the pipeline: whether it may is the pipeline's to say.
     let _spills = allow_disk_use(true);
-    captured(f).0
+    captured(f)
 }
 
 /// Whether an explain is taking what the stages report ([`captured`]).
@@ -867,6 +947,96 @@ pub(crate) fn spill_dir() -> PathBuf {
     SPILL_DIR
         .with(|d| d.borrow().clone())
         .unwrap_or_else(std::env::temp_dir)
+}
+
+/// `internalQuerySpillingMinAvailableDiskSpaceBytes`'s default.
+const SPILL_ROOM: usize = 500 << 20;
+
+/// The bytes free for this process at a path, where they can be told.
+type Free = fn(&std::path::Path) -> Option<u64>;
+
+static FREE: std::sync::OnceLock<Free> = std::sync::OnceLock::new();
+
+/// What this process may have on its host's disk, and what it has.
+struct Share {
+    most: u64,
+    used: Box<dyn Fn() -> std::io::Result<u64> + Send + Sync>,
+}
+
+static SHARE: std::sync::OnceLock<Share> = std::sync::OnceLock::new();
+
+/// How the space free on a disk is found, for [`room_to_spill`].
+pub fn measure_disk(free: Free) {
+    let _ = FREE.set(free);
+}
+
+/// Of this host's disk, this process may have `most` bytes, of which it has
+/// what `used` says: that is all the disk there is to spill to. Once for a
+/// process.
+pub fn share_disk(most: u64, used: impl Fn() -> std::io::Result<u64> + Send + Sync + 'static) {
+    let _ = SHARE.set(Share {
+        most,
+        used: Box::new(used),
+    });
+}
+
+/// Whether [`share_disk`] was called.
+pub(crate) fn disk_is_shared() -> bool {
+    SHARE.get().is_some()
+}
+
+/// Whether a stage may spill, as mongod asks before each spill: 14031 when
+/// the disk has less than [`Budgets::spill_room`] free (measured 8.2.11,
+/// 2026-12-29: `find` sorts, and the `$sort`s, `$group`s,
+/// `$setWindowFields`s and `$bucketAuto`s of the classic engine and the
+/// `$group`s of the slot-based one, but not the latter's sort).
+pub(crate) fn room_to_spill() -> Result<(), crate::fallback::Fallback> {
+    let mut least = budgets().spill_room as u64;
+    if least == 0 {
+        return Ok(());
+    }
+    let dir = spill_dir();
+    // It may not have been made yet.
+    let at = dir.ancestors().find(|d| d.exists()).unwrap_or(&dir);
+    let mut free = FREE.get().and_then(|free| free(at));
+    if let Some(share) = SHARE.get() {
+        // A share smaller than what is to stay free of a whole disk would
+        // have room for no spill at all.
+        least = least.min(share.most / 8);
+        let used = (share.used)().map_err(|e| {
+            crate::fallback::Fallback::mongo(1, format!("what is on the disk to spill to: {e}"))
+        })?;
+        let left = share.most.saturating_sub(used);
+        free = Some(free.map_or(left, |free| free.min(left)));
+    }
+    match free {
+        Some(free) if free < least => Err(crate::fallback::Fallback::mongo(
+            14031,
+            format!(
+                "Available space of {free} bytes is less than the required minimum of {least} bytes"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Between looks at what a spill leaves of this process's share of the disk.
+const SPILLED_BETWEEN: i64 = 32 << 20;
+
+/// What a spill has written, looked at as it grows: only where the disk is
+/// shared ([`share_disk`]), since past its share the process is ended.
+#[derive(Default)]
+pub(crate) struct Spilling(i64);
+
+impl Spilling {
+    /// It has come to `written` bytes.
+    pub(crate) fn at(&mut self, written: i64) -> Result<(), crate::fallback::Fallback> {
+        if written - self.0 < SPILLED_BETWEEN || SHARE.get().is_none() {
+            return Ok(());
+        }
+        self.0 = written;
+        room_to_spill()
+    }
 }
 
 /// The BSON size of an index key holding `values`: an object whose fields
@@ -1049,9 +1219,14 @@ pub fn engine_size(v: &Bson) -> usize {
 /// One more document in a `$facet`'s output (`DocumentSourceFacet::doGetNext`):
 /// refused (4031700) once the document being built passes 100 MiB.
 pub fn facet_add(used: &mut usize, doc: &Document) -> Result<(), crate::fallback::Fallback> {
-    let max = budgets().facet;
     *used += document_size(doc);
-    if *used > max {
+    facet_fits(*used)
+}
+
+/// Whether a `$facet`'s document of `used` bytes so far is let grow on.
+pub fn facet_fits(used: usize) -> Result<(), crate::fallback::Fallback> {
+    let max = budgets().facet;
+    if used > max {
         return Err(crate::fallback::Fallback::mongo(
             4031700,
             format!(
@@ -1061,6 +1236,88 @@ pub fn facet_add(used: &mut usize, doc: &Document) -> Result<(), crate::fallback
         ));
     }
     Ok(())
+}
+
+thread_local! {
+    /// What the stages that make several documents of one may still make
+    /// before the run is given up, and whether it was ([`limit_made`]).
+    static MADE: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Until this drops, a run whose `$unwind`s, `$lookup`s and `$graphLookup`s
+/// make more than so many bytes is refused ([`made`]), for its caller to run
+/// the pipeline as one that pulls its documents.
+pub struct MadeLimit(Option<(usize, bool)>);
+
+pub fn limit_made(bytes: usize) -> MadeLimit {
+    MadeLimit(MADE.with(|m| m.replace(Some((bytes, false)))))
+}
+
+impl MadeLimit {
+    /// Whether the run was given up.
+    pub fn hit(&self) -> bool {
+        MADE.with(|m| m.get().is_some_and(|(_, hit)| hit))
+    }
+}
+
+impl Drop for MadeLimit {
+    fn drop(&mut self) {
+        MADE.with(|m| m.set(self.0));
+    }
+}
+
+/// Whether what a run makes is held to a limit ([`limit_made`]).
+pub fn made_is_limited() -> bool {
+    MADE.with(|m| m.get().is_some())
+}
+
+/// Whether a stage may go on to make more than `bytes`, which it has not
+/// told [`made`] of.
+pub fn made_fits(bytes: usize) -> Result<(), crate::fallback::Fallback> {
+    match MADE.with(|m| m.get()) {
+        Some((left, _)) if bytes > left => made(bytes),
+        _ => Ok(()),
+    }
+}
+
+/// A stage makes `bytes` more.
+pub fn made(bytes: usize) -> Result<(), crate::fallback::Fallback> {
+    MADE.with(|m| match m.get() {
+        Some((left, _)) if bytes > left => {
+            m.set(Some((0, true)));
+            // Its caller sees `hit`, and no client this.
+            Err(crate::fallback::Fallback::mongo(
+                146,
+                "a stage made more than is held".to_string(),
+            ))
+        }
+        Some((left, hit)) => {
+            m.set(Some((left - bytes, hit)));
+            Ok(())
+        }
+        None => Ok(()),
+    })
+}
+
+thread_local! {
+    /// The `$lookup` that runs makes no array that mongod holds to a limit.
+    static JOINS_UNHELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What [`joins_held`] put in place of what there was.
+pub struct JoinsHeld(bool);
+
+/// While it lives, whether what a `$lookup` joins to one document is `held`
+/// to a limit: an `$unwind` behind it takes each match as it is found, and a
+/// hash join has the whole collection (measured 8.2.11, 2026-12-29).
+pub fn joins_held(held: bool) -> JoinsHeld {
+    JoinsHeld(JOINS_UNHELD.with(|j| j.replace(!held)))
+}
+
+impl Drop for JoinsHeld {
+    fn drop(&mut self) {
+        JOINS_UNHELD.with(|j| j.set(self.0));
+    }
 }
 
 /// One more document in a `$lookup`'s result. The classic stage
@@ -1075,6 +1332,10 @@ pub fn lookup_add(
     doc: &Document,
     from: &str,
 ) -> Result<(), crate::fallback::Fallback> {
+    if JOINS_UNHELD.with(Cell::get) {
+        *used += document_size(doc);
+        return Ok(());
+    }
     let max = budgets().lookup;
     if crate::sbe::active() {
         let elem = SBE_VALUE + bson_len(doc);

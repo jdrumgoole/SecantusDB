@@ -18967,7 +18967,7 @@ impl Storage {
                 // in `rename_collection_in_txn`).
                 if let Some(options) = coll_options_raw(&session, src_db, src_coll)? {
                     rc.set_key_ss(dst_db, dst_coll);
-                    rc.set_value_u(&options);
+                    rc.set_value_u(&settled_options(options)?);
                     rc.insert()?;
                     rc.reset()?;
                 }
@@ -19086,7 +19086,7 @@ impl Storage {
         // validator and every later write went unchecked.
         if let Some(options) = coll_options_raw(session, src_db, src_coll)? {
             rc.set_key_ss(dst_db, dst_coll);
-            rc.set_value_u(&options);
+            rc.set_value_u(&settled_options(options)?);
             rc.insert()?;
             rc.reset()?;
         }
@@ -32886,6 +32886,19 @@ fn pre_post_images_enabled(session: &Session, db: &str, coll: &str) -> Result<bo
         }
         _ => false,
     })
+}
+
+/// The options a renamed collection keeps: one made for a while (`temp`) is
+/// that no longer (mongod's `stayTemp: false`).
+fn settled_options(raw: Vec<u8>) -> Result<Vec<u8>> {
+    if raw.is_empty() {
+        return Ok(raw);
+    }
+    let mut options = decode_doc(&raw)?;
+    if options.remove("temp").is_none() {
+        return Ok(raw);
+    }
+    encode_doc(&options)
 }
 
 /// The collection's options blob as stored (`None`: not registered).

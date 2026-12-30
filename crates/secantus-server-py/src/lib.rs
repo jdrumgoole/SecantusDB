@@ -274,6 +274,9 @@ impl RustServer {
                     "repairing the store's time-series collections: {e:?}"
                 ))
             })?;
+            secantus_commands::drop_temporary(adapter.as_ref()).map_err(|e| {
+                PyRuntimeError::new_err(format!("dropping what an $out left behind: {e:?}"))
+            })?;
             let cursors = Arc::new(CursorRegistry::new());
             let config = ServerConfig {
                 db_path: Some(storage_path.to_string()),

@@ -1282,6 +1282,31 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
             Some(p) => one(doc! { "$project": p }),
             None => one(stage.clone()),
         },
+        // Its arguments in the order of its own (measured 8.2.11, 2026-12-29).
+        ("$graphLookup", Bson::Document(spec)) => {
+            const ORDER: [&str; 8] = [
+                "from",
+                "as",
+                "connectToField",
+                "connectFromField",
+                "startWith",
+                "depthField",
+                "maxDepth",
+                "restrictSearchWithMatch",
+            ];
+            let mut out = Document::new();
+            for name in ORDER {
+                if let Some(v) = spec.get(name) {
+                    let v = match name {
+                        "startWith" => constified(v),
+                        "maxDepth" => wide(v),
+                        _ => v.clone(),
+                    };
+                    out.insert(name, v);
+                }
+            }
+            one(doc! { "$graphLookup": out })
+        }
         ("$bucketAuto", Bson::Document(spec)) => match listed_bucket_auto(spec) {
             Some(d) => one(doc! { "$bucketAuto": d }),
             None => one(stage.clone()),

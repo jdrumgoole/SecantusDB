@@ -445,6 +445,15 @@ fn open(
         give_memory_back,
     )
     .map_err(|e| refusal(format!("its own memory: {e}"), false))?;
+    // Past its share of the disk the gateway ends it too, so what spills
+    // stops short of that.
+    #[cfg(target_os = "linux")]
+    {
+        let dirs = [own.to_owned(), options.cache_dir.clone()];
+        secantus_core::memlimit::share_disk(u64::from(most.disk_mb) << 20, move || {
+            secantus_volume::disk::used_by(std::process::id(), &dirs)
+        });
+    }
     limit_files((u64::from(most.disk_mb) << 20) - disk_cache(most.disk_mb))
         .map_err(|e| refusal(format!("the size of its files: {e}"), false))?;
     confine(address, own, &options.cache_dir).map_err(|e| refusal(e, false))?;

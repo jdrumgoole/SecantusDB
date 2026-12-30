@@ -64,6 +64,7 @@ fn true_rank(n: i64, p: f64) -> i64 {
     (((n as f64) * p).ceil() as i32 as i64 - 1).max(0)
 }
 
+#[derive(Clone)]
 pub(crate) struct TDigest {
     buffer: Vec<f64>,
     /// The capacity mongod's `_buffer` vector reaches: it doubles from one

@@ -84,6 +84,7 @@ mod jsonschema;
 mod numeric;
 pub mod oplog_scan;
 pub mod order;
+mod pages;
 mod paths;
 mod regexutil;
 mod sbe_hashagg;

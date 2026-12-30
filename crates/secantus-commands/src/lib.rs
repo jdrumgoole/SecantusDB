@@ -43,6 +43,7 @@ pub mod admission;
 mod agg_executor;
 mod agg_meta;
 mod agg_stream;
+mod agg_write;
 pub mod aggregate;
 mod apply_ops;
 pub mod argtypes;
@@ -65,6 +66,7 @@ pub mod distinct;
 mod doc_size;
 mod explain;
 mod generic;
+mod graph_lookup;
 mod hybrid;
 mod index_build_locker;
 mod index_builds;
@@ -133,6 +135,7 @@ mod tomcrypt_md5;
 mod ts_bucket_ns;
 mod ts_buckets;
 mod ts_store;
+pub use agg_write::drop_temporary;
 pub use ts_buckets::{BUCKETS_PREFIX, BUCKETS_STAGE, VIEWS_STAGE};
 pub use ts_store::create_missing_buckets;
 pub mod bucket_catalog;
@@ -183,6 +186,7 @@ pub const MAX_GETMORE_BATCH_BYTES: usize = 16 * 1024 * 1024;
 /// Where what this thread runs from here on spills to; `None`: the system's
 /// temporary directory.
 pub fn spill_into(dir: Option<std::path::PathBuf>) {
+    secantus_core::memlimit::measure_disk(procstats::fs_available);
     secantus_core::memlimit::set_spill_dir(dir);
 }
 

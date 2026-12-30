@@ -36,6 +36,7 @@ use std::collections::HashMap;
 use bson::{Bson, Document};
 
 use crate::fallback::Fallback;
+use crate::pages::Docs;
 use crate::summation::DoubleDoubleSum;
 use crate::{decimal, expressions, group, order, paths};
 
@@ -170,57 +171,38 @@ pub(crate) fn internal_set_window_fields_each(
 /// a hidden field of the document.
 pub(crate) type Cached<'a> = (&'a [usize], Option<&'a [Option<Bson>]>);
 
-/// `sizes`: when given, each of `docs`' size as mongod's partition cache
-/// counts it (`Document::getApproximateSize` of its storage, RM-408).
-#[allow(clippy::too_many_arguments)]
-fn window_fields_each(
-    spec: &Bson,
-    docs: Vec<Document>,
-    vars: &Vars,
-    downstream: Option<&std::collections::BTreeSet<String>>,
-    sizes: Option<Cached<'_>>,
+/// A `$setWindowFields`, its arguments checked.
+struct Window<'a> {
+    spec: &'a Document,
+    partition_by: Option<&'a Bson>,
+    sort_by: Option<&'a Document>,
+    fields: Vec<OutField<'a>>,
+    /// It takes the documents in the order they come.
     presorted: bool,
-    mut reads: Option<&mut Vec<usize>>,
-    sink: &mut dyn FnMut(Document) -> R<()>,
-) -> R<()> {
-    let spec = spec.as_document().ok_or(Fallback::Defer)?;
-    let partition_by = spec.get("partitionBy");
-    let sort_by = match spec.get("sortBy") {
-        None => None,
-        Some(Bson::Document(d)) => Some(d),
-        // Measured 8.2.11, 2026-11-06: a non-document `sortBy` is refused by
-        // the command parser, naming the type it got.
-        Some(other) => {
-            return Err(Fallback::mongo(
-                14,
-                format!(
-                    "BSON field '{}.sortBy' is the wrong type '{}', expected type 'object'",
-                    if presorted {
-                        "$_internalSetWindowFields"
-                    } else {
-                        "$setWindowFields"
-                    },
-                    crate::query::bson_type_name(other)
-                ),
-            )
-            .bare())
-        }
-    };
-    // An EMPTY `output` is accepted: mongod answers the partition's documents
-    // unchanged, in sortBy order when there is one (measured 8.2.11,
-    // 2026-11-06), so it runs the ordinary machinery with no output fields.
-    let output = spec
-        .get("output")
-        .and_then(Bson::as_document)
-        .ok_or(Fallback::Defer)?;
+    needs_rank: bool,
+    /// Range windows, `$linearFill`, and `$derivative`/`$integral` all need
+    /// the single-ascending-numeric sortBy values (window bounds / interp /
+    /// rate x-axis).
+    needs_range: bool,
+    /// A `{$meta: "sortKey"}` in an output reads the key of each document in
+    /// the window (mongod 8.2.11, RM-621); the command layer rewrites it to a
+    /// read of the hidden field, which then stays on the documents.
+    reads_key: bool,
+}
 
-    // Compile the output fields: each is `{<$accumulator>: arg, window?: {...}}`.
-    // Each output's window, parsed as mongod's `WindowBounds::parse` does
-    // (the functions that take no window are refused on their own). A
-    // refusal is held until the loop reaches its output, after the
-    // refusals the function's own parser makes first.
-    let windows: Vec<Option<R<Document>>> = output
-        .values()
+/// The windows of a stage's outputs ([`parsed_windows`]).
+type Windows = Vec<Option<R<Document>>>;
+
+/// Each output's window, parsed as mongod's `WindowBounds::parse` does
+/// (the functions that take no window are refused on their own). A
+/// refusal is held until the parse reaches its output, after the
+/// refusals the function's own parser makes first.
+fn parsed_windows(spec: &Bson, vars: &Vars) -> Windows {
+    let spec = spec.as_document();
+    let sort_by = spec.and_then(|s| s.get_document("sortBy").ok());
+    spec.and_then(|s| s.get_document("output").ok())
+        .into_iter()
+        .flat_map(Document::values)
         .map(|fs| {
             let fs = fs.as_document()?;
             let Bson::Document(w) = fs.get("window")? else {
@@ -235,249 +217,290 @@ fn window_fields_each(
             }
             Some(parse_window_bounds(w, sort_by, vars))
         })
-        .collect();
-    let mut compiled: Vec<OutField> = Vec::new();
-    for (index, (field, field_spec)) in output.iter().enumerate() {
-        if let Some((code, message)) = output_field_refusal(field, field_spec) {
-            return Err(Fallback::mongo(code, message).bare());
-        }
-        let fs = field_spec.as_document().ok_or(Fallback::Defer)?;
-        // mongod hands the whole spec to the parser of the first function
-        // it finds, and `$minMaxScaler`'s is strict (an IDL struct), so a
-        // second function after it is an unknown field there, not a
-        // second function.
-        if fs
-            .keys()
-            .find(|k| k.starts_with('$'))
-            .is_some_and(|k| k == MIN_MAX_SCALER)
-        {
-            let (arg, window, domain) = min_max_scaler_spec(fs, windows[index].as_ref(), vars)?;
-            compiled.push(OutField {
-                field,
-                op: MIN_MAX_SCALER,
-                arg,
-                window,
-                scaler: Some(domain),
-            });
-            continue;
-        }
-        let window = match fs.get("window") {
-            None => None,
-            Some(Bson::Document(w)) => Some(w),
-            Some(_) => return Err(Fallback::Defer),
-        };
-        // The accumulator is the single `$`-prefixed key (the optional `window`
-        // key is the only other key mongod allows here).
-        let mut acc: Option<(&String, &Bson)> = None;
-        for (k, v) in fs {
-            if !k.starts_with('$') {
-                continue;
-            }
-            if acc.is_some() {
-                // Measured 8.2.11, 2026-11-06.
-                return Err(Fallback::mongo(
-                    9,
-                    "Cannot specify two functions in window function spec",
-                )
-                .bare());
-            }
-            acc = Some((k, v));
-        }
-        let (op, arg) = acc.ok_or(Fallback::Defer)?;
-        let op = op.as_str();
-        if RANK_FUNCS.contains(&op) {
-            // Rank functions take no argument and no window; `$rank`/`$denseRank`
-            // additionally require a `sortBy`.
-            let arg_empty =
-                matches!(arg, Bson::Null) || matches!(arg, Bson::Document(d) if d.is_empty());
-            if !arg_empty || window.is_some() {
-                return Err(Fallback::Defer);
-            }
-            // Measured 8.2.1 and 8.2.12, 2026-11-08: all three read the sort
-            // key, and mongod refuses one without a single-field `sortBy`
-            // before it reads a document.
-            if sort_by.is_none_or(|sb| sb.len() != 1) {
-                return Err(Fallback::mongo(
-                    5371602,
-                    format!(
-                        "{op} must be specified with a top level sortBy expression with \
-                         exactly one element"
-                    ),
-                )
-                .bare());
-            }
-        } else if op == "$shift" {
-            // Position-based (like the rank funcs): requires a sortBy, no window,
-            // and an `{output, by: <int>, default?}` spec.
-            let spec = arg.as_document().ok_or(Fallback::Defer)?;
-            // Measured 8.2.11, 2026-11-06: the `window` refusal comes first --
-            // a spec with both a window and no sortBy names the window.
-            if window.is_some() {
-                return Err(Fallback::mongo(9, "$shift does not accept a 'window' field").bare());
-            }
-            if sort_by.is_none() {
-                return Err(Fallback::mongo(9, "'$shift' requires a sortBy").bare());
-            }
-            if !spec.contains_key("output") {
-                return Err(Fallback::Defer);
-            }
-            if !matches!(spec.get("by"), Some(Bson::Int32(_)) | Some(Bson::Int64(_))) {
-                return Err(Fallback::Defer);
-            }
-        } else if op == "$expMovingAvg" {
-            // Prefix accumulation: requires a sortBy, no window, `{input, N|alpha}`.
-            let spec = arg.as_document().ok_or(Fallback::Defer)?;
-            if window.is_some() || sort_by.is_none() || !spec.contains_key("input") {
-                return Err(Fallback::Defer);
-            }
-            ema_alpha(spec)?; // validates exactly-one-of N/alpha and their ranges
-        } else if op == "$locf" || op == "$linearFill" {
-            // Gap-fill over the sorted partition; `arg` is the input expression.
-            // No window ($linearFill's x-axis is checked when the vector is
-            // built). Measured 8.2.11, 2026-11-06: the `window` refusal comes
-            // before the sortBy one, and $linearFill -- unlike $locf -- needs a
-            // top-level sortBy of exactly one element.
-            if window.is_some() {
-                return Err(
-                    Fallback::mongo(9, format!("'window' field is not allowed in {op}")).bare(),
-                );
-            }
-            if op == "$linearFill" && sort_by.is_none_or(|sb| sb.len() != 1) {
-                return Err(Fallback::mongo(
-                    605001,
-                    "$linearFill must be specified with a top level sortBy expression with \
-                     exactly one element",
-                )
-                .bare());
-            }
-        } else if op == "$derivative" || op == "$integral" {
-            // Window operators over the sortBy value (x) and input (y). Requires a
-            // sortBy; a time `unit` scales the x-axis against a date sortBy
-            // (validated in `ts_window_value` where the partition values are known).
-            let spec = arg.as_document().ok_or(Fallback::Defer)?;
-            if sort_by.is_none() || !spec.contains_key("input") {
-                return Err(Fallback::Defer);
-            }
-            // Measured 8.2.11, 2026-10-20: this answered over the whole
-            // partition.
-            if op == "$derivative" && window.is_none() {
-                return Err(
-                    Fallback::mongo(9, "$derivative requires explicit window bounds").bare(),
-                );
-            }
-        } else if COVARIANCE_OPS.contains(&op) {
-            // `[x, y]`, evaluated per document; any window.
-        } else if op == "$mergeObjects" || op == "$accumulator" {
-            // $group-only accumulators. Measured 8.2.11, 2026-11-06: mongod
-            // refuses them as window functions by name, as it does an unknown
-            // one.
-            return Err(Fallback::mongo(9, format!("Unrecognized window function, {op}")).bare());
-        } else if !group::is_accumulator(op) {
-            // Not an accumulator at all, so not a window function either --
-            // mongod names it (measured 8.2.11, 2026-11-06: every accumulator
-            // but $mergeObjects and $accumulator IS a window function).
-            return Err(Fallback::mongo(9, format!("Unrecognized window function, {op}")).bare());
-        } else {
-            group::new_acc(op)?; // an accumulator this server cannot run yet → defer
-        }
-        let window = match windows[index].as_ref() {
-            Some(Ok(parsed)) => Some(parsed),
-            Some(Err(refusal)) => return Err(refusal.clone()),
-            None => window,
-        };
-        compiled.push(OutField {
-            field,
-            op,
-            arg,
-            window,
-            scaler: None,
-        });
-    }
+        .collect()
+}
 
-    // Range-based bounds need one ascending sortBy field, and mongod says so
-    // before it reads a document: both refusals fire on an empty collection
-    // (measured 8.2.11, 2026-11-06).
-    if compiled
-        .iter()
-        .any(|c| c.window.is_some_and(|w| w.contains_key("range")))
-    {
-        match sort_by {
-            None => return Err(Fallback::Defer),
-            Some(sb) if sb.len() != 1 => {
+impl<'a> Window<'a> {
+    /// `windows`: [`parsed_windows`] of `spec`.
+    fn parse(spec: &'a Bson, windows: &'a Windows, presorted: bool, vars: &Vars) -> R<Window<'a>> {
+        let spec = spec.as_document().ok_or(Fallback::Defer)?;
+        let partition_by = spec.get("partitionBy");
+        let sort_by = match spec.get("sortBy") {
+            None => None,
+            Some(Bson::Document(d)) => Some(d),
+            // Measured 8.2.11, 2026-11-06: a non-document `sortBy` is refused by
+            // the command parser, naming the type it got.
+            Some(other) => {
                 return Err(Fallback::mongo(
-                    5339902,
-                    "Range-based bounds require sortBy a single field",
+                    14,
+                    format!(
+                        "BSON field '{}.sortBy' is the wrong type '{}', expected type 'object'",
+                        if presorted {
+                            "$_internalSetWindowFields"
+                        } else {
+                            "$setWindowFields"
+                        },
+                        crate::query::bson_type_name(other)
+                    ),
                 )
                 .bare())
             }
-            Some(sb) => {
-                let (_, dir) = sb.iter().next().unwrap();
-                if !matches!(dir, Bson::Int32(1) | Bson::Int64(1)) {
+        };
+        // An EMPTY `output` is accepted: mongod answers the partition's documents
+        // unchanged, in sortBy order when there is one (measured 8.2.11,
+        // 2026-11-06), so it runs the ordinary machinery with no output fields.
+        let output = spec
+            .get("output")
+            .and_then(Bson::as_document)
+            .ok_or(Fallback::Defer)?;
+
+        // Compile the output fields: each is `{<$accumulator>: arg, window?: {...}}`.
+        let mut compiled: Vec<OutField> = Vec::new();
+        for (index, (field, field_spec)) in output.iter().enumerate() {
+            if let Some((code, message)) = output_field_refusal(field, field_spec) {
+                return Err(Fallback::mongo(code, message).bare());
+            }
+            let fs = field_spec.as_document().ok_or(Fallback::Defer)?;
+            // mongod hands the whole spec to the parser of the first function
+            // it finds, and `$minMaxScaler`'s is strict (an IDL struct), so a
+            // second function after it is an unknown field there, not a
+            // second function.
+            if fs
+                .keys()
+                .find(|k| k.starts_with('$'))
+                .is_some_and(|k| k == MIN_MAX_SCALER)
+            {
+                let (arg, window, domain) = min_max_scaler_spec(fs, windows[index].as_ref(), vars)?;
+                compiled.push(OutField {
+                    field,
+                    op: MIN_MAX_SCALER,
+                    arg,
+                    window,
+                    scaler: Some(domain),
+                });
+                continue;
+            }
+            let window = match fs.get("window") {
+                None => None,
+                Some(Bson::Document(w)) => Some(w),
+                Some(_) => return Err(Fallback::Defer),
+            };
+            // The accumulator is the single `$`-prefixed key (the optional `window`
+            // key is the only other key mongod allows here).
+            let mut acc: Option<(&String, &Bson)> = None;
+            for (k, v) in fs {
+                if !k.starts_with('$') {
+                    continue;
+                }
+                if acc.is_some() {
+                    // Measured 8.2.11, 2026-11-06.
                     return Err(Fallback::mongo(
-                        8947401,
-                        "Range-based bounds require an ascending sortBy",
+                        9,
+                        "Cannot specify two functions in window function spec",
                     )
                     .bare());
                 }
+                acc = Some((k, v));
+            }
+            let (op, arg) = acc.ok_or(Fallback::Defer)?;
+            let op = op.as_str();
+            if RANK_FUNCS.contains(&op) {
+                // Rank functions take no argument and no window; `$rank`/`$denseRank`
+                // additionally require a `sortBy`.
+                let arg_empty =
+                    matches!(arg, Bson::Null) || matches!(arg, Bson::Document(d) if d.is_empty());
+                if !arg_empty || window.is_some() {
+                    return Err(Fallback::Defer);
+                }
+                // Measured 8.2.1 and 8.2.12, 2026-11-08: all three read the sort
+                // key, and mongod refuses one without a single-field `sortBy`
+                // before it reads a document.
+                if sort_by.is_none_or(|sb| sb.len() != 1) {
+                    return Err(Fallback::mongo(
+                        5371602,
+                        format!(
+                            "{op} must be specified with a top level sortBy expression with \
+                         exactly one element"
+                        ),
+                    )
+                    .bare());
+                }
+            } else if op == "$shift" {
+                // Position-based (like the rank funcs): requires a sortBy, no window,
+                // and an `{output, by: <int>, default?}` spec.
+                let spec = arg.as_document().ok_or(Fallback::Defer)?;
+                // Measured 8.2.11, 2026-11-06: the `window` refusal comes first --
+                // a spec with both a window and no sortBy names the window.
+                if window.is_some() {
+                    return Err(
+                        Fallback::mongo(9, "$shift does not accept a 'window' field").bare(),
+                    );
+                }
+                if sort_by.is_none() {
+                    return Err(Fallback::mongo(9, "'$shift' requires a sortBy").bare());
+                }
+                if !spec.contains_key("output") {
+                    return Err(Fallback::Defer);
+                }
+                if !matches!(spec.get("by"), Some(Bson::Int32(_)) | Some(Bson::Int64(_))) {
+                    return Err(Fallback::Defer);
+                }
+            } else if op == "$expMovingAvg" {
+                // Prefix accumulation: requires a sortBy, no window, `{input, N|alpha}`.
+                let spec = arg.as_document().ok_or(Fallback::Defer)?;
+                if window.is_some() || sort_by.is_none() || !spec.contains_key("input") {
+                    return Err(Fallback::Defer);
+                }
+                ema_alpha(spec)?; // validates exactly-one-of N/alpha and their ranges
+            } else if op == "$locf" || op == "$linearFill" {
+                // Gap-fill over the sorted partition; `arg` is the input expression.
+                // No window ($linearFill's x-axis is checked when the vector is
+                // built). Measured 8.2.11, 2026-11-06: the `window` refusal comes
+                // before the sortBy one, and $linearFill -- unlike $locf -- needs a
+                // top-level sortBy of exactly one element.
+                if window.is_some() {
+                    return Err(Fallback::mongo(
+                        9,
+                        format!("'window' field is not allowed in {op}"),
+                    )
+                    .bare());
+                }
+                if op == "$linearFill" && sort_by.is_none_or(|sb| sb.len() != 1) {
+                    return Err(Fallback::mongo(
+                        605001,
+                        "$linearFill must be specified with a top level sortBy expression with \
+                     exactly one element",
+                    )
+                    .bare());
+                }
+            } else if op == "$derivative" || op == "$integral" {
+                // Window operators over the sortBy value (x) and input (y). Requires a
+                // sortBy; a time `unit` scales the x-axis against a date sortBy
+                // (validated in `ts_window_value` where the partition values are known).
+                let spec = arg.as_document().ok_or(Fallback::Defer)?;
+                if sort_by.is_none() || !spec.contains_key("input") {
+                    return Err(Fallback::Defer);
+                }
+                // Measured 8.2.11, 2026-10-20: this answered over the whole
+                // partition.
+                if op == "$derivative" && window.is_none() {
+                    return Err(
+                        Fallback::mongo(9, "$derivative requires explicit window bounds").bare(),
+                    );
+                }
+            } else if COVARIANCE_OPS.contains(&op) {
+                // `[x, y]`, evaluated per document; any window.
+            } else if op == "$mergeObjects" || op == "$accumulator" {
+                // $group-only accumulators. Measured 8.2.11, 2026-11-06: mongod
+                // refuses them as window functions by name, as it does an unknown
+                // one.
+                return Err(
+                    Fallback::mongo(9, format!("Unrecognized window function, {op}")).bare(),
+                );
+            } else if !group::is_accumulator(op) {
+                // Not an accumulator at all, so not a window function either --
+                // mongod names it (measured 8.2.11, 2026-11-06: every accumulator
+                // but $mergeObjects and $accumulator IS a window function).
+                return Err(
+                    Fallback::mongo(9, format!("Unrecognized window function, {op}")).bare(),
+                );
+            } else {
+                group::new_acc(op)?; // an accumulator this server cannot run yet → defer
+            }
+            let window = match windows[index].as_ref() {
+                Some(Ok(parsed)) => Some(parsed),
+                Some(Err(refusal)) => return Err(refusal.clone()),
+                None => window,
+            };
+            compiled.push(OutField {
+                field,
+                op,
+                arg,
+                window,
+                scaler: None,
+            });
+        }
+
+        // Range-based bounds need one ascending sortBy field, and mongod says so
+        // before it reads a document: both refusals fire on an empty collection
+        // (measured 8.2.11, 2026-11-06).
+        if compiled
+            .iter()
+            .any(|c| c.window.is_some_and(|w| w.contains_key("range")))
+        {
+            match sort_by {
+                None => return Err(Fallback::Defer),
+                Some(sb) if sb.len() != 1 => {
+                    return Err(Fallback::mongo(
+                        5339902,
+                        "Range-based bounds require sortBy a single field",
+                    )
+                    .bare())
+                }
+                Some(sb) => {
+                    let (_, dir) = sb.iter().next().unwrap();
+                    if !matches!(dir, Bson::Int32(1) | Bson::Int64(1)) {
+                        return Err(Fallback::mongo(
+                            8947401,
+                            "Range-based bounds require an ascending sortBy",
+                        )
+                        .bare());
+                    }
+                }
             }
         }
+
+        let needs_rank = compiled.iter().any(|c| RANK_FUNCS.contains(&c.op));
+        let reads_key = output.values().any(|f| {
+            f.as_document()
+                .is_some_and(|f| f.iter().any(|(k, v)| k != "window" && reads_key_field(v)))
+        });
+        let needs_range = compiled.iter().any(|c| {
+            c.window.is_some_and(|w| w.contains_key("range"))
+                || matches!(c.op, "$linearFill" | "$derivative" | "$integral")
+        });
+        Ok(Window {
+            spec,
+            partition_by,
+            sort_by,
+            fields: compiled,
+            presorted,
+            needs_rank,
+            needs_range,
+            reads_key,
+        })
     }
 
-    let needs_rank = compiled.iter().any(|c| RANK_FUNCS.contains(&c.op));
-    // `$_internalSetWindowFields` ranks by the sort key a `$sort` in front
-    // attached (`ExpressionInternalRawSortKey`), not by its `sortBy`: with no
-    // `$sort` in reach the key is empty and every document ties (mongod
-    // 8.2.1 and 8.2.11, 2026-11-10, RM-410). The key is taken off each
-    // document while the stage runs, so the partition cache does not count
-    // it as a field, and put back on as it leaves for the stages after.
-    // A document with no sort key at all has nothing to rank by: mongod
-    // refuses as the rank reads it, `$documentNumber` too, so the documents
-    // before it are emitted first (8.2.11, 2026-11-13, RM-522).
-    let keyless = presorted && needs_rank;
-    let mut docs = docs;
-    // A `{$meta: "sortKey"}` in an output reads the key of each document in
-    // the window (mongod 8.2.11, RM-621); the command layer rewrites it to a
-    // read of the hidden field, which then stays on the documents.
-    let output_reads_key = output.values().any(|f| {
-        f.as_document()
-            .is_some_and(|f| f.iter().any(|(k, v)| k != "window" && reads_key_field(v)))
-    });
-    let mut take_key = |d: &mut Document| {
-        if output_reads_key {
+    /// The sort key `d` came with.
+    ///
+    /// `$_internalSetWindowFields` ranks by the sort key a `$sort` in front
+    /// attached (`ExpressionInternalRawSortKey`), not by its `sortBy`: with no
+    /// `$sort` in reach the key is empty and every document ties (mongod
+    /// 8.2.1 and 8.2.11, 2026-11-10, RM-410). The key is taken off each
+    /// document while the stage runs, so the partition cache does not count
+    /// it as a field, and put back on as it leaves for the stages after.
+    ///
+    /// A `$setWindowFields` passes on the key it was handed, or (sorting)
+    /// the key of the `$sort` it runs behind, which the command layer writes
+    /// in front (RM-520). It ranks by its own `sortBy`, so the key is only
+    /// carried: off each document while the stage runs, where `$$ROOT` and
+    /// the partition cache would see it as a field, and back on as it leaves.
+    fn take_key(&self, d: &mut Document) -> Option<Bson> {
+        if self.reads_key {
             d.get(SORT_KEY_FIELD).cloned()
         } else {
             d.remove(SORT_KEY_FIELD)
         }
-    };
-    let metadata: Option<Vec<Option<Bson>>> =
-        presorted.then(|| docs.iter_mut().map(&mut take_key).collect());
-    // A `$setWindowFields` passes on the key it was handed, or (sorting)
-    // the key of the `$sort` it runs behind, which the command layer writes
-    // in front (RM-520). It ranks by its own `sortBy`, so the key is only
-    // carried: off each document while the stage runs, where `$$ROOT` and
-    // the partition cache would see it as a field, and back on as it leaves.
-    let carried: Option<Vec<Option<Bson>>> = (!presorted
-        && docs.iter().any(|d| d.contains_key(SORT_KEY_FIELD)))
-    .then(|| docs.iter_mut().map(&mut take_key).collect());
-    // Range windows, `$linearFill`, and `$derivative`/`$integral` all need the
-    // single-ascending-numeric sortBy values (window bounds / interp / rate x-axis).
-    let needs_range = compiled.iter().any(|c| {
-        c.window.is_some_and(|w| w.contains_key("range"))
-            || matches!(c.op, "$linearFill" | "$derivative" | "$integral")
-    });
+    }
 
-    // Partition; each partition holds the *original* indices of its members
-    // (in input order), and the key it was found under.
-    let mut partitions: Vec<Vec<usize>> = Vec::new();
-    let mut keys: Vec<Bson> = Vec::new();
-    let mut key_index: HashMap<Vec<u8>, usize> = HashMap::new();
-    let mut last_key: Option<Vec<u8>> = None;
-    for (i, doc) in docs.iter().enumerate() {
-        let key_val = match partition_by {
+    /// `doc`'s partition: the key, and the bytes the documents of one
+    /// partition share.
+    fn partition_of(&self, doc: &Document, vars: &Vars) -> R<(Bson, Vec<u8>)> {
+        let key = match self.partition_by {
             Some(by) => expressions::evaluate(doc, by, vars)?,
             None => Bson::Null,
         };
-        if matches!(key_val, Bson::Array(_)) {
+        if matches!(key, Bson::Array(_)) {
             return Err(Fallback::mongo(
                 14,
                 "An expression used to partition cannot evaluate to value of type array",
@@ -485,15 +508,418 @@ fn window_fields_each(
             .exec());
         }
         let mut wrap = Document::new();
-        wrap.insert("k", crate::collation::fold_active(key_val.clone()));
-        let key = crate::bsondoc::to_vec(&wrap).map_err(|_| Fallback::Defer)?;
+        wrap.insert("k", crate::collation::fold_active(key.clone()));
+        let bytes = crate::bsondoc::to_vec(&wrap).map_err(|_| Fallback::Defer)?;
+        Ok((key, bytes))
+    }
+
+    /// How the partition cache counts its documents. `cached`: what of each
+    /// it holds ([`cache_fields`]); `metadata`: the sort keys they came with,
+    /// for a stage that ranks by them.
+    fn sizer<'s>(
+        &'s self,
+        sizes: Option<Cached<'s>>,
+        metadata: Option<&'s [Option<Bson>]>,
+        cached: Option<&'s std::collections::BTreeSet<String>>,
+        vars: &'s Vars,
+    ) -> CacheSize<'s> {
+        match (self.sort_by, metadata) {
+            _ if sizes.is_some() => {
+                let (sizes, keys) = sizes.unwrap_or_default();
+                CacheSize::Sized(sizes, keys.or(metadata))
+            }
+            (_, Some(m)) if self.needs_rank => CacheSize::Metadata(m),
+            (Some(sort_by), _) if self.needs_rank => CacheSize::SortKey {
+                partition_by: self.partition_by,
+                sort_by,
+                vars,
+            },
+            _ => CacheSize::Fields(cached),
+        }
+    }
+
+    /// The field of a `sortBy` of one.
+    fn sort_field(&self) -> Option<&'a str> {
+        self.sort_by
+            .filter(|sb| sb.len() == 1)
+            .and_then(|sb| sb.keys().next())
+            .map(String::as_str)
+    }
+}
+
+/// A partition of a stage on its way out: what each output was worked out
+/// from beforehand, and what its state is now.
+struct Answers {
+    /// The places of the partition's documents, in the order they go out.
+    slots: Vec<usize>,
+    ranks: Option<Ranks>,
+    range_vals: Option<Axes>,
+    range_dates: Option<Axes>,
+    /// Per output field: `$expMovingAvg` / `$locf` / `$linearFill`'s values.
+    prefixes: Vec<Option<Vec<Bson>>>,
+    /// Those of a function with a removable state.
+    removable: Vec<Option<Vec<Bson>>>,
+    /// The last window each accumulator output was computed over, and its
+    /// value: a window that does not move (the whole partition, say) is
+    /// computed once, not once per document.
+    last_window: Vec<Option<(i64, i64, Bson)>>,
+    /// The accumulator over that window, when all the window will ever do is
+    /// take more documents in.
+    growing: Vec<Option<(i64, i64, group::Acc)>>,
+    filled: Vec<Option<Vec<bool>>>,
+    scalers: Vec<ScalerState>,
+    /// How many have gone out.
+    at: usize,
+}
+
+impl Answers {
+    /// The partition at `slots` of `docs`, taken through the partition cache.
+    /// `metadata`: the sort keys its documents came with, for a stage that
+    /// ranks by them.
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        window: &Window,
+        slots: Vec<usize>,
+        docs: Docs,
+        metadata: Option<&[Option<Bson>]>,
+        sizer: &CacheSize,
+        token: PartitionToken,
+        vars: &Vars,
+        spill: &mut CacheSpill,
+        stats: &mut WindowMemory,
+    ) -> R<Answers> {
+        let (compiled, sort_by) = (&window.fields, window.sort_by);
+        let ranks = if window.needs_rank {
+            let keys = match metadata {
+                Some(m) => RankKeys::Metadata(m),
+                None => RankKeys::SortBy(sort_by),
+            };
+            Some(compute_ranks(&slots, docs, &keys)?)
+        } else {
+            None
+        };
+        // Range windows resolve bounds against the single ascending numeric
+        // sortBy value; `None` (multi-field / descending / non-numeric) makes a
+        // range window defer.
+        let range_vals = if window.needs_range {
+            range_values(&slots, docs, sort_by)?.map(Axes::new)
+        } else {
+            None
+        };
+        // Epoch-millis of a date sortBy — the x-axis for a time-`unit` range
+        // window (mutually exclusive with the numeric `range_vals`).
+        let range_dates = if window.needs_range {
+            range_dates(&slots, docs, sort_by)?.map(Axes::new)
+        } else {
+            None
+        };
+        // The first of the partition's sortBy values that is not one a range
+        // window can measure from.
+        let stray = |fits: &dyn Fn(&Bson) -> bool| -> R<Option<Bson>> {
+            let Some(field) = window.sort_field() else {
+                return Ok(None);
+            };
+            for &i in &slots {
+                let v = field_value(&*docs.at(i)?, field);
+                if !fits(&v) {
+                    return Ok(Some(v));
+                }
+            }
+            Ok(None)
+        };
+        // A plain (unitless) range window reads its bounds off the sortBy
+        // value, and mongod refuses a non-numeric one per partition, naming
+        // the type it found: `Invalid range: Expected the sortBy field to be a
+        // number, but it was null` under the executor wrapper (measured 8.2.11,
+        // 2026-11-06 -- an empty collection answers nothing at all, so this is
+        // execution-time, not parse-time).
+        if range_vals.is_none()
+            && range_dates.is_none()
+            && compiled.iter().any(|c| {
+                c.window
+                    .is_some_and(|w| w.contains_key("range") && !w.contains_key("unit"))
+            })
+        {
+            if let Some(bad) = stray(&|v| as_number(v).is_some())? {
+                return Err(Fallback::mongo(
+                    5429414,
+                    format!(
+                        "Invalid range: Expected the sortBy field to be a number, but it \
+                         was {}",
+                        crate::query::bson_type_name(&bad)
+                    ),
+                )
+                .exec());
+            }
+        }
+        // A window with a time `unit` offsets a DATE: any other sortBy value
+        // is refused, naming its type (measured 8.2.11, 2026-12-15).
+        if range_dates.is_none()
+            && compiled.iter().any(|c| {
+                c.window
+                    .is_some_and(|w| w.contains_key("range") && w.contains_key("unit"))
+            })
+        {
+            if let Some(bad) = stray(&|v| matches!(v, Bson::DateTime(_)))? {
+                return Err(Fallback::mongo(
+                    5429513,
+                    format!(
+                        "Invalid range: Expected the sortBy field to be a Date, but it was {}",
+                        crate::query::bson_type_name(&bad)
+                    ),
+                )
+                .exec());
+            }
+        }
+        // mongod's partition cache over this partition: held to its budget,
+        // spilled or refused (RM-211).
+        let sort_field = window.sort_field();
+        let (vals, dates) = (
+            range_vals.as_ref().map(Axes::axis),
+            range_dates.as_ref().map(Axes::axis),
+        );
+        run_cache(
+            compiled,
+            &slots,
+            docs,
+            sort_field,
+            sizer,
+            ranks.as_ref(),
+            token,
+            vals,
+            dates,
+            vars,
+            spill,
+            stats,
+        )?;
+        // $expMovingAvg / $locf / $linearFill each produce a per-slot vector —
+        // precompute once per partition per output field (parallel to `compiled`).
+        let mut prefixes: Vec<Option<Vec<Bson>>> = Vec::with_capacity(compiled.len());
+        for c in compiled {
+            prefixes.push(if PREFIX_OPS.contains(&c.op) {
+                Some(window_vector(c.op, &slots, docs, c.arg, sort_field, vars)?)
+            } else {
+                None
+            });
+        }
+        // `$sum` / `$avg` / `$stdDevPop` / `$stdDevSamp` over a window that
+        // drops documents run mongod's removable state along the partition; a
+        // whole-partition or `unbounded`-lower window takes the accumulator
+        // path below, as on mongod.
+        let mut removable: Vec<Option<Vec<Bson>>> = Vec::with_capacity(compiled.len());
+        for c in compiled {
+            removable.push(
+                if COVARIANCE_OPS.contains(&c.op)
+                    || c.op == "$integral"
+                    || (REMOVABLE_OPS.contains(&c.op) && window_removes(c.window))
+                {
+                    Some(removable_window(
+                        c, &slots, docs, vals, dates, sort_field, vars,
+                    )?)
+                } else {
+                    None
+                },
+            );
+        }
+        let filled = compiled
+            .iter()
+            .map(|c| filled_slots(c, &slots, docs, vars))
+            .collect::<R<_>>()?;
+        Ok(Answers {
+            slots,
+            ranks,
+            range_vals,
+            range_dates,
+            prefixes,
+            removable,
+            last_window: vec![None; compiled.len()],
+            growing: compiled.iter().map(|_| None).collect(),
+            filled,
+            scalers: compiled.iter().map(|_| ScalerState::default()).collect(),
+            at: 0,
+        })
+    }
+
+    /// The documents of `c`'s window for the one at `pos`.
+    fn bounds(&self, c: &OutField, pos: usize) -> R<(i64, i64)> {
+        let n = self.slots.len();
+        match c.window {
+            Some(w) if w.contains_key("range") => range_window_bounds(
+                pos,
+                n,
+                w,
+                self.range_vals.as_ref().map(Axes::axis),
+                self.range_dates.as_ref().map(Axes::axis),
+            ),
+            w => window_bounds(pos, n, w),
+        }
+    }
+
+    /// How many of the partition's documents, and the first after it, the
+    /// iterator has read once it has answered the next.
+    ///
+    /// mongod's iterator reads what each function's window asks for, the next
+    /// partition's first document when one runs off the end, and, as it
+    /// advances past the document it answered, the next one (measured 8.2.11,
+    /// 2026-11-10: a running total read 33 for a batch of 32, a `[-1, 2]`
+    /// window 33 for 31, a partition's total its partition and one more).
+    fn asked(&self, window: &Window) -> R<usize> {
+        let n = self.slots.len();
+        let mut asked = self.at as i64 + 1;
+        for (c, filled) in window.fields.iter().zip(&self.filled) {
+            let (_, hi) = reach(
+                c,
+                self.at,
+                n,
+                self.range_vals.as_ref().map(Axes::axis),
+                self.range_dates.as_ref().map(Axes::axis),
+                filled.as_deref(),
+            )?;
+            asked = asked.max(hi);
+        }
+        Ok(usize::try_from(asked).unwrap_or(0).min(n) + 1)
+    }
+
+    /// The next document, its outputs set; `None` once the last has gone.
+    /// `keys`: the sort keys the documents carry.
+    fn next(
+        &mut self,
+        window: &Window,
+        docs: Docs,
+        keys: Option<&[Option<Bson>]>,
+        vars: &Vars,
+    ) -> R<Option<Document>> {
+        let (pos, n) = (self.at, self.slots.len());
+        let Some(&orig_i) = self.slots.get(pos) else {
+            return Ok(None);
+        };
+        self.at += 1;
+        let mut out_doc = docs.at(orig_i)?.clone();
+        for (ci, c) in window.fields.iter().enumerate() {
+            let value = if RANK_FUNCS.contains(&c.op) {
+                let r = self.ranks.as_ref().ok_or(Fallback::Defer)?;
+                Bson::Int32(match c.op {
+                    "$documentNumber" => r.doc_number[pos],
+                    "$rank" => r.rank[pos],
+                    _ => r.dense[pos], // "$denseRank"
+                })
+            } else if let Some(v) = &mut self.prefixes[ci] {
+                std::mem::replace(&mut v[pos], Bson::Null)
+            } else if let Some(v) = &mut self.removable[ci] {
+                std::mem::replace(&mut v[pos], Bson::Null)
+            } else if c.op == MIN_MAX_SCALER {
+                let range = c.window.is_some_and(|w| w.contains_key("range"));
+                let bounds = self.bounds(c, pos)?;
+                self.scalers[ci].answer(c, pos, bounds, &self.slots, docs, range, vars)?
+            } else if c.op == "$shift" {
+                shift_value(
+                    c.arg.as_document().ok_or(Fallback::Defer)?,
+                    pos,
+                    &self.slots,
+                    docs,
+                    vars,
+                )?
+            } else if c.op == "$derivative" {
+                let (low, high) = self.bounds(c, pos)?;
+                derivative_value(
+                    c.arg.as_document().ok_or(Fallback::Defer)?,
+                    low,
+                    high,
+                    &self.slots,
+                    docs,
+                    window.sort_field().ok_or(Fallback::Defer)?,
+                    vars,
+                )?
+            } else {
+                let (low, high) = self.bounds(c, pos)?;
+                match &self.last_window[ci] {
+                    Some((l, h, v)) if *l == low && *h == high => v.clone(),
+                    _ => {
+                        self.last_window[ci] = None;
+                        let (mut acc, from) = match self.growing[ci].take() {
+                            Some((l, h, acc)) if l == low && h <= high => (acc, h + 1),
+                            _ => (group::new_acc(c.op)?, low),
+                        };
+                        if high >= low {
+                            for &s in &self.slots[from as usize..=high as usize] {
+                                group::apply_acc(&mut acc, c.arg, &*docs.at(s)?, vars)?;
+                            }
+                        }
+                        let grows = !window_removes(c.window) && high >= low && high + 1 < n as i64;
+                        let v = if grows {
+                            let v = group::finalize_window_value(acc.clone())?;
+                            self.growing[ci] = Some((low, high, acc));
+                            v
+                        } else {
+                            group::finalize_window_value(acc)?
+                        };
+                        // A window that moves on with each document is not
+                        // asked for again.
+                        if pos + 1 < n && self.bounds(c, pos + 1).ok() == Some((low, high)) {
+                            self.last_window[ci] = Some((low, high, v.clone()));
+                        }
+                        v
+                    }
+                }
+            };
+            paths::set_path(&mut out_doc, c.field, value).map_err(|_| Fallback::Defer)?;
+        }
+        // A document with no sort key at all has nothing to rank by: mongod
+        // refuses as the rank reads it, `$documentNumber` too, so the documents
+        // before it are emitted first (8.2.11, 2026-11-13, RM-522).
+        if window.presorted && window.needs_rank && docs.at(orig_i)?.contains_key(NO_SORT_KEY_FIELD)
+        {
+            return Err(Fallback::mongo(
+                9973200,
+                "Attempt to get sort key which has not been populated",
+            )
+            .exec());
+        }
+        if let Some(Some(key)) = keys.map(|m| &m[orig_i]) {
+            out_doc.insert(SORT_KEY_FIELD, key.clone());
+        }
+        Ok(Some(out_doc))
+    }
+}
+
+/// `sizes`: when given, each of `docs`' size as mongod's partition cache
+/// counts it (`Document::getApproximateSize` of its storage, RM-408).
+#[allow(clippy::too_many_arguments)]
+fn window_fields_each(
+    spec: &Bson,
+    docs: Vec<Document>,
+    vars: &Vars,
+    downstream: Option<&std::collections::BTreeSet<String>>,
+    sizes: Option<Cached<'_>>,
+    presorted: bool,
+    mut reads: Option<&mut Vec<usize>>,
+    sink: &mut dyn FnMut(Document) -> R<()>,
+) -> R<()> {
+    let windows = parsed_windows(spec, vars);
+    let window = Window::parse(spec, &windows, presorted, vars)?;
+    let mut docs = docs;
+    let metadata: Option<Vec<Option<Bson>>> =
+        presorted.then(|| docs.iter_mut().map(|d| window.take_key(d)).collect());
+    let carried: Option<Vec<Option<Bson>>> = (!presorted
+        && docs.iter().any(|d| d.contains_key(SORT_KEY_FIELD)))
+    .then(|| docs.iter_mut().map(|d| window.take_key(d)).collect());
+
+    // Partition; each partition holds the *original* indices of its members
+    // (in input order), and the key it was found under.
+    let mut partitions: Vec<Vec<usize>> = Vec::new();
+    let mut keys: Vec<Bson> = Vec::new();
+    let mut key_index: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut last_key: Option<(Bson, Vec<u8>)> = None;
+    for (i, doc) in docs.iter().enumerate() {
+        let (key_val, key) = window.partition_of(doc, vars)?;
         if presorted {
             // A partition ends where the key changes.
-            if last_key.as_ref() != Some(&key) {
+            let of = (key_val, key);
+            if !last_key.is_some_and(|last| same_partition(&last, &of)) {
                 partitions.push(Vec::new());
-                keys.push(key_val);
-                last_key = Some(key);
+                keys.push(of.0.clone());
             }
+            last_key = Some(of);
             partitions.last_mut().expect("pushed above").push(i);
             continue;
         }
@@ -514,28 +940,27 @@ fn window_fields_each(
         let mut by_key: Vec<usize> = (0..partitions.len()).collect();
         by_key.sort_by(|&a, &b| order::cmp(&keys[a], &keys[b]));
         let mut taken: Vec<Option<Vec<usize>>> = partitions.into_iter().map(Some).collect();
+        // Keys that compare equal are one partition's: `1` and `1.0`, two
+        // NaNs, `{a: 1}` and `{a: 1.0}` (measured 8.2.11, 2026-12-29).
         partitions = by_key
-            .iter()
-            .map(|&i| taken[i].take().unwrap_or_default())
+            .chunk_by(|&a, &b| order::cmp(&keys[a], &keys[b]) == Ordering::Equal)
+            .map(|of| {
+                let mut members: Vec<usize> = of
+                    .iter()
+                    .flat_map(|&i| taken[i].take().unwrap_or_default())
+                    .collect();
+                members.sort_unstable();
+                members
+            })
             .collect();
     }
 
     // What of each document the partition cache holds.
-    let cached = cache_fields(spec, &compiled, downstream);
-    let sizer = match (sort_by, &metadata) {
-        _ if sizes.is_some() => {
-            let (sizes, keys) = sizes.unwrap_or_default();
-            CacheSize::Sized(sizes, keys.or(metadata.as_deref()))
-        }
-        (_, Some(m)) if needs_rank => CacheSize::Metadata(m),
-        (Some(sort_by), _) if needs_rank => CacheSize::SortKey {
-            partition_by,
-            sort_by,
-            vars,
-        },
-        _ => CacheSize::Fields(cached.as_ref()),
-    };
+    let cached = cache_fields(window.spec, &window.fields, downstream);
+    let sizer = window.sizer(sizes, metadata.as_deref(), cached.as_ref(), vars);
     let mut spill = CacheSpill::default();
+    spill.fields = cached.clone();
+    let docs = Docs::Held(&docs);
 
     // mongod emits PARTITION BY PARTITION, in partition-key order (above),
     // and within each partition in `sortBy` order -- not the input order.
@@ -543,322 +968,247 @@ fn window_fields_each(
     // not cosmetic. `sorted_slots` yields exactly that sequence.
     let ordered = partitions
         .iter()
-        .map(|part| sorted_slots(part, &docs, sort_by.filter(|_| !presorted)))
+        .map(|part| sorted_slots(part, docs, window.sort_by.filter(|_| !presorted)))
         .collect::<R<Vec<_>>>()?;
-    let mut stats = WindowMemory {
-        functions: vec![0; compiled.len()],
-        total: 0,
-    };
+    let mut stats = WindowMemory::of(&window);
     // The documents of the partitions before this one, and the most the
     // partition iterator has read so far (RM-326).
     let (mut base, mut read) = (0usize, 0usize);
     for (pi, slots) in ordered.iter().enumerate() {
-        let token = match partition_by {
+        let token = match window.partition_by {
             Some(by) => {
-                let key = |slots: &[usize]| {
-                    crate::memlimit::classic_size(&partition_key(&docs[slots[0]], by, vars))
+                let key = |slots: &[usize]| -> R<usize> {
+                    let first = docs.at(slots[0])?;
+                    Ok(crate::memlimit::classic_size(&partition_key(
+                        &first, by, vars,
+                    )))
                 };
                 PartitionToken {
-                    key: slots.first().map_or(0, |_| key(slots)),
-                    next: ordered
-                        .get(pi + 1)
-                        .filter(|next| !next.is_empty())
-                        .map(|next| (sizer.of(&docs, next[0]), key(next))),
+                    key: match slots.is_empty() {
+                        true => 0,
+                        false => key(slots)?,
+                    },
+                    next: match ordered.get(pi + 1).filter(|next| !next.is_empty()) {
+                        Some(next) => Some((sizer.of(docs, next[0])?, key(next)?)),
+                        None => None,
+                    },
                 }
             }
             None => PartitionToken::default(),
         };
-        let slots = slots.clone();
-        let n = slots.len();
-        let ranks = if needs_rank {
-            let keys = match &metadata {
-                Some(m) => RankKeys::Metadata(m),
-                None => RankKeys::SortBy(sort_by),
-            };
-            Some(compute_ranks(&slots, &docs, &keys))
-        } else {
-            None
-        };
-        // Range windows resolve bounds against the single ascending numeric
-        // sortBy value; `None` (multi-field / descending / non-numeric) makes a
-        // range window defer.
-        let range_vals = if needs_range {
-            range_values(&slots, &docs, sort_by)
-        } else {
-            None
-        };
-        // Epoch-millis of a date sortBy — the x-axis for a time-`unit` range
-        // window (mutually exclusive with the numeric `range_vals`).
-        let range_dates = if needs_range {
-            range_dates(&slots, &docs, sort_by)
-        } else {
-            None
-        };
-        // A plain (unitless) range window reads its bounds off the sortBy
-        // value, and mongod refuses a non-numeric one per partition, naming
-        // the type it found: `Invalid range: Expected the sortBy field to be a
-        // number, but it was null` under the executor wrapper (measured 8.2.11,
-        // 2026-11-06 -- an empty collection answers nothing at all, so this is
-        // execution-time, not parse-time).
-        if range_vals.is_none()
-            && range_dates.is_none()
-            && compiled.iter().any(|c| {
-                c.window
-                    .is_some_and(|w| w.contains_key("range") && !w.contains_key("unit"))
-            })
-        {
-            if let Some(sb) = sort_by.filter(|sb| sb.len() == 1) {
-                let (field, _) = sb.iter().next().unwrap();
-                if let Some(bad) = slots
-                    .iter()
-                    .map(|&i| field_value(&docs[i], field))
-                    .find(|v| as_number(v).is_none())
-                {
-                    return Err(Fallback::mongo(
-                        5429414,
-                        format!(
-                            "Invalid range: Expected the sortBy field to be a number, but it \
-                             was {}",
-                            crate::query::bson_type_name(&bad)
-                        ),
-                    )
-                    .exec());
-                }
-            }
-        }
-        // A window with a time `unit` offsets a DATE: any other sortBy value
-        // is refused, naming its type (measured 8.2.11, 2026-12-15).
-        if range_dates.is_none()
-            && compiled.iter().any(|c| {
-                c.window
-                    .is_some_and(|w| w.contains_key("range") && w.contains_key("unit"))
-            })
-        {
-            if let Some(sb) = sort_by.filter(|sb| sb.len() == 1) {
-                let (field, _) = sb.iter().next().unwrap();
-                if let Some(bad) = slots
-                    .iter()
-                    .map(|&i| field_value(&docs[i], field))
-                    .find(|v| !matches!(v, Bson::DateTime(_)))
-                {
-                    return Err(Fallback::mongo(
-                        5429513,
-                        format!(
-                            "Invalid range: Expected the sortBy field to be a Date, but it was {}",
-                            crate::query::bson_type_name(&bad)
-                        ),
-                    )
-                    .exec());
-                }
-            }
-        }
-        // mongod's partition cache over this partition: held to its budget,
-        // spilled or refused (RM-211).
-        let sort_field = sort_by
-            .filter(|sb| sb.len() == 1)
-            .and_then(|sb| sb.keys().next())
-            .map(String::as_str);
-        run_cache(
-            &compiled,
-            &slots,
-            &docs,
-            sort_field,
+        let mut answers = Answers::begin(
+            &window,
+            slots.clone(),
+            docs,
+            metadata.as_deref(),
             &sizer,
-            ranks.as_ref(),
             token,
-            range_vals.as_deref(),
-            range_dates.as_deref(),
             vars,
             &mut spill,
             &mut stats,
         )?;
-        // $expMovingAvg / $locf / $linearFill each produce a per-slot vector —
-        // precompute once per partition per output field (parallel to `compiled`).
-        let mut prefix_vecs: Vec<Option<Vec<Bson>>> = Vec::with_capacity(compiled.len());
-        for c in &compiled {
-            prefix_vecs.push(if PREFIX_OPS.contains(&c.op) {
-                Some(window_vector(c.op, &slots, &docs, c.arg, sort_field, vars)?)
-            } else {
-                None
-            });
-        }
-        // `$sum` / `$avg` / `$stdDevPop` / `$stdDevSamp` over a window that
-        // drops documents run mongod's removable state along the partition; a
-        // whole-partition or `unbounded`-lower window takes the accumulator
-        // path below, as on mongod.
-        let mut std_dev_vecs: Vec<Option<Vec<Bson>>> = Vec::with_capacity(compiled.len());
-        for c in &compiled {
-            std_dev_vecs.push(
-                if COVARIANCE_OPS.contains(&c.op)
-                    || c.op == "$integral"
-                    || (REMOVABLE_OPS.contains(&c.op) && window_removes(c.window))
-                {
-                    Some(removable_window(
-                        c,
-                        &slots,
-                        &docs,
-                        range_vals.as_deref(),
-                        range_dates.as_deref(),
-                        sort_field,
-                        vars,
-                    )?)
-                } else {
-                    None
-                },
-            );
-        }
-        // The last window each accumulator output was computed over, and its
-        // value: a window that does not move (the whole partition, say) is
-        // computed once, not once per document.
-        let mut last_window: Vec<Option<(i64, i64, Bson)>> = vec![None; compiled.len()];
-        let filled: Vec<Option<Vec<bool>>> = compiled
-            .iter()
-            .map(|c| filled_slots(c, &slots, &docs, vars))
-            .collect();
-        let mut scalers: Vec<ScalerState> =
-            compiled.iter().map(|_| ScalerState::default()).collect();
-        for (pos, &orig_i) in slots.iter().enumerate() {
+        let keys = metadata.as_deref().or(carried.as_deref());
+        for _ in slots {
             if let Some(reads) = reads.as_deref_mut() {
-                // mongod's iterator reads what each function's window asks
-                // for, the next partition's first document when one runs
-                // off the end, and, as it advances past the document it
-                // answered, the next one (measured 8.2.11, 2026-11-10: a
-                // running total read 33 for a batch of 32, a `[-1, 2]`
-                // window 33 for 31, a partition's total its partition and
-                // one more).
-                let mut asked = pos as i64 + 1;
-                for (c, filled) in compiled.iter().zip(&filled) {
-                    let (_, hi) = reach(
-                        c,
-                        pos,
-                        n,
-                        range_vals.as_deref(),
-                        range_dates.as_deref(),
-                        filled.as_deref(),
-                    )?;
-                    asked = asked.max(hi);
-                }
-                let asked = usize::try_from(asked).unwrap_or(0).min(n);
-                read = read.max(base + asked + 1);
+                read = read.max(base + answers.asked(&window)?);
                 reads.push(read);
             }
-            let mut out_doc = docs[orig_i].clone();
-            for (ci, c) in compiled.iter().enumerate() {
-                let value = if RANK_FUNCS.contains(&c.op) {
-                    let r = ranks.as_ref().unwrap();
-                    Bson::Int32(match c.op {
-                        "$documentNumber" => r.doc_number[pos],
-                        "$rank" => r.rank[pos],
-                        _ => r.dense[pos], // "$denseRank"
-                    })
-                } else if PREFIX_OPS.contains(&c.op) {
-                    prefix_vecs[ci].as_ref().unwrap()[pos].clone()
-                } else if let Some(v) = &std_dev_vecs[ci] {
-                    v[pos].clone()
-                } else if c.op == MIN_MAX_SCALER {
-                    let range = c.window.is_some_and(|w| w.contains_key("range"));
-                    let bounds = if range {
-                        range_window_bounds(
-                            pos,
-                            n,
-                            c.window.unwrap(),
-                            range_vals.as_deref(),
-                            range_dates.as_deref(),
-                        )?
-                    } else {
-                        window_bounds(pos, n, c.window)?
-                    };
-                    scalers[ci].answer(c, pos, bounds, &slots, &docs, range, vars)?
-                } else if c.op == "$shift" {
-                    shift_value(
-                        c.arg.as_document().ok_or(Fallback::Defer)?,
-                        pos,
-                        &slots,
-                        &docs,
-                        vars,
-                    )?
-                } else if c.op == "$derivative" {
-                    let (low, high) = if c.window.is_some_and(|w| w.contains_key("range")) {
-                        range_window_bounds(
-                            pos,
-                            n,
-                            c.window.unwrap(),
-                            range_vals.as_deref(),
-                            range_dates.as_deref(),
-                        )?
-                    } else {
-                        window_bounds(pos, n, c.window)?
-                    };
-                    derivative_value(
-                        c.arg.as_document().ok_or(Fallback::Defer)?,
-                        low,
-                        high,
-                        &slots,
-                        &docs,
-                        sort_field.ok_or(Fallback::Defer)?,
-                        vars,
-                    )?
-                } else {
-                    let (low, high) = if c.window.is_some_and(|w| w.contains_key("range")) {
-                        range_window_bounds(
-                            pos,
-                            n,
-                            c.window.unwrap(),
-                            range_vals.as_deref(),
-                            range_dates.as_deref(),
-                        )?
-                    } else {
-                        window_bounds(pos, n, c.window)?
-                    };
-                    match &last_window[ci] {
-                        Some((l, h, v)) if *l == low && *h == high => v.clone(),
-                        _ => {
-                            let mut acc = group::new_acc(c.op)?;
-                            if high >= low {
-                                for &s in &slots[low as usize..=high as usize] {
-                                    group::apply_acc(&mut acc, c.arg, &docs[s], vars)?;
-                                }
-                            }
-                            let v = group::finalize_window_value(acc)?;
-                            last_window[ci] = Some((low, high, v.clone()));
-                            v
-                        }
-                    }
-                };
-                paths::set_path(&mut out_doc, c.field, value).map_err(|_| Fallback::Defer)?;
+            if let Some(d) = answers.next(&window, docs, keys, vars)? {
+                sink(d)?;
             }
-            if keyless && docs[orig_i].contains_key(NO_SORT_KEY_FIELD) {
-                return Err(Fallback::mongo(
-                    9973200,
-                    "Attempt to get sort key which has not been populated",
-                )
-                .exec());
-            }
-            if let Some(Some(key)) = metadata.as_ref().or(carried.as_ref()).map(|m| &m[orig_i]) {
-                out_doc.insert(SORT_KEY_FIELD, key.clone());
-            }
-            sink(out_doc)?;
         }
-        base += n;
+        base += slots.len();
     }
-    // mongod measures the spill table once more as the stage ends
-    // (`SpillableDeque::finalize`), by when the engine may have written out
-    // pages it held at the last spill, and reports the larger size (RM-611).
-    spill.measure_final()?;
-    let wide = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-    crate::memlimit::record_window(|| crate::memlimit::WindowStats {
-        max_function_memory: compiled
-            .iter()
-            .zip(&stats.functions)
-            .map(|(c, m)| (c.field.to_string(), wide(*m)))
-            .collect(),
-        max_total_memory: wide(stats.total),
-        spills: spill.spills,
-        spilled_records: spill.records,
-        spilled_bytes: spill.bytes,
-        spilled_data_storage_size: spill.stored,
-    });
+    stats.record(&window, &mut spill)?;
     spill.finish()
+}
+
+/// `$setWindowFields` over documents pulled one at a time in the order of
+/// its partitions and `sortBy`: one partition is taken in at a time, on
+/// pages past what a stage may hold ([`crate::pages`]).
+pub struct Windowed {
+    spec: Bson,
+    presorted: bool,
+    /// The top-level fields the stages after it read.
+    downstream: Option<std::collections::BTreeSet<String>>,
+    /// The partition going out.
+    out: Option<Partition>,
+    /// The first document after it, and its size where the caller counted it.
+    ahead: Option<(Document, Option<usize>)>,
+    begun: bool,
+    spill: Option<CacheSpill>,
+    stats: Option<WindowMemory>,
+}
+
+struct Partition {
+    docs: crate::pages::Pages,
+    metadata: Option<Vec<Option<Bson>>>,
+    carried: Option<Vec<Option<Bson>>>,
+    answers: Answers,
+}
+
+/// The documents a [`Windowed`] takes, each with its size in the partition
+/// cache where a stage before the window changed its storage.
+pub type WindowSource<'a> = &'a mut dyn FnMut() -> R<Option<(Document, Option<usize>)>>;
+
+impl Windowed {
+    /// The stage by `spec`; `presorted`: a `$_internalSetWindowFields`.
+    pub fn new(
+        spec: &Bson,
+        presorted: bool,
+        downstream: Option<std::collections::BTreeSet<String>>,
+    ) -> Windowed {
+        Windowed {
+            spec: spec.clone(),
+            presorted,
+            downstream,
+            out: None,
+            ahead: None,
+            begun: false,
+            spill: Some(CacheSpill::default()),
+            stats: None,
+        }
+    }
+
+    /// The next documents, coming to about `bytes`; none once it has given
+    /// its last.
+    pub fn next(&mut self, source: WindowSource, vars: &Vars, bytes: usize) -> R<Vec<Document>> {
+        let spec = std::mem::replace(&mut self.spec, Bson::Null);
+        let done = self.of(&spec, source, vars, bytes);
+        self.spec = spec;
+        done
+    }
+
+    fn of(
+        &mut self,
+        spec: &Bson,
+        source: WindowSource,
+        vars: &Vars,
+        bytes: usize,
+    ) -> R<Vec<Document>> {
+        let windows = parsed_windows(spec, vars);
+        let window = Window::parse(spec, &windows, self.presorted, vars)?;
+        if !self.begun {
+            self.begun = true;
+            self.ahead = source()?;
+            self.stats = Some(WindowMemory::of(&window));
+        }
+        let (mut docs, mut made) = (Vec::new(), 0);
+        while made < bytes {
+            if self.out.is_none() {
+                self.out = self.partition(&window, source, vars)?;
+            }
+            let Some(p) = &mut self.out else {
+                if let Some(mut spill) = self.spill.take() {
+                    if let Some(stats) = self.stats.take() {
+                        stats.record(&window, &mut spill)?;
+                    }
+                    spill.finish()?;
+                }
+                break;
+            };
+            let keys = p.metadata.as_deref().or(p.carried.as_deref());
+            match p.answers.next(&window, Docs::Paged(&p.docs), keys, vars)? {
+                Some(d) => {
+                    made += crate::memlimit::bson_len(&d);
+                    docs.push(d);
+                }
+                None => self.out = None,
+            }
+        }
+        Ok(docs)
+    }
+
+    /// Take in the partition [`Self::ahead`] begins.
+    fn partition(
+        &mut self,
+        window: &Window,
+        source: WindowSource,
+        vars: &Vars,
+    ) -> R<Option<Partition>> {
+        let Some((mut doc, mut size)) = self.ahead.take() else {
+            return Ok(None);
+        };
+        let (Some(spill), Some(stats)) = (&mut self.spill, &mut self.stats) else {
+            return Ok(None);
+        };
+        let of = window.partition_of(&doc, vars)?;
+        let mut docs = crate::pages::Pages::default();
+        let (mut metadata, mut carried) = (window.presorted.then(Vec::new), None);
+        let mut sizes = size.is_some().then(Vec::new);
+        loop {
+            let held = window.presorted || doc.contains_key(SORT_KEY_FIELD);
+            let key = held.then(|| window.take_key(&mut doc)).flatten();
+            match &mut metadata {
+                Some(keys) => keys.push(key),
+                None if held => carried.get_or_insert_with(Vec::new).push(key),
+                None => {}
+            }
+            docs.push(&doc)?;
+            if let Some(sizes) = &mut sizes {
+                sizes.push(size.unwrap_or_default());
+            }
+            let Some((next, next_size)) = source()? else {
+                break;
+            };
+            let next_of = window.partition_of(&next, vars)?;
+            if !same_partition(&next_of, &of) {
+                self.ahead = Some((next, next_size));
+                break;
+            }
+            (doc, size) = (next, next_size);
+        }
+        let cached = cache_fields(window.spec, &window.fields, self.downstream.as_ref());
+        spill.fields = cached.clone();
+        let sizer = window.sizer(
+            sizes.as_deref().map(|s| (s, None)),
+            metadata.as_deref(),
+            cached.as_ref(),
+            vars,
+        );
+        let token = match window.partition_by {
+            Some(by) => {
+                let key = |d: &Document| crate::memlimit::classic_size(&partition_key(d, by, vars));
+                let next = match &self.ahead {
+                    Some((d, size)) => {
+                        let mut d = d.clone();
+                        let of = [window.take_key(&mut d)];
+                        let of_key = window.presorted.then_some(&of[..]);
+                        let size = match size {
+                            Some(size) => *size,
+                            None => window
+                                .sizer(None, of_key, cached.as_ref(), vars)
+                                .of(Docs::Held(std::slice::from_ref(&d)), 0)?,
+                        };
+                        Some((size, key(&d)))
+                    }
+                    None => None,
+                };
+                PartitionToken {
+                    key: key(&*Docs::Paged(&docs).at(0)?),
+                    next,
+                }
+            }
+            None => PartitionToken::default(),
+        };
+        let answers = Answers::begin(
+            window,
+            (0..docs.len()).collect(),
+            Docs::Paged(&docs),
+            metadata.as_deref(),
+            &sizer,
+            token,
+            vars,
+            spill,
+            stats,
+        )?;
+        Ok(Some(Partition {
+            docs,
+            metadata,
+            carried,
+            answers,
+        }))
+    }
 }
 
 /// The most a stage's functions, and the stage as a whole, held at once
@@ -866,6 +1216,63 @@ fn window_fields_each(
 struct WindowMemory {
     functions: Vec<usize>,
     total: usize,
+}
+
+impl WindowMemory {
+    fn of(window: &Window) -> WindowMemory {
+        WindowMemory {
+            functions: vec![0; window.fields.len()],
+            total: 0,
+        }
+    }
+
+    /// Report the stage's run, at its end.
+    fn record(self, window: &Window, spill: &mut CacheSpill) -> R<()> {
+        // mongod measures the spill table once more as the stage ends
+        // (`SpillableDeque::finalize`), by when the engine may have written out
+        // pages it held at the last spill, and reports the larger size (RM-611).
+        spill.measure_final()?;
+        let wide = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        crate::memlimit::record_window(|| crate::memlimit::WindowStats {
+            max_function_memory: window
+                .fields
+                .iter()
+                .zip(&self.functions)
+                .map(|(c, m)| (c.field.to_string(), wide(*m)))
+                .collect(),
+            max_total_memory: wide(self.total),
+            spills: spill.spills,
+            spilled_records: spill.records,
+            spilled_bytes: spill.bytes,
+            spilled_data_storage_size: spill.stored,
+        });
+        Ok(())
+    }
+}
+
+/// A partition's sortBy values, and whether they never go down, as a sort
+/// leaves them.
+struct Axes(Vec<f64>, bool);
+
+impl Axes {
+    fn new(values: Vec<f64>) -> Axes {
+        let rising = values.windows(2).all(|w| w[0] <= w[1]) && !values.iter().any(|v| v.is_nan());
+        Axes(values, rising)
+    }
+
+    fn axis(&self) -> Axis<'_> {
+        Axis {
+            values: &self.0,
+            rising: self.1,
+        }
+    }
+}
+
+/// The values of [`Axes`].
+#[derive(Clone, Copy)]
+struct Axis<'a> {
+    values: &'a [f64],
+    rising: bool,
 }
 
 /// The top-level fields of each document the partition cache keeps (`None`:
@@ -912,8 +1319,8 @@ fn reach(
     c: &OutField,
     pos: usize,
     n: usize,
-    range_vals: Option<&[f64]>,
-    range_dates: Option<&[f64]>,
+    range_vals: Option<Axis>,
+    range_dates: Option<Axis>,
     filled: Option<&[bool]>,
 ) -> R<(usize, i64)> {
     let last = (n - 1) as i64;
@@ -1043,23 +1450,20 @@ fn reach(
 
 /// For a `$linearFill`, whether each document has a value to fill from:
 /// one that is not nullish.
-fn filled_slots(
-    c: &OutField,
-    slots: &[usize],
-    docs: &[Document],
-    vars: &Vars,
-) -> Option<Vec<bool>> {
-    (c.op == "$linearFill").then(|| {
-        slots
-            .iter()
-            .map(|&i| {
-                !matches!(
-                    expressions::evaluate(&docs[i], c.arg, vars),
-                    Ok(Bson::Null | Bson::Undefined) | Err(_)
-                )
-            })
-            .collect()
-    })
+fn filled_slots(c: &OutField, slots: &[usize], docs: Docs, vars: &Vars) -> R<Option<Vec<bool>>> {
+    (c.op == "$linearFill")
+        .then(|| {
+            slots
+                .iter()
+                .map(|&i| {
+                    Ok(!matches!(
+                        expressions::evaluate(&*docs.at(i)?, c.arg, vars),
+                        Ok(Bson::Null | Bson::Undefined) | Err(_)
+                    ))
+                })
+                .collect()
+        })
+        .transpose()
 }
 
 /// What one window function holds while `pos` is answered, as mongod's
@@ -1379,7 +1783,7 @@ impl FunctionMemory {
         (from, upto): (usize, usize),
         empty: bool,
         slots: &[usize],
-        docs: &[Document],
+        docs: Docs,
         sort_field: Option<&str>,
         vars: &Vars,
         sizer: &CacheSize,
@@ -1391,7 +1795,7 @@ impl FunctionMemory {
                 // The key the accumulator kept: the first of the documents
                 // tied with this one.
                 let first_tied = ranks.map_or(pos, |r| r.rank[pos] as usize - 1);
-                let held = match sizer.sort_key(docs, slots[first_tied]) {
+                let held = match sizer.sort_key(docs, slots[first_tied])? {
                     Some(key) if *keeps_key => {
                         *base + crate::memlimit::classic_size(&key) - crate::memlimit::VALUE
                     }
@@ -1409,14 +1813,15 @@ impl FunctionMemory {
                 if sizes.is_empty() {
                     sizes.resize(slots.len(), None);
                 }
-                let mut value_size = |i: usize| -> usize {
+                let mut value_size = |i: usize| -> R<usize> {
                     if let Some(s) = sizes[i] {
-                        return s;
+                        return Ok(s);
                     }
                     let s = if matches!(c.op, "$top" | "$bottom" | "$topN" | "$bottomN") {
-                        group::window_top_bottom_sizes(c.arg, &docs[slots[i]], vars).unwrap_or(0)
+                        group::window_top_bottom_sizes(c.arg, &*docs.at(slots[i])?, vars)
+                            .unwrap_or(0)
                     } else {
-                        let doc = &docs[slots[i]];
+                        let doc = &docs.at(slots[i])?;
                         let missing = c.op == "$push"
                             && matches!(group::eval_or_missing(c.arg, doc, vars), Ok(None));
                         removable_value_size(
@@ -1426,7 +1831,7 @@ impl FunctionMemory {
                         )
                     };
                     sizes[i] = Some(s);
-                    s
+                    Ok(s)
                 };
                 // The executor adds the values entering its window, then
                 // removes those leaving, so for a moment it holds both:
@@ -1435,26 +1840,28 @@ impl FunctionMemory {
                 // and 8.2.11: a `[-5, 5]` `$sum` of ints peaks at 12 values).
                 let end = slots.len() - 1;
                 let now = (!empty && from <= end).then_some((from, upto.min(end)));
-                let inside =
-                    |w: Option<(usize, usize)>, i: usize| w.is_some_and(|(a, b)| a <= i && i <= b);
+                // The places of one window outside another.
+                let beyond = |w: Option<(usize, usize)>, other: Option<(usize, usize)>| {
+                    let (a, b) = w.map_or((0, 0), |(a, b)| (a, b + 1));
+                    let (c, d) = other.map_or((b, b), |(c, d)| (c, d + 1));
+                    (a..b.min(c)).chain(a.max(d)..b)
+                };
                 let was = *last;
-                let entering: Vec<usize> = now
-                    .map(|(a, b)| (a..=b).filter(|&i| !inside(was, i)).collect())
-                    .unwrap_or_default();
-                let leaving: Vec<usize> = was
-                    .map(|(a, b)| (a..=b).filter(|&i| !inside(now, i)).collect())
-                    .unwrap_or_default();
-                let own = |count: &mut Option<StdDevCount>, i: usize, quantity: i64| {
+                let (entering, leaving) = (beyond(now, was), beyond(was, now));
+                let mut entered = false;
+                let own = |count: &mut Option<StdDevCount>, i: usize, quantity: i64| -> R<()> {
                     if let Some(count) = count {
                         count.update(
-                            &function_input(c, &docs[slots[i]], sort_field, vars),
+                            &function_input(c, &*docs.at(slots[i])?, sort_field, vars),
                             quantity,
                         );
                     }
+                    Ok(())
                 };
-                for &i in &entering {
-                    own(&mut *std_dev, i, 1);
-                    *values += value_size(i);
+                for i in entering {
+                    own(&mut *std_dev, i, 1)?;
+                    *values += value_size(i)?;
+                    entered = true;
                 }
                 let base = *base;
                 let size_of = |count: &Option<StdDevCount>| match count {
@@ -1464,13 +1871,13 @@ impl FunctionMemory {
                     _ => base,
                 };
                 let peak = size_of(&*std_dev) + *values;
-                for &i in &leaving {
-                    own(&mut *std_dev, i, -1);
-                    *values -= value_size(i);
+                for i in leaving {
+                    own(&mut *std_dev, i, -1)?;
+                    *values -= value_size(i)?;
                 }
                 *last = now;
                 let held = size_of(&*std_dev) + *values;
-                (held, if entering.is_empty() { held } else { peak })
+                (held, if entered { peak } else { held })
             }
             FunctionMemory::Growing { acc, fed, held } => {
                 // A window that has held no document yet (no lower end and
@@ -1480,7 +1887,7 @@ impl FunctionMemory {
                 let before = (*fed, group::values_taken(acc));
                 if !empty {
                     while *fed <= upto && *fed < slots.len() {
-                        group::apply_acc(acc, c.arg, &docs[slots[*fed]], vars)?;
+                        group::apply_acc(acc, c.arg, &*docs.at(slots[*fed])?, vars)?;
                         *fed += 1;
                     }
                 }
@@ -1501,7 +1908,7 @@ impl FunctionMemory {
             FunctionMemory::ExpMovingAvg => (EXP_MOVING_AVG, EXP_MOVING_AVG),
             FunctionMemory::Locf { last, fed } => {
                 while *fed <= pos && *fed < slots.len() {
-                    let v = expressions::evaluate(&docs[slots[*fed]], c.arg, vars)
+                    let v = expressions::evaluate(&*docs.at(slots[*fed])?, c.arg, vars)
                         .unwrap_or(Bson::Null);
                     if !matches!(v, Bson::Null | Bson::Undefined) {
                         *last = Some(crate::memlimit::classic_size(&v) - crate::memlimit::VALUE);
@@ -1520,7 +1927,7 @@ impl FunctionMemory {
                 if !empty {
                     while *fed <= upto && *fed < slots.len() {
                         if *keeps_points {
-                            let v = function_input(c, &docs[slots[*fed]], sort_field, vars);
+                            let v = function_input(c, &*docs.at(slots[*fed])?, sort_field, vars);
                             *points += crate::memlimit::classic_size(&v);
                         }
                         *fed += 1;
@@ -1537,6 +1944,8 @@ impl FunctionMemory {
 #[derive(Default)]
 struct CacheSpill {
     to: Option<SpillTo>,
+    /// The fields of each document the cache holds, and writes; `None`: all.
+    fields: Option<std::collections::BTreeSet<String>>,
     /// The record ids the current partition's spills have used: they start
     /// over at each partition, whose start truncates the table, as mongod's
     /// `SpillableDeque::clear` does.
@@ -1558,10 +1967,10 @@ enum SpillTo {
 }
 
 impl CacheSpill {
-    /// Write `docs` (each counted with the 32 bytes of metadata mongod's
+    /// Write the ones of `docs` at `places` (each counted with the 32 bytes of metadata mongod's
     /// `toBsonWithMetaData` adds for a sorted document; measured 8.2.11) to
     /// the stage's spill table, as records keyed by their record id.
-    fn write(&mut self, docs: &[&Document]) -> R<()> {
+    fn write(&mut self, docs: Docs, places: &mut dyn Iterator<Item = usize>) -> R<()> {
         use std::io::Write;
         let io = |what: &str, e: &dyn std::fmt::Display| {
             Fallback::mongo(
@@ -1569,6 +1978,7 @@ impl CacheSpill {
                 format!("$setWindowFields could not {what} its spill table: {e}"),
             )
         };
+        crate::memlimit::room_to_spill()?;
         if self.to.is_none() {
             self.to = Some(match crate::spill_table::create() {
                 Some(table) => SpillTo::Table(table.map_err(|e| io("create", &e))?),
@@ -1588,23 +1998,43 @@ impl CacheSpill {
                 }
             });
         }
-        let mut bytes = 0i64;
-        let mut records = Vec::with_capacity(docs.len());
-        for (i, d) in docs.iter().enumerate() {
-            let mut buf = Vec::new();
-            crate::bsondoc::write(d, &mut buf).map_err(|e| io("encode a document for", &e))?;
-            bytes += buf.len() as i64 + 32;
-            records.push((self.next_id + i as i64 + 1, buf));
+        /// How much goes to the table at a time.
+        const AT_ONCE: i64 = 16 << 20;
+        let (mut bytes, mut written) = (0i64, 0i64);
+        loop {
+            let (mut records, mut some) = (Vec::new(), 0i64);
+            for i in &mut *places {
+                let mut buf = Vec::new();
+                let doc = docs.at(i)?;
+                let kept = self.fields.as_ref().map(|fields| {
+                    let kept = doc.iter().filter(|(name, _)| fields.contains(*name));
+                    kept.map(|(name, v)| (name.clone(), v.clone())).collect()
+                });
+                crate::bsondoc::write(kept.as_ref().unwrap_or(&doc), &mut buf)
+                    .map_err(|e| io("encode a document for", &e))?;
+                some += buf.len() as i64 + 32;
+                written += 1;
+                records.push((self.next_id + written, buf));
+                if some >= AT_ONCE {
+                    break;
+                }
+            }
+            if records.is_empty() {
+                break;
+            }
+            bytes += some;
+            match self.to.as_mut().expect("opened above") {
+                SpillTo::Table(table) => table.insert(&records).map_err(|e| io("write", &e))?,
+                SpillTo::File(_, out) => {
+                    for (_, buf) in &records {
+                        out.write_all(buf).map_err(|e| io("write", &e))?;
+                    }
+                }
+            }
         }
         let stored = match self.to.as_mut().expect("opened above") {
-            SpillTo::Table(table) => {
-                table.insert(&records).map_err(|e| io("write", &e))?;
-                table.storage_size().map_err(|e| io("measure", &e))?
-            }
+            SpillTo::Table(table) => table.storage_size().map_err(|e| io("measure", &e))?,
             SpillTo::File(_, out) => {
-                for (_, buf) in &records {
-                    out.write_all(buf).map_err(|e| io("write", &e))?;
-                }
                 out.flush().map_err(|e| io("write", &e))?;
                 out.get_ref()
                     .metadata()
@@ -1612,11 +2042,11 @@ impl CacheSpill {
                     .len() as i64
             }
         };
-        crate::memlimit::record_window_spill(docs.len() as i64, bytes, stored - self.stored);
+        crate::memlimit::record_window_spill(written, bytes, stored - self.stored);
         self.stored = stored;
         self.spills += 1;
-        self.next_id += docs.len() as i64;
-        self.records += docs.len() as i64;
+        self.next_id += written;
+        self.records += written;
         self.bytes += bytes;
         Ok(())
     }
@@ -1722,30 +2152,30 @@ enum CacheSize<'a> {
 
 impl CacheSize<'_> {
     /// What the cache counts for `docs[i]`.
-    fn of(&self, docs: &[Document], i: usize) -> usize {
-        let doc = &docs[i];
-        match self {
+    fn of(&self, docs: Docs, i: usize) -> R<usize> {
+        let doc = &docs.at(i)?;
+        Ok(match self {
             CacheSize::Sized(sizes, _) => sizes[i],
             CacheSize::Fields(Some(f)) => crate::memlimit::fields_size(doc, f),
             CacheSize::Fields(None) => crate::memlimit::document_size(doc),
             CacheSize::SortKey { .. } | CacheSize::Metadata(_) => {
-                let key = self.sort_key(docs, i).unwrap_or(Bson::Null);
+                let key = self.sort_key(docs, i)?.unwrap_or(Bson::Null);
                 crate::memlimit::document_size(doc)
                     + crate::memlimit::SORT_KEY_METADATA
                     + crate::memlimit::classic_size(&key)
             }
-        }
+        })
     }
 
     /// The sort key `$sort` attaches to `docs[i]`, when the cache keeps it.
-    fn sort_key(&self, docs: &[Document], i: usize) -> Option<Bson> {
+    fn sort_key(&self, docs: Docs, i: usize) -> R<Option<Bson>> {
         // A rank keeps the key it was handed, whatever sized the cache.
         if let CacheSize::Metadata(keys) | CacheSize::Sized(_, Some(keys)) = self {
-            return Some(match &keys[i] {
+            return Ok(Some(match &keys[i] {
                 Some(Bson::Array(parts)) if parts.len() == 1 => parts[0].clone(),
                 Some(key) => key.clone(),
                 None => Bson::Array(Vec::new()),
-            });
+            }));
         }
         let CacheSize::SortKey {
             partition_by,
@@ -1753,9 +2183,14 @@ impl CacheSize<'_> {
             vars,
         } = self
         else {
-            return None;
+            return Ok(None);
         };
-        Some(sort_key(&docs[i], *partition_by, Some(sort_by), vars))
+        Ok(Some(sort_key(
+            &*docs.at(i)?,
+            *partition_by,
+            Some(sort_by),
+            vars,
+        )))
     }
 }
 
@@ -1887,13 +2322,13 @@ fn held_at_read(c: &OutField, pos: usize, before: usize, after: usize) -> usize 
 fn run_cache(
     compiled: &[OutField],
     slots: &[usize],
-    docs: &[Document],
+    docs: Docs,
     sort_field: Option<&str>,
     sizer: &CacheSize,
     ranks: Option<&Ranks>,
     token: PartitionToken,
-    range_vals: Option<&[f64]>,
-    range_dates: Option<&[f64]>,
+    range_vals: Option<Axis>,
+    range_dates: Option<Axis>,
     vars: &Vars,
     spill: &mut CacheSpill,
     stats: &mut WindowMemory,
@@ -1923,8 +2358,7 @@ fn run_cache(
     };
     let spill_all = |cache: &mut Cache, spill: &mut CacheSpill| -> R<()> {
         if !cache.held.is_empty() {
-            let out: Vec<&Document> = cache.held.iter().map(|(i, _)| &docs[slots[*i]]).collect();
-            spill.write(&out)?;
+            spill.write(docs, &mut cache.held.iter().map(|(i, _)| slots[*i]))?;
             cache.held.clear();
         }
         cache.used = 0;
@@ -1941,7 +2375,7 @@ fn run_cache(
                    total: &mut usize|
      -> R<()> {
         while cache.next <= upto && cache.next < n {
-            let s = size(cache.next);
+            let s = size(cache.next)?;
             cache.held.push_back((cache.next, s));
             cache.used += s;
             cache.next += 1;
@@ -1968,7 +2402,7 @@ fn run_cache(
     let filled: Vec<Option<Vec<bool>>> = compiled
         .iter()
         .map(|c| filled_slots(c, slots, docs, vars))
-        .collect();
+        .collect::<R<_>>()?;
     let mut held_before: Vec<usize> = functions.iter().map(FunctionMemory::at_start).collect();
     let mut outside_before = token.bytes(false) + held_before.iter().sum::<usize>();
     for pos in 0..n {
@@ -2084,7 +2518,7 @@ fn run_cache(
 /// The partition's original indices, reordered by `sortBy` (BSON order, stable,
 /// reversed multi-pass so earlier fields win; ties keep input order). No
 /// `sortBy` → input order unchanged.
-fn sorted_slots(part: &[usize], docs: &[Document], sort_by: Option<&Document>) -> R<Vec<usize>> {
+fn sorted_slots(part: &[usize], docs: Docs, sort_by: Option<&Document>) -> R<Vec<usize>> {
     let mut slots = part.to_vec();
     let Some(sb) = sort_by else {
         return Ok(slots);
@@ -2093,27 +2527,25 @@ fn sorted_slots(part: &[usize], docs: &[Document], sort_by: Option<&Document>) -
         .iter()
         .map(|(f, dir)| (f, matches!(dir, Bson::Int32(-1) | Bson::Int64(-1))))
         .collect();
-    for (f, _) in &fields {
-        if part
-            .iter()
-            .any(|&i| !order::is_sortable(&field_value(&docs[i], f)))
-        {
-            return Err(Fallback::Defer); // order::cmp's precondition
-        }
-    }
     for (field, desc) in fields.iter().rev() {
-        slots.sort_by(|&a, &b| {
+        let mut keyed = Vec::with_capacity(slots.len());
+        for &i in &slots {
+            let v = field_value(&*docs.at(i)?, field);
+            if !order::is_sortable(&v) {
+                return Err(Fallback::Defer); // order::cmp's precondition
+            }
             // An array sorts by its smallest element (largest, descending).
-            let o = order::cmp(
-                &order::sort_repr(field_value(&docs[a], field), *desc),
-                &order::sort_repr(field_value(&docs[b], field), *desc),
-            );
+            keyed.push((order::sort_repr(v, *desc), i));
+        }
+        keyed.sort_by(|(a, _), (b, _)| {
+            let o = order::cmp(a, b);
             if *desc {
                 o.reverse()
             } else {
                 o
             }
         });
+        slots = keyed.into_iter().map(|(_, i)| i).collect();
     }
     Ok(slots)
 }
@@ -2138,17 +2570,17 @@ struct Ranks {
 /// 1-indexed slot; `$rank` restarts at the tie-group's first slot (gaps on
 /// ties); `$denseRank` increments once per distinct sort key (no gaps). Ties are
 /// consecutive slots whose keys compare `Equal`.
-fn compute_ranks(slots: &[usize], docs: &[Document], keys: &RankKeys) -> Ranks {
+fn compute_ranks(slots: &[usize], docs: Docs, keys: &RankKeys) -> R<Ranks> {
     let n = slots.len();
     let mut doc_number = vec![0i32; n];
     let mut rank = vec![0i32; n];
     let mut dense = vec![0i32; n];
     if n == 0 {
-        return Ranks {
+        return Ok(Ranks {
             doc_number,
             rank,
             dense,
-        };
+        });
     }
     doc_number[0] = 1;
     rank[0] = 1;
@@ -2158,13 +2590,16 @@ fn compute_ranks(slots: &[usize], docs: &[Document], keys: &RankKeys) -> Ranks {
     for i in 1..n {
         doc_number[i] = i as i32 + 1;
         let tied = match keys {
-            RankKeys::SortBy(Some(sb)) => sb.iter().all(|(f, dir)| {
-                let desc = matches!(dir, Bson::Int32(-1) | Bson::Int64(-1));
-                order::cmp(
-                    &order::sort_repr(field_value(&docs[slots[i]], f), desc),
-                    &order::sort_repr(field_value(&docs[slots[i - 1]], f), desc),
-                ) == Ordering::Equal
-            }),
+            RankKeys::SortBy(Some(sb)) => {
+                let (this, before) = (docs.at(slots[i])?, docs.at(slots[i - 1])?);
+                sb.iter().all(|(f, dir)| {
+                    let desc = matches!(dir, Bson::Int32(-1) | Bson::Int64(-1));
+                    order::cmp(
+                        &order::sort_repr(field_value(&this, f), desc),
+                        &order::sort_repr(field_value(&before, f), desc),
+                    ) == Ordering::Equal
+                })
+            }
             RankKeys::SortBy(None) => false,
             RankKeys::Metadata(m) => {
                 let empty = Bson::Array(Vec::new());
@@ -2179,11 +2614,18 @@ fn compute_ranks(slots: &[usize], docs: &[Document], keys: &RankKeys) -> Ranks {
         rank[i] = cur_rank;
         dense[i] = cur_dense;
     }
-    Ranks {
+    Ok(Ranks {
         doc_number,
         rank,
         dense,
-    }
+    })
+}
+
+/// Whether two documents' keys ([`Window::partition_of`]) are one to mongod's
+/// sort and its comparator.
+fn same_partition((a, of_a): &(Bson, Vec<u8>), (b, of_b): &(Bson, Vec<u8>)) -> bool {
+    of_a == of_b
+        || order::is_comparable(a) && order::is_comparable(b) && order::cmp(a, b) == Ordering::Equal
 }
 
 /// Inclusive `(low, high)` document-window indices into the sorted partition for
@@ -2217,9 +2659,9 @@ fn window_removes(window: Option<&Document>) -> bool {
 fn removable_window(
     c: &OutField,
     slots: &[usize],
-    docs: &[Document],
-    range_vals: Option<&[f64]>,
-    range_dates: Option<&[f64]>,
+    docs: Docs,
+    range_vals: Option<Axis>,
+    range_dates: Option<Axis>,
     sort_field: Option<&str>,
     vars: &Vars,
 ) -> R<Vec<Bson>> {
@@ -2231,11 +2673,11 @@ fn removable_window(
             let spec = c.arg.as_document().ok_or(Fallback::Defer)?;
             let input = spec.get("input").ok_or(Fallback::Defer)?;
             Bson::Array(vec![
-                field_value(&docs[s], sort_field.ok_or(Fallback::Defer)?),
-                expressions::evaluate(&docs[s], input, vars)?,
+                field_value(&*docs.at(s)?, sort_field.ok_or(Fallback::Defer)?),
+                expressions::evaluate(&*docs.at(s)?, input, vars)?,
             ])
         } else {
-            expressions::evaluate(&docs[s], c.arg, vars)?
+            expressions::evaluate(&*docs.at(s)?, c.arg, vars)?
         });
     }
     let mut state = match c.op {
@@ -2584,7 +3026,7 @@ fn derivative_value(
     low: i64,
     high: i64,
     slots: &[usize],
-    docs: &[Document],
+    docs: Docs,
     sort_field: &str,
     vars: &Vars,
 ) -> R<Bson> {
@@ -2597,7 +3039,10 @@ fn derivative_value(
         Some(_) => return Err(Fallback::Defer),
     };
     let input = spec.get("input").ok_or(Fallback::Defer)?;
-    let (left, right) = (&docs[slots[low as usize]], &docs[slots[high as usize]]);
+    let (left, right) = (
+        &*docs.at(slots[low as usize])?,
+        &*docs.at(slots[high as usize])?,
+    );
     let (left_time, right_time) = (
         field_value(left, sort_field),
         field_value(right, sort_field),
@@ -2965,13 +3410,7 @@ fn window_bounds(slot: usize, n: usize, window: Option<&Document>) -> R<(i64, i6
 /// / `null` when that position is out of the partition, or when `output`
 /// evaluates to MISSING there: mongod 8.2.11 answers the default for a shifted
 /// row whose `$x` is absent, and keeps an explicit `null` (RM-226).
-fn shift_value(
-    spec: &Document,
-    pos: usize,
-    slots: &[usize],
-    docs: &[Document],
-    vars: &Vars,
-) -> R<Bson> {
+fn shift_value(spec: &Document, pos: usize, slots: &[usize], docs: Docs, vars: &Vars) -> R<Bson> {
     let by = match spec.get("by") {
         Some(Bson::Int32(n)) => *n as i64,
         Some(Bson::Int64(n)) => *n,
@@ -2981,13 +3420,13 @@ fn shift_value(
     let idx = pos as i64 + by;
     if idx >= 0 && (idx as usize) < slots.len() {
         if let expressions::Field::Value(v) =
-            expressions::evaluate_field(&docs[slots[idx as usize]], output, vars)?
+            expressions::evaluate_field(&*docs.at(slots[idx as usize])?, output, vars)?
         {
             return Ok(v);
         }
     }
     match spec.get("default") {
-        Some(default) => expressions::evaluate(&docs[slots[pos]], default, vars),
+        Some(default) => expressions::evaluate(&*docs.at(slots[pos])?, default, vars),
         None => Ok(Bson::Null),
     }
 }
@@ -3039,7 +3478,7 @@ fn ema_alpha(spec: &Document) -> R<f64> {
 ///
 /// The double output path is unchanged IEEE arithmetic, so the common case
 /// stays bit-for-bit with the oracle; the decimal accumulator runs beside it.
-fn ema_values(slots: &[usize], docs: &[Document], spec: &Document, vars: &Vars) -> R<Vec<Bson>> {
+fn ema_values(slots: &[usize], docs: Docs, spec: &Document, vars: &Vars) -> R<Vec<Bson>> {
     ema_alpha(spec)?; // validates exactly-one-of N/alpha and their ranges
     let alpha_dec = ema_alpha_decimal(spec)?;
     let one_minus_dec = decimal::add(
@@ -3053,7 +3492,7 @@ fn ema_values(slots: &[usize], docs: &[Document], spec: &Document, vars: &Vars) 
     let mut prev_dec: Option<decimal::Dec> = None;
     let mut decimal_out = false;
     for &i in slots {
-        let v = expressions::evaluate(&docs[i], input, vars)?;
+        let v = expressions::evaluate(&*docs.at(i)?, input, vars)?;
         // `as_number` does not read a Decimal128, so ask about the type first.
         let decimal_in = matches!(v, Bson::Decimal128(_));
         let numeric = decimal_in || as_number(&v).is_some();
@@ -3126,7 +3565,7 @@ fn ema_alpha_decimal(spec: &Document) -> R<decimal::Dec> {
 fn window_vector(
     op: &str,
     slots: &[usize],
-    docs: &[Document],
+    docs: Docs,
     arg: &Bson,
     sort_field: Option<&str>,
     vars: &Vars,
@@ -3143,11 +3582,11 @@ fn window_vector(
 
 /// `$locf` — last observation of `expr` carried forward over the sorted
 /// partition; leading nulls (before the first non-null) stay null.
-fn locf_values(slots: &[usize], docs: &[Document], expr: &Bson, vars: &Vars) -> R<Vec<Bson>> {
+fn locf_values(slots: &[usize], docs: Docs, expr: &Bson, vars: &Vars) -> R<Vec<Bson>> {
     let mut out = Vec::with_capacity(slots.len());
     let mut last: Option<Bson> = None;
     for &i in slots {
-        let v = expressions::evaluate(&docs[i], expr, vars)?;
+        let v = expressions::evaluate(&*docs.at(i)?, expr, vars)?;
         if matches!(v, Bson::Null) {
             out.push(last.clone().unwrap_or(Bson::Null));
         } else {
@@ -3164,7 +3603,7 @@ fn locf_values(slots: &[usize], docs: &[Document], expr: &Bson, vars: &Vars) -> 
 /// millisecond differences. Leading and trailing nulls stay null.
 fn linear_fill_values(
     slots: &[usize],
-    docs: &[Document],
+    docs: Docs,
     expr: &Bson,
     sort_field: &str,
     vars: &Vars,
@@ -3179,7 +3618,7 @@ fn linear_fill_values(
         )
     };
     for &i in slots {
-        let y = expressions::evaluate(&docs[i], expr, vars)?;
+        let y = expressions::evaluate(&*docs.at(i)?, expr, vars)?;
         if !(is_numeric(&y) || matches!(y, Bson::Null | Bson::Undefined)) {
             return Err(Fallback::mongo(
                 14,
@@ -3189,7 +3628,7 @@ fn linear_fill_values(
                 ),
             ));
         }
-        let x = field_value(&docs[i], sort_field);
+        let x = field_value(&*docs.at(i)?, sort_field);
         if !(is_numeric(&x) || datelike(&x)) {
             return Err(Fallback::mongo(
                 14,
@@ -3279,23 +3718,32 @@ fn window_unit_ms(unit: &str) -> Option<i64> {
 /// The per-slot sortBy values for a range window: `Some` only for a single
 /// **ascending** sort field whose values are all numeric (the shape range
 /// windows support); anything else → `None`, which makes a range window defer.
-fn range_values(
+fn range_values(slots: &[usize], docs: Docs, sort_by: Option<&Document>) -> R<Option<Vec<f64>>> {
+    sort_axis(slots, docs, sort_by, &as_number)
+}
+
+/// Each of a partition's single ascending sort values as `read` takes it, or
+/// `None` where the sort is another or a value is none of its.
+fn sort_axis(
     slots: &[usize],
-    docs: &[Document],
+    docs: Docs,
     sort_by: Option<&Document>,
-) -> Option<Vec<f64>> {
-    let sb = sort_by?;
-    if sb.len() != 1 {
-        return None;
+    read: &dyn Fn(&Bson) -> Option<f64>,
+) -> R<Option<Vec<f64>>> {
+    let Some((field, Bson::Int32(1) | Bson::Int64(1))) = sort_by
+        .filter(|sb| sb.len() == 1)
+        .and_then(|sb| sb.iter().next())
+    else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(slots.len());
+    for &i in slots {
+        let Some(x) = read(&field_value(&*docs.at(i)?, field)) else {
+            return Ok(None);
+        };
+        out.push(x);
     }
-    let (field, dir) = sb.iter().next().unwrap();
-    if !matches!(dir, Bson::Int32(1) | Bson::Int64(1)) {
-        return None; // ascending only
-    }
-    slots
-        .iter()
-        .map(|&i| as_number(&field_value(&docs[i], field)))
-        .collect()
+    Ok(Some(out))
 }
 
 /// The per-slot epoch-millis of a single **ascending** `DateTime` sortBy field —
@@ -3303,28 +3751,12 @@ fn range_values(
 /// is a single ascending field whose values are *all* dates. Mirrors the Python
 /// `range_date_ms` branch; kept separate from `range_values` (raw dates) so the
 /// non-range window ops keep deferring on a non-numeric sortBy.
-fn range_dates(slots: &[usize], docs: &[Document], sort_by: Option<&Document>) -> Option<Vec<f64>> {
-    let sb = sort_by?;
-    if sb.len() != 1 {
-        return None;
-    }
-    let (field, dir) = sb.iter().next().unwrap();
-    if !matches!(dir, Bson::Int32(1) | Bson::Int64(1)) {
-        return None; // ascending only
-    }
-    let raw: Vec<Bson> = slots
-        .iter()
-        .map(|&i| field_value(&docs[i], field))
-        .collect();
-    if raw.is_empty() || !raw.iter().all(|v| matches!(v, Bson::DateTime(_))) {
-        return None;
-    }
-    raw.iter()
-        .map(|v| match v {
-            Bson::DateTime(dt) => Some(dt.timestamp_millis() as f64),
-            _ => None,
-        })
-        .collect()
+fn range_dates(slots: &[usize], docs: Docs, sort_by: Option<&Document>) -> R<Option<Vec<f64>>> {
+    let millis = |v: &Bson| match v {
+        Bson::DateTime(dt) => Some(dt.timestamp_millis() as f64),
+        _ => None,
+    };
+    Ok(sort_axis(slots, docs, sort_by, &millis)?.filter(|dates| !dates.is_empty()))
 }
 
 /// Inclusive `(low, high)` value-window indices: rows whose (ascending) sortBy
@@ -3345,11 +3777,11 @@ fn range_window_bounds(
     slot: usize,
     n: usize,
     window: &Document,
-    range_vals: Option<&[f64]>,
-    range_dates: Option<&[f64]>,
+    range_vals: Option<Axis>,
+    range_dates: Option<Axis>,
 ) -> R<(i64, i64)> {
     let mut calendar: Option<&str> = None;
-    let (unit_ms, vals): (f64, &[f64]) = match window.get("unit") {
+    let (unit_ms, axis): (f64, Axis) = match window.get("unit") {
         Some(Bson::String(u)) if matches!(u.as_str(), "month" | "quarter" | "year") => {
             calendar = Some(u.as_str());
             (1.0, range_dates.ok_or(Fallback::Defer)?)
@@ -3374,6 +3806,7 @@ fn range_window_bounds(
         Some(Bson::Array(b)) if b.len() == 2 => b,
         _ => return Err(Fallback::Defer),
     };
+    let vals = axis.values;
     let cur = vals[slot];
     let is_current = |b: &Bson| matches!(b, Bson::String(s) if s == "current");
     let edge = |b: &Bson| -> R<Option<f64>> {
@@ -3393,13 +3826,21 @@ fn range_window_bounds(
     };
     let lo = edge(&bounds[0])?;
     let hi = edge(&bounds[1])?;
-    let mut low = 0i64;
-    while (low as usize) < n && lo.is_some_and(|l| vals[low as usize] < l) {
-        low += 1;
-    }
-    let mut high = n as i64 - 1;
-    while high >= 0 && hi.is_some_and(|h| vals[high as usize] > h) {
-        high -= 1;
+    let (mut low, mut high) = (0i64, n as i64 - 1);
+    if axis.rising {
+        if let Some(l) = lo {
+            low = vals.partition_point(|v| *v < l) as i64;
+        }
+        if let Some(h) = hi.filter(|h| !h.is_nan()) {
+            high = vals.partition_point(|v| *v <= h) as i64 - 1;
+        }
+    } else {
+        while (low as usize) < n && lo.is_some_and(|l| vals[low as usize] < l) {
+            low += 1;
+        }
+        while high >= 0 && hi.is_some_and(|h| vals[high as usize] > h) {
+            high -= 1;
+        }
     }
     if is_current(&bounds[0]) {
         low = slot as i64;
@@ -3941,7 +4382,7 @@ impl ScalerState {
         pos: usize,
         (low, high): (i64, i64),
         slots: &[usize],
-        docs: &[Document],
+        docs: Docs,
         range: bool,
         vars: &Vars,
     ) -> R<Bson> {
@@ -3959,7 +4400,7 @@ impl ScalerState {
         }
         let removes = window_removes(c.window);
         while self.values.len() <= high {
-            let doc = &docs[slots[self.values.len()]];
+            let doc = &docs.at(slots[self.values.len()])?;
             self.values
                 .push(expressions::evaluate_field(doc, input, vars)?.into_value());
         }

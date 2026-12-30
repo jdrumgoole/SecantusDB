@@ -287,6 +287,7 @@ fn ran(storage: &dyn Storage, ask: &Ask, first_only: bool) -> Result<Option<Ran>
         let env = Env {
             ends: (None, None),
             rids: ids.as_deref(),
+            whole: None,
             failed: None,
             vars: Some(ask.vars),
             docs: &docs,

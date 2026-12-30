@@ -1,4 +1,4 @@
-//! `$sort` and `$group` over an input that is pulled a few documents at a
+//! `$sort`, `$group`, `$bucketAuto` and `$setWindowFields` over an input that is pulled a few documents at a
 //! time, as mongod's stages pull theirs: what they hold follows the stage's
 //! memory budget, never the input's size. [`crate::aggregate`]'s own stages
 //! take their whole input at once, and serve the inputs small enough to be
@@ -10,11 +10,16 @@ use std::collections::BTreeSet;
 use bson::{Bson, Document};
 
 use crate::aggregate::SortPlan;
+pub use crate::aggregate::WindowSort;
 use crate::docstore::Stored;
 use crate::fallback::Fallback;
-pub use crate::group::{Grouping, Groups};
+pub use crate::group::{
+    bucket_stages, gkey, BucketAuto, Bucketing, Buckets, GKey, Grouping, Groups,
+};
+pub use crate::pages::Pages;
 use crate::recordid::RecordId;
 use crate::sorter::{Body, Sizing, SortKeys, SortSource, Sorted, Sorter};
+pub use crate::windowfields::Windowed;
 
 type R<T> = Result<T, Fallback>;
 
@@ -81,6 +86,12 @@ impl Sort {
                 .cloned(),
             after_group,
         }))
+    }
+
+    /// It sorts in a `$facet`, whose documents are of the fields all its
+    /// pipelines read: `None`, all of them.
+    pub fn in_facet(&mut self, reads: Option<BTreeSet<String>>) {
+        self.fields = reads;
     }
 
     /// The query layer's blocking sort of documents. `members`: it holds
@@ -151,6 +162,12 @@ impl Sort {
     pub fn compare(&self, a: &[Bson], b: &[Bson]) -> Ordering {
         self.keys.cmp(a, b)
     }
+}
+
+/// The top-level fields `stages` read of the documents they are given; `None`:
+/// all of them.
+pub fn fields_read(stages: &[Bson]) -> Option<BTreeSet<String>> {
+    crate::group::downstream_fields(stages)
 }
 
 /// The storage of `docs`, the groups the classic `$group` by `spec` made.

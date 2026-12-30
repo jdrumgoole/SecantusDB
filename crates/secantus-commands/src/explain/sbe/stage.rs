@@ -8,7 +8,7 @@ use super::corr;
 use super::expr::{compare, Env, Expr, Slot, Value};
 use bson::{Bson, Document};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// An accumulator of a `group` stage: the function `HashAggStage` steps
 /// with each row, and what it prints.
@@ -428,7 +428,7 @@ pub(super) type Row = HashMap<Slot, Value>;
 
 /// A group key: the key slots' values under BSON comparison.
 #[derive(Clone, Debug)]
-struct Key(Vec<Value>);
+pub(super) struct Key(pub Vec<Value>);
 
 impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
@@ -454,7 +454,7 @@ impl Ord for Key {
 }
 
 /// [`eval`], with the error a `fail` in it raised.
-fn eval_failing(e: &Expr, row: &Row) -> Result<Value, (i32, String)> {
+pub(super) fn eval_failing(e: &Expr, row: &Row) -> Result<Value, (i32, String)> {
     let slots = |s: Slot| row.get(&s).cloned().flatten();
     let mut env = Env {
         slots: &slots,
@@ -465,7 +465,7 @@ fn eval_failing(e: &Expr, row: &Row) -> Result<Value, (i32, String)> {
     env.failed.map_or(Ok(v), Err)
 }
 
-fn eval(e: &Expr, row: &Row) -> Value {
+pub(super) fn eval(e: &Expr, row: &Row) -> Value {
     let slots = |s: Slot| row.get(&s).cloned().flatten();
     let mut env = Env {
         slots: &slots,
@@ -476,12 +476,30 @@ fn eval(e: &Expr, row: &Row) -> Value {
 }
 
 /// Whether a document's `_id` is within a clustered scan's range.
-fn in_range(d: &Document, r: &crate::explain::node::RidRange) -> bool {
+pub(super) fn in_range(d: &Document, r: &crate::explain::node::RidRange) -> bool {
     use std::cmp::Ordering::{Equal, Greater, Less};
     let id = d.get("_id").cloned().unwrap_or(Bson::Null);
     let lo = crate::explain::bounds::cmp(&id, &r.min);
     let hi = crate::explain::bounds::cmp(&id, &r.max);
     (lo == Greater || (lo == Equal && r.min_incl)) && (hi == Less || (hi == Equal && r.max_incl))
+}
+
+thread_local! {
+    /// The place of the row the plan's sort may not hold.
+    static REFUSED_SORT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the plan's sort is refused at a row.
+pub(super) fn refuses_sort() -> bool {
+    REFUSED_SORT.with(|r| r.get().is_some())
+}
+
+/// Runs `f` with the plan's sort refused at the row at `at`.
+pub(crate) fn refusing_sort<T>(at: Option<usize>, f: impl FnOnce() -> T) -> T {
+    let outer = REFUSED_SORT.with(|r| r.replace(at));
+    let out = f();
+    REFUSED_SORT.with(|r| r.set(outer));
+    out
 }
 
 impl Stage {
@@ -551,6 +569,9 @@ impl Stage {
                 let rows: Vec<Row> = docs[..take]
                     .iter()
                     .enumerate()
+                    // With no memory left the command is refused, whatever
+                    // this comes to.
+                    .take_while(|_| !secantus_core::process_memory::exhausted_often())
                     .map(|(i, d)| {
                         let mut row = Row::new();
                         row.insert(*record, Some(Bson::Document((*d).clone())));
@@ -744,6 +765,22 @@ impl Stage {
             } => {
                 // A blocking stage: it reads everything under it, then
                 // returns its rows in key order (ties in input order).
+                if let Some(at) = REFUSED_SORT.with(std::cell::Cell::get) {
+                    // It read no further than the row it could not hold.
+                    let (_, below) = input.run(docs, Some(at + 1));
+                    let counted = Counted {
+                        eof: false,
+                        input: Some(Box::new(below)),
+                        failed: secantus_core::sorter::refused(
+                            secantus_core::memlimit::budgets().sort,
+                            limit.is_some(),
+                        )
+                        .as_mongo()
+                        .map(|(code, message)| (code, message.to_string())),
+                        ..Counted::default()
+                    };
+                    return (Vec::new(), counted);
+                }
                 let (mut rows, below) = input.run(docs, None);
                 // A sort whose input failed was never drained: it is not at
                 // EOF (measured 8.2.11, a parallel-arrays refusal, RM-10075).
@@ -1444,6 +1481,58 @@ impl Stage {
             Stage::IndexJoin { .. } => "nlj",
             Stage::HashLookup { .. } => "hash_lookup",
             Stage::SMerge { .. } => "smerge",
+        }
+    }
+
+    /// The top-level fields of the documents that decide how many rows each
+    /// stage returns: what is only carried along, or gathered by an
+    /// accumulator, does not. `None`: the whole documents, or a stage this is
+    /// not worked out for.
+    pub fn counts_by(&self) -> Option<BTreeSet<String>> {
+        let mut live: BTreeSet<Slot> = BTreeSet::new();
+        let mut at = self;
+        loop {
+            let read = |live: &mut BTreeSet<Slot>, e: &Expr| {
+                super::gen_expression::walk(e, &mut |e| {
+                    if let Expr::Slot(s) = e {
+                        live.insert(*s);
+                    }
+                });
+            };
+            match at {
+                Stage::Scan { record, fields, .. } => {
+                    let named = fields.iter().filter(|(_, slot)| live.contains(slot));
+                    // A clustered scan's range is of `_id`s.
+                    let mut names: BTreeSet<String> = named.map(|(name, _)| name.clone()).collect();
+                    names.insert("_id".to_string());
+                    return (!live.contains(record)).then_some(names);
+                }
+                Stage::Filter { predicate, .. } => read(&mut live, predicate),
+                Stage::LimitSkip { .. } => {}
+                Stage::Project { binds, .. } => {
+                    for (slot, e) in binds.iter().rev() {
+                        let mut fails = false;
+                        super::gen_expression::walk(e, &mut |e| {
+                            fails |= matches!(e, Expr::Func("fail", _));
+                        });
+                        if fails || live.contains(slot) {
+                            read(&mut live, e);
+                        }
+                    }
+                }
+                Stage::Sort { keys, .. } => live.extend(keys.iter().map(|(slot, _)| *slot)),
+                Stage::Group { keys, aggs, .. } => {
+                    let above = std::mem::take(&mut live);
+                    for agg in aggs.iter().filter(|a| above.contains(&a.slot)) {
+                        if let Some(arg) = &agg.arg {
+                            read(&mut live, arg);
+                        }
+                    }
+                    live.extend(keys);
+                }
+                _ => return None,
+            }
+            at = at.input()?;
         }
     }
 
