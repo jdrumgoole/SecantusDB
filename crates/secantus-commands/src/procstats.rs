@@ -188,6 +188,11 @@ pub fn fs_space(_path: &str) -> Option<(u64, u64)> {
     None
 }
 
+/// What a writer may still use of the disk `path` is on.
+pub(crate) fn fs_available(path: &std::path::Path) -> Option<u64> {
+    fs_space(path.to_str()?).map(|(used, total)| total - used)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

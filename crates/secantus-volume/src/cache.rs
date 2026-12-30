@@ -11,14 +11,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::codec::{put_str, put_u16, put_u32, put_u64, seal, unseal, Reader};
 use crate::error::{Error, Result};
 
-const MAGIC: &[u8; 8] = b"SVMAP\x02\r\n";
+const MAGIC: &[u8; 8] = b"SVMAP\x03\r\n";
 const DATA: &str = "cache.dat";
 const MAP: &str = "cache.map";
 /// An index is fetched and kept in pieces of this size, a segment in frames
@@ -56,6 +55,9 @@ pub(crate) struct Cache {
     file: File,
     pieces: HashMap<Key, (u64, u32)>,
     order: VecDeque<Key>,
+    /// What is kept lies between these. They only grow: the file holds
+    /// `budget` bytes, and what is past its end goes on from its beginning
+    /// ([`Cache::place`]), over the oldest pieces.
     start: u64,
     end: u64,
     budget: u64,
@@ -76,6 +78,7 @@ impl Cache {
     /// is any and this host has not restarted since.
     pub(crate) fn open(dir: &Path, volume: &str, budget: u64) -> Result<(Cache, Option<Left>)> {
         fs::create_dir_all(dir)?;
+        let budget = budget.max(4 * u64::from(PIECE));
         let boot = boot_id()?;
         let map_path = dir.join(MAP);
         let map = match fs::read(&map_path) {
@@ -90,7 +93,7 @@ impl Cache {
         // A host without a boot id cannot tell a restart from a close.
         let restored = map
             .filter(|_| !boot.is_empty())
-            .and_then(|bytes| decode_map(&bytes, volume, &boot).ok());
+            .and_then(|bytes| decode_map(&bytes, volume, &boot, budget).ok());
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -104,7 +107,7 @@ impl Cache {
             order: VecDeque::new(),
             start: 0,
             end: 0,
-            budget: budget.max(4 * PIECE as u64),
+            budget,
             failing: false,
         };
         let Some((left, start, end, pieces)) = restored else {
@@ -122,7 +125,7 @@ impl Cache {
     pub(crate) fn get(&mut self, key: &Key) -> Option<Vec<u8>> {
         let &(at, len) = self.pieces.get(key)?;
         let mut out = vec![0; len as usize];
-        let read = self.file.read_exact_at(&mut out, at);
+        let read = self.read_at(&mut out, at);
         self.did(read).then_some(out)
     }
 
@@ -131,7 +134,7 @@ impl Cache {
     pub(crate) fn read(&mut self, key: &Key, from: u32, out: &mut [u8]) -> bool {
         match self.pieces.get(key) {
             Some(&(at, len)) if from as usize + out.len() <= len as usize => {
-                let read = self.file.read_exact_at(out, at + from as u64);
+                let read = self.read_at(out, at + from as u64);
                 self.did(read)
             }
             _ => false,
@@ -139,16 +142,17 @@ impl Cache {
     }
 
     pub(crate) fn put(&mut self, key: Key, bytes: &[u8]) {
-        if self.pieces.contains_key(&key) {
+        let len = bytes.len() as u64;
+        if self.pieces.contains_key(&key) || len > self.budget {
             return;
         }
-        let written = self.file.write_all_at(bytes, self.end);
+        self.trim(len);
+        let written = self.write_at(bytes, self.end);
         if self.did(written) {
             self.pieces.insert(key, (self.end, bytes.len() as u32));
             self.order.push_back(key);
-            self.end += bytes.len() as u64;
+            self.end += len;
         }
-        self.trim();
     }
 
     /// Whether the disk did what it was asked. That it stops, and that it
@@ -204,21 +208,39 @@ impl Cache {
         }
     }
 
-    /// Drop the oldest pieces past the budget and give their blocks back.
-    fn trim(&mut self) {
-        let was = self.start;
-        while self.end - self.start > self.budget {
-            let Some(key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some((at, len)) = self.pieces.remove(&key) {
-                self.start = at + len as u64;
+    /// Drop the oldest pieces until `len` more bytes fit.
+    fn trim(&mut self, len: u64) {
+        while self.end + len - self.start > self.budget {
+            match self.order.pop_front() {
+                Some(key) => {
+                    if let Some((at, len)) = self.pieces.remove(&key) {
+                        self.start = at + u64::from(len);
+                    }
+                }
+                None => self.start = self.end,
             }
         }
-        if self.start / 4096 > was / 4096 {
-            let punched = punch(&self.file, was / 4096 * 4096, self.start / 4096 * 4096);
-            self.did(punched);
-        }
+    }
+
+    /// Where in the file `len` bytes at `at` are: the first of them, and how
+    /// many come before the file goes on from its beginning.
+    fn place(&self, at: u64, len: usize) -> (u64, usize) {
+        let first = at % self.budget;
+        let before = usize::try_from(self.budget - first).unwrap_or(usize::MAX);
+        (first, before.min(len))
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> std::io::Result<()> {
+        let (first, before) = self.place(at, out.len());
+        let (head, tail) = out.split_at_mut(before);
+        self.file.read_exact_at(head, first)?;
+        self.file.read_exact_at(tail, 0)
+    }
+
+    fn write_at(&self, bytes: &[u8], at: u64) -> std::io::Result<()> {
+        let (first, before) = self.place(at, bytes.len());
+        self.file.write_all_at(&bytes[..before], first)?;
+        self.file.write_all_at(&bytes[before..], 0)
     }
 
     /// Leave the map that makes the file usable by the next open. Without one
@@ -236,6 +258,7 @@ impl Cache {
         put_str(&mut out, &boot);
         put_u64(&mut out, left.head);
         put_u64(&mut out, left.index);
+        put_u64(&mut out, self.budget);
         put_u64(&mut out, self.start);
         put_u64(&mut out, self.end);
         put_u32(&mut out, self.order.len() as u32);
@@ -261,10 +284,10 @@ impl Cache {
 
 type Restored = (Left, u64, u64, Vec<(Key, (u64, u32))>);
 
-fn decode_map(bytes: &[u8], volume: &str, boot: &str) -> Result<Restored> {
+fn decode_map(bytes: &[u8], volume: &str, boot: &str, budget: u64) -> Result<Restored> {
     let what = "a cache map";
     let mut r = Reader::new(unseal(bytes, what)?, what);
-    let stale = || Error::Corrupt("a cache map of another volume, or of an earlier boot".into());
+    let stale = || Error::Corrupt("a cache map of another volume, size or boot".into());
     if r.bytes(8)? != MAGIC || r.str()? != volume || r.str()? != boot {
         return Err(stale());
     }
@@ -272,6 +295,9 @@ fn decode_map(bytes: &[u8], volume: &str, boot: &str) -> Result<Restored> {
         head: r.u64()?,
         index: r.u64()?,
     };
+    if r.u64()? != budget {
+        return Err(stale());
+    }
     let (start, end) = (r.u64()?, r.u64()?);
     let mut pieces = Vec::new();
     for _ in 0..r.u32()? {
@@ -290,29 +316,60 @@ fn decode_map(bytes: &[u8], volume: &str, boot: &str) -> Result<Restored> {
     Ok((left, start, end, pieces))
 }
 
-#[cfg(target_os = "linux")]
-fn punch(file: &File, from: u64, to: u64) -> std::io::Result<()> {
-    // SAFETY: a plain system call on a file this struct owns.
-    let done = unsafe {
-        libc::fallocate(
-            file.as_raw_fd(),
-            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-            from as libc::off_t,
-            (to - from) as libc::off_t,
-        )
-    };
-    if done == 0 {
-        return Ok(());
-    }
-    let e = std::io::Error::last_os_error();
-    match e.raw_os_error() {
-        // A file system without holes keeps the blocks until the cache goes.
-        Some(libc::EOPNOTSUPP) => Ok(()),
-        _ => Err(e),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[cfg(not(target_os = "linux"))]
-fn punch(_file: &File, _from: u64, _to: u64) -> std::io::Result<()> {
-    Ok(())
+    fn key(seq: u64) -> Key {
+        Key {
+            kind: Kind::Segment,
+            vol: 0,
+            seq,
+            piece: 0,
+        }
+    }
+
+    fn bytes(seq: u64) -> Vec<u8> {
+        let len = PIECE as usize - (seq as usize * 7919) % 100_000;
+        (0..len).map(|i| (i as u64 * 31 + seq) as u8).collect()
+    }
+
+    /// What is kept reads back however often the file has gone round, and the
+    /// file is never larger than its budget, which a limit on the size of one
+    /// file may be.
+    #[test]
+    fn the_file_is_used_again_from_its_beginning() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = 5 * u64::from(PIECE) + 12_345;
+        let (mut cache, _) = Cache::open(dir.path(), "v", budget).unwrap();
+        for seq in 0..200 {
+            cache.put(key(seq), &bytes(seq));
+            let kept: Vec<u64> = (0..=seq)
+                .filter(|s| cache.get(&key(*s)).is_some())
+                .collect();
+            assert!(kept.len() >= 5.min(seq as usize + 1), "{seq}: {kept:?}");
+            assert!(kept.windows(2).all(|w| w[0] + 1 == w[1]), "{seq}: {kept:?}");
+            for s in kept {
+                assert_eq!(cache.get(&key(s)).unwrap(), bytes(s), "{s} after {seq}");
+                let mut some = [0; 1000];
+                assert!(cache.read(&key(s), 20_000, &mut some));
+                assert_eq!(some, bytes(s)[20_000..21_000]);
+            }
+            let size = fs::metadata(dir.path().join(DATA)).unwrap().len();
+            assert!(size <= budget, "{size}");
+        }
+        let left = Left { head: 7, index: 8 };
+        cache.close("v", left);
+        drop(cache);
+        if boot_id().unwrap().is_empty() {
+            return;
+        }
+        let (mut cache, found) = Cache::open(dir.path(), "v", budget).unwrap();
+        assert_eq!(found, Some(left));
+        assert_eq!(cache.get(&key(199)).unwrap(), bytes(199));
+        cache.close("v", left);
+        // Of another size, its pieces are elsewhere.
+        let (mut cache, found) = Cache::open(dir.path(), "v", budget + 1).unwrap();
+        assert_eq!((found, cache.get(&key(199))), (None, None));
+    }
 }

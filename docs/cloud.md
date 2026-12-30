@@ -90,7 +90,7 @@ may take of the host is bounded:
 | --- | --- |
 | `--worker-memory-mb` | 1024; a statement that needs more gets an error (`53200` or `ExceededMemoryLimit`) |
 | `--worker-processors` | as many as are free, and its share when others want them |
-| `--worker-disk-mb` | 4096 of this server's disk, for its cache and what it sorts there |
+| `--worker-disk-mb` | 4096 of this server's disk, for its cache and what it sorts there; a MongoDB operation that would pass it gets an error (`OutOfDiskSpace`) |
 | `--max-connections` | 500 logged in at once |
 | `--cache-mb` | 256 of storage engine cache |
 

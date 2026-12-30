@@ -2,6 +2,7 @@
 //! through the statements that rebuild one, and choosing it for the ORDER BY
 //! it answers. The graph is the storage's (`secantus_storage::vector_index`).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -47,6 +48,28 @@ fn stored_ctid(row: &[u8]) -> Option<i64> {
         .ok()
 }
 
+/// Take the vector `field` out of a stored row that need not be decoded with
+/// it.
+fn take_vector(row: &mut Vec<u8>, field: &str) {
+    let value = match bson::RawDocument::from_bytes(row).map(|d| d.get(field)) {
+        Ok(Ok(Some(bson::RawBsonRef::Binary(b)))) => b.bytes.as_ptr_range(),
+        _ => return,
+    };
+    let at = row.as_ptr() as usize;
+    let (from, to) = (value.start as usize - at, value.end as usize - at);
+    // Its type, its name and NUL, its length and its subtype.
+    let Some(start) = from.checked_sub(1 + field.len() + 1 + 4 + 1) else {
+        return;
+    };
+    let named = row[start + 1..].starts_with(field.as_bytes());
+    if row[start] != bson::spec::ElementType::Binary as u8 || !named {
+        return;
+    }
+    row.drain(start..to);
+    let len = row.len() as i32;
+    row[..4].copy_from_slice(&len.to_le_bytes());
+}
+
 /// A vector index taken from its table while the rows are rewritten.
 pub(crate) struct TakenIndex {
     name: String,
@@ -62,6 +85,8 @@ pub(crate) struct NearestScan {
     oid: i64,
     query: Vec<u8>,
     dimensions: usize,
+    /// The column indexed, unless it is an expression.
+    field: Option<String>,
     /// The index's predicate implies the WHERE, which no row is tested by.
     implied: bool,
     predicate: Option<String>,
@@ -471,6 +496,7 @@ impl PgHandler {
                 .and_then(|d| d.get_str("sqlPredicate").ok())
                 .map(str::to_string),
             dimensions: ix.dimensions,
+            field: order.field.clone(),
             query: query_of(order, ix.dimensions),
             estimate: Some(estimate),
         })
@@ -683,7 +709,7 @@ impl PgHandler {
         &self,
         sel: &Select,
         scan: &NearestScan,
-        mut each: impl FnMut(&[u8]) -> PgWireResult<bool>,
+        mut each: impl FnMut(Cow<'_, [u8]>) -> PgWireResult<bool>,
     ) -> PgWireResult<()> {
         let ef_search = self
             .setting_value("hnsw.ef_search")
@@ -760,10 +786,21 @@ impl PgHandler {
         }
         self.search(sel, scan, |row| {
             read += 1;
-            returned += usize::from(Self::row_kept(sel, row)?);
+            returned += usize::from(Self::row_kept(sel, &row)?);
             Ok(wanted != Some(returned))
         })?;
         Ok((returned, Some(read - returned)))
+    }
+
+    /// The field of the vectors ordered by, where nothing but the index
+    /// reads them.
+    fn unread_vector<'a>(sel: &Select, scan: &'a NearestScan) -> Option<&'a str> {
+        let alone = sel.residual.is_none()
+            && sel.lock.is_none()
+            && sel.lock_clauses.is_empty()
+            && sel.casts.iter().all(Option::is_none);
+        let field = scan.field.as_deref()?;
+        (alone && sel.columns.iter().all(|(_, f)| f != field)).then_some(field)
     }
 
     fn row_kept(sel: &Select, row: &[u8]) -> PgWireResult<bool> {
@@ -784,12 +821,17 @@ impl PgHandler {
         scan: &NearestScan,
     ) -> PgWireResult<Vec<Vec<u8>>> {
         let wanted = Self::wanted_rows(sel);
+        let unread = Self::unread_vector(sel, scan);
         let (mut kept, mut read) = (Vec::new(), Vec::new());
         if wanted != Some(0) {
             self.search(sel, scan, |row| {
-                read.extend(stored_ctid(row));
-                if Self::row_kept(sel, row)? {
-                    kept.push(row.to_vec());
+                read.extend(stored_ctid(&row));
+                if Self::row_kept(sel, &row)? {
+                    let mut row = row.into_owned();
+                    if let Some(field) = unread {
+                        take_vector(&mut row, field);
+                    }
+                    kept.push(row);
                 }
                 Ok(wanted != Some(kept.len()))
             })?;
@@ -1189,15 +1231,11 @@ impl PgHandler {
         index: &VectorIndex,
     ) -> PgWireResult<()> {
         let pages = self.vector_pages(table, name, index)?;
-        let rows = self
-            .storage
-            .count_matching(
-                self.db(),
-                table,
-                &bson::doc! { index.field.clone(): { "$ne": null } },
-                None,
-            )
-            .map_err(|e| Self::storage_err("could not count the rows", e))?;
+        let held = |_, _: &TableDef, d: &Document| {
+            let v = d.get(&index.field)?;
+            (*v != bson::Bson::Null).then_some(())
+        };
+        let rows = self.map_rows(table, held)?.len();
         self.record_index_size(table, name, pages as u32, rows as f64)
     }
 
@@ -1223,5 +1261,37 @@ impl PgHandler {
             self.record_index_size(table, &name, pages as u32, done.entries as f64)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_vector;
+    use bson::{doc, spec::BinarySubtype, Binary, Bson};
+
+    #[test]
+    fn a_vector_is_taken_out_of_a_row_in_place() {
+        let vector = |n: usize| {
+            Bson::Binary(Binary {
+                subtype: BinarySubtype::UserDefined(0x81),
+                bytes: vec![7; n],
+            })
+        };
+        for n in [0, 6, 600] {
+            let mut row =
+                bson::to_vec(&doc! {"_id": 1, "v": vector(n), "w": vector(2), "z": "end"}).unwrap();
+            take_vector(&mut row, "other");
+            take_vector(&mut row, "z");
+            assert_eq!(bson::from_slice::<bson::Document>(&row).unwrap().len(), 4);
+            take_vector(&mut row, "v");
+            let left = doc! {"_id": 1, "w": vector(2), "z": "end"};
+            assert_eq!(bson::from_slice::<bson::Document>(&row).unwrap(), left);
+        }
+        let mut row = bson::to_vec(&doc! {"v": Bson::Null}).unwrap();
+        take_vector(&mut row, "v");
+        assert_eq!(
+            bson::from_slice::<bson::Document>(&row).unwrap(),
+            doc! {"v": Bson::Null}
+        );
     }
 }

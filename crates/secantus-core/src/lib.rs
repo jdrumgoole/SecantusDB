@@ -85,6 +85,7 @@ mod jsonschema;
 mod numeric;
 pub mod oplog_scan;
 pub mod order;
+mod pages;
 mod paths;
 mod regexutil;
 mod sbe_hashagg;
@@ -100,16 +101,16 @@ pub use windowfields::{set_window_fields_spec_refusal, NO_SORT_KEY_FIELD, SORT_K
 // private — its `set_path` / `unset_path` use deliberate `Result<_, ()>` "defer"
 // signals that shouldn't become public API (clippy::result_unit_err).
 pub use paths::{
-    all_values_at_path, ambiguous_sort_message, get_path, get_path_values, has_path,
+    all_values_at_path, ambiguous_sort_message, btree_keys, get_path, get_path_values, has_path,
     key_walk_refusal, parallel_arrays_message, sort_key_refusal, sort_path_values,
-    sort_paths_meeting_arrays, KeyWalkRefusal, SortKeyRefusal, PARALLEL_ARRAYS_MESSAGE,
+    sort_paths_meeting_arrays, BtreeKeys, KeyWalkRefusal, SortKeyRefusal, PARALLEL_ARRAYS_MESSAGE,
 };
 // mongod's two double renderings, needed by the command layer's stage
 // echo as well as by this crate's value messages. The module stays
 // private; only the two formatters are public.
 pub use explain::{
-    build_stage_tree, canonical_match, clause_rank, is_dbref, match_as_written, residual_cmp,
-    residual_key, type_codes,
+    build_stage_tree, canonical_match, clause_rank, match_as_written, on_path, path_and_pred,
+    residual_cmp, residual_key, type_codes,
 };
 pub use numeric::{format_double_g, format_double_spec};
 

@@ -22,6 +22,7 @@ pub(super) fn fill(
     options: &Document,
     stage: &Document,
     listed: &mut Document,
+    behind: Option<&Behind>,
 ) {
     let db = ctx.db_name.clone();
     if let Ok(facets) = stage.get_document("$facet") {
@@ -29,7 +30,71 @@ pub(super) fn fill(
     } else if let Ok(spec) = stage.get_document("$unionWith") {
         union_with(ctx, options, spec, listed, &db);
     } else if let Ok(spec) = stage.get_document("$lookup") {
-        lookup(ctx, target, input, options, spec, listed);
+        lookup(ctx, target, input, options, spec, listed, behind);
+    }
+}
+
+/// What the stages behind a `$lookup` whose matches an `$unwind` takes one by
+/// one made of it.
+pub(super) struct Behind {
+    /// The `$unwind` keeps a document that joined with none.
+    keeps: bool,
+    /// How many documents a `$limit` had it return, if one stopped it.
+    stopped: Option<i64>,
+    /// How often it was told that no more would be asked of it.
+    disposed: i64,
+}
+
+impl Behind {
+    /// What `after`, which returned `counts`, made of `stage` in front of it.
+    pub(super) fn of(stage: &Document, after: &[Document], counts: &[i64]) -> Option<Behind> {
+        let joined = stage.get_document("$lookup").ok()?.get_str("as").ok()?;
+        let ([first, after @ ..], [returned, counts @ ..]) = (after, counts) else {
+            return None;
+        };
+        let (path, keeps) = match first.get("$unwind")? {
+            Bson::String(path) => (path.as_str(), false),
+            Bson::Document(spec) => (
+                spec.get_str("path").ok()?,
+                spec.get_bool("preserveNullAndEmptyArrays").unwrap_or(false),
+            ),
+            _ => return None,
+        };
+        if path.strip_prefix('$') != Some(joined) {
+            return None;
+        }
+        let limit = after.iter().take_while(|s| super::streams(s)).count();
+        let stopped = after
+            .get(limit)
+            .and_then(|s| s.get("$limit"))
+            .and_then(crate::util::as_i64)
+            .is_some_and(|n| counts.get(limit).is_some_and(|got| *got >= n));
+        let groups = |s: &Document| {
+            ["$group", "$sortByCount", "$count", "$bucket", "$bucketAuto"]
+                .iter()
+                .any(|name| s.contains_key(name))
+        };
+        // A stage that groups disposes of its source once it has taken it
+        // all in; a `$facet` does, and so does each of its pipelines that
+        // groups (measured 8.2.11, 2026-12-29).
+        let disposed = after
+            .iter()
+            .find_map(|s| match s.get_document("$facet") {
+                Ok(facets) => {
+                    let each = facets
+                        .values()
+                        .filter_map(Bson::as_array)
+                        .filter(|p| p.iter().filter_map(Bson::as_document).any(groups));
+                    Some(1 + each.count() as i64)
+                }
+                Err(_) => groups(s).then_some(1),
+            })
+            .filter(|_| !stopped);
+        Some(Behind {
+            keeps,
+            stopped: stopped.then_some(*returned),
+            disposed: disposed.unwrap_or(0),
+        })
     }
 }
 
@@ -100,6 +165,13 @@ fn facet(
     // in front handed the `$facet`: nothing of theirs is pushed into the
     // query (a `$count` over a collection would be SBE's `$group`).
     let mut head = input.to_vec();
+    // The documents hold what all the facets read of them, and no more
+    // (measured 8.2.11, 2026-12-29).
+    let queried = |stage: &Document| ["$match", "$sort"].iter().any(|n| stage.contains_key(n));
+    if input.iter().all(queried) {
+        let facet = [doc! { "$facet": facets.clone() }];
+        head.extend(super::deps::projection(&facet).map(|p| doc! { "$project": p }));
+    }
     head.push(doc! { "$_internalInhibitOptimization": {} });
     for (field, sub) in facets {
         let Bson::Array(stages) = sub else {
@@ -223,6 +295,7 @@ fn lookup(
     options: &Document,
     spec: &Document,
     listed: &mut Document,
+    behind: Option<&Behind>,
 ) {
     // The equality form has no pipeline: the join's `$match` is all it runs.
     let no_pipeline = Vec::new();
@@ -264,10 +337,17 @@ fn lookup(
             .collect()
     } else if outer.is_empty() {
         Vec::new()
-    } else {
+    } else if caches(ctx, from, pipeline) {
         vec![None]
+    } else {
+        vec![None; outer.len()]
     };
+    let behind = behind.filter(|_| correlated || runs.len() > 1);
+    // The documents the join has made, where the next is asked for only
+    // once those are taken.
+    let mut made = 0;
     let mut examined = Examined::default();
+    let (mut nth, all) = (0, runs.len());
     for run in runs {
         let mut stages = pipeline.clone();
         let mut lets = Document::new();
@@ -318,7 +398,31 @@ fn lookup(
         let Some(stats) = stats else {
             return;
         };
+        let last = reply.get_array("stages").ok().and_then(|s| s.last());
+        let found = last
+            .and_then(Bson::as_document)
+            .unwrap_or(stats)
+            .get("nReturned")
+            .and_then(crate::util::as_i64)
+            .unwrap_or(0);
         examined.add(stats);
+        nth += 1;
+        let Some(behind) = behind else {
+            continue;
+        };
+        // An `$unwind` takes the matches one by one, and a `$limit` met
+        // leaves the documents after unjoined.
+        made += if behind.keeps { found.max(1) } else { found };
+        if behind.stopped.is_some_and(|n| made >= n) {
+            break;
+        }
+        // The last search is still open when the stage is told that no more
+        // is asked of it, and is counted then once more.
+        if nth == all {
+            for _ in 0..behind.disposed {
+                examined.add(stats);
+            }
+        }
     }
     listed.insert("totalDocsExamined", Bson::Int64(examined.docs));
     listed.insert("totalKeysExamined", Bson::Int64(examined.keys));
@@ -327,6 +431,19 @@ fn lookup(
         "indexesUsed",
         Bson::Array(examined.indexes.into_iter().map(Bson::String).collect()),
     );
+}
+
+/// Whether what `pipeline` finds in `from` first is small enough to be kept
+/// for every document after (`internalDocumentSourceLookupCacheSizeBytes`,
+/// 100 MB); else each reads it again.
+fn caches(ctx: &CommandContext, from: &str, pipeline: &[Bson]) -> bool {
+    let first = pipeline.first().and_then(Bson::as_document);
+    let whole = first.is_none_or(|s| s.contains_key("$sort"));
+    let size = || {
+        let sizes = ctx.storage().ok()?.collection_sizes(&ctx.db_name, from);
+        Some(sizes.ok()?.data_size)
+    };
+    !whole || size().is_none_or(|bytes| bytes <= 100 << 20)
 }
 
 /// What a `$lookup`'s reads examined, summed.

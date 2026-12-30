@@ -22,6 +22,59 @@ const LARGE: usize = 8 << 20;
 
 pub struct Allocator;
 
+/// C's allocation functions, for WiredTiger: glibc's keep most of what evicted
+/// pages leave. mimalloc's `override` feature defines C++'s as well, which
+/// the compressors' archive already has.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod c {
+    use std::ffi::{c_int, c_void};
+
+    macro_rules! mimalloc_as {
+        ($($mi:ident $c:ident($($a:ident: $t:ty),*) $(-> $r:ty)?;)*) => {
+            extern "C" { $(fn $mi($($a: $t),*) $(-> $r)?;)* }
+            $(
+                /// # Safety
+                /// As C's.
+                #[no_mangle]
+                unsafe extern "C" fn $c($($a: $t),*) $(-> $r)? {
+                    // SAFETY: the caller's.
+                    unsafe { $mi($($a),*) }
+                }
+            )*
+        };
+    }
+
+    // All that glibc's manual asks of a replacement.
+    mimalloc_as! {
+        mi_malloc malloc(size: usize) -> *mut c_void;
+        mi_calloc calloc(count: usize, size: usize) -> *mut c_void;
+        mi_realloc realloc(p: *mut c_void, size: usize) -> *mut c_void;
+        mi_free free(p: *mut c_void);
+        mi_malloc_usable_size malloc_usable_size(p: *const c_void) -> usize;
+        mi_posix_memalign posix_memalign(p: *mut *mut c_void, align: usize, size: usize) -> c_int;
+        mi_aligned_alloc aligned_alloc(align: usize, size: usize) -> *mut c_void;
+        mi_memalign memalign(align: usize, size: usize) -> *mut c_void;
+        mi_valloc valloc(size: usize) -> *mut c_void;
+        mi_pvalloc pvalloc(size: usize) -> *mut c_void;
+    }
+}
+
+/// Freed memory goes back to the host after about a fifth of a second, not
+/// ten: a commit or an eviction frees tens of MB that the next one takes
+/// from elsewhere, and a worker's limit counts both. Measured 2026-12-29
+/// with a 256 MB cache, on three `COPY` loads of 370 MB of rows, the most the
+/// process held: 630 MB, 850 with mimalloc's own delay and 780 with glibc's
+/// allocator for WiredTiger.
+pub(crate) fn give_back_soon() {
+    extern "C" {
+        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    /// `mi_option_purge_delay`, in milliseconds; an arena takes ten times it.
+    const PURGE_DELAY: std::ffi::c_int = 15;
+    // SAFETY: an option may be set at any time.
+    unsafe { mi_option_set(PURGE_DELAY, 20) };
+}
+
 /// Whether a block of this size is one of ours to map. The caller gives the
 /// same size back when it frees the block, so nothing need be remembered.
 fn large(size: usize, align: usize) -> bool {
@@ -167,6 +220,39 @@ mod tests {
             let zero = a.alloc_zeroed(of(LARGE));
             assert!((0..LARGE).all(|i| *zero.add(i) == 0));
             a.dealloc(zero, of(LARGE));
+        }
+    }
+
+    /// WiredTiger allocates with C's functions.
+    #[test]
+    fn what_c_code_frees_goes_back_to_the_host() {
+        extern "C" {
+            fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+            fn mi_is_in_heap_region(p: *const libc::c_void) -> bool;
+        }
+        let resident = || {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            statm.split(' ').nth(1).unwrap().parse::<usize>().unwrap() >> 8
+        };
+        unsafe {
+            assert_eq!(mi_option_get(15), 1000, "mimalloc's options moved");
+            give_back_soon();
+            assert_eq!(mi_option_get(15), 20);
+            let pages: Vec<usize> = (0..8000)
+                .map(|_| {
+                    let p = libc::malloc(32 << 10);
+                    assert!(mi_is_in_heap_region(p));
+                    p.cast::<u8>().write_bytes(1, 32 << 10);
+                    p as usize
+                })
+                .collect();
+            let full = resident();
+            // Another thread frees them, as eviction does.
+            std::thread::spawn(move || pages.iter().for_each(|p| libc::free(*p as *mut _)))
+                .join()
+                .unwrap();
+            crate::give_freed_memory_back();
+            assert!(resident() + 200 < full, "{} of {full} MB", resident());
         }
     }
 

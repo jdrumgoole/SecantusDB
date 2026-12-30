@@ -10,6 +10,8 @@ struct Watch {
     statm: File,
     /// The resident size, in pages, past which there is none left.
     limit: u64,
+    /// What it was given, in bytes.
+    given: u64,
     /// Return what is free inside the process to the host.
     give_back: fn(),
 }
@@ -38,19 +40,25 @@ pub fn watch(limit: u64, give_back: fn()) -> std::io::Result<()> {
     let _ = WATCH.set(Watch {
         statm,
         limit: now + limit / PAGE as u64,
+        given: limit,
         give_back,
     });
     Ok(())
 }
 
-/// Its second number.
+/// Its second number less its third, the pages of files, which the host takes
+/// back when it needs them.
 #[cfg(target_os = "linux")]
 fn resident(statm: &File) -> std::io::Result<u64> {
     let mut text = [0; 128];
     let n = std::os::unix::fs::FileExt::read_at(statm, &mut text, 0)?;
     std::str::from_utf8(&text[..n])
         .ok()
-        .and_then(|t| t.split_ascii_whitespace().nth(1)?.parse().ok())
+        .and_then(|t| {
+            let mut numbers = t.split_ascii_whitespace().skip(1).map(str::parse::<u64>);
+            let (all, files) = (numbers.next()?.ok()?, numbers.next()?.ok()?);
+            Some(all.saturating_sub(files))
+        })
         .ok_or_else(|| std::io::Error::other("/proc/self/statm says no size"))
 }
 
@@ -70,6 +78,21 @@ thread_local! {
     static CALLS: Cell<u32> = const { Cell::new(0) };
     static TOOK: Cell<usize> = const { Cell::new(0) };
     static REFUSED: Cell<bool> = const { Cell::new(false) };
+    static NEVER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, its thread is refused nothing: what it writes is the
+/// store's own record, which no statement can be told is missing.
+pub struct Unrefused(bool);
+
+pub fn unrefused() -> Unrefused {
+    Unrefused(NEVER.with(|n| n.replace(true)))
+}
+
+impl Drop for Unrefused {
+    fn drop(&mut self) {
+        NEVER.with(|n| n.set(self.0));
+    }
 }
 
 /// The process's allocator hands this thread `bytes`.
@@ -106,6 +129,12 @@ pub fn limited() -> bool {
     WATCH.get().is_some()
 }
 
+/// The limit [`watch`] was given, in bytes: what this process sizes its parts
+/// by, whatever its host has.
+pub fn given() -> Option<u64> {
+    WATCH.get().map(|w| w.given)
+}
+
 /// Whether the operation running on this thread may take `bytes` more, asked
 /// before it makes one value of a size that matters. If not, it must end.
 pub fn room_for(bytes: usize) -> bool {
@@ -113,7 +142,7 @@ pub fn room_for(bytes: usize) -> bool {
         return true;
     };
     let pages = (bytes / PAGE) as u64;
-    if watch.fits(pages) {
+    if watch.fits(pages) || NEVER.with(Cell::get) {
         return true;
     }
     // What an operation before this one freed may not have gone back yet.
@@ -123,6 +152,14 @@ pub fn room_for(bytes: usize) -> bool {
         REFUSED.with(|r| r.set(true));
     }
     fits
+}
+
+/// Whether a process with a limit has one part in `parts` of it left, asked
+/// by what can do without more: a `false` refuses nothing.
+pub fn spare(parts: u64) -> bool {
+    WATCH
+        .get()
+        .is_none_or(|w| resident(&w.statm).map_or(true, |now| now <= w.limit - w.limit / parts))
 }
 
 /// Whether an eighth of the limit, or less, is left: time for an operation
@@ -137,6 +174,11 @@ pub fn short() -> bool {
     }
     (watch.give_back)();
     !watch.fits(margin)
+}
+
+/// Whether memory was refused on this thread and nobody has yet taken it.
+pub fn refused() -> bool {
+    REFUSED.with(Cell::get)
 }
 
 /// Whether memory was refused on this thread since this was last asked: an
@@ -155,7 +197,9 @@ mod tests {
         // No other test of this crate makes a watch, and none holds this much.
         let limit = 512 << 20;
         assert!(!exhausted(), "nobody watches");
+        assert_eq!(given(), None);
         watch(limit, || {}).unwrap();
+        assert_eq!(given(), Some(limit));
         assert!(!exhausted());
         assert!(!room_for(limit as usize + PAGE) && take_refused() && !take_refused());
         let taken = vec![1_u8; limit as usize + (64 << 20)];
@@ -168,6 +212,12 @@ mod tests {
         assert!(!exhausted_often());
         took(TAKEN);
         assert!(exhausted_often() && !exhausted_often());
+        assert!(refused() && take_refused() && !refused());
+        {
+            let _all = unrefused();
+            assert!(!exhausted() && !refused());
+        }
+        assert!(exhausted());
         assert_eq!(taken[taken.len() - 1], 1);
         drop(taken);
         assert!(!exhausted());

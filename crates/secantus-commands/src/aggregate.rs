@@ -51,15 +51,12 @@
 //! and the lifted-`$match` fetch (COLLSCAN-forced); a collation the engine can't
 //! reproduce (non-ASCII / numericOrdering) surfaces as `BadValue`.
 
-use crate::util::ReplyOk;
 use bson::{doc, Bson, Document};
 use secantus_core::vars::Vars;
 
 use crate::argtypes;
 use crate::find::split_docs_into_cursor_checked;
-use crate::util::{
-    as_i64, bool_field, command_error, decode_docs, decode_docs_minimal, encode_docs,
-};
+use crate::util::{as_i64, bool_field, command_error, decode_docs, decode_docs_minimal};
 use crate::{CommandContext, CommandError, HandlerResult, DEFAULT_BATCH_SIZE};
 use secantus_core::collation::Collation;
 use secantus_core::fallback::Fallback;
@@ -799,6 +796,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut read_pipeline: Vec<Bson> = Vec::new();
     // Whether the leading `$sort` blocks, for the pipeline run below.
     let mut leading_guard: Option<secantus_core::aggregate::LeadingSort> = None;
+    // The same for a pipeline that pulls its input, and that input, kept for
+    // one whose stages can make several documents of one.
+    let mut led = None;
+    let mut raw_input = None;
     // The pipeline's front runs in mongod's slot-based engine (RM-355).
     let mut sbe_front = false;
     // The pipeline's last stage reads what mongod's slot-based engine
@@ -1574,6 +1575,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         }
                         (input, _) => input,
                     };
+                    // The documents are in its order.
+                    led = Some((false, sbe_read));
                     leading_guard = Some(
                         secantus_core::aggregate::leading_sort(
                             if read_pipeline
@@ -1605,6 +1608,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                             },
                         ),
                     };
+                    led = Some((blocking, sbe_read));
                     leading_guard =
                         Some(secantus_core::aggregate::leading_sort(blocking, sbe_read));
                 }
@@ -1681,6 +1685,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // (tasks/rust-phase6-streaming-agg-scoping.md, 6a). Any shape
                 // the collector can't bound falls back to a full decode.
                 let group_fields = secantus_core::pipeline_prefix_fields(&remaining);
+                if remaining.iter().any(crate::pipe::multiplies)
+                    && !(metas.record_id || metas.index_key)
+                {
+                    raw_input = Some(reduced.clone());
+                }
                 let mut input = match group_fields {
                     Some(fields) => decode_docs_minimal(reduced, &fields)?,
                     None => decode_docs(reduced)?,
@@ -1786,6 +1795,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             (stops && places.len() == many.len())
                 .then(|| secantus_core::passed::watch(start, places, Vec::new()))
         });
+    // Once the stages make too much of their input to hold, they are given it
+    // a part at a time.
+    let limit = raw_input
+        .is_some()
+        .then(|| secantus_core::memlimit::limit_made(crate::explain::stream::LARGE));
     let result = run_segmented(
         input,
         &working_pipeline,
@@ -1796,8 +1810,29 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         collation.as_ref(),
         doc,
         client_metadata.as_ref(),
-    )
-    .map_err(|mut e| {
+    );
+    let hit = limit.as_ref().is_some_and(|limit| limit.hit());
+    drop(limit);
+    if let (Err(_), true, Some(docs)) = (&result, hit, raw_input) {
+        return crate::pipe::open_held(
+            ctx,
+            crate::pipe::Expanded {
+                command: doc,
+                ns: &ns,
+                coll: index_stats_base
+                    .as_deref()
+                    .or(coll.as_deref())
+                    .unwrap_or_default(),
+                vars: vars.clone(),
+                collation: collation.clone(),
+                docs,
+                stages: &working_pipeline,
+                leading: led,
+                batch_size,
+            },
+        );
+    }
+    let result = result.map_err(|mut e| {
         // A `$out` / `$merge` refused by a user write block is the
         // executor's error, as on mongod (8.2.11), and so is a measurement
         // that no column holds (8.2.12).
@@ -4670,7 +4705,7 @@ fn validate_set_window_fields(stage: &str, spec: Option<&Bson>) -> Result<(), Co
 }
 
 /// The stage operator name (the single key of a stage document), or `""`.
-fn stage_name(stage: &Bson) -> &str {
+pub(crate) fn stage_name(stage: &Bson) -> &str {
     stage
         .as_document()
         .and_then(|d| d.keys().next())
@@ -4710,6 +4745,17 @@ pub(crate) fn run_segmented(
     )
 }
 
+thread_local! {
+    /// Set by [`unwound_next`].
+    static UNWOUND_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The caller's next [`run_segmented`] ends with a `$lookup` whose matches
+/// the stage behind it, an `$unwind`, takes apart.
+pub(crate) fn unwound_next() {
+    UNWOUND_NEXT.with(|n| n.set(true));
+}
+
 /// [`run_segmented`], for stages whose documents go on to the stages
 /// `later`, which decide what is kept of each.
 #[allow(clippy::too_many_arguments)]
@@ -4732,7 +4778,21 @@ pub(crate) fn run_segmented_ahead(
     let ns = COMMAND_NS
         .with(|n| n.borrow().clone())
         .unwrap_or_else(|| format!("{db}.{}", coll.unwrap_or("")));
+    let unwound_next = UNWOUND_NEXT.with(|n| n.replace(false));
     let _constant_vars = secantus_core::expr_rewrite::constant_vars(vars);
+    // The target of the stage that writes is made ready first, as mongod does.
+    let place = crate::agg_write::Place {
+        db,
+        coll,
+        vars,
+        storage,
+        collation,
+        bypass: bool_field(cmd_doc, "bypassDocumentValidation", false),
+    };
+    let mut writer = match pipeline.last() {
+        Some(last) => crate::agg_write::Writer::of(last, place)?,
+        None => None,
+    };
     let mut docs = input;
     // The storage of each document in `docs`, when the run of stages that
     // made them kept it (a `$unionWith` hands it on).
@@ -4743,8 +4803,9 @@ pub(crate) fn run_segmented_ahead(
         .then(secantus_core::aggregate::keep_left_stores);
     let mut buffer: Vec<Bson> = Vec::new();
     // Whether the stage now at is one the slot-based engine runs, as the
-    // markers [`secantus_core::sbe::mark`] put in the pipeline say.
-    let mut in_sbe = false;
+    // markers [`secantus_core::sbe::mark`] put in the pipeline say, or the
+    // caller that took them out.
+    let mut in_sbe = secantus_core::sbe::active();
     // The stages a `$lookup` ran as it went.
     let mut ran = 0usize;
     for (at, stage) in pipeline.iter().enumerate() {
@@ -4858,8 +4919,15 @@ pub(crate) fn run_segmented_ahead(
             {
                 continue;
             }
+            if let Some(mut writer) = matches!(name, "$out" | "$merge")
+                .then(|| writer.take())
+                .flatten()
+            {
+                writer.add(docs)?;
+                writer.finish()?;
+                return Ok(Vec::new());
+            }
             let spec = stage.as_document().and_then(|d| d.get(name)).cloned();
-            let bypass = bool_field(cmd_doc, "bypassDocumentValidation", false);
             // A `$facet`'s sub-pipelines run behind the stages ahead of it
             // (RM-1080).
             let _ahead =
@@ -4887,6 +4955,13 @@ pub(crate) fn run_segmented_ahead(
             let can_go = name == "$lookup"
                 && behind > 0
                 && (!counted_as_built || secantus_core::process_memory::limited());
+            let _held = (name == "$lookup").then(|| {
+                let unwound = crate::pipe::unwound_join(pipeline, at).is_some()
+                    || at + 1 == pipeline.len() && unwound_next;
+                let held =
+                    !unwound && !(in_sbe && passes_by_hash(storage, db, spec.as_ref(), collation));
+                secantus_core::memlimit::joins_held(held)
+            });
             let mut onward = Onward {
                 run: can_go.then(|| {
                     let stages = &pipeline[at + 1..=at + behind];
@@ -4901,6 +4976,8 @@ pub(crate) fn run_segmented_ahead(
                     }) as OnwardRun<'_>
                 }),
                 went: false,
+                opens: false,
+                opened: None,
             };
             secantus_core::aggregate::set_left_stores(None);
             docs = apply_storage_stage(
@@ -4912,7 +4989,6 @@ pub(crate) fn run_segmented_ahead(
                 vars,
                 storage,
                 collation,
-                bypass,
                 &mut onward,
             )?;
             if onward.went {
@@ -5265,7 +5341,7 @@ fn nested_stage_problem(pipeline: &[Bson]) -> Option<CommandError> {
 /// A `$facet` spec's pipelines, in order, once the whole spec has the shape
 /// mongod reads before it parses any of them: a non-empty object (40169),
 /// each value an array (40170) of objects (40171, which names the element).
-fn facet_pipelines(spec: Option<&Bson>) -> Result<Vec<(&str, &[Bson])>, CommandError> {
+pub(crate) fn facet_pipelines(spec: Option<&Bson>) -> Result<Vec<(&str, &[Bson])>, CommandError> {
     let s = spec
         .and_then(Bson::as_document)
         .filter(|d| !d.is_empty())
@@ -5325,7 +5401,7 @@ fn facet_pipelines(spec: Option<&Bson>) -> Result<Vec<(&str, &[Bson])>, CommandE
 /// catalog of its own, another `$facet`, or a `$documents` -- named as
 /// itself, or as "inside of" the `$lookup` / `$unionWith` that holds it,
 /// however deep (RM-530, [`source_holder`]).
-fn facet_pipeline_problem(stages: &[Bson]) -> Option<CommandError> {
+pub(crate) fn facet_pipeline_problem(stages: &[Bson]) -> Option<CommandError> {
     stages.iter().find_map(|stage| {
         let name = stage_name(stage);
         let found = match name {
@@ -5525,7 +5601,7 @@ impl Drop for InCommand {
 /// mongod's two wrappers for an error raised inside a pipeline: a
 /// constant-folded expression fails at optimization time and says so, while a
 /// document-dependent one fails per document under the executor prefix.
-fn wrap_pipeline_error(errmsg: String, folded: bool, ns: Option<&str>) -> String {
+pub(crate) fn wrap_pipeline_error(errmsg: String, folded: bool, ns: Option<&str>) -> String {
     if folded {
         return format!("Failed to optimize pipeline :: caused by :: {errmsg}");
     }
@@ -5538,7 +5614,7 @@ fn wrap_pipeline_error(errmsg: String, folded: bool, ns: Option<&str>) -> String
     }
 }
 
-fn bad_value(msg: impl Into<String>) -> CommandError {
+pub(crate) fn bad_value(msg: impl Into<String>) -> CommandError {
     CommandError::new(2, "BadValue", msg)
 }
 
@@ -5552,7 +5628,7 @@ pub(crate) fn budgets_of(ctx: &CommandContext) -> secantus_core::memlimit::Budge
 
 /// What a storage-backed stage meets as it runs, a memory budget it cannot
 /// spill among them (RM-211): mongod's error, under the executor prefix of the command running it.
-fn budget_error(f: secantus_core::fallback::Fallback) -> CommandError {
+pub(crate) fn budget_error(f: secantus_core::fallback::Fallback) -> CommandError {
     let Some((code, msg)) = f.as_mongo() else {
         return bad_value("aggregation memory budget exceeded");
     };
@@ -5580,9 +5656,16 @@ struct Onward<'a> {
     run: Option<OnwardRun<'a>>,
     /// The stages behind have run, on every document.
     went: bool,
+    /// The caller reads what is joined itself ([`open_lookup`]).
+    opens: bool,
+    opened: Option<crate::pipe::Nested>,
 }
 
 const HANDED_ON: usize = 16 << 20;
+
+/// What the stages of a `$lookup`'s pipeline may make of the documents they
+/// are given before they pull them instead.
+const HELD_AT_ONCE: usize = 32 << 20;
 
 /// What a `$lookup` makes, handed on as it grows.
 struct Joins<'a, 'b> {
@@ -5610,11 +5693,15 @@ impl<'a, 'b> Joins<'a, 'b> {
         joined: Vec<Document>,
         bytes: usize,
     ) -> Result<(), CommandError> {
+        let joined_docs = joined.len();
         let joined = Bson::Array(joined.into_iter().map(Bson::Document).collect());
         set_field_path(&mut doc, as_field, joined);
         self.held.push(doc);
         self.bytes += bytes;
-        JOINED.with(|j| j.set(j.get() + bytes));
+        // A document held takes more than its bytes.
+        let held = bytes + joined_docs * 256;
+        add_joined(held);
+        secantus_core::memlimit::made(held).map_err(budget_error)?;
         if self.bytes > HANDED_ON {
             if let Some(run) = self.onward.run.as_mut() {
                 self.onward.went = true;
@@ -5646,6 +5733,148 @@ struct Pools {
     /// The results that are the same for every outer document, by the
     /// `$lookup`'s argument ([`Same`]).
     same: std::collections::HashMap<Vec<u8>, Joined>,
+    /// Where each value of a `foreignField` is in a collection held
+    /// ([`JoinIndex`]).
+    indexes: std::collections::HashMap<(String, String, String), std::rc::Rc<JoinIndex>>,
+}
+
+/// Where a foreign collection held for a join has each value of its
+/// `foreignField`, as mongod's hash join has them: what an outer document can
+/// match, for [`lookup_joined`] to look at instead of every document.
+#[derive(Default)]
+pub(crate) struct JoinIndex {
+    places: std::collections::HashMap<Vec<u8>, Vec<u32>>,
+    /// The documents whose value only a comparison can tell.
+    others: Vec<u32>,
+}
+
+/// Fewer documents than this are compared one by one.
+const INDEXED_FROM: usize = 64;
+
+impl JoinIndex {
+    /// The index of `foreign` by `field`, kept while the pools are; `None`
+    /// when `outer` documents are too few to be worth one.
+    pub(crate) fn of(
+        (db, from): (&str, &str),
+        foreign: &[Document],
+        field: &str,
+        outer: usize,
+        collation: Option<&Collation>,
+    ) -> Option<std::rc::Rc<JoinIndex>> {
+        if foreign.len() < INDEXED_FROM || collation.is_some() {
+            return None;
+        }
+        let key = (db.to_string(), from.to_string(), field.to_string());
+        let kept = POOLS.with(|p| Some(p.borrow().as_ref()?.indexes.get(&key).cloned()));
+        if let Some(Some(index)) = kept {
+            return Some(index);
+        }
+        if kept.is_none() && outer < 4 {
+            return None;
+        }
+        let mut index = JoinIndex::default();
+        for (at, doc) in (0u32..).zip(foreign) {
+            let keys = match plain_value(doc, field) {
+                None => None,
+                Some(None) => Some(vec![join_key(&Bson::Null)]),
+                Some(Some(Bson::Array(items))) => Some(items.iter().map(join_key).collect()),
+                Some(Some(v)) => Some(vec![join_key(v)]),
+            };
+            match keys.and_then(|keys| keys.into_iter().collect::<Option<Vec<_>>>()) {
+                None => index.others.push(at),
+                Some(keys) => {
+                    for key in keys {
+                        let places = index.places.entry(key).or_default();
+                        if places.last() != Some(&at) {
+                            places.push(at);
+                        }
+                    }
+                }
+            }
+        }
+        let index = std::rc::Rc::new(index);
+        POOLS.with(|p| {
+            if let Some(pools) = p.borrow_mut().as_mut() {
+                pools.indexes.insert(key, index.clone());
+            }
+        });
+        Some(index)
+    }
+
+    /// The places of the documents that have one of `values`, a missing one
+    /// counted as null, and of those only a comparison can tell; `None`: any
+    /// can.
+    pub(crate) fn all<'a>(
+        &self,
+        values: impl Iterator<Item = &'a Bson>,
+    ) -> Option<(Vec<u32>, &[u32])> {
+        let mut sure = Vec::new();
+        for value in values {
+            if let Some(found) = self.places.get(&join_key(value)?) {
+                sure.extend_from_slice(found);
+            }
+        }
+        Some((sure, &self.others))
+    }
+
+    /// The places of the documents that can match `doc` by its
+    /// `local_field`, in order; `None`: any can.
+    fn places(&self, doc: &Document, local_field: &str) -> Option<Vec<u32>> {
+        let mut values = secantus_core::all_values_at_path(doc, local_field);
+        if values.is_empty() {
+            values.push(&Bson::Null);
+        }
+        let mut places = self.others.clone();
+        for value in values {
+            if let Some(found) = self.places.get(&join_key(value)?) {
+                places.extend_from_slice(found);
+            }
+        }
+        places.sort_unstable();
+        places.dedup();
+        Some(places)
+    }
+}
+
+/// The value at `path` through documents alone, `Some(None)` where there is
+/// none; `None` when an array is on the way.
+fn plain_value<'a>(doc: &'a Document, path: &str) -> Option<Option<&'a Bson>> {
+    match path.split_once('.') {
+        None => Some(doc.get(path)),
+        Some((head, rest)) => match doc.get(head) {
+            Some(Bson::Document(d)) => plain_value(d, rest),
+            Some(Bson::Array(_)) => None,
+            _ => Some(None),
+        },
+    }
+}
+
+/// The same bytes for values that compare equal, and other bytes for the
+/// rest; `None` for a kind that is compared instead.
+fn join_key(v: &Bson) -> Option<Vec<u8>> {
+    let tagged = |tag: u8, bytes: &[u8]| {
+        let mut key = Vec::with_capacity(1 + bytes.len());
+        key.push(tag);
+        key.extend_from_slice(bytes);
+        Some(key)
+    };
+    let whole = |n: i64| tagged(1, &n.to_le_bytes());
+    match v {
+        Bson::Null => tagged(0, &[]),
+        Bson::Int32(n) => whole(i64::from(*n)),
+        Bson::Int64(n) => whole(*n),
+        Bson::Double(d) if d.is_nan() => None,
+        // 2^63 is the first past the range.
+        Bson::Double(d) if d.fract() == 0.0 && *d >= -(2f64.powi(63)) && *d < 2f64.powi(63) => {
+            whole(*d as i64)
+        }
+        Bson::Double(d) => tagged(2, &d.to_bits().to_le_bytes()),
+        Bson::String(s) => tagged(3, s.as_bytes()),
+        Bson::ObjectId(id) => tagged(4, &id.bytes()),
+        Bson::Boolean(b) => tagged(5, &[u8::from(*b)]),
+        Bson::DateTime(t) => tagged(6, &t.timestamp_millis().to_le_bytes()),
+        _ => None,
+    }
 }
 
 thread_local! {
@@ -5655,6 +5884,11 @@ thread_local! {
     /// The collections `$lookup`s on this thread have read whole, while
     /// something keeps them ([`keep_pools`]).
     static POOLS: std::cell::RefCell<Option<Pools>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The stages joined `bytes` more to their documents ([`take_joined`]).
+pub(crate) fn add_joined(bytes: usize) {
+    JOINED.with(|j| j.set(j.get() + bytes));
 }
 
 /// The bytes joined on this thread since this was last asked.
@@ -5689,7 +5923,7 @@ fn first_read(db: &str, from: &str, as_field: &str) -> bool {
 }
 
 /// Every document of `from`, read once while the pools are kept.
-fn pool_of(
+pub(crate) fn pool_of(
     storage: &dyn crate::storage::Storage,
     db: &str,
     from: &str,
@@ -5901,6 +6135,66 @@ impl Same {
     }
 }
 
+/// `outer`, and what the `$lookup` of `spec` joins to it, to be read as it is
+/// asked for.
+pub(crate) fn open_lookup(
+    spec: &Bson,
+    outer: Document,
+    db: &str,
+    vars: &Vars,
+    storage: &dyn crate::storage::Storage,
+    collation: Option<&Collation>,
+) -> Result<(Document, crate::pipe::Nested), CommandError> {
+    let mut onward = Onward {
+        run: None,
+        went: false,
+        opens: true,
+        opened: None,
+    };
+    let mut docs = apply_lookup(
+        Some(spec),
+        vec![outer],
+        db,
+        vars,
+        storage,
+        collation,
+        &mut onward,
+    )?;
+    match (docs.pop(), onward.opened) {
+        (Some(doc), Some(nested)) => Ok((doc, nested)),
+        _ => Err(bad_value("$lookup has no collection to read")),
+    }
+}
+
+/// While this lives, the stages that run are a `$lookup`'s.
+pub(crate) fn in_lookup() -> impl Drop {
+    InSubPipeline::enter(SubPipeline::Lookup)
+}
+
+/// Whether the join by `spec` could make an array past mongod's limit, but
+/// that it is by hash, which has none.
+fn passes_by_hash(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    spec: Option<&Bson>,
+    collation: Option<&Collation>,
+) -> bool {
+    let Some(Bson::Document(spec)) = spec else {
+        return false;
+    };
+    let Ok(sizes) = spec
+        .get_str("from")
+        .map(|c| storage.collection_sizes(db, c))
+    else {
+        return false;
+    };
+    let most = secantus_core::memlimit::budgets().lookup / 2;
+    // Without the disk to spill to it is by nested loops.
+    secantus_core::memlimit::disk_allowed()
+        && sizes.is_ok_and(|s| usize::try_from(s.data_size).is_ok_and(|n| n > most))
+        && crate::explain::joins_by_hash(storage, db, spec, collation)
+}
+
 /// The documents a `$lookup` joins to one outer document, held to mongod's
 /// 100 MiB for one result (RM-211). Answers what they come to.
 fn lookup_budget(joined: &[Document], from: &str) -> Result<usize, CommandError> {
@@ -5922,7 +6216,6 @@ fn apply_storage_stage(
     vars: &Vars,
     storage: &dyn crate::storage::Storage,
     collation: Option<&Collation>,
-    bypass_validation: bool,
     onward: &mut Onward<'_>,
 ) -> Result<Vec<Document>, CommandError> {
     if let (Some(spec), Some(first)) = (spec, docs.first()) {
@@ -5989,7 +6282,7 @@ fn apply_storage_stage(
             }
             apply_lookup(spec, docs, db, vars, storage, collation, onward)
         }
-        "$graphLookup" => apply_graph_lookup(spec, docs, db, vars, storage),
+        "$graphLookup" => crate::graph_lookup::apply(spec, docs, db, vars, storage, collation),
         "$facet" => apply_facet(spec, docs, db, coll, vars, storage, collation),
         "$sample" => apply_sample(spec, docs),
         "$collStats" => apply_coll_stats(spec, db, coll, storage),
@@ -5999,37 +6292,6 @@ fn apply_storage_stage(
         crate::ts_buckets::BUCKETS_STAGE => {
             let name = spec.and_then(Bson::as_str).unwrap_or_default();
             crate::ts_buckets::of_collection(storage, db, name)
-        }
-        // A document the target's validator refuses is reported under the
-        // SOURCE namespace's executor prefix, as mongod reports it.
-        "$out" | "$merge" => {
-            // `$merge` puts its own write errors under the prefix.
-            if name == "$merge" {
-                return apply_merge(
-                    spec,
-                    docs,
-                    db,
-                    coll,
-                    vars,
-                    storage,
-                    collation,
-                    bypass_validation,
-                );
-            }
-            apply_out(spec, docs, db, storage, bypass_validation).map_err(|mut e| {
-                if matches!(
-                    e.code,
-                    15 | 121 | 166 | 7406103 | 7268700 | 11000 | 17152 | 20 | 52 | 53
-                ) && !e.errmsg.starts_with("Collection names cannot start")
-                    // A measurement with no time field is the executor's
-                    // error on mongod 8.2.11 (RM-718).
-                    || (e.code == 2 && e.errmsg.starts_with("time-series insert failed"))
-                {
-                    let ns = format!("{db}.{}", coll.unwrap_or(""));
-                    e.errmsg = wrap_pipeline_error(e.errmsg, false, Some(&ns));
-                }
-                e
-            })
         }
         "$geoNear" => apply_geo_near(spec, docs, db, coll, vars, storage),
         "$unionWith" => apply_union_with(spec, docs, db, vars, storage, collation),
@@ -6233,7 +6495,7 @@ fn apply_lookup(
             };
             let mut made = run(Vec::new(), source)?;
             if let (Some(lf), Some(ff)) = (local_field, foreign_field) {
-                made = lookup_joined(&made, &lookup_filter(&doc, lf, ff), collation)?;
+                made = lookup_joined(&made, None, &lookup_filter(&doc, lf, ff), collation)?;
             }
             let joined = run(made, rest)?;
             let bytes = lookup_budget(&joined, COLLECTIONLESS_COLL)?;
@@ -6300,17 +6562,22 @@ fn apply_lookup(
         }
     }
 
-    let query_each = !docs.is_empty() && too_large_to_pool(storage, db, from)?;
+    let query_each = !docs.is_empty() && (onward.opens || too_large_to_pool(storage, db, from)?);
     // What `sub` makes of the documents of `from` that match `filter`, read
     // as it pulls them, and what they come to.
+    let open = |filter: &Document, sub: &[Bson], sub_vars: &Vars| {
+        crate::pipe::Nested::open(storage, (db, from), filter, sub, sub_vars, collation)
+    };
     let read_each = |filter: &Document, sub: &[Bson], sub_vars: &Vars, trial: bool| {
-        let mut nested =
-            crate::pipe::Nested::open(storage, (db, from), filter, sub, sub_vars, collation)?;
+        let mut nested = open(filter, sub, sub_vars)?;
         nested.trial = trial;
         let _sub = InSubPipeline::enter(SubPipeline::Lookup);
         let (mut joined, mut bytes) = (Vec::new(), 0);
         while let Some(docs) = nested.next(storage)? {
             for doc in docs {
+                // Before mongod's own limit, which one an `$unwind` takes
+                // apart has not.
+                secantus_core::memlimit::made_fits(bytes).map_err(budget_error)?;
                 secantus_core::memlimit::lookup_add(&mut bytes, joined.len(), &doc, from)
                     .map_err(budget_error)?;
                 joined.push(doc);
@@ -6324,6 +6591,11 @@ fn apply_lookup(
     if sub_pipeline.is_none() {
         if let (Some(lf), Some(ff)) = (local_field, foreign_field) {
             if query_each || foreign_field_has_leading_index(storage, db, from, ff)? {
+                if let (true, Some(doc)) = (onward.opens, docs.first()) {
+                    let filter = lookup_filter(doc, lf, ff);
+                    onward.opened = Some(open(&filter, &[], vars)?);
+                    return Ok(docs);
+                }
                 let mut out = Joins::new(onward);
                 for doc in docs {
                     let filter = lookup_filter(&doc, lf, ff);
@@ -6410,6 +6682,11 @@ fn apply_lookup(
         None => pool_of(storage, db, from, collation)?,
     };
 
+    let index = foreign_field
+        .filter(|_| local_field.is_some())
+        .and_then(|ff| JoinIndex::of((db, from), &foreign, ff, docs.len(), collation));
+    let at = |doc: &Document, lf: &str| index.as_ref().and_then(|index| index.places(doc, lf));
+
     // A pipeline that reads nothing of the outer document, and nothing at
     // random, answers the same for each: mongod keeps its result.
     let once = (local_field.is_none() || foreign_field.is_none())
@@ -6418,6 +6695,18 @@ fn apply_lookup(
     let mut same = once.then(|| Same::of(spec));
     let mut sorts: Option<Option<SubSort>> = None;
     let mut tried = Tried::of(storage, db, spec, sub_pipeline.map(|v| &**v));
+    let each_filter = |doc: &Document| match (local_field, foreign_field) {
+        (Some(lf), Some(ff)) => lookup_filter(doc, lf, ff),
+        _ => Document::new(),
+    };
+    if let (true, Some(doc), Some(sub)) = (onward.opens, docs.first(), sub_pipeline) {
+        if searched_rest.is_none() {
+            let mut nested = open(&each_filter(doc), sub, &bind(doc)?)?;
+            nested.trial = tried.trial();
+            onward.opened = Some(nested);
+            return Ok(docs);
+        }
+    }
     let mut out = Joins::new(onward);
     for doc in docs {
         if let Some((joined, bytes)) = same.as_ref().and_then(Same::kept) {
@@ -6426,10 +6715,7 @@ fn apply_lookup(
             continue;
         }
         if let (true, Some(sub)) = (query_each, sub_pipeline) {
-            let filter = match (local_field, foreign_field) {
-                (Some(lf), Some(ff)) => lookup_filter(&doc, lf, ff),
-                _ => Document::new(),
-            };
+            let filter = each_filter(&doc);
             let (joined, bytes) = read_each(&filter, sub, &bind(&doc)?, tried.trial())?;
             tried.runs += 1;
             if let Some(same) = same.as_mut() {
@@ -6445,17 +6731,22 @@ fn apply_lookup(
             // pipeline over them.
             let sub_vars = bind(&doc)?;
             let candidates: Vec<Document> = match (local_field, foreign_field) {
-                (Some(lf), Some(ff)) => {
-                    lookup_joined(&foreign, &lookup_filter(&doc, lf, ff), collation)?
-                }
+                (Some(lf), Some(ff)) => lookup_joined(
+                    &foreign,
+                    at(&doc, lf),
+                    &lookup_filter(&doc, lf, ff),
+                    collation,
+                )?,
                 _ => secantus_core::aggregate::copied(&foreign)?,
             };
             let _sub = InSubPipeline::enter(SubPipeline::Lookup);
             let sort = sorts.get_or_insert_with(|| SubSort::of(storage, db, from, sub, collation));
             let names = (db, from);
-            let _trial = secantus_core::sorter::on_trial(tried.trial());
+            let trial = tried.trial();
+            let _trial = secantus_core::sorter::on_trial(trial);
             tried.runs += 1;
-            run_sub(
+            let limit = secantus_core::memlimit::limit_made(HELD_AT_ONCE);
+            let ran = run_sub(
                 candidates,
                 sub,
                 sort.as_ref(),
@@ -6463,14 +6754,34 @@ fn apply_lookup(
                 &sub_vars,
                 storage,
                 collation,
-            )?
+            );
+            let hit = limit.hit();
+            drop(limit);
+            match ran {
+                // Its stages are given what they make a part at a time.
+                Err(_) if hit && searched_rest.is_none() => {
+                    let filter = each_filter(&doc);
+                    let (joined, bytes) = read_each(&filter, sub, &sub_vars, trial)?;
+                    if let Some(same) = same.as_mut() {
+                        same.keep(&joined, bytes)?;
+                    }
+                    out.push(doc, as_field, joined, bytes)?;
+                    continue;
+                }
+                ran => ran?,
+            }
         } else {
             // Simple form: localField == foreignField (array-aware).
             let lf = local_field
                 .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
             let ff = foreign_field
                 .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
-            lookup_joined(&foreign, &lookup_filter(&doc, lf, ff), collation)?
+            lookup_joined(
+                &foreign,
+                at(&doc, lf),
+                &lookup_filter(&doc, lf, ff),
+                collation,
+            )?
         };
         let bytes = lookup_budget(&joined, from)?;
         if let Some(same) = same.as_mut() {
@@ -6505,110 +6816,6 @@ fn foreign_field_has_leading_index(
         }
     }
     Ok(false)
-}
-
-/// `$graphLookup` — recursive graph traversal of a foreign collection. Mirrors
-/// `aggregate._stage_graph_lookup`: for each input doc, evaluate `startWith`,
-/// then breadth-first walk the foreign collection matching `connectFromField`
-/// (the value to chase) against `connectToField`, collecting matched docs into
-/// `as`. `maxDepth` (default 100, matching mongod) bounds recursion; `depthField`
-/// (when set) records the BFS depth as a `NumberLong`; `restrictSearchWithMatch`
-/// (a query filter) limits which docs are traversed. We materialise the foreign
-/// collection and walk it in Rust — correctness-identical to the Python path.
-fn apply_graph_lookup(
-    spec: Option<&Bson>,
-    docs: Vec<Document>,
-    db: &str,
-    vars: &Vars,
-    storage: &dyn crate::storage::Storage,
-) -> Result<Vec<Document>, CommandError> {
-    let spec = spec
-        .and_then(Bson::as_document)
-        .ok_or_else(|| bad_value("$graphLookup requires a document spec"))?;
-    let strs_err =
-        || bad_value("$graphLookup requires from/connectFromField/connectToField/as as strings");
-    let from = spec.get_str("from").map_err(|_| strs_err())?;
-    let connect_from = spec.get_str("connectFromField").map_err(|_| strs_err())?;
-    let connect_to = spec.get_str("connectToField").map_err(|_| strs_err())?;
-    let as_field = spec.get_str("as").map_err(|_| strs_err())?;
-    let start_with = spec
-        .get("startWith")
-        .ok_or_else(|| bad_value("$graphLookup requires 'startWith'"))?;
-    // Default maxDepth=100 (mongod's behaviour) so a self-referencing collection
-    // can't blow the frontier up to O(N^2).
-    let max_depth: i64 = match spec.get("maxDepth") {
-        None => 100,
-        Some(b) => as_i64(b).ok_or_else(|| bad_value("$graphLookup maxDepth must be numeric"))?,
-    };
-    let depth_field = spec.get_str("depthField").ok();
-    let restrict = spec
-        .get("restrictSearchWithMatch")
-        .and_then(Bson::as_document);
-
-    // Each walk queries the foreign collection for `connectToField` equal to
-    // the values it chases, within `restrictSearchWithMatch`.
-    if let Some(first) = docs.first() {
-        if let Ok(seed) = secantus_core::expressions::evaluate(first, start_with, vars) {
-            let wanted = match seed {
-                Bson::Array(values) => doc! { connect_to: { "$in": values } },
-                value => doc! { connect_to: value },
-            };
-            let filter = match restrict.filter(|r| !r.is_empty()) {
-                Some(r) => doc! { "$and": [wanted, r.clone()] },
-                None => wanted,
-            };
-            crate::notablescan::check_foreign(
-                storage,
-                db,
-                &crate::notablescan::Read {
-                    coll: from,
-                    filter: &filter,
-                    sort: None,
-                    hint: None,
-                    collation: None,
-                    shown: Default::default(),
-                },
-            )?;
-        }
-    }
-    let foreign: Vec<Document> = collection_documents(storage, db, from, &Document::new(), None)?;
-
-    let mut out = Vec::with_capacity(docs.len());
-    let mut searches = GraphSearches::default();
-    for doc in docs {
-        let seed = secantus_core::expressions::evaluate(&doc, start_with, vars)
-            .map_err(|_| bad_value("$graphLookup startWith expression not supported"))?;
-        // mongod counts an access of `from` for each search it makes.
-        for _ in 0..searches.walk(
-            &foreign,
-            &seed,
-            connect_from,
-            connect_to,
-            max_depth,
-            restrict,
-            vars,
-        ) {
-            drop(crate::topstats::read(db, from));
-        }
-        let walked = graph_walk(
-            &foreign,
-            &seed,
-            connect_from,
-            connect_to,
-            max_depth,
-            depth_field,
-            restrict,
-            vars,
-        )?;
-        let mut new = doc;
-        set_field_path(
-            &mut new,
-            as_field,
-            Bson::Array(walked.into_iter().map(Bson::Document).collect()),
-        );
-        out.push(new);
-    }
-    Ok(out)
 }
 
 /// `$facet` at the command layer: run each named sub-pipeline through
@@ -6890,177 +7097,6 @@ pub(crate) fn open_union(
     Ok(Union::Held(foreign))
 }
 
-/// BFS over `foreign` from `seed`, chasing `connect_from` → `connect_to`.
-/// Dedups by `_id` (a doc is collected at most once, at its shallowest depth).
-/// The searches mongod 8.2.11's `$graphLookup` makes of its `from`
-/// collection (`DocumentSourceGraphLookUp::performSearch`): a walk goes a
-/// depth at a time, and each depth queries, in one search, the values of its
-/// frontier that the stage's cache does not hold. The cache keeps, across
-/// input documents, each document a search found under its `connectToField`
-/// values; a value no document matched is not kept, so it is searched again.
-#[derive(Default)]
-struct GraphSearches {
-    cache: std::collections::HashMap<Vec<u8>, Vec<usize>>,
-}
-
-impl GraphSearches {
-    /// A value's cache key: numbers that compare equal share one.
-    fn key(value: &Bson) -> Vec<u8> {
-        let number = match value {
-            Bson::Int32(i) => Some(f64::from(*i)),
-            Bson::Int64(i) => Some(*i as f64),
-            Bson::Double(d) => Some(*d),
-            _ => None,
-        };
-        match number {
-            // `+ 0.0` folds -0 into 0.
-            Some(n) => graph_id_key(Some(&Bson::Double(n + 0.0))),
-            None => graph_id_key(Some(value)),
-        }
-    }
-
-    fn values(value: &Bson) -> Vec<Bson> {
-        match value {
-            Bson::Array(items) => items.clone(),
-            other => vec![other.clone()],
-        }
-    }
-
-    /// The searches one input document's walk from `seed` makes.
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        &mut self,
-        foreign: &[Document],
-        seed: &Bson,
-        connect_from: &str,
-        connect_to: &str,
-        max_depth: i64,
-        restrict: Option<&Document>,
-        vars: &Vars,
-    ) -> usize {
-        let mut searches = 0;
-        let mut visited: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-        let mut frontier = Self::values(seed);
-        let mut depth = 0;
-        while !frontier.is_empty() && depth <= max_depth {
-            let mut found: Vec<usize> = Vec::new();
-            let mut queried: Vec<Bson> = Vec::new();
-            let mut seen_keys = std::collections::HashSet::new();
-            for value in frontier.drain(..) {
-                let key = Self::key(&value);
-                if !seen_keys.insert(key.clone()) {
-                    continue;
-                }
-                match self.cache.get(&key) {
-                    Some(hits) => found.extend(hits),
-                    None => queried.push(value),
-                }
-            }
-            if !queried.is_empty() {
-                searches += 1;
-                for (i, fdoc) in foreign.iter().enumerate() {
-                    if let Some(r) = restrict {
-                        if !secantus_core::query::matches(fdoc, r, vars, None).unwrap_or(false) {
-                            continue;
-                        }
-                    }
-                    let target = secantus_core::get_path(fdoc, connect_to);
-                    if queried.iter().any(|v| graph_values_match(v, target)) {
-                        let keys = target.map(Self::values).unwrap_or_default();
-                        for k in keys {
-                            let slot = self.cache.entry(Self::key(&k)).or_default();
-                            if !slot.contains(&i) {
-                                slot.push(i);
-                            }
-                        }
-                        found.push(i);
-                    }
-                }
-            }
-            for i in found {
-                if visited.insert(graph_id_key(foreign[i].get("_id"))) {
-                    if let Some(next) = secantus_core::get_path(&foreign[i], connect_from) {
-                        frontier.extend(Self::values(next));
-                    }
-                }
-            }
-            depth += 1;
-        }
-        searches
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn graph_walk(
-    foreign: &[Document],
-    seed: &Bson,
-    connect_from: &str,
-    connect_to: &str,
-    max_depth: i64,
-    depth_field: Option<&str>,
-    restrict: Option<&Document>,
-    vars: &Vars,
-) -> Result<Vec<Document>, CommandError> {
-    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    let mut out: Vec<Document> = Vec::new();
-    let mut frontier: std::collections::VecDeque<(Bson, i64)> = std::collections::VecDeque::new();
-    frontier.push_back((seed.clone(), 0));
-    while let Some((value, depth)) = frontier.pop_front() {
-        if depth > max_depth {
-            continue;
-        }
-        for fdoc in foreign {
-            // restrictSearchWithMatch (mongod): only traverse matching docs.
-            if let Some(r) = restrict {
-                if !secantus_core::query::matches(fdoc, r, vars, None).unwrap_or(false) {
-                    continue;
-                }
-            }
-            let id_key = graph_id_key(fdoc.get("_id"));
-            if seen.contains(&id_key) {
-                continue;
-            }
-            let target = secantus_core::get_path(fdoc, connect_to);
-            if graph_values_match(&value, target) {
-                seen.insert(id_key);
-                secantus_core::deadline::check_memory()?;
-                let mut nd = fdoc.clone();
-                if let Some(df) = depth_field {
-                    nd.insert(df, Bson::Int64(depth));
-                }
-                out.push(nd);
-                if let Some(next_value) = secantus_core::get_path(fdoc, connect_from) {
-                    frontier.push_back((next_value.clone(), depth + 1));
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// A hashable dedup key for a `_id` value (BSON-encoded; `None` for a missing
-/// `_id`, mirroring Python's `set` of `_id`s where a missing `_id` is `None`).
-fn graph_id_key(id: Option<&Bson>) -> Vec<u8> {
-    match id {
-        None => Vec::new(),
-        Some(v) => crate::bsondoc::to_vec(&doc! { "k": v.clone() }).unwrap_or_default(),
-    }
-}
-
-/// `$graphLookup` connect-value equality, mirroring `aggregate._values_match`:
-/// array↔array (any common element), array↔scalar membership, else Python `==`
-/// (numeric-aware via `expressions::py_eq`). A missing target never matches.
-fn graph_values_match(a: &Bson, target: Option<&Bson>) -> bool {
-    let Some(b) = target else { return false };
-    let eq = |x: &Bson, y: &Bson| secantus_core::expressions::py_eq(x, y).unwrap_or(false);
-    match (a, b) {
-        (Bson::Array(xs), Bson::Array(ys)) => xs.iter().any(|x| ys.iter().any(|y| eq(x, y))),
-        (Bson::Array(xs), _) => xs.iter().any(|x| eq(x, b)),
-        (_, Bson::Array(ys)) => ys.iter().any(|y| eq(a, y)),
-        _ => eq(a, b),
-    }
-}
-
 /// Set `path` (dotted) in `doc` to `value`, creating intermediate documents —
 /// for `$lookup`'s `as` target. `set_path` in `secantus-core` is deliberately
 /// private (its `Result<_, ()>` defer signal isn't public API), so this is a
@@ -7115,9 +7151,11 @@ pub(crate) fn lookup_filter(doc: &Document, local_field: &str, foreign_field: &s
     }
 }
 
-/// The documents of `foreign` that `filter` (a [`lookup_filter`]) matches.
+/// The documents of `foreign` that `filter` (a [`lookup_filter`]) matches,
+/// which are at `places` ([`JoinIndex::places`]).
 fn lookup_joined(
     foreign: &[Document],
+    places: Option<Vec<u32>>,
     filter: &Document,
     collation: Option<&Collation>,
 ) -> Result<Vec<Document>, CommandError> {
@@ -7126,7 +7164,11 @@ fn lookup_joined(
     let _in_sets = query::InSetsGuard::install(&in_sets);
     let vars = Vars::new();
     let mut joined = Vec::new();
-    for doc in foreign {
+    let docs: Box<dyn Iterator<Item = &Document>> = match &places {
+        Some(places) => Box::new(places.iter().filter_map(|at| foreign.get(*at as usize))),
+        None => Box::new(foreign.iter()),
+    };
+    for doc in docs {
         let matched =
             query::matches(doc, filter, &vars, collation).map_err(crate::ts_store::match_error)?;
         if matched {
@@ -8603,243 +8645,48 @@ fn apply_index_stats(
         .collect())
 }
 
-/// Enforce the destination collection's `validator` on a `$out`/`$merge` write
-/// unless `bypass` (the command's `bypassDocumentValidation`) is set: a doc that
-/// fails the validator aborts with `DocumentValidationFailure` (121) when
-/// `validationAction` is `"error"` (the default; `"warn"` is a no-op here).
-/// Mirrors `aggregate._enforce_target_validator`.
-fn enforce_target_validator(
+/// The `validator` a `$out` / `$merge` holds what it writes into `coll` to:
+/// none when the command bypasses it (`bypassDocumentValidation`), or when
+/// `validationAction` is not `"error"`, its default.
+pub(crate) fn target_validator(
     storage: &dyn crate::storage::Storage,
     db: &str,
     coll: &str,
-    docs: &[Document],
     bypass: bool,
-) -> Result<(), CommandError> {
+) -> Result<Option<Document>, CommandError> {
     if bypass {
-        return Ok(());
+        return Ok(None);
     }
     let opts = storage
         .get_collection_options(db, coll)
         .map_err(command_error)?;
-    let validator = match opts.get_document("validator") {
-        Ok(v) if !v.is_empty() => v.clone(),
-        _ => return Ok(()),
-    };
-    if opts.get_str("validationAction").unwrap_or("error") != "error" {
-        return Ok(());
-    }
-    // A validator no interrupt reaches (RM-313).
-    let _opaque = secantus_core::deadline::opaque();
-    for d in docs {
-        if !secantus_core::query::matches(d, &validator, &Vars::new(), None).unwrap_or(false) {
-            // The `errInfo` an insert carries.
-            let mut e = CommandError::new(
-                121,
-                "DocumentValidationFailure",
-                "Document failed validation",
-            );
-            let mut extra = Document::new();
-            extra.insert("errInfo", crate::crud::validation_error_info(&validator, d));
-            e.extra = Some(Box::new(extra));
-            return Err(e);
-        }
-    }
-    Ok(())
+    let enforced = opts.get_str("validationAction").unwrap_or("error") == "error";
+    Ok(match opts.get_document("validator") {
+        Ok(v) if enforced && !v.is_empty() => Some(v.clone()),
+        _ => None,
+    })
 }
 
-/// `$out` — replace the target collection with the pipeline result. Mirrors
-/// `aggregate._stage_out`'s default (same-db) behaviour: drop the target, insert
-/// every result doc, and emit nothing downstream.
-fn apply_out(
-    spec: Option<&Bson>,
-    docs: Vec<Document>,
-    db: &str,
-    storage: &dyn crate::storage::Storage,
-    bypass_validation: bool,
-) -> Result<Vec<Document>, CommandError> {
-    let (out_db, out_coll) = out_target(spec, db)?;
-    // What an insert refuses about a document, `$out` refuses too, and
-    // leaves the target as it was.
-    if let Some((code, errmsg)) = docs.iter().find_map(crate::crud::insert_document_error) {
-        return Err(CommandError::new(
-            code,
-            crate::util::error_code_name(code),
-            errmsg,
-        ));
+/// Refuse `doc` with `DocumentValidationFailure` (121) if `validator` does.
+pub(crate) fn enforce_validator(validator: &Document, doc: &Document) -> Result<(), CommandError> {
+    // A validator no interrupt reaches (RM-313).
+    let _opaque = secantus_core::deadline::opaque();
+    if secantus_core::query::matches(doc, validator, &Vars::new(), None).unwrap_or(false) {
+        return Ok(());
     }
-    enforce_target_validator(storage, &out_db, &out_coll, &docs, bypass_validation)?;
-    // `$out` replaces the target's DOCUMENTS. Its options and indexes stay:
-    // mongod builds the replacement with both and swaps it in (measured
-    // 8.2.11, 2026-10-11). Until then the target was dropped and created
-    // bare, so a validator and every index on it were silently lost.
-    let existed = storage
-        .collection_exists(&out_db, &out_coll)
-        .map_err(command_error)?;
-    let mut options = if existed {
-        storage
-            .get_collection_options(&out_db, &out_coll)
-            .map_err(command_error)?
-    } else {
-        Document::new()
-    };
-    options.remove("uuid");
-    if options.get_bool("capped").unwrap_or(false) {
-        return Err(CommandError::new(
-            17152,
-            "Location17152",
-            format!("namespace '{out_db}.{out_coll}' is capped so it can't be used for $out"),
-        ));
-    }
-    let indexes: Vec<Document> = if existed {
-        storage
-            .list_indexes(&out_db, &out_coll)
-            .map_err(command_error)?
-            .into_iter()
-            .filter(|ix| ix.get_str("name") != Ok("_id_"))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // `{db, coll, timeseries}` writes into a time-series collection: a new
-    // one with that definition, or an existing one that has it.
-    let ns = format!("{out_db}.{out_coll}");
-    let wanted = match spec {
-        Some(Bson::Document(d)) if d.contains_key("timeseries") => crate::timeseries::definition(
-            &doc! { "timeseries": d.get("timeseries").cloned() },
-            &ns,
-        )?,
-        _ => None,
-    };
-    let mut default_index = None;
-    if wanted.is_some() && existed && !options.contains_key("timeseries") {
-        return Err(CommandError::new(
-            7268700,
-            "Location7268700",
-            "Cannot create a time-series collection from a non time-series collection or view.",
-        ));
-    }
-    if let Some(wanted) = wanted {
-        match options.get_document("timeseries") {
-            Ok(found) if found == &wanted => {}
-            Ok(found) => {
-                return Err(CommandError::new(
-                    7406103,
-                    "Location7406103",
-                    format!(
-                        "Time-series options inputted must match the existing time-series \
-                         collection. Received: {}Found: timeseries: {}",
-                        // The definition as the stage gave it, then as stored.
-                        argtypes::render_stage_value(
-                            spec.and_then(Bson::as_document)
-                                .and_then(|d| d.get("timeseries"))
-                                .unwrap_or(&Bson::Null)
-                        ),
-                        argtypes::render_stage_value(&Bson::Document(found.clone())),
-                    ),
-                ));
-            }
-            Err(_) => {
-                options.insert("timeseries", wanted);
-                default_index =
-                    crate::timeseries::Fields::of(&options).and_then(|f| f.default_index());
-            }
-        }
-    }
-    // The replacement is built beside the target and swapped in, so a
-    // document or index build it refuses (a duplicate `_id`, a unique index
-    // the output breaks) leaves the target as it was. It used to be dropped
-    // first, and a failed `$out` destroyed what it was meant to replace.
-    let tmp = format!("tmp.agg_out.{}", secantus_core::oid::new().to_hex());
-    let build = (|| {
-        storage
-            .create_collection_with_options(&out_db, &tmp, &options)
-            .map_err(command_error)?;
-        let time_series = options.contains_key("timeseries");
-        if time_series {
-            crate::ts_store::create_buckets(storage, &out_db, &tmp)?;
-        }
-        if !docs.is_empty() {
-            if time_series {
-                crate::ts_store::insert_or_fail(storage, &out_db, &tmp, docs)?;
-            } else {
-                insert_or_fail(storage, &out_db, &tmp, encode_docs(docs)?)?;
-            }
-        }
-        for ix in &indexes {
-            let (Ok(name), Ok(key)) = (ix.get_str("name"), ix.get_document("key")) else {
-                continue;
-            };
-            storage
-                .create_index(&out_db, &tmp, name, key, ix)
-                .map_err(command_error)?;
-        }
-        if let Some((name, key)) = default_index {
-            let index = doc! { "key": key.clone(), "name": name.clone() };
-            storage
-                .create_index(&out_db, &tmp, &name, &key, &index)
-                .map_err(command_error)?;
-        }
-        if time_series {
-            storage
-                .finish_time_series_create(&out_db, &tmp)
-                .map_err(command_error)?;
-        }
-        Ok(())
-    })();
-    let time_series = options.contains_key("timeseries");
-    if let Err(e) = build {
-        crate::ts_store::drop_buckets(storage, &out_db, &tmp)?;
-        storage
-            .drop_collection(&out_db, &tmp)
-            .map_err(command_error)?;
-        return Err(e);
-    }
-    // A time-series target's buckets go with it.
-    if time_series {
-        crate::ts_store::drop_buckets(storage, &out_db, &out_coll)?;
-        storage
-            .rename_collection(
-                &out_db,
-                &crate::ts_store::buckets_ns(&tmp),
-                &out_db,
-                &crate::ts_store::buckets_ns(&out_coll),
-                true,
-            )
-            .map_err(command_error)?;
-    }
-    // mongod reads its target and counts its insert into it before it puts
-    // the new collection in the target's place (8.2.11), which ends the
-    // record of one that was there.
-    let replaces = storage
-        .collection_exists(&out_db, &out_coll)
-        .map_err(command_error)?;
-    drop(crate::topstats::read(&out_db, &out_coll));
-    drop(crate::topstats::access(
-        &out_db,
-        &out_coll,
-        ("insert", Some("readLock")),
-    ));
-    let (renamed, why) = storage
-        .rename_collection(&out_db, &tmp, &out_db, &out_coll, true)
-        .map_err(command_error)?;
-    if !renamed {
-        crate::ts_store::drop_buckets(storage, &out_db, &tmp)?;
-        storage
-            .drop_collection(&out_db, &tmp)
-            .map_err(command_error)?;
-        return Err(CommandError::new(
-            8,
-            "UnknownError",
-            format!(
-                "$out could not replace {out_db}.{out_coll}: {}",
-                why.unwrap_or_default()
-            ),
-        ));
-    }
-    if replaces {
-        crate::topstats::dropped(&out_db, &out_coll);
-    }
-    Ok(Vec::new())
+    // The `errInfo` an insert carries.
+    let mut e = CommandError::new(
+        121,
+        "DocumentValidationFailure",
+        "Document failed validation",
+    );
+    let mut extra = Document::new();
+    extra.insert(
+        "errInfo",
+        crate::crud::validation_error_info(validator, doc),
+    );
+    e.extra = Some(Box::new(extra));
+    Err(e)
 }
 
 /// Resolve `$out`'s target. Accepts `"coll"` or `{db, coll}`.
@@ -8950,342 +8797,13 @@ fn out_name(db: String, coll: String) -> Result<(String, String), CommandError> 
 
 /// mongod's `NamespaceString::isOnInternalDb`: `$out` and `$merge` refuse
 /// to write to these databases (31321 / 31320, measured 8.2.11).
-fn is_internal_db(db: &str) -> bool {
+pub(crate) fn is_internal_db(db: &str) -> bool {
     matches!(db, "admin" | "local" | "config")
-}
-
-/// `$merge` — write the pipeline's documents into the target collection.
-///
-/// mongod writes them with the commands a client would use, and this does
-/// the same, so the stage stores what those commands store (measured 8.2.11,
-/// 2026-10-13). For a document and the `on` fields' values `q`:
-///
-/// | `whenMatched`  | the write                                         |
-/// | -------------- | ------------------------------------------------- |
-/// | `merge`        | `update {q, u: {$set: doc}}`                      |
-/// | `replace`      | `update {q, u: doc}`                              |
-/// | `keepExisting` | `update {q, u: {$setOnInsert: doc}, upsert: true}` |
-/// | a pipeline     | `update {q, u: pipeline, c: {new: doc}}`          |
-/// | `fail`         | `insert doc`                                      |
-///
-/// `whenNotMatched: "insert"` makes the update an upsert. So `merge` sets
-/// each top-level field WHOLE (a sub-document is replaced, not merged into),
-/// a field name with a dot in it is a path, and new fields land in the
-/// order `$set` gives them. This used to merge sub-documents field by field
-/// and stored a different document.
-///
-/// The writes of a batch are all attempted and the first failure is what the
-/// stage reports, as an unordered batch: the documents after a refused one
-/// are still written. It used to check every document against the target's
-/// validator first and write none, and to stop at the first refused write.
-#[allow(clippy::too_many_arguments)]
-fn apply_merge(
-    spec: Option<&Bson>,
-    docs: Vec<Document>,
-    db: &str,
-    source: Option<&str>,
-    vars: &Vars,
-    storage: &dyn crate::storage::Storage,
-    collation: Option<&Collation>,
-    bypass_validation: bool,
-) -> Result<Vec<Document>, CommandError> {
-    let merge = merge_spec(spec, db)?;
-    // mongod checks the target's namespace as it parses the stage, so these
-    // refuse a pipeline that produces no document (measured 8.2.11).
-    if merge.coll.starts_with("system.") {
-        return Err(CommandError::new(
-            31319,
-            "Location31319",
-            format!("Cannot $merge to special collection: {}", merge.coll),
-        ));
-    }
-    if is_internal_db(&merge.db) {
-        return Err(CommandError::new(
-            31320,
-            "Location31320",
-            format!("Cannot $merge to internal database: {}", merge.db),
-        ));
-    }
-    // A `let` that names a variable nobody defined.
-    if let Some(bindings) = &merge.let_vars {
-        let bound: Vec<String> = vars.keys().cloned().collect();
-        for expr in bindings.values() {
-            if let Some((code, errmsg)) = argtypes::expression_problem(expr, &bound) {
-                return Err(CommandError::new(
-                    code,
-                    crate::util::error_code_name(code),
-                    errmsg,
-                ));
-            }
-        }
-    }
-    let source_ns = format!("{db}.{}", source.unwrap_or(""));
-    let during = |mut e: CommandError| {
-        e.errmsg = wrap_pipeline_error(e.errmsg, false, Some(&source_ns));
-        e
-    };
-    // `$merge` writes to a collection, and mongod presents a time-series
-    // collection as a view.
-    if storage
-        .get_collection_options(&merge.db, &merge.coll)
-        .is_ok_and(|o| o.contains_key("timeseries"))
-    {
-        return Err(during(crate::timeseries::is_a_view(&format!(
-            "{}.{}",
-            merge.db, merge.coll
-        ))));
-    }
-    // mongod requires a unique index covering a non-`_id` `on` so the match is
-    // guaranteed to hit at most one target doc.
-    merge_validate_on(storage, &merge.db, &merge.coll, &merge.on, collation)?;
-    if merge.coll.starts_with('.') {
-        return Err(CommandError::new(
-            73,
-            "InvalidNamespace",
-            format!("Collection names cannot start with '.': {}", merge.coll),
-        ));
-    }
-    if docs.is_empty() {
-        return Ok(Vec::new());
-    }
-    // The names a write refuses are refused when the first document is
-    // written, so a pipeline that produces none says nothing about them.
-    if merge.coll.contains('$') {
-        return Err(during(CommandError::new(
-            73,
-            "InvalidNamespace",
-            format!("Invalid collection name: {}", merge.coll),
-        )));
-    }
-    if let Some(e) = crate::admin::invalid_write_namespace(&merge.db, &merge.coll) {
-        return Err(during(e));
-    }
-
-    // Each document with the values of its `on` fields.
-    let mut writes: Vec<(Document, Document)> = Vec::with_capacity(docs.len());
-    for mut doc in docs {
-        if merge.on.iter().any(|f| f == "_id") && !doc.contains_key("_id") {
-            let mut with_id = doc! { "_id": secantus_core::oid::new() };
-            with_id.extend(doc);
-            doc = with_id;
-        }
-        let mut q = Document::new();
-        for field in &merge.on {
-            let value = match secantus_core::get_path(&doc, field) {
-                Some(Bson::Array(_)) => {
-                    return Err(during(CommandError::new(
-                        51185,
-                        "Location51185",
-                        format!("$merge write error: 'on' field '{field}' is an array"),
-                    )))
-                }
-                Some(v) => v.clone(),
-                None => Bson::Null,
-            };
-            q.insert(field.clone(), value);
-        }
-        writes.push((q, doc));
-    }
-
-    // Writing into a target that is not there creates it: two write rounds
-    // more on mongod 8.2.11, as an insert that creates its collection takes.
-    if !writes.is_empty()
-        && !storage
-            .collection_exists(&merge.db, &merge.coll)
-            .unwrap_or(true)
-    {
-        drop(crate::lock_manager::write_rounds(&merge.db, &merge.coll, 2));
-    }
-    let upsert = merge.not_matched == "insert";
-    let mut first: Option<CommandError> = None;
-    let note = |e: CommandError, first: &mut Option<CommandError>| {
-        if first.is_none() {
-            *first = Some(e);
-        }
-    };
-    if matches!(&merge.matched, WhenMatched::Mode(m) if m == "fail") {
-        // Plain inserts, unordered: what is already there is the failure.
-        for chunk in writes.chunks(MERGE_BATCH) {
-            let mut encoded = Vec::with_capacity(chunk.len());
-            for (_, doc) in chunk {
-                if let Some((code, errmsg)) = crate::crud::insert_document_error(doc) {
-                    note(
-                        CommandError::new(code, crate::util::error_code_name(code), errmsg),
-                        &mut first,
-                    );
-                    continue;
-                }
-                if let Err(e) = enforce_target_validator(
-                    storage,
-                    &merge.db,
-                    &merge.coll,
-                    std::slice::from_ref(doc),
-                    bypass_validation,
-                ) {
-                    note(e, &mut first);
-                    continue;
-                }
-                encoded.extend(encode_docs(vec![doc.clone()])?);
-            }
-            if encoded.is_empty() {
-                continue;
-            }
-            let batch = encoded.len();
-            let round = crate::lock_manager::write_rounds(&merge.db, &merge.coll, 1);
-            let _access = crate::topstats::access(&merge.db, &merge.coll, crate::topstats::INSERT);
-            let (_, errors) = storage
-                .insert(&merge.db, &merge.coll, encoded, false)
-                .map_err(command_error)?;
-            drop(round);
-            let failed: Vec<usize> = errors
-                .iter()
-                .filter_map(|e| usize::try_from(crate::util::as_i64_field(e, "index")).ok())
-                .collect();
-            drop(crate::lock_manager::write_rounds(
-                &merge.db,
-                &merge.coll,
-                merge_fail_rounds(batch, &failed).saturating_sub(1),
-            ));
-            if let Some(error) = errors.into_iter().next() {
-                let mut e = write_error_of(&error);
-                if e.code == 11000 {
-                    e.errmsg = format!(
-                        "$merge with whenMatched: fail found an existing document with the same \
-                         values for the 'on' fields :: caused by :: {}",
-                        e.errmsg
-                    );
-                }
-                note(e, &mut first);
-            }
-            if first.is_some() {
-                break;
-            }
-        }
-        return match first {
-            Some(e) => Err(during(e)),
-            None => Ok(Vec::new()),
-        };
-    }
-
-    // The variables a `whenMatched` pipeline sees beside `$$new`: the
-    // command's own, and the stage's `let`, read from each source document.
-    let statement = |q: &Document, doc: &Document| -> Result<Document, CommandError> {
-        let mut st = doc! { "q": q.clone() };
-        match &merge.matched {
-            WhenMatched::Pipeline(pipeline) => {
-                let mut constants = vars.clone();
-                if let Some(bindings) = &merge.let_vars {
-                    for (name, expr) in bindings {
-                        let value = secantus_core::expressions::evaluate_field(doc, expr, vars)
-                            .map_err(|_| bad_value("$merge could not evaluate a 'let' variable"))?;
-                        constants.insert(name.clone(), value);
-                    }
-                }
-                constants.insert("new", doc.clone());
-                st.insert("u", pipeline.clone());
-                // The update's `c` is a document, which has no MISSING: a
-                // variable bound to it is left out, and reads as undefined
-                // there, as mongod's does (probed 8.2.11).
-                st.insert("c", constants.values());
-                st.insert("upsert", upsert);
-                st.insert("upsertSupplied", upsert);
-            }
-            WhenMatched::Mode(mode) => match mode.as_str() {
-                "replace" => {
-                    st.insert("u", doc.clone());
-                    st.insert("upsert", upsert);
-                }
-                "keepExisting" => {
-                    st.insert("u", doc! { "$setOnInsert": doc.clone() });
-                    st.insert("upsert", true);
-                }
-                _ => {
-                    st.insert("u", doc! { "$set": doc.clone() });
-                    st.insert("upsert", upsert);
-                }
-            },
-        }
-        st.insert("multi", false);
-        Ok(st)
-    };
-    // `whenNotMatched: "fail"` needs each statement's own count, so those go
-    // one to a command.
-    let per_command = if merge.not_matched == "fail" {
-        1
-    } else {
-        MERGE_BATCH
-    };
-    for chunk in writes.chunks(per_command) {
-        let mut statements: Vec<Bson> = Vec::with_capacity(chunk.len());
-        for (q, doc) in chunk {
-            statements.push(Bson::Document(statement(q, doc)?));
-        }
-        let mut command = doc! {
-            "update": merge.coll.clone(),
-            "updates": statements,
-            "ordered": false,
-        };
-        if bypass_validation {
-            command.insert("bypassDocumentValidation", true);
-        }
-        // A write round per document, as mongod takes them.
-        let _rounds = crate::lock_manager::write_rounds(&merge.db, &merge.coll, chunk.len());
-        let reply = match crate::crud::update_in(
-            &command,
-            &merge.db,
-            storage,
-            false,
-            false,
-            None,
-            Err(false),
-        ) {
-            Ok(reply) => reply,
-            Err(e) => return Err(during(e)),
-        };
-        if reply.ok_number().unwrap_or(0.0) != 1.0 {
-            return Err(during(write_error_of(&reply)));
-        }
-        if let Some(error) = reply
-            .get_array("writeErrors")
-            .ok()
-            .and_then(|errors| errors.first())
-            .and_then(Bson::as_document)
-        {
-            let mut e = write_error_of(error);
-            let prefix = match e.code {
-                11000 => "$merge failed due to a DuplicateKey error :: caused by :: ",
-                66 => {
-                    "$merge failed to update the matching document, did you attempt to modify \
-                     the _id or the shard key? :: caused by :: "
-                }
-                _ => "",
-            };
-            e.errmsg = format!("{prefix}{}", e.errmsg);
-            note(e, &mut first);
-        } else if merge.not_matched == "fail" && crate::util::as_i64_field(&reply, "n") == 0 {
-            note(
-                CommandError::new(
-                    13113,
-                    "MergeStageNoMatchingDocument",
-                    "$merge could not find a matching document in the target collection for at \
-                     least one document in the source collection",
-                ),
-                &mut first,
-            );
-        }
-        if first.is_some() && per_command > 1 {
-            break;
-        }
-    }
-    match first {
-        Some(e) => Err(during(e)),
-        None => Ok(Vec::new()),
-    }
 }
 
 /// The most statements one write command takes, which is as many as mongod
 /// puts in one of the stage's batches.
-const MERGE_BATCH: usize = 100_000;
+pub(crate) const MERGE_BATCH: usize = 100_000;
 
 /// The write rounds mongod 8.2.11 takes inserting a `whenMatched: "fail"`
 /// batch of `batch` documents, unordered, of which those at `failed` are
@@ -9294,7 +8812,7 @@ const MERGE_BATCH: usize = 100_000;
 /// of one. Then it inserts again from the start of what is left: each try
 /// commits up to the next duplicate and ends there, a round each, and the
 /// run after the last duplicate is one more. One round when nothing fails.
-fn merge_fail_rounds(batch: usize, failed: &[usize]) -> usize {
+pub(crate) fn merge_fail_rounds(batch: usize, failed: &[usize]) -> usize {
     let Some(&last) = failed.iter().max() else {
         return 1;
     };
@@ -9349,7 +8867,7 @@ mod merge_fail_rounds_tests {
 
 /// A write error, or a failed reply, as the error a stage raises: its code
 /// and message, and whatever else it carried (`keyPattern`, `errInfo`).
-fn write_error_of(error: &Document) -> CommandError {
+pub(crate) fn write_error_of(error: &Document) -> CommandError {
     let code = crate::util::as_i64_field(error, "code") as i32;
     let errmsg = error.get_str("errmsg").unwrap_or("write failed");
     let mut extra = error.clone();
@@ -9392,7 +8910,7 @@ pub(crate) fn insert_or_fail(
 
 /// `$merge` `whenMatched`: either a named mode or an inline aggregation pipeline
 /// applied to each matched document (with the incoming doc bound to `$$new`).
-enum WhenMatched {
+pub(crate) enum WhenMatched {
     Mode(String),
     Pipeline(Vec<Bson>),
 }
@@ -9400,19 +8918,19 @@ enum WhenMatched {
 /// A `$merge` stage as given: where it writes, the fields that pair a
 /// document with one already there, what to do with each kind, and the
 /// stage's own variables.
-struct MergeSpec {
-    db: String,
-    coll: String,
-    on: Vec<String>,
-    matched: WhenMatched,
-    not_matched: String,
-    let_vars: Option<Document>,
+pub(crate) struct MergeSpec {
+    pub(crate) db: String,
+    pub(crate) coll: String,
+    pub(crate) on: Vec<String>,
+    pub(crate) matched: WhenMatched,
+    pub(crate) not_matched: String,
+    pub(crate) let_vars: Option<Document>,
 }
 
 /// Parse `$merge`'s spec, refusing what mongod refuses in the order it
 /// refuses it (measured 8.2.11, 2026-10-13): each field as the document has
 /// it, then `whenNotMatched`'s value, the pair of modes, and `let`.
-fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> {
+pub(crate) fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> {
     let located = |code: i32, msg: String| CommandError::new(code, format!("Location{code}"), msg);
     let wrong_type = |path: &str, value: &Bson, expected: &str| {
         CommandError::new(
@@ -9700,7 +9218,7 @@ fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> 
 /// The index holds every document (a partial one does not count) and
 /// compares as the pipeline does: one built under another collation, or on
 /// a collection whose default is another, does not count either.
-fn merge_validate_on(
+pub(crate) fn merge_validate_on(
     storage: &dyn crate::storage::Storage,
     db: &str,
     coll: &str,
@@ -10077,7 +9595,52 @@ mod malformed_pipeline_tests {
 
     fn joins(local: Document, path: &str, foreign: Document) -> bool {
         let filter = lookup_filter(&local, path, "b");
-        !lookup_joined(&[foreign], &filter, None).unwrap().is_empty()
+        let joined = lookup_joined(std::slice::from_ref(&foreign), None, &filter, None).unwrap();
+        // By the index of a collection held, the same.
+        let held = vec![foreign; INDEXED_FROM];
+        let index = JoinIndex::of(("d", "c"), &held, "b", 4, None).unwrap();
+        let found = lookup_joined(&held, index.places(&local, path), &filter, None).unwrap();
+        assert_eq!(found.len(), joined.len() * held.len(), "{local} {held:?}");
+        !joined.is_empty()
+    }
+
+    #[test]
+    fn a_join_index_finds_what_a_comparison_does() {
+        let values = [
+            Bson::Null,
+            Bson::Undefined,
+            Bson::Int32(3),
+            Bson::Int64(3),
+            Bson::Double(3.0),
+            Bson::Double(3.5),
+            Bson::Double(-0.0),
+            Bson::Int32(0),
+            Bson::Double(f64::NAN),
+            Bson::Double(9_223_372_036_854_775_808.0),
+            Bson::Int64(i64::MAX),
+            Bson::Decimal128("3".parse().unwrap()),
+            Bson::String("3".into()),
+            Bson::Symbol("3".into()),
+            Bson::Boolean(false),
+            bson::bson!({"x": 3}),
+            bson::bson!([]),
+            bson::bson!([3, "3", null]),
+            bson::bson!([[3], {"b": 3}]),
+            Bson::RegularExpression(bson::Regex {
+                pattern: "3".into(),
+                options: String::new(),
+            }),
+        ];
+        let mut joined = 0;
+        // `$eq` refuses an undefined value.
+        for l in values.iter().filter(|v| **v != Bson::Undefined) {
+            for f in &values {
+                joined += usize::from(joins(doc! {"a": l.clone()}, "a", doc! {"b": f.clone()}));
+            }
+            joins(doc! {"a": l.clone()}, "a", doc! {});
+            joins(doc! {}, "a", doc! {"b": l.clone()});
+        }
+        assert!(joined > values.len());
     }
 
     /// An empty `localField` array joins what null joins -- a missing, null or

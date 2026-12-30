@@ -9,8 +9,8 @@ indexes, foreign keys with their cascades, exclusion constraints and `ON
 CONFLICT`.
 
 The stored form of a timestamp key and of a `tstzrange` changed, so the store
-format is now 16. Both servers refuse a store in format 15 by name: dump it with
-the build that wrote it and restore it with this one.
+format is now 17. Both servers refuse an earlier store that holds SQL tables by
+name: dump it with the build that wrote it and restore it with this one.
 
 #### Fixed
 

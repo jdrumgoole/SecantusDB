@@ -12,7 +12,6 @@ publish = false
 crc32fast = "1"
 hmac = "0.12"
 sha2 = "0.10"
-libc = "0.2"
 zstd = { version = "0.14", default-features = false }
 # The S3 client: one small blocking HTTP client, TLS by rustls.
 ureq = { version = "2", default-features = false, features = ["tls"] }

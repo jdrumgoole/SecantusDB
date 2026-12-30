@@ -18,6 +18,7 @@
 //! Values compare as `ORDER BY` compares them, NULLs last; the text forms
 //! and an MCV list's bytes are `secantus_pgplan::extstats`'.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use super::*;
@@ -28,6 +29,45 @@ pub(crate) const STATEXT_DATA_COLLECTION: &str = "__sql_statext_data__";
 /// `WIDTH_THRESHOLD`: a value wider than this is left out of the sorted
 /// sample (`build_sorted_items`).
 const WIDTH_THRESHOLD: usize = 1024;
+
+/// Rows sampled, and the rows their table is estimated to hold.
+type Sample = (Vec<Document>, f64);
+
+/// The subtype of what stands for a wide value in ANALYZE's sample.
+const WIDTH_ONLY: bson::spec::BinarySubtype = bson::spec::BinarySubtype::UserDefined(0xfd);
+
+/// `d`, whose wide values are only their widths: no statistic of a plain
+/// column looks at more of them, and PostgreSQL's sample has a pointer into
+/// the TOAST table there.
+fn without_wide_values(d: &Document) -> Document {
+    let short = |v: &Bson| {
+        let width = match v {
+            Bson::Binary(b) if b.bytes.len() + 4 > WIDTH_THRESHOLD => {
+                secantus_pgplan::vector::varlena_data(v).unwrap_or(b.bytes.len())
+            }
+            // Digits take less in a numeric than in its text.
+            Bson::String(s) if s.len() > 8 * WIDTH_THRESHOLD => s.len(),
+            _ => return v.clone(),
+        };
+        Bson::Binary(bson::Binary {
+            subtype: WIDTH_ONLY,
+            bytes: (width as u64).to_le_bytes().to_vec(),
+        })
+    };
+    d.iter().map(|(k, v)| (k.clone(), short(v))).collect()
+}
+
+/// The bytes of a value [`without_wide_values`] left the width of, its
+/// varlena header aside.
+pub(crate) fn width_only(v: &Bson) -> Option<usize> {
+    match v {
+        Bson::Binary(b) if b.subtype == WIDTH_ONLY => {
+            let width = u64::from_le_bytes(b.bytes.as_slice().try_into().ok()?);
+            usize::try_from(width).ok()
+        }
+        _ => None,
+    }
+}
 
 /// One dimension of a statistics object over the sampled rows.
 struct Dim {
@@ -309,75 +349,114 @@ impl PgHandler {
         (cols, strings(object, "exprs"))
     }
 
-    /// `BuildRelationExtStatistics` for `table`, over its rows `docs`:
-    /// each statistics object on it built and recorded. With `columns`
-    /// (`ANALYZE t (a, b)`), an object over a column not analysed is not
-    /// built, with PostgreSQL's warning.
-    /// `acquire_sample_rows`: `targrows` of `table`'s rows (`docs`, in
-    /// heap order), as ANALYZE samples them, with the table's rows
-    /// estimated from them. Knuth's Algorithm S picks up to `targrows` of
-    /// the heap's blocks (`BlockSampler`), and a reservoir keeps `targrows`
-    /// of the rows they hold, in heap order again once it has replaced any.
-    /// The rows are `liverows / blocks read * blocks`. Every block is read
-    /// while the heap has no more blocks than `targrows`, so then the
-    /// count is exact; PostgreSQL's draws are random, and so are these.
+    /// `acquire_sample_rows`: `targrows` of `table`'s rows, in heap order,
+    /// as ANALYZE samples them, with the table's rows estimated from them.
+    /// Knuth's Algorithm S picks up to `targrows` of the heap's blocks
+    /// (`BlockSampler`), and a reservoir keeps `targrows` of the rows they
+    /// hold, in heap order again once it has replaced any. The rows are
+    /// `liverows / blocks read * blocks`. Every block is read while the heap
+    /// has no more blocks than `targrows`, so then the count is exact;
+    /// PostgreSQL's draws are random, and so are these.
+    ///
+    /// The table is read twice, for the rows' places and for the rows drawn:
+    /// it may be more than there is memory for. Unless `with_wide`, a wide
+    /// value comes as its width ([`width_only`]).
     pub(crate) fn acquire_sample_rows(
         &self,
         table: &str,
-        docs: &[Document],
         targrows: usize,
-    ) -> (Vec<Document>, f64) {
-        let block_of = |d: &Document| crate::heap::ctid_of(d).map_or(0, |c| c / 65536);
-        let totalblocks = self
-            .heap_blocks(table)
-            .map(i64::from)
-            .unwrap_or_else(|_| docs.iter().map(block_of).max().map_or(0, |b| b + 1))
-            .max(docs.iter().map(block_of).max().map_or(0, |b| b + 1));
-        if docs.len() <= targrows && totalblocks <= targrows as i64 {
-            return (docs.to_vec(), docs.len() as f64);
-        }
-        // Algorithm S: each block in turn, kept with probability
-        // (still wanted) / (still to visit).
-        let wanted = (targrows as i64).min(totalblocks);
-        let mut chosen = std::collections::HashSet::new();
-        for b in 0..totalblocks {
-            let left = totalblocks - b;
-            let need = wanted - chosen.len() as i64;
-            if need <= 0 {
-                break;
+        with_wide: bool,
+    ) -> PgWireResult<Sample> {
+        let virtual_rows = self.virtual_rows_checked(table, &Document::new())?;
+        let ctid = |d: &Document| crate::heap::ctid_of(d).unwrap_or(0);
+        // Each row's place in the heap, and its number in the stored order.
+        let mut places: Vec<(i64, usize)> = match &virtual_rows {
+            Some(rows) => rows.iter().map(ctid).zip(0..).collect(),
+            None => {
+                self.prune_pages(table, None)?;
+                self.map_rows(table, |i, _, d| Some((ctid(d), i)))?
             }
-            if (rand::random::<f64>() * left as f64) < need as f64 {
-                chosen.insert(b);
-            }
+        };
+        if virtual_rows.is_none() && self.heap_scan_disordered(table) {
+            places.sort_by_key(|p| p.0);
         }
-        let mut sample: Vec<Document> = Vec::with_capacity(targrows);
-        let mut liverows = 0usize;
-        let mut replaced = false;
-        for d in docs.iter().filter(|d| chosen.contains(&block_of(d))) {
-            liverows += 1;
-            if sample.len() < targrows {
-                sample.push(d.clone());
-            } else {
-                let k = (rand::random::<f64>() * liverows as f64) as usize;
+        let block_of = |ctid: i64| ctid / 65536;
+        let highest = places.iter().map(|p| block_of(p.0) + 1).max();
+        let totalblocks = i64::from(self.heap_blocks(table)?).max(highest.unwrap_or(0));
+        let whole = places.len() <= targrows && totalblocks <= targrows as i64;
+        let mut totalrows = places.len() as f64;
+        if !whole {
+            // Algorithm S: each block in turn, kept with probability
+            // (still wanted) / (still to visit).
+            let wanted = (targrows as i64).min(totalblocks);
+            let mut chosen = std::collections::HashSet::new();
+            for b in 0..totalblocks {
+                let left = totalblocks - b;
+                let need = wanted - chosen.len() as i64;
+                if need <= 0 {
+                    break;
+                }
+                if (rand::random::<f64>() * left as f64) < need as f64 {
+                    chosen.insert(b);
+                }
+            }
+            places.retain(|p| chosen.contains(&block_of(p.0)));
+            let mut replaced = false;
+            for at in targrows..places.len() {
+                let k = (rand::random::<f64>() * (at + 1) as f64) as usize;
                 if k < targrows {
-                    sample[k] = d.clone();
+                    places[k] = places[at];
                     replaced = true;
                 }
             }
+            let read = chosen.len().max(1) as f64;
+            totalrows = (places.len() as f64 / read * totalblocks as f64 + 0.5).floor();
+            places.truncate(targrows);
+            if replaced {
+                places.sort_by_key(|p| p.0);
+            }
         }
-        if replaced {
-            sample.sort_by_key(|d| crate::heap::ctid_of(d).unwrap_or(0));
-        }
-        let read = chosen.len().max(1) as f64;
-        let totalrows = (liverows as f64 / read * totalblocks as f64 + 0.5).floor();
-        (sample, totalrows)
+        let order: HashMap<usize, usize> = places.iter().map(|p| p.1).zip(0..).collect();
+        let drawn = |i: usize, d: &Document| {
+            let at = *order.get(&i)?;
+            let row = if with_wide {
+                d.clone()
+            } else {
+                without_wide_values(d)
+            };
+            Some((at, row))
+        };
+        let mut sample = match virtual_rows {
+            Some(rows) => rows
+                .iter()
+                .zip(0..)
+                .filter_map(|(d, i)| drawn(i, d))
+                .collect(),
+            None => self.map_rows(table, |i, _, d| drawn(i, d))?,
+        };
+        sample.sort_by_key(|s| s.0);
+        Ok((sample.into_iter().map(|s| s.1).collect(), totalrows))
     }
 
+    /// Whether ANALYZE of `def` reads its values for more than its columns'
+    /// own statistics.
+    pub(crate) fn sample_is_read_whole(&self, def: &TableDef) -> bool {
+        !self.index_expression_columns(def).is_empty()
+            || self
+                .catalog_docs(catalog_objects::STATISTICS_COLLECTION)
+                .iter()
+                .any(|d| d.get_str("table") == Ok(&def.name))
+    }
+
+    /// `BuildRelationExtStatistics` for `table`, over ANALYZE's sample of its
+    /// rows and the number of them it estimates: each statistics object on it
+    /// built and recorded. With `columns` (`ANALYZE t (a, b)`), an object
+    /// over a column not analysed is not built, with PostgreSQL's warning.
     pub(crate) fn build_extended_statistics(
         &self,
         table: &str,
         def: &TableDef,
-        docs: &[Document],
+        sample: &Sample,
         columns: &[String],
         target: usize,
     ) -> PgWireResult<()> {
@@ -428,50 +507,24 @@ impl PgHandler {
             // tree's, built as inherited statistics. A partitioned table has
             // no rows of its own: its statistics are its tree's.
             let partitioned = crate::partition::is_partitioned(def);
-            // ANALYZE's sample (`acquire_sample_rows`) of the table's own
-            // rows, with the rows it estimates the table holds.
-            let own = self.acquire_sample_rows(table, docs, 300 * target);
-            let mut variants: Vec<((Vec<Document>, f64), bool, String)> =
-                vec![(own, partitioned, name.clone())];
+            let mut variants: Vec<(Cow<Sample>, bool, String)> =
+                vec![(Cow::Borrowed(sample), partitioned, name.clone())];
             let descendants = secantus_pgplan::inherit::descendants(table);
             if !partitioned && !descendants.is_empty() {
                 // `acquire_inherited_sample_rows`: each member of the tree
                 // sampled in proportion to its blocks, its rows estimated
                 // as its own sample's.
-                let mut members: Vec<(String, Vec<Document>)> =
-                    vec![(table.to_string(), docs.to_vec())];
-                for child in &descendants {
-                    let Some(cdef) = self.lookup(child) else {
-                        continue;
-                    };
-                    let mut rows = Vec::new();
-                    for row in self.table_docs(child)? {
-                        // The child's values under the parent's fields, and
-                        // its place in the child's heap.
-                        let mut mapped = Document::new();
-                        for c in &def.columns {
-                            if let Some(v) = cdef.field_of(&c.name).and_then(|f| row.get(&f)) {
-                                mapped.insert(c.field(), v.clone());
-                            }
-                        }
-                        if let Some(ctid) = row.get("__sys_ctid") {
-                            mapped.insert("__sys_ctid", ctid.clone());
-                        }
-                        rows.push(mapped);
+                let members = std::iter::once(table).chain(descendants.iter().map(|d| &**d));
+                let mut sized = Vec::new();
+                for t in members {
+                    if let Some(tdef) = self.lookup(t) {
+                        sized.push((t, tdef, f64::from(self.heap_blocks(t)?)));
                     }
-                    members.push((child.clone(), rows));
                 }
-                let blocks: Vec<f64> = members
-                    .iter()
-                    .map(|(t, rows)| self.heap_blocks(t).map_or(rows.len() as f64, f64::from))
-                    .collect();
-                let totalblocks: f64 = blocks.iter().sum();
+                let totalblocks: f64 = sized.iter().map(|m| m.2).sum();
                 let mut all = Vec::new();
                 let mut totalrows = 0.0;
-                for ((t, rows), b) in members.iter().zip(&blocks) {
-                    if rows.is_empty() {
-                        continue;
-                    }
+                for (t, tdef, b) in sized {
                     // `rint(targrows * childblocks / totalblocks)`, at
                     // least one row and at most the whole sample.
                     let targ = if totalblocks > 0.0 {
@@ -480,14 +533,31 @@ impl PgHandler {
                     } else {
                         300 * target
                     };
-                    let (sample, rowsest) = self.acquire_sample_rows(t, rows, targ);
-                    all.extend(sample);
+                    let (rows, rowsest) = self.acquire_sample_rows(t, targ, true)?;
                     totalrows += rowsest;
+                    if t == table {
+                        all.extend(rows);
+                        continue;
+                    }
+                    for row in rows {
+                        // The child's values under the parent's fields.
+                        let mut mapped = Document::new();
+                        for c in &def.columns {
+                            if let Some(v) = tdef.field_of(&c.name).and_then(|f| row.get(&f)) {
+                                mapped.insert(c.field(), v.clone());
+                            }
+                        }
+                        all.push(mapped);
+                    }
                 }
-                variants.push(((all, totalrows), true, format!("{name}\u{1}inh")));
+                variants.push((
+                    Cow::Owned((all, totalrows)),
+                    true,
+                    format!("{name}\u{1}inh"),
+                ));
             }
-            for ((rows, totalrows), inherited, key) in variants {
-                let docs: &[Document] = &rows;
+            for (sample, inherited, key) in variants {
+                let (docs, totalrows) = (&sample.0, sample.1);
                 let numrows = docs.len();
                 if numrows == 0 {
                     continue;

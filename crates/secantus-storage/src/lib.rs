@@ -74,10 +74,12 @@ pub mod spill;
 
 mod adopt;
 pub mod first_rows;
+mod graph_cache;
 mod implication;
 mod index_build;
 mod ixkeys;
 mod kept_sizes;
+mod key_upgrade;
 mod lockfile;
 pub use lockfile::LockFileRecord;
 pub mod mdb_catalog;
@@ -1026,10 +1028,22 @@ fn open_doc_cursor(
     coll: &str,
     config: Option<&str>,
 ) -> std::result::Result<DocCursor, WtError> {
-    let Some((ident, clustered)) = placement_ident(session, db, coll)? else {
+    let Some(placement) = placement_ident(session, db, coll)? else {
         return Err(no_collection_table());
     };
-    let cur = match session.open_cursor(&mdb_catalog::table_uri(&ident), config) {
+    open_placed_cursor(session, db, coll, &placement, config)
+}
+
+/// [`open_doc_cursor`] where [`placement_ident`] says the documents are.
+fn open_placed_cursor(
+    session: &Session,
+    db: &str,
+    coll: &str,
+    (ident, clustered): &(String, bool),
+    config: Option<&str>,
+) -> std::result::Result<DocCursor, WtError> {
+    let clustered = *clustered;
+    let cur = match session.open_cursor(&mdb_catalog::table_uri(ident), config) {
         Ok(c) => c,
         // The placement is in this reader's snapshot but its table is gone:
         // the collection was dropped after the snapshot was taken. Reading
@@ -1051,7 +1065,7 @@ fn open_doc_cursor(
         db: db.to_string(),
         coll: coll.to_string(),
         clustered,
-        headers: tuple_headers::Headers::open(session, coll, &ident, clustered)?,
+        headers: tuple_headers::Headers::open(session, coll, ident, clustered)?,
     })
 }
 
@@ -2269,12 +2283,59 @@ fn oplog_entry_size(e: &OplogEntry) -> u64 {
 /// what cannot be evicted, `eviction_dirty_trigger` (20% unless `config` says)
 /// and `eviction_updates_trigger` (half the dirty one unless it says).
 fn dirty_trigger(config: &str) -> f64 {
-    let percent = |key: &str| -> Option<f64> {
-        let rest = &config[config.rfind(key)? + key.len()..];
-        rest.split([',', ')']).next()?.trim().parse().ok()
-    };
-    let dirty = percent("eviction_dirty_trigger=").unwrap_or(20.0);
-    dirty.min(percent("eviction_updates_trigger=").unwrap_or(dirty / 2.0)) / 100.0
+    let e = Eviction::of(config);
+    f64::from(e.dirty_trigger.min(e.updates_trigger)) / 100.0
+}
+
+/// What makes WiredTiger evict changed pages, in percents of its cache.
+#[derive(Clone, Copy, PartialEq)]
+struct Eviction {
+    dirty_target: u32,
+    dirty_trigger: u32,
+    updates_target: u32,
+    updates_trigger: u32,
+}
+
+impl Eviction {
+    /// Those a connection's `config` gives it, or WiredTiger's own.
+    fn of(config: &str) -> Eviction {
+        let percent = |key: &str, default: u32| -> u32 {
+            let at = config.rfind(key).map(|at| at + key.len());
+            let set = at.and_then(|at| {
+                let value = config[at..].split([',', ')']).next()?;
+                value.trim().parse().ok()
+            });
+            set.unwrap_or(default)
+        };
+        let dirty_target = percent("eviction_dirty_target=", 5);
+        let dirty_trigger = percent("eviction_dirty_trigger=", 20);
+        Eviction {
+            dirty_target,
+            dirty_trigger,
+            updates_target: percent("eviction_updates_target=", (dirty_target / 2).max(1)),
+            updates_trigger: percent("eviction_updates_trigger=", dirty_trigger / 2),
+        }
+    }
+
+    /// These, but none comes in before a cache is `trigger` percent changes
+    /// that cannot be evicted, and none looks for some to evict much earlier.
+    fn at_least(self, trigger: u32) -> Eviction {
+        let target = trigger - trigger / 8;
+        Eviction {
+            dirty_target: self.dirty_target.max(target),
+            dirty_trigger: self.dirty_trigger.max(trigger),
+            updates_target: self.updates_target.max(target),
+            updates_trigger: self.updates_trigger.max(trigger),
+        }
+    }
+
+    fn config(self) -> String {
+        format!(
+            "eviction_dirty_target={},eviction_dirty_trigger={},\
+             eviction_updates_target={},eviction_updates_trigger={}",
+            self.dirty_target, self.dirty_trigger, self.updates_target, self.updates_trigger
+        )
+    }
 }
 
 /// What a transaction has written, as its log entries.
@@ -2310,25 +2371,42 @@ impl Written {
     fn in_memory(self) -> u64 {
         4 * self.bytes + 2000 * self.entries
     }
+
+    /// What its commit takes on top of what it holds by then: its log entries
+    /// go into the cache, and into the record of its writes, which then has
+    /// each row twice and may be copied as it grows. Measured 2026-12-29,
+    /// `COPY` of 98 MB: 340 MB.
+    fn at_commit(self) -> u64 {
+        self.bytes * 7 / 2
+    }
 }
+
+/// A commit of a transaction that wrote less than this is not worth a look at
+/// what memory there is.
+const AT_COMMIT_FROM: u64 = 8 << 20;
 
 /// Cache for transactions larger than the store's own
 /// (`StorageOptions::transaction_memory`): PostgreSQL has no limit on what one
 /// transaction writes, and WiredTiger keeps all of it in its cache until the
-/// commit. The cache grows as the open transactions do, and is what it was
-/// again once they have ended.
+/// commit. The share of the cache that may be such writes grows as the open
+/// transactions do, and then the cache, and both are what they were again
+/// once they have ended. Grown to keep its share, the cache of a small
+/// process fills with everything else: 256 MB became 615 for a transaction of
+/// 30 MB.
 struct CacheRoom {
     conn: std::sync::Weak<Connection>,
     base: u64,
     most: u64,
-    /// The share of the cache that may be writes that cannot be evicted.
-    share: f64,
+    eviction: Eviction,
+    /// What may be writes that cannot be evicted now, and with the cache as it
+    /// was opened.
+    allowed: AtomicU64,
+    base_allowed: u64,
     /// [`Written::in_cache`] and [`Written::in_memory`] of the open
     /// transactions together.
     in_cache: AtomicU64,
     in_memory: AtomicU64,
-    /// The cache's size now. `resizing` is held to change it.
-    size: AtomicU64,
+    /// Held to change `allowed`, and the engine with it.
     resizing: Mutex<()>,
 }
 
@@ -2339,40 +2417,50 @@ struct CachePart {
 }
 
 impl CacheRoom {
-    fn new(conn: &Arc<Connection>, base: u64, most: u64, share: f64) -> Self {
+    fn new(conn: &Arc<Connection>, base: u64, most: u64, config: &str) -> Self {
+        let base_allowed = (base as f64 * dirty_trigger(config) * 0.75) as u64;
         CacheRoom {
             conn: Arc::downgrade(conn),
             base,
             most,
-            share,
+            eviction: Eviction::of(config),
+            allowed: AtomicU64::new(base_allowed),
+            base_allowed,
             in_cache: AtomicU64::new(0),
             in_memory: AtomicU64::new(0),
-            size: AtomicU64::new(base),
             resizing: Mutex::new(()),
         }
     }
 
-    /// The size the open transactions need: with a quarter to spare, so that
-    /// one of many statements does not reconfigure at each.
-    fn needed(&self) -> u64 {
-        let need = (self.in_cache.load(Ordering::SeqCst) as f64 / self.share) as u64;
-        if need <= self.base {
-            self.base
-        } else {
-            need.saturating_add(need / 4).min(self.most)
-        }
+    /// The cache that `writes` that cannot be evicted need, with what everything
+    /// else does beside them.
+    fn size_for(&self, writes: u64) -> u64 {
+        self.base
+            .max(writes.saturating_add(writes / 2 + self.base / 4))
     }
 
-    /// Give the cache the size that is needed: a larger one when `grow`, else
-    /// its own, once that is enough.
+    /// Make the cache what the open transactions need: more when `grow`, with
+    /// a quarter to spare, so that one of many statements does not
+    /// reconfigure at each; else what it was opened as, once that is enough.
     fn resize(&self, grow: bool) -> Result<()> {
         let _one = self.resizing.lock().unwrap_or_else(|e| e.into_inner());
-        let (now, size) = (self.size.load(Ordering::SeqCst), self.needed());
-        if (grow && size > now) || (!grow && size == self.base && now != size) {
+        let writes = self.in_cache.load(Ordering::SeqCst);
+        let now = self.allowed.load(Ordering::SeqCst);
+        let (allowed, size, eviction) = if writes <= self.base_allowed {
+            (self.base_allowed, self.base, self.eviction)
+        } else {
+            let allowed = writes + writes / 4;
+            let size = self.size_for(allowed).min(self.most);
+            // Past 95 WiredTiger holds up everyone for a full cache.
+            let trigger = (allowed as f64 / size as f64 * 125.0).ceil() as u32;
+            let eviction = self.eviction.at_least(trigger.clamp(8, 90));
+            (allowed, size, eviction)
+        };
+        if (grow && allowed > now) || (!grow && allowed == self.base_allowed && now != allowed) {
             if let Some(conn) = self.conn.upgrade() {
-                conn.reconfigure(&format!("cache_size={size}"))?;
+                conn.reconfigure(&format!("cache_size={size},{}", eviction.config()))?;
             }
-            self.size.store(size, Ordering::SeqCst);
+            self.allowed.store(allowed, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -2391,10 +2479,10 @@ impl CachePart {
         };
         let in_memory = turn(&room.in_memory, written.in_memory(), was.in_memory());
         let in_cache = turn(&room.in_cache, written.in_cache(), was.in_cache());
-        if in_memory > room.most {
+        if in_memory > room.most || room.size_for(in_cache) > room.most {
             return Err(StorageError::TransactionTooLargeForCache);
         }
-        if in_cache as f64 > room.share * room.size.load(Ordering::SeqCst) as f64 {
+        if in_cache > room.allowed.load(Ordering::SeqCst) {
             room.resize(true)?;
         }
         Ok(())
@@ -2408,7 +2496,7 @@ impl Drop for CachePart {
             .fetch_sub(self.written.in_memory(), Ordering::SeqCst);
         room.in_cache
             .fetch_sub(self.written.in_cache(), Ordering::SeqCst);
-        if room.size.load(Ordering::SeqCst) != room.base {
+        if room.allowed.load(Ordering::SeqCst) != room.base_allowed {
             // Too large a cache is no fault in the data: it stays so until the
             // next transaction ends.
             if let Err(e) = room.resize(false) {
@@ -2455,9 +2543,11 @@ fn id_key_of_blob(blob: &[u8]) -> Result<Vec<u8>> {
 }
 
 const IDX_TABLE: &str = "table:secantus_indexes";
-/// Ceiling on the number of keys one doc may contribute to a compound index
-/// when more than one indexed field is array-valued (the cartesian product).
-const MAX_COMPOUND_KEYS: usize = 10_000;
+/// mongod's `indexMaxNumGeneratedKeysPerDocument`: a document that would
+/// give a `2dsphere` index more keys is refused (201). A B-tree index has no
+/// limit (mongod 8.2.11 indexes a 200,000-element array). No key is ever
+/// dropped to stay under it.
+const MAX_GENERATED_KEYS: usize = 100_000;
 
 // The oplog is `local.oplog.rs`, one WiredTiger table in its own
 // `collection-<UUID>` ident, as mongod keeps it (phase 4b of
@@ -3007,7 +3097,7 @@ impl IndexDesc {
                 let values = if at == w.at {
                     None
                 } else {
-                    Some(index_field_values(doc, field, false).0)
+                    Some(secantus_core::index_keys::field_keys(doc, field, false).mongod)
                 };
                 keys = keys
                     .into_iter()
@@ -3109,23 +3199,13 @@ impl IndexDesc {
             paths[w.at] = arrays.into_iter().collect();
             return (makes, paths);
         }
-        for (field, parts) in self.key_spec.keys().zip(paths.iter_mut()) {
-            if self
-                .geo_sphere
-                .as_ref()
-                .is_some_and(|gs| gs.field == *field)
-            {
-                continue;
-            }
-            array_components(doc, field, parts);
-        }
+        paths = multikey_components(doc, &self.key_spec);
         if let Some(gs) = &self.geo_sphere {
             if gs.cell_count(doc) > 1 {
                 paths[gs.index.geo_at].push(gs.field.clone());
             }
-            return (paths.iter().any(|p| !p.is_empty()), paths);
         }
-        (doc_makes_multikey(doc, &self.key_spec), paths)
+        (paths.iter().any(|p| !p.is_empty()), paths)
     }
 }
 
@@ -3324,30 +3404,7 @@ fn geo_cells(index: &secantus_core::geoorder::GeoIndex, doc: &Document) -> Vec<B
 /// `path`, an array on the way or at its end contributing each of its
 /// elements (a nested array whole), distinct and in BSON order.
 fn extract_elements(doc: &Document, path: &str) -> Vec<Bson> {
-    fn walk(d: &Document, parts: &[&str], out: &mut Vec<Bson>) {
-        let Some(v) = d.get(parts[0]) else { return };
-        if parts.len() == 1 {
-            match v {
-                Bson::Array(items) => out.extend(items.iter().cloned()),
-                other => out.push(other.clone()),
-            }
-            return;
-        }
-        match v {
-            Bson::Document(inner) => walk(inner, &parts[1..], out),
-            Bson::Array(items) => {
-                for item in items {
-                    if let Bson::Document(inner) = item {
-                        walk(inner, &parts[1..], out);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let parts: Vec<&str> = path.split('.').collect();
-    let mut out = Vec::new();
-    walk(doc, &parts, &mut out);
+    let mut out = secantus_core::geoorder::elements_along_path(doc, path, true);
     out.sort_by(order::cmp);
     out.dedup_by(|a, b| order::cmp(a, b) == std::cmp::Ordering::Equal);
     out
@@ -3466,9 +3523,10 @@ impl GeoSphere {
     /// The keys `doc` holds in the index, each as one value per key field:
     /// the geo field's S2 cell ids (a point its leaf cell at the finest
     /// level, any other geometry its covering between the coarsest and the
-    /// finest) crossed with the other fields' values as any index keys them
-    /// (an array's elements, `undefined` for an empty one, a null for a
-    /// missing field). A document with no geo value holds no key.
+    /// finest) crossed with the other fields' values as `getS2Keys` takes
+    /// them: every value along the path, each on its own -- two fields under
+    /// one array ARE combined here, unlike a B-tree index -- and a null
+    /// where there is none. A document with no geo value holds no key.
     fn key_values(&self, doc: &Document) -> Vec<Vec<Bson>> {
         let cells = geo_cells(&self.index, doc);
         if cells.is_empty() {
@@ -3479,7 +3537,7 @@ impl GeoSphere {
             let values = if at == self.index.geo_at {
                 cells.clone()
             } else {
-                index_field_values(doc, field, false).0
+                Self::trailing_values(doc, field)
             };
             keys = keys
                 .into_iter()
@@ -3493,6 +3551,45 @@ impl GeoSphere {
                 .collect();
         }
         keys
+    }
+
+    /// The distinct values a field other than the geo one holds for `doc`.
+    fn trailing_values(doc: &Document, field: &str) -> Vec<Bson> {
+        let mut values: Vec<Bson> =
+            secantus_core::geoorder::extract_elements_along_path(doc, field, true, true)
+                .0
+                .into_iter()
+                .cloned()
+                .collect();
+        values.sort_by(order::cmp);
+        values.dedup_by(|a, b| order::cmp(a, b) == std::cmp::Ordering::Equal);
+        if values.is_empty() {
+            values.push(Bson::Null);
+        }
+        values
+    }
+
+    /// Why `doc` would give the index more keys than mongod generates for
+    /// one document.
+    fn too_many_keys(&self, doc: &Document) -> Option<String> {
+        // mongod counts as it expands each field, a document with no geo
+        // value among them (8.2.11: an array of 100,001 alone is refused).
+        let cells = geo_cells(&self.index, doc).len().max(1);
+        let count = self
+            .index
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at != self.index.geo_at)
+            .fold(cells, |n, (_, field)| {
+                n.saturating_mul(Self::trailing_values(doc, field).len())
+            });
+        (count > MAX_GENERATED_KEYS).then(|| {
+            format!(
+                "Insert of geo object exceeded maximum number of generated keys: {}",
+                secantus_core::query::bson_object_repr(doc)
+            )
+        })
     }
 
     /// How many cells the geo field holds for `doc`: more than one makes the
@@ -4706,19 +4803,6 @@ fn compound_join(parts: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// Candidate index values for `field` in `doc`, plus whether the field makes
-/// the index multikey: mongod's keys (`secantus_core::index_keys`: an array
-/// leaf's elements, `undefined` for an empty one, null for an element on the
-/// way that does not reach the leaf unless the index is `sparse`, null for a
-/// missing path), and nothing else: mongod's `validate` counts any other
-/// entry as an extra key (storage-model phase 7, which dropped the
-/// whole-array key this store also wrote; an equality on an array probes the
-/// array and its first element, as mongod's bounds do).
-fn index_field_values(doc: &Document, field: &str, sparse: bool) -> (Vec<Bson>, bool) {
-    let keys = secantus_core::index_keys::field_keys(doc, field, sparse);
-    (keys.mongod, keys.multikey)
-}
-
 /// `has_path` that descends into arrays — the sparse-index gate. A sparse index
 /// must cover `{"prices": [{"owner": x}]}` for the path `prices.owner`, which
 /// plain `has_path` reports as missing. Mirrors `storage._index_field_exists`.
@@ -5053,6 +5137,12 @@ fn geo_key_problem(doc: &Document, descs: &[IndexDesc], walk: bool) -> Option<(i
         if let Some(why) = hashed_array_problem(doc, &desc.key_spec) {
             return Some((16766, why));
         }
+        if let Some(why) = walk
+            .then(|| wildcard_array_problem(doc, &desc.key_spec))
+            .flatten()
+        {
+            return Some((7246301, why));
+        }
         if let Some(found) = walk
             .then(|| key_walk_problem(doc, &desc.key_spec))
             .flatten()
@@ -5067,6 +5157,9 @@ fn geo_key_problem(doc: &Document, descs: &[IndexDesc], walk: bool) -> Option<(i
                 secantus_core::geoshape::sphere_key_problem(&gs.field, get_path(doc, &gs.field));
             if let Some(why) = why {
                 return Some((16755, no_geo_keys(doc, &why)));
+            }
+            if let Some(why) = gs.too_many_keys(doc) {
+                return Some((201, why));
             }
         }
         if let Some(g) = &desc.geo_2d {
@@ -5094,6 +5187,21 @@ fn hashed_array_problem(doc: &Document, key_spec: &Document) -> Option<String> {
             format!("Error: hashed indexes do not currently support array values. Found array at path: {at}")
         })
     })
+}
+
+/// Why a compound wildcard index cannot hold `doc`: an array on the path of
+/// one of its other fields (mongod 8.2.11, 2026-12-29: `{a: [1]}` under
+/// `{a: 1, "w.$**": 1}` is 7246301).
+fn wildcard_array_problem(doc: &Document, key_spec: &Document) -> Option<String> {
+    let wild = |f: &str| f.contains("$**");
+    if !key_spec.keys().any(|f| wild(f)) {
+        return None;
+    }
+    key_spec
+        .keys()
+        .filter(|f| !wild(f))
+        .find(|f| secantus_core::index_keys::field_keys(doc, f, false).multikey)
+        .map(|f| format!("field {f} cannot be indexed as an array (multikey)"))
 }
 
 /// Why mongod's B-tree key generator cannot make the keys of `doc` for an
@@ -5163,8 +5271,6 @@ struct MultikeyPaths {
     paths: Vec<Vec<String>>,
 }
 
-/// Add to `out` the components of `path` at which `doc` holds an array:
-/// `a.b` over `{a: [{b: [1]}]}` gives `a` and `a.b`.
 /// The multikey paths an index's catalog row records (RM-055): per key
 /// field, the array prefixes any document has held there. mongod keeps them
 /// in its catalog and never shrinks them, so a path outlives the array that
@@ -5189,29 +5295,51 @@ fn stored_multikey_paths(opts: &Document, key_spec: &Document) -> Vec<Vec<String
         .collect()
 }
 
-fn array_components(doc: &Document, path: &str, out: &mut Vec<String>) {
-    fn in_doc(d: &Document, parts: &[&str], at: usize, out: &mut Vec<String>) {
-        if at == parts.len() {
-            return;
-        }
-        match d.get(parts[at]) {
-            Some(Bson::Array(items)) => {
-                let prefix = parts[..=at].join(".");
-                if !out.contains(&prefix) {
-                    out.push(prefix);
+/// Per field of `key_spec`, the array prefixes `doc` expands on its path:
+/// what it adds to mongod's `multikeyPaths`. A component read as a position
+/// in an array expands nothing. A `2dsphere` index's other fields are walked
+/// as `getS2Keys` walks them; its geo field is the caller's.
+fn multikey_components(doc: &Document, key_spec: &Document) -> Vec<Vec<String>> {
+    let fields: Vec<&str> = key_spec.keys().map(String::as_str).collect();
+    let is_geo = |v: &Bson| v.as_str() == Some("2dsphere");
+    let positions: Vec<BTreeSet<usize>> = if key_spec.values().any(is_geo) {
+        key_spec
+            .iter()
+            .map(|(field, v)| {
+                if is_geo(v) {
+                    BTreeSet::new()
+                } else {
+                    secantus_core::geoorder::extract_elements_along_path(doc, field, true, true).1
                 }
-                for item in items {
-                    if let Bson::Document(inner) = item {
-                        in_doc(inner, parts, at + 1, out);
-                    }
-                }
-            }
-            Some(Bson::Document(inner)) => in_doc(inner, parts, at + 1, out),
-            _ => {}
+            })
+            .collect()
+    } else {
+        match secantus_core::btree_keys(doc, &fields, false) {
+            Ok(keys) => keys.multikey,
+            // A document the generator refuses, held by an index all the
+            // same ([`combined_keys`]): each path on its own.
+            Err(_) => fields
+                .iter()
+                .map(|field| {
+                    secantus_core::btree_keys(doc, std::slice::from_ref(field), false)
+                        .ok()
+                        .and_then(|mut k| k.multikey.pop())
+                        .unwrap_or_default()
+                })
+                .collect(),
         }
-    }
-    let parts: Vec<&str> = path.split('.').collect();
-    in_doc(doc, &parts, 0, out);
+    };
+    fields
+        .iter()
+        .zip(positions)
+        .map(|(field, at)| {
+            let parts: Vec<&str> = field.split('.').collect();
+            at.into_iter()
+                .filter(|i| *i < parts.len())
+                .map(|i| parts[..=i].join("."))
+                .collect()
+        })
+        .collect()
 }
 
 /// Which index's entries the router read for the query in hand.
@@ -5813,45 +5941,17 @@ impl TakenSource {
     }
 }
 
+#[cfg(test)]
 fn doc_makes_multikey(doc: &Document, key_spec: &Document) -> bool {
-    key_spec.keys().any(|f| index_field_values(doc, f, false).1)
+    multikey_components(doc, key_spec)
+        .iter()
+        .any(|parts| !parts.is_empty())
 }
 
-/// How many keys mongod holds for `doc` in an index on `key_spec`: for each
-/// field, one per distinct value (an array's elements, or one for an empty
-/// array or a missing field, and a null for an element on the way that does
-/// not reach the leaf) (none on a sparse index), and their product across the fields. An index holds
-/// no whole-array entry: that is not one of mongod's keys.
-fn reference_key_count(
-    doc: &Document,
-    key_spec: &Document,
-    sparse: bool,
-    coll: Option<&Collation>,
-) -> i64 {
-    key_spec
-        .keys()
-        .map(|field| {
-            let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            let mut unencodable = 0i64;
-            for v in secantus_core::index_keys::field_keys(doc, field, sparse).mongod {
-                match enc_dir_c(&v, 1, coll) {
-                    Ok(key) => {
-                        seen.insert(key);
-                    }
-                    Err(_) => unencodable += 1,
-                }
-            }
-            (seen.len() as i64 + unencodable).max(1)
-        })
-        .product()
-}
-
-/// All byte-keys `doc` contributes to an index under `key_spec`. Scalars give
-/// one key; arrays give one key per (deduped) element and no whole-array key
-/// (mongod's keys); compound indexes take the cartesian product
-/// across each field's candidate values. A `sparse` index produces no keys only
-/// when the doc has NONE of the indexed fields (see `sparse_covers`). Missing
-/// fields otherwise encode as `null`. Mirrors `storage._index_key_variants`.
+/// All byte-keys `doc` contributes to an index under `key_spec`: mongod's
+/// (`BtreeKeyGenerator`, `secantus_core::btree_keys`). Fields that share an
+/// array are keyed element by element, never combined across elements.
+/// Mirrors `storage._index_key_variants`.
 #[cfg(test)]
 fn index_key_variants(doc: &Document, key_spec: &Document, sparse: bool) -> Result<Vec<Vec<u8>>> {
     index_key_variants_c(doc, key_spec, sparse, None)
@@ -5890,10 +5990,6 @@ fn index_key_values_c(
         return Ok(Vec::new());
     }
 
-    // Per-field candidate values (see `index_field_values`), deduped on their
-    // encoded bytes so a repeated array element doesn't inflate the compound
-    // cartesian product below.
-    let mut per_field: Vec<Vec<Bson>> = Vec::with_capacity(fields.len());
     if let Some(why) = hashed_array_problem(doc, key_spec) {
         return Err(StorageError::QueryError {
             code: 16766,
@@ -5901,78 +5997,55 @@ fn index_key_values_c(
             exec: false,
         });
     }
-    for ((f, d), spec) in fields.iter().zip(key_spec.values()) {
-        if secantus_core::hashed::is_hashed_spec(spec) {
-            // The key is the value's hash: a `NumberLong`, a missing field
-            // hashed as null.
-            per_field.push(vec![secantus_core::hashed::index_key(
-                get_path(doc, f),
-                coll,
-            )]);
-            continue;
+    let paths: Vec<&str> = fields.iter().map(|(f, _)| f.as_str()).collect();
+    // A hashed field's key is the value's hash: a `NumberLong`, a missing
+    // field hashed as null.
+    let hashed: Vec<Option<Bson>> = key_spec
+        .iter()
+        .map(|(f, spec)| {
+            secantus_core::hashed::is_hashed_spec(spec)
+                .then(|| secantus_core::hashed::index_key(get_path(doc, f), coll))
+        })
+        .collect();
+    let combined;
+    let tuples: Vec<Vec<&Bson>> = match secantus_core::btree_keys(doc, &paths, sparse) {
+        Ok(keys) => keys.keys,
+        // Two different arrays, which mongod's generator refuses: an index
+        // still holds a row the PostgreSQL server wrote, whose array columns
+        // are values, under every combination -- or the write is refused.
+        Err(_) => {
+            combined =
+                secantus_core::index_keys::combined_keys(doc, &paths, sparse, MAX_GENERATED_KEYS)
+                    .ok_or_else(|| StorageError::QueryError {
+                    code: 201,
+                    errmsg: format!(
+                        "Index on {paths:?} would need more than {MAX_GENERATED_KEYS} keys \
+                             for one row"
+                    ),
+                    exec: false,
+                })?;
+            combined.iter().map(|key| key.iter().collect()).collect()
         }
-        let (cands, _multikey) = index_field_values(doc, f, sparse);
-        if cands.len() == 1 {
-            per_field.push(cands);
-            continue;
-        }
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
-        let mut uniq: Vec<Bson> = Vec::new();
-        for cand in cands {
-            let eb = enc_dir_c(&cand, *d, coll)?;
-            if seen.insert(eb) {
-                uniq.push(cand);
-            }
-        }
-        per_field.push(uniq);
-    }
-
-    if fields.len() == 1 {
-        let d = fields[0].1;
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
-        let mut keys: Vec<(Vec<u8>, Vec<Bson>)> = Vec::new();
-        for val in &per_field[0] {
-            let kb = enc_dir_c(val, d, coll)?;
-            if seen.insert(kb.clone()) {
-                keys.push((kb, vec![val.clone()]));
-            }
-        }
-        return Ok(keys);
-    }
-
-    // Compound: cartesian product across the per-field candidate lists.
-    // Capped at MAX_COMPOUND_KEYS to avoid exponential blowup when multiple
-    // fields are array-valued (real mongod rejects compound multikey on >1
-    // array field; we accept it but bound the work).
-    let mut combos: Vec<Vec<&Bson>> = vec![Vec::new()];
-    for cand in &per_field {
-        let new_size = combos.len().saturating_mul(cand.len());
-        let mut next: Vec<Vec<&Bson>> = Vec::with_capacity(new_size.min(MAX_COMPOUND_KEYS + 1));
-        for combo in &combos {
-            for v in cand {
-                if next.len() >= MAX_COMPOUND_KEYS {
-                    break;
-                }
-                let mut c = combo.clone();
-                c.push(v);
-                next.push(c);
-            }
-            if next.len() >= MAX_COMPOUND_KEYS {
-                break;
-            }
-        }
-        combos = next;
-    }
+    };
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut keys: Vec<(Vec<u8>, Vec<Bson>)> = Vec::new();
-    for combo in &combos {
-        let mut parts: Vec<Vec<u8>> = Vec::with_capacity(fields.len());
-        for (i, (_f, d)) in fields.iter().enumerate() {
-            parts.push(enc_dir_c(combo[i], *d, coll)?);
-        }
-        let kb = compound_join(&parts);
+    for tuple in tuples {
+        let values: Vec<&Bson> = tuple
+            .into_iter()
+            .zip(&hashed)
+            .map(|(v, h)| h.as_ref().unwrap_or(v))
+            .collect();
+        let kb = if let [value] = values.as_slice() {
+            enc_dir_c(value, fields[0].1, coll)?
+        } else {
+            let mut parts: Vec<Vec<u8>> = Vec::with_capacity(fields.len());
+            for (value, (_f, d)) in values.iter().zip(&fields) {
+                parts.push(enc_dir_c(value, *d, coll)?);
+            }
+            compound_join(&parts)
+        };
         if seen.insert(kb.clone()) {
-            keys.push((kb, combo.iter().map(|v| (*v).clone()).collect()));
+            keys.push((kb, values.into_iter().cloned().collect()));
         }
     }
     Ok(keys)
@@ -6003,51 +6076,11 @@ fn conflict_key_value(
     kb: &[u8],
     coll: Option<&Collation>,
 ) -> Document {
-    let fields: Vec<(&String, i32)> = key_spec
-        .iter()
-        .map(|(k, v)| (k, direction_of(v).unwrap_or(1)))
-        .collect();
-    let per_field: Vec<Vec<Bson>> = fields
-        .iter()
-        .map(|(f, _)| index_field_values(doc, f, false).0)
-        .collect();
-    let combos = per_field.iter().try_fold(1usize, |acc, c| {
-        acc.checked_mul(c.len()).filter(|n| *n <= MAX_COMPOUND_KEYS)
-    });
-    if combos.is_some() {
-        let mut idx = vec![0usize; fields.len()];
-        'outer: loop {
-            let mut parts: Vec<Vec<u8>> = Vec::with_capacity(fields.len());
-            for (i, (_, d)) in fields.iter().enumerate() {
-                match enc_dir_c(&per_field[i][idx[i]], *d, coll) {
-                    Ok(b) => parts.push(b),
-                    Err(_) => break,
-                }
-            }
-            if parts.len() == fields.len() {
-                let cand = if fields.len() == 1 {
-                    parts.remove(0)
-                } else {
-                    compound_join(&parts)
-                };
-                if cand == kb {
-                    let mut out = Document::new();
-                    for (i, (f, _)) in fields.iter().enumerate() {
-                        out.insert((*f).clone(), per_field[i][idx[i]].clone());
-                    }
-                    return out;
-                }
-            }
-            // Odometer over the per-field candidate lists.
-            for i in (0..fields.len()).rev() {
-                idx[i] += 1;
-                if idx[i] < per_field[i].len() {
-                    continue 'outer;
-                }
-                idx[i] = 0;
-            }
-            break;
-        }
+    let found = index_key_values_c(doc, key_spec, false, coll)
+        .ok()
+        .and_then(|keys| keys.into_iter().find(|(key, _)| key == kb));
+    if let Some((_, values)) = found {
+        return key_spec.keys().cloned().zip(values).collect();
     }
     let mut out = Document::new();
     for f in key_spec.keys() {
@@ -6113,7 +6146,8 @@ fn id_point_lookup_keys(spec: &Bson) -> Result<Option<Vec<Bson>>> {
 /// True if `v` is a non-empty operator document (every key starts with `$`),
 /// e.g. `{$lte: 1.5}`. Mirrors Python's `all(k.startswith("$") for k in v)`.
 fn is_op_doc(v: &Bson) -> bool {
-    matches!(v, Bson::Document(d) if !d.is_empty() && d.keys().all(|k| k.starts_with('$')))
+    matches!(v, Bson::Document(d) if !d.is_empty() && d.keys().all(|k| k.starts_with('$'))
+        && !secantus_core::query::is_dbref(d))
 }
 
 /// Does a single query constraint `(qop, qv)` guarantee the partial bound
@@ -6971,6 +7005,9 @@ pub struct Storage {
     index_names: Mutex<Option<IndexNameIndex>>,
     /// What is kept about the vector indexes in use, by table ident.
     vector_states: Mutex<HashMap<String, Arc<vector_index::State>>>,
+    vector_names: vector_index::VectorNames,
+    /// What those may keep outside WiredTiger's cache.
+    graph_budget: Arc<graph_cache::Budget>,
     /// Held by whoever builds a search index's graphs.
     search_build: Mutex<()>,
     /// The search index it is building the graph of.
@@ -9344,16 +9381,16 @@ fn stored_data_logging(session: &Session) -> Result<Option<bool>> {
     // This server's registry, else mongod's catalog, which a store mongod
     // made has alone (unlogged in a replica set's store, measured 8.2.11).
     for table in [COLL_TABLE, mdb_catalog::CATALOG_TABLE] {
-        if let Some(unlogged) = table_unlogged(session, table)? {
+        if let Some(unlogged) = made_without_logging(session, table)? {
             return Ok(Some(unlogged));
         }
     }
     Ok(None)
 }
 
-/// Whether `table` was created without logging, as WiredTiger's metadata
-/// records its file; `None` if there is no such table.
-fn table_unlogged(session: &Session, table: &str) -> Result<Option<bool>> {
+/// Whether a table was created without logging, as WiredTiger's metadata
+/// records its file; `None` for a table that is not there.
+fn made_without_logging(session: &Session, table: &str) -> Result<Option<bool>> {
     let cur = session.open_cursor("metadata:", None)?;
     cur.set_key_s(&(table.replacen("table:", "file:", 1) + ".wt"));
     match cur.search() {
@@ -10084,9 +10121,15 @@ impl Storage {
         // store's format and lay out a new one BEFORE WiredTiger opens it,
         // which would refuse an earlier layout's files with a bare EACCES;
         // and keep the log where mongod does, snappy-compressed.
-        let mongod_store = !in_memory
-            && store_format::prepare_store(std::path::Path::new(home), !new_store)?
-                == store_format::StoreKind::Mongod;
+        let kind = if in_memory {
+            None
+        } else {
+            let home = std::path::Path::new(home);
+            Some(store_format::prepare_store(home, !new_store)?)
+        };
+        let mongod_store = kind == Some(store_format::StoreKind::Mongod);
+        // A store of an earlier format, which may hold keys of it.
+        let rekey = kind == Some(store_format::StoreKind::Upgrade);
         let config = store_format::mongod_log_config(config);
         let config = config.as_str();
         let wt_started = Instant::now();
@@ -10103,10 +10146,7 @@ impl Storage {
         let cache_room = opts
             .transaction_memory
             .filter(|most| *most > base)
-            .map(|most| {
-                let share = dirty_trigger(config) * 0.75;
-                Arc::new(CacheRoom::new(&conn, base, most, share))
-            });
+            .map(|most| Arc::new(CacheRoom::new(&conn, base, most, config)));
         let wt_open = wt_started.elapsed();
         let wt_messages = conn.take_messages();
         // mongod reads the checkpoint's stable timestamp back right after
@@ -10391,6 +10431,8 @@ impl Storage {
             drop_pending: Arc::new(DropPending::new(in_memory)),
             index_names: Mutex::new(None),
             vector_states: Mutex::default(),
+            vector_names: Mutex::default(),
+            graph_budget: graph_cache::Budget::new(parse_cache_bytes(config)),
             search_build: Mutex::default(),
             search_building: Mutex::default(),
             search_unbuilt: AtomicBool::new(!unbuilt_graphs.is_empty()),
@@ -10482,6 +10524,12 @@ impl Storage {
         for ident in &unbuilt_graphs {
             storage.begin_vector_side(ident, None);
         }
+        // Before the oplog is replayed onto the indexes, and before anything
+        // is served (`key_upgrade`).
+        if rekey {
+            storage.refuse_earlier_sql_tables()?;
+            storage.upgrade_index_keys()?;
+        }
         if storage.data_nonlogged {
             // Crash recovery: the data tables rolled back to the last stable
             // checkpoint; the (WAL-logged) oplog has everything. Replay the
@@ -10529,6 +10577,14 @@ impl Storage {
         storage.restart_index_builds()?;
         // A store mongod made is one of this format once it has opened.
         if mongod_store {
+            store_format::mark_opened(std::path::Path::new(home))?;
+        }
+        // The re-keyed entries are on disk before the store says it has
+        // them: a crash before the format file is replaced runs it again.
+        if rekey {
+            // One only the oplog had is there now.
+            storage.refuse_earlier_sql_tables()?;
+            storage.checkpoint_now()?;
             store_format::mark_opened(std::path::Path::new(home))?;
         }
         storage.open_record.open = engine_started.elapsed();
@@ -11754,6 +11810,11 @@ impl Storage {
                 first_ts: ts[0],
                 wall_millis,
                 term,
+                limit: if self.sql_rows {
+                    SQL_APPLY_OPS_ENTRY_LIMIT
+                } else {
+                    APPLY_OPS_ENTRY_LIMIT
+                },
             };
             entry.write(ops, &mut put)?;
         } else if entries
@@ -15493,13 +15554,11 @@ impl Storage {
         // catalog checks read beside the transaction, on a session it never
         // rolls back, and waited in eviction for the transaction's lifetime
         // (`with_user_transaction_checks`).
-        let most = self
-            .cache_room
-            .as_ref()
-            .map_or(self.cache_bytes, |r| r.most);
-        if self
-            .txn_dirty_share
-            .is_some_and(|share| Self::cache_needed(handle.written, share) > most)
+        // Where the cache makes room (`CacheRoom`), it has refused already.
+        if self.cache_room.is_none()
+            && self
+                .txn_dirty_share
+                .is_some_and(|share| Self::cache_needed(handle.written, share) > self.cache_bytes)
         {
             return Err(match handle.session.as_ref() {
                 Some(session) => cache_pressure_error_for(session),
@@ -15560,6 +15619,14 @@ impl Storage {
         if handle.doomed {
             self.rollback_user_transaction(handle)?;
             return Err(StorageError::WriteConflict);
+        }
+        // Refused while it still can be: the engine asks for memory in the
+        // middle of a commit without a way back.
+        if handle.written.bytes > AT_COMMIT_FROM
+            && !secantus_core::process_memory::room_for(handle.written.at_commit() as usize)
+        {
+            self.rollback_user_transaction(handle)?;
+            return Err(StorageError::TransactionTooLargeForCache);
         }
         // Whatever the outcome, the registry others see may change here --
         // moved on AFTER the commit call (the guard drops last).
@@ -17131,6 +17198,11 @@ impl Storage {
         let mut decoded = decoded.map(Vec::into_iter);
         let mut start = 0usize;
         while start < n {
+            // Each chunk holds its rows several times over.
+            if self.sql_rows && !secantus_core::process_memory::room_for(8 * INSERT_CHUNK_MAX_BYTES)
+            {
+                return Err(StorageError::MaxTimeExpired);
+            }
             let mut end = start + 1;
             let mut chunk_bytes = docs[start].len();
             while end < n
@@ -18865,7 +18937,7 @@ impl Storage {
                 // in `rename_collection_in_txn`).
                 if let Some(options) = coll_options_raw(&session, src_db, src_coll)? {
                     rc.set_key_ss(dst_db, dst_coll);
-                    rc.set_value_u(&options);
+                    rc.set_value_u(&settled_options(options)?);
                     rc.insert()?;
                     rc.reset()?;
                 }
@@ -18984,7 +19056,7 @@ impl Storage {
         // validator and every later write went unchecked.
         if let Some(options) = coll_options_raw(session, src_db, src_coll)? {
             rc.set_key_ss(dst_db, dst_coll);
-            rc.set_value_u(&options);
+            rc.set_value_u(&settled_options(options)?);
             rc.insert()?;
             rc.reset()?;
         }
@@ -19139,6 +19211,13 @@ impl Storage {
         self.sizes.recounts()
     }
 
+    /// Whether the oplog's size is kept through a crash, or counted at each
+    /// open.
+    pub fn keeps_oplog_size(&self) -> Result<bool> {
+        let session = self.conn.open_session()?;
+        Ok(kept_sizes::oplog_size(&session)?.is_some())
+    }
+
     /// How many rows of the kept sizes wait to be added up, for tests.
     #[doc(hidden)]
     pub fn kept_size_rows(&self) -> usize {
@@ -19210,19 +19289,22 @@ impl Storage {
         let trusted = self
             .sizes
             .load(&session, fingerprint, &placements, &self.oplog_uri)?;
+        // Its kept size is logged, so the two part at a crash that takes a
+        // non-logged oplog back to the last checkpoint: that one is counted.
+        let keep_oplog =
+            self.files.is_some() && made_without_logging(&session, &self.oplog_uri)? == Some(false);
+        if !keep_oplog {
+            kept_sizes::set_oplog_size(&session, None)?;
+        }
         if self.files.is_none() {
             // Nothing will keep the table in step. `force`: it may not be
             // there, or be what a kill left of it.
-            kept_sizes::set_oplog_size(&session, None)?;
             session.drop_table(kept_sizes::TABLE, Some("force=true"))?;
         }
         let mut kept_oplog = None;
         if self.files.is_some() {
             let cut = self.open_record.oplog_truncation.as_ref();
-            // The kept size is logged. An oplog that is not goes back to the
-            // last checkpoint without it, so that one is counted.
-            let went_back = table_unlogged(&session, &self.oplog_uri)? == Some(true);
-            if !went_back && cut.is_none_or(|t| t.removed == 0) {
+            if cut.is_none_or(|t| t.removed == 0) {
                 kept_oplog = kept_sizes::oplog_size(&session)?;
             }
             self.open_kept_sizes(&session, trusted, &placements)?;
@@ -19243,7 +19325,7 @@ impl Storage {
                 None => count_oplog_entries(&session, &self.oplog_uri, 0, i64::MAX)?,
             },
         };
-        if self.files.is_some() && kept_oplog.is_none() {
+        if keep_oplog && kept_oplog.is_none() {
             let through = scan_max_oplog_seq(&session, &self.oplog_uri);
             kept_sizes::set_oplog_size(
                 &session,
@@ -20212,6 +20294,9 @@ impl Storage {
                 {
                     return Err(scan_stopped(scanned, 16755, &no_geo_keys(&d, &why)));
                 }
+                if let Some(why) = gs.too_many_keys(&d) {
+                    return Err(scan_stopped(scanned, 201, &why));
+                }
                 for values in gs.key_values(&d) {
                     out.push(shape.entry(&values, &rid)?);
                 }
@@ -20219,11 +20304,12 @@ impl Storage {
                     multikey = true;
                     sphere_paths[gs.index.geo_at].push(gs.field.clone());
                 }
-                for (at, field) in key_spec.keys().enumerate() {
-                    if at != gs.index.geo_at {
-                        array_components(&d, field, &mut sphere_paths[at]);
-                        multikey |= !sphere_paths[at].is_empty();
-                    }
+                for (parts, add) in sphere_paths
+                    .iter_mut()
+                    .zip(multikey_components(&d, key_spec))
+                {
+                    parts.extend(add);
+                    multikey |= !parts.is_empty();
                 }
             }
             if multikey {
@@ -20319,6 +20405,13 @@ impl Storage {
                         continue;
                     }
                 }
+                if let Some(why) = self
+                    .mongod_keys()
+                    .then(|| wildcard_array_problem(&d, key_spec))
+                    .flatten()
+                {
+                    return Err(scan_stopped(scanned, 7246301, &why));
+                }
                 if let Some((code, why)) = self
                     .mongod_keys()
                     .then(|| key_walk_problem(&d, key_spec))
@@ -20326,13 +20419,15 @@ impl Storage {
                 {
                     return Err(scan_stopped(scanned, code, &why));
                 }
-                if doc_makes_multikey(&d, key_spec) {
-                    multikey = true;
-                    // The array components the catalog's `multikeyPaths`
-                    // records, as a write that makes the index multikey
-                    // records them (`maybe_mark_multikey`).
-                    for (field, parts) in key_spec.keys().zip(paths.iter_mut()) {
-                        array_components(&d, field, parts);
+                // The array components the catalog's `multikeyPaths` records,
+                // as a write that makes the index multikey records them
+                // (`maybe_mark_multikey`).
+                for (parts, add) in paths.iter_mut().zip(multikey_components(&d, key_spec)) {
+                    for path in add {
+                        multikey = true;
+                        if !parts.contains(&path) {
+                            parts.push(path);
+                        }
                     }
                 }
                 for (kb, values) in with_bindata_order(build_order, || {
@@ -21424,7 +21519,7 @@ impl Storage {
             // so it is where a `maxTimeMS` budget has to be noticed. Polled
             // every 64 documents (see `deadline::POLL_EVERY`), which bounds the
             // overrun to 64 rows rather than the whole table.
-            if deadline::check().is_err() {
+            if self.sql_out_of_memory() || deadline::check().is_err() {
                 return Err(StorageError::MaxTimeExpired);
             }
             let (d, c, recordid) = cur.get_key_ssq()?;
@@ -21765,6 +21860,56 @@ impl Storage {
     }
 
     fn scan_blobs_natural(&self, session: &Session, db: &str, coll: &str) -> Result<Vec<Vec<u8>>> {
+        self.map_blobs_natural(session, db, coll, Some)
+    }
+
+    /// Whether an SQL statement must end for want of memory: it has no
+    /// operation for `deadline::check` to end, and what it keeps grows in the
+    /// loops that ask.
+    fn sql_out_of_memory(&self) -> bool {
+        // Those loops call `check` too, which may have been the one to look.
+        self.sql_rows
+            && (secantus_core::process_memory::refused()
+                || secantus_core::process_memory::exhausted_often())
+    }
+
+    /// The documents that `test` holds true for, in natural order.
+    fn scan_matching(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        test: impl Fn(
+            &bson::RawDocument,
+        ) -> std::result::Result<bool, secantus_core::fallback::Fallback>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut failed = None;
+        let out = self.map_blobs_natural(session, db, coll, |blob| {
+            if failed.is_some() {
+                return None;
+            }
+            let held = bson::RawDocument::from_bytes(&blob)
+                .map_err(|_| StorageError::QueryUnsupported)
+                .and_then(|raw| test(raw).map_err(query_fault));
+            match held {
+                Ok(held) => held.then_some(blob),
+                Err(e) => {
+                    failed = Some(e);
+                    None
+                }
+            }
+        })?;
+        failed.map_or(Ok(out), Err)
+    }
+
+    /// What `f` makes of each document, in natural order.
+    fn map_blobs_natural<T>(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        mut f: impl FnMut(Vec<u8>) -> Option<T>,
+    ) -> Result<Vec<T>> {
         // The read path only needs the document blobs, so walk the doc table
         // directly.
         // A collection's table is made lazily: an absent table (empty or
@@ -21778,14 +21923,14 @@ impl Storage {
         let mut more = cur.first()?;
         while more {
             // Data-sized loop: honour a `maxTimeMS` budget (see `scan_docs`).
-            if deadline::check().is_err() {
+            if self.sql_out_of_memory() || deadline::check().is_err() {
                 return Err(StorageError::MaxTimeExpired);
             }
             let (d, c, _recordid) = cur.get_key_ssq()?;
             if d != db || c != coll {
                 break;
             }
-            out.push(cur.get_value_u()?);
+            out.extend(f(cur.get_value_u()?));
             more = cur.next()?;
         }
         Ok(out)
@@ -22588,13 +22733,9 @@ impl Storage {
         Ok((additions, removals))
     }
 
-    /// The keys mongod holds for `doc` in the index `desc`, as a set: each
-    /// field's distinct keys (an array's elements, `undefined` for an empty
-    /// one, a null for a missing field or an element that does not reach the
-    /// leaf) and their product across the fields, none when the document is
-    /// outside a partial index or holds none of a sparse index's fields. An
-    /// index holds no whole-array key, which is not one of mongod's. A
-    /// geo index: its entries.
+    /// The keys mongod holds for `doc` in the index `desc`, as a set
+    /// ([`index_key_values_c`]), none when the document is outside a partial
+    /// index. A geo or wildcard index: its entries.
     fn reference_keys(&self, doc: &Document, desc: &IndexDesc) -> Result<HashSet<Vec<u8>>> {
         if desc.geo_2d.is_some()
             || desc.geo_sphere.is_some()
@@ -22615,39 +22756,11 @@ impl Storage {
         if !self.doc_in_partial(doc, desc)? {
             return Ok(HashSet::new());
         }
-        if desc.sparse && !sparse_covers(doc, &desc.key_spec) {
-            return Ok(HashSet::new());
-        }
-        let mut combos: Vec<Vec<u8>> = vec![Vec::new()];
-        for (field, dir) in desc.key_spec.iter() {
-            let dir = direction_of(dir).unwrap_or(1);
-            let mut values: Vec<Vec<u8>> = Vec::new();
-            for v in secantus_core::index_keys::field_keys(doc, field, desc.sparse).mongod {
-                let key = with_bindata_order(desc.key_order, || {
-                    enc_dir_c(&v, dir, desc.collation.as_ref())
-                })?;
-                if !values.contains(&key) {
-                    values.push(key);
-                }
-            }
-            if values.is_empty() {
-                values.push(Vec::new());
-            }
-            let mut next = Vec::with_capacity(combos.len() * values.len());
-            for combo in &combos {
-                for v in &values {
-                    if next.len() >= MAX_COMPOUND_KEYS {
-                        break;
-                    }
-                    let mut key = combo.clone();
-                    key.extend_from_slice(&(v.len() as u32).to_be_bytes());
-                    key.extend_from_slice(v);
-                    next.push(key);
-                }
-            }
-            combos = next;
-        }
-        Ok(combos.into_iter().collect())
+        Ok(desc
+            .key_values(doc, desc.sparse)?
+            .into_iter()
+            .map(|(kb, _)| kb)
+            .collect())
     }
 
     /// Count the index keys a write inserted and deleted, as mongod's
@@ -23347,6 +23460,10 @@ impl Storage {
             .collect();
         let mut expected: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
         let mut keys: HashMap<String, i64> = HashMap::new();
+        // A unique index's values, to the record that has each, and the
+        // first pair of records that share one.
+        let mut owners: HashMap<(&str, Vec<u8>), RecordId> = HashMap::new();
+        let mut duplicates: HashMap<&str, String> = HashMap::new();
         let mut ids: HashSet<RecordId> = HashSet::new();
         let (mut records, mut undecodable, mut id_missing) = (0i64, 0i64, 0i64);
         let mut corrupt: Vec<Bson> = Vec::new();
@@ -23383,25 +23500,44 @@ impl Storage {
             }
             for desc in descs.iter().filter(|d| d.vector.is_none()) {
                 let packed = self.packed_entry_keys(&doc, desc, &recordid)?;
-                let held = if desc.geo_2d.is_some()
-                    || desc.geo_sphere.is_some()
-                    || desc.wildcard.is_some()
-                    || desc.text.is_some()
-                {
-                    packed.iter().filter(|e| !is_metadata_entry(e)).count() as i64
-                } else if packed.is_empty() {
-                    0
-                } else {
-                    with_bindata_order(desc.key_order, || {
-                        reference_key_count(
-                            &doc,
-                            &desc.key_spec,
-                            desc.sparse,
-                            desc.collation.as_ref(),
-                        )
-                    })
-                };
+                // The distinct keys the document gives the index.
+                let held = packed
+                    .iter()
+                    .filter(|e| !is_metadata_entry(e))
+                    .map(|e| &e.key)
+                    .collect::<HashSet<_>>()
+                    .len() as i64;
                 *keys.entry(desc.name.clone()).or_default() += held;
+                if desc.unique
+                    && desc.geo_sphere.is_none()
+                    && desc.text.is_none()
+                    && self.doc_in_partial(&doc, desc)?
+                {
+                    let shape = desc.shape();
+                    for (_, values) in desc.key_values(&doc, desc.sparse)? {
+                        let value = shape.exact(&values)?;
+                        let other = owners
+                            .entry((&desc.name, value))
+                            .or_insert_with(|| recordid.clone());
+                        if *other != recordid {
+                            // mongod's wording (measured 8.2.11).
+                            let key: Vec<String> = values
+                                .iter()
+                                .map(|v| format!(": {}", secantus_core::query::bson_value_repr(v)))
+                                .collect();
+                            duplicates.entry(&desc.name).or_insert_with(|| {
+                                format!(
+                                    "Unique index '{}' has duplicate key: {{ {} }}, first record: \
+                                     RecordId({}), second record: RecordId({})",
+                                    desc.name,
+                                    key.join(", "),
+                                    other.as_long().unwrap_or(0),
+                                    recordid.as_long().unwrap_or(0)
+                                )
+                            });
+                        }
+                    }
+                }
                 expected.entry(desc.name.clone()).or_default().extend(
                     packed
                         .into_iter()
@@ -23449,12 +23585,16 @@ impl Storage {
         for desc in &descs {
             let want = expected.get(&desc.name).unwrap_or(&empty);
             let have = actual.remove(&desc.name).unwrap_or_default();
-            indexes.push(Bson::Document(bson::doc! {
+            let mut index = bson::doc! {
                 "name": desc.name.clone(),
                 "keys": keys.get(&desc.name).copied().unwrap_or(0),
                 "missing": want.difference(&have).count() as i64,
                 "extra": have.difference(want).count() as i64,
-            }));
+            };
+            if let Some(why) = duplicates.remove(desc.name.as_str()) {
+                index.insert("duplicate", why);
+            }
+            indexes.push(Bson::Document(index));
         }
         // Entries filed under a name no index has.
         let mut orphaned: Vec<(String, HashSet<Vec<u8>>)> = actual.into_iter().collect();
@@ -24081,7 +24221,7 @@ impl Storage {
                 docs.set_key_ssq(db, coll, &rid);
                 docs.search()?;
                 found.docs += 1;
-                let blob = docs.get_value_u()?.to_vec();
+                let blob = docs.get_value_u()?.as_slice().to_vec();
                 let raw = bson::RawDocument::from_bytes(&blob)
                     .map_err(|_| StorageError::QueryUnsupported)?;
                 let keep =
@@ -24281,6 +24421,30 @@ impl Storage {
         self.find_matching_with(db, coll, filter, None, None, None, &Vars::new())
     }
 
+    /// What `f` makes of each document of `db.coll`, as
+    /// [`Self::find_matching`] without a filter reads them, and in its order:
+    /// for a reader that needs little of each, since the documents may be
+    /// more than there is memory for. `f` is given each one's number with it,
+    /// from 0, as it can see them more than once.
+    pub fn map_documents<T>(
+        &self,
+        db: &str,
+        coll: &str,
+        mut f: impl FnMut(usize, Vec<u8>) -> Option<T>,
+    ) -> Result<Vec<T>> {
+        if self.is_oplog_rs(db, coll) || overlay_for(db, coll).is_some() {
+            let docs = self.find_matching(db, coll, &Document::new())?;
+            let numbered = docs.into_iter().enumerate();
+            return Ok(numbered.filter_map(|(i, d)| f(i, d)).collect());
+        }
+        read_fault(db, coll)?;
+        self.with_ddl_generation_check(|| {
+            let session = self.op_session()?;
+            let mut numbers = 0..;
+            self.map_blobs_natural(&session, db, coll, |d| f(numbers.next()?, d))
+        })
+    }
+
     /// Documents matching `filter`, as BSON bytes, ordered per `sort` and routed
     /// per `hint`. Routes the filter through an index (single-field / compound
     /// equality / `$in` / range, or the `_id` point lookup) else a collection
@@ -24345,6 +24509,7 @@ impl Storage {
         // under a collation is still answered by a scan.
         let _routing = route_under(coll_opt);
         let force_collscan = coll_opt.is_some() && hint.is_some();
+        let mut filtered = false;
 
         // A block's own rows laid over this snapshot (`with_read_overlay`):
         // no index can be trusted for them, so the overlaid table is scanned
@@ -24443,7 +24608,12 @@ impl Storage {
                 self.scan_blobs_natural(&session, db, coll)?
             }
         } else {
-            self.scan_blobs_natural(&session, db, coll)?
+            // Tested as they are read: all of them may be more than there is
+            // memory for.
+            filtered = true;
+            self.scan_matching(&session, db, coll, |raw| {
+                secantus_core::query::matches_raw(raw, filter, vars, coll_opt)
+            })?
         };
 
         // Filter over RAW BSON: `matches_raw` decodes only the fields the filter
@@ -24456,7 +24626,7 @@ impl Storage {
         // raw-match entirely — the whole `blobs` vector is the result set (a full
         // scan of N documents would otherwise pay N `RawDocument::from_bytes` +
         // `matches_raw` calls for a foregone `true`).
-        let out: Vec<Vec<u8>> = if filter.is_empty() {
+        let out: Vec<Vec<u8>> = if filtered || filter.is_empty() {
             blobs
         } else {
             let mut out = Vec::new();
@@ -25719,8 +25889,12 @@ impl Storage {
                 }
                 continue;
             }
-            for (field, parts) in key_spec.keys().zip(found.iter_mut()) {
-                array_components(&d, field, parts);
+            for (parts, add) in found.iter_mut().zip(multikey_components(&d, key_spec)) {
+                for path in add {
+                    if !parts.contains(&path) {
+                        parts.push(path);
+                    }
+                }
             }
         }
         let mut cache = self
@@ -25824,20 +25998,27 @@ impl Storage {
             }
             let vars = Vars::new();
             let mut n = 0usize;
-            for (_rid, blob) in self.candidate_docs(&session, db, coll, filter, false)? {
+            // Match over raw BSON — count never returns the documents, so a
+            // selective filter over wide documents decodes only the filter's
+            // fields, nothing else (matches `find_matching_with`).
+            let mut count = |blob: &[u8]| -> Result<()> {
+                let raw = bson::RawDocument::from_bytes(blob)
+                    .map_err(|_| StorageError::QueryUnsupported)?;
+                let held = secantus_core::query::matches_raw(raw, filter, &vars, coll_opt)
+                    .map_err(query_fault)?;
+                n += usize::from(held);
+                Ok(())
+            };
+            let pages = self.candidate_pages(&session, db, coll, filter, false)?;
+            if matches!(pages, CandidatePages::Scan { .. }) {
+                self.visit_docs(&session, db, coll, |_, blob| count(blob))?;
+                return Ok(n);
+            }
+            for (_rid, blob) in self.read_whole(&session, db, coll, pages)? {
                 if deadline::check().is_err() {
                     return Err(StorageError::MaxTimeExpired);
                 }
-                // Match over raw BSON — count never returns the documents, so a
-                // selective filter over wide documents decodes only the filter's
-                // fields, nothing else (matches `find_matching_with`).
-                let raw = bson::RawDocument::from_bytes(&blob)
-                    .map_err(|_| StorageError::QueryUnsupported)?;
-                if secantus_core::query::matches_raw(raw, filter, &vars, coll_opt)
-                    .map_err(query_fault)?
-                {
-                    n += 1;
-                }
+                count(&blob)?;
             }
             Ok(n)
         })
@@ -26759,6 +26940,9 @@ impl Storage {
 
                 let candidates = self.candidate_docs(&session, db, coll, filter, false)?;
                 for (recordid, blob) in candidates {
+                    if self.sql_out_of_memory() {
+                        return Err(StorageError::MaxTimeExpired);
+                    }
                     // Match over raw BSON first (decodes only the filter's fields);
                     // a rejected candidate skips the full document decode. A
                     // matched candidate is then decoded for the update transform.
@@ -27690,6 +27874,9 @@ impl Storage {
                 let mut pre_images: Vec<Option<Vec<u8>>> = Vec::new();
                 let candidates = self.delete_candidates(&session, db, coll, filter, false, hint)?;
                 for (recordid, blob) in candidates {
+                    if self.sql_out_of_memory() {
+                        return Err(StorageError::MaxTimeExpired);
+                    }
                     // Match over raw BSON first (decodes only the filter's fields);
                     // a rejected candidate skips the full decode. A matched
                     // candidate is decoded for the delete's oplog `o2` / pre-image.
@@ -29853,6 +30040,9 @@ impl Storage {
             if !seen.insert(recordid.clone()) {
                 continue;
             }
+            if self.sql_out_of_memory() {
+                return Err(StorageError::MaxTimeExpired);
+            }
             cur.reset()?;
             cur.set_key_ssq(db, coll, recordid);
             match cur.search() {
@@ -29976,6 +30166,51 @@ impl Storage {
 
     // --- compound-index routing (Phase 4 sub-phase 2, slice 2c) ---
 
+    /// How many of `fields`, taken in order, one seek of index `name` may
+    /// bound at once. Two fields under one array are keyed element by
+    /// element, while a filter on both may be met by two different elements
+    /// (`{"a.x": 1, "a.y": 2}` matches `{a: [{x: 1}, {y: 2}]}`), so a seek
+    /// for both would leave that document out: fields that share a multikey
+    /// path are not compounded, as mongod's planner does not compound their
+    /// bounds. The rest of the filter is checked against each document.
+    fn compoundable_fields(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        name: &str,
+        key_spec: &Document,
+        fields: &[&String],
+    ) -> Result<usize> {
+        if fields.len() < 2 || !self.flagged_multikey(session, db, coll, name)? {
+            return Ok(fields.len());
+        }
+        let paths = self.multikey_paths_of(session, db, coll, name, key_spec)?;
+        // A row that records no path at all cannot say which fields share.
+        let known = paths.iter().any(|p| !p.is_empty());
+        let paths_of = |field: &str| {
+            key_spec
+                .keys()
+                .position(|k| k == field)
+                .and_then(|at| paths.get(at))
+        };
+        let shares = |a: &str, b: &str| {
+            if !known {
+                return a.split('.').next() == b.split('.').next();
+            }
+            match (paths_of(a), paths_of(b)) {
+                (Some(a), Some(b)) => a.iter().any(|p| b.contains(p)),
+                _ => true,
+            }
+        };
+        for at in 1..fields.len() {
+            if fields[..at].iter().any(|f| shares(f, fields[at])) {
+                return Ok(at);
+            }
+        }
+        Ok(fields.len())
+    }
+
     /// The index `try_compound_eq_id_keys` would walk for a bare-equality
     /// `filter`: one whose leading fields (set-wise) cover the filter's fields,
     /// preferring the shortest. A partial index is considered only when the
@@ -30088,6 +30323,9 @@ impl Storage {
             )?));
         }
         let shape = self.index_shape(session, db, coll, &name)?;
+        let bounded =
+            self.compoundable_fields(session, db, coll, &name, &key_spec, &prefix_fields)?;
+        let prefix_fields = &prefix_fields[..bounded];
         let values: Vec<Bson> = prefix_fields
             .iter()
             .map(|f| filter.get(f.as_str()).unwrap().clone())
@@ -30189,6 +30427,21 @@ impl Storage {
             .map(|f| eq_fields.get(f.as_str()).unwrap().clone())
             .collect();
         let use_prefix = idx_fields.len() > target + 1;
+        // A column that cannot be bounded with the ones before it: seek
+        // those, and let the filter decide the rest.
+        let bounded =
+            self.compoundable_fields(session, db, coll, &name, &key_spec, &idx_fields[..=target])?;
+        if bounded <= target {
+            return Ok(Some(self.scan_index_for_id_keys(
+                session,
+                db,
+                coll,
+                &name,
+                &shape,
+                &eq_values[..bounded],
+                true,
+            )?));
+        }
 
         // Helper: the pinned columns' values, then this one's.
         let make_values = |v: &Bson| -> Vec<Bson> {
@@ -31065,6 +31318,12 @@ static RW_STAMPED: AtomicBool = AtomicBool::new(false);
 /// header.
 const APPLY_OPS_ENTRY_LIMIT: usize = 16 * 1024 * 1024 - 16 * 1024;
 
+/// The same in the PostgreSQL server's store, whose clients see no oplog.
+/// WiredTiger evicts and prunes a page several times its value in memory, on
+/// as many threads as it has: with entries of 16 MB, that took a server held
+/// to 1 GB past it after a `COPY`, while nobody asked it for anything.
+const SQL_APPLY_OPS_ENTRY_LIMIT: usize = 1024 * 1024;
+
 /// The size of `op` as an element of an array.
 fn element_size(op: &Bson) -> Result<usize> {
     Ok(encode_doc(&bson::doc! {"": op.clone()})?.len() - 5)
@@ -31653,6 +31912,8 @@ struct TransactionEntry<'a> {
     first_ts: bson::Timestamp,
     wall_millis: i64,
     term: i64,
+    /// The size an entry is held to.
+    limit: usize,
 }
 
 impl TransactionEntry<'_> {
@@ -31672,7 +31933,7 @@ impl TransactionEntry<'_> {
             + ops_size
             + (0..ops.len()).map(digits).sum::<usize>();
         let overhead = whole.saturating_sub(ops_size) + 256;
-        let single = whole <= APPLY_OPS_ENTRY_LIMIT;
+        let single = whole <= self.limit;
         let (count, mut next, mut k) = (ops.len(), 0, 0);
         let mut prev = None;
         while next < count {
@@ -31680,7 +31941,7 @@ impl TransactionEntry<'_> {
             let mut size = overhead;
             while next < count {
                 let n = ops[next].len() + 2;
-                if !single && size + n > APPLY_OPS_ENTRY_LIMIT && next > first {
+                if !single && size + n > self.limit && next > first {
                     break;
                 }
                 size += n;
@@ -32186,6 +32447,12 @@ fn stamp_oplog_session(entry: OplogEntry, lsid: &Document, txn: i64) -> Result<O
                 .is_ok_and(|op| matches!(op, "i" | "u" | "d" | "c"))
             {
                 let lsid_raw = secantus_core::bsondoc::to_raw(lsid)
+                    .map_err(|e| StorageError::Bson(e.to_string()))?;
+                // Held until the commit, so with no more room than it takes:
+                // grown by an append it would have as much again.
+                let mut bytes = buf.into_bytes();
+                bytes.reserve_exact(lsid_raw.as_bytes().len() + 32);
+                buf = bson::RawDocumentBuf::from_bytes(bytes)
                     .map_err(|e| StorageError::Bson(e.to_string()))?;
                 buf.append("lsid", bson::RawBson::Document(lsid_raw));
                 buf.append("txnNumber", bson::RawBsonRef::Int64(txn).to_raw_bson());
@@ -32704,6 +32971,19 @@ fn pre_post_images_enabled(session: &Session, db: &str, coll: &str) -> Result<bo
     })
 }
 
+/// The options a renamed collection keeps: one made for a while (`temp`) is
+/// that no longer (mongod's `stayTemp: false`).
+fn settled_options(raw: Vec<u8>) -> Result<Vec<u8>> {
+    if raw.is_empty() {
+        return Ok(raw);
+    }
+    let mut options = decode_doc(&raw)?;
+    if options.remove("temp").is_none() {
+        return Ok(raw);
+    }
+    encode_doc(&options)
+}
+
 /// The collection's options blob as stored (`None`: not registered).
 fn coll_options_raw(session: &Session, db: &str, coll: &str) -> Result<Option<Vec<u8>>> {
     let cur = session.open_cursor(COLL_TABLE, None)?;
@@ -33005,6 +33285,14 @@ fn collect_upsert_seed(
                     collect_upsert_seed(d, into, seen)?;
                 }
             }
+            continue;
+        }
+        // `$ref` / `$id` / `$db` name fields, compared by value alone.
+        if secantus_core::query::is_reference_field(key) {
+            if !seen.insert(key.clone()) {
+                return Err(twice(key));
+            }
+            into.push((key.clone(), value.clone()));
             continue;
         }
         if key.starts_with('$') {
@@ -35794,6 +36082,7 @@ mod oplog_entry_bytes_tests {
                     first_ts: ts,
                     wall_millis: -5,
                     term: 4,
+                    limit: APPLY_OPS_ENTRY_LIMIT,
                 }
                 .write(ops.collect(), &mut |seq, b| {
                     assert_eq!(seq, ts_u64(ts) as i64 + made.len() as i64);

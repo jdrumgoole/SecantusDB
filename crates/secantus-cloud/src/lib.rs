@@ -18,7 +18,6 @@ pub mod api;
 pub mod auth;
 pub mod catalogue;
 pub mod config;
-pub mod disk;
 pub mod gate;
 pub mod gateway;
 pub mod limits;

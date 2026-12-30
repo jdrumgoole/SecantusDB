@@ -747,7 +747,11 @@ impl Expiry {
         };
         if value <= 100 {
             // `getSystemMemSizeMB() * value * 10485`: about a percent.
+            let given = secantus_core::process_memory::given();
+            let given = given.map_or(i64::MAX, |bytes| (bytes >> 20) as i64);
             return crate::hostinfo::mem_size_mb().map_or(i64::MAX, |mb| {
+                // Of what this process was given, if that is less.
+                let mb = mb.min(given);
                 mb.saturating_mul(value).saturating_mul(10485)
             });
         }

@@ -1521,7 +1521,7 @@ pub(super) fn sorted_for(
         "stage": "SORT",
         "planNodeId": node as i32,
         "sortPattern": pattern,
-        "memLimit": 104_857_600_i32,
+        "memLimit": super::super::node::mem_limit(),
     };
     if let Some((_, n)) = limit {
         sort.insert("limitAmount", super::number(n));
@@ -1687,7 +1687,7 @@ pub(super) fn build_sorted_covered(
             "stage": "SORT",
             "planNodeId": node as i32,
             "sortPattern": pattern.clone(),
-            "memLimit": 104_857_600_i32,
+            "memLimit": super::super::node::mem_limit(),
         };
         if let Some(n) = limit {
             sort.insert("limitAmount", super::number(n));
@@ -2010,7 +2010,7 @@ pub(super) fn build_sorted_below(
         "stage": "SORT",
         "planNodeId": 2,
         "sortPattern": pattern,
-        "memLimit": 104_857_600_i32,
+        "memLimit": super::super::node::mem_limit(),
     };
     if let Some((_, n)) = limit_at {
         sort.insert("limitAmount", super::number(n));

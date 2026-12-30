@@ -22,6 +22,10 @@ use std::sync::Arc;
 pub trait SpillTables: Send + Sync {
     /// A new, empty table.
     fn create(&self) -> Result<Box<dyn SpillTable>, String>;
+
+    /// About how many bytes of what the tables were given are still to go to
+    /// the disk.
+    fn unwritten(&self) -> Result<u64, String>;
 }
 
 /// One spill table, dropped when the value is.
@@ -65,6 +69,12 @@ impl Drop for TablesScope {
 /// Spill what follows, on this thread, to `tables`.
 pub fn with_tables(tables: Option<Arc<dyn SpillTables>>) -> TablesScope {
     TablesScope(TABLES.with(|t| t.replace(tables)))
+}
+
+/// What the engine in force has yet to write ([`SpillTables::unwritten`]).
+pub(crate) fn unwritten() -> Result<u64, String> {
+    let tables = TABLES.with(|t| t.borrow().clone());
+    tables.map_or(Ok(0), |t| t.unwritten())
 }
 
 /// A new spill table, or `None` when no spill engine is in force.

@@ -1170,7 +1170,7 @@ impl Storage {
     }
 
     /// Where the sorters spill: `<dbpath>/_tmp`, as mongod's do.
-    fn build_tmp_dir(&self) -> std::path::PathBuf {
+    pub(crate) fn build_tmp_dir(&self) -> std::path::PathBuf {
         if self.in_memory || self.home.is_empty() {
             std::env::temp_dir().join(format!("secantus-index-build-{}", std::process::id()))
         } else {
@@ -1240,6 +1240,9 @@ impl Storage {
                         ) {
                             return Err(scan_stopped(scanned, 16755, &no_geo_keys(&d, &why)));
                         }
+                        if let Some(why) = gs.too_many_keys(&d) {
+                            return Err(scan_stopped(scanned, 201, &why));
+                        }
                     }
                     if let Some(text) = &ix.desc.text {
                         if self.doc_in_partial(&d, &ix.desc)? {
@@ -1252,6 +1255,13 @@ impl Storage {
                         return Err(scan_stopped(scanned, 16766, &why));
                     }
                     if self.doc_in_partial(&d, &ix.desc)? {
+                        if let Some(why) = self
+                            .mongod_keys()
+                            .then(|| crate::wildcard_array_problem(&d, &ix.key))
+                            .flatten()
+                        {
+                            return Err(scan_stopped(scanned, 7246301, &why));
+                        }
                         if let Some((code, why)) = self
                             .mongod_keys()
                             .then(|| key_walk_problem(&d, &ix.key))

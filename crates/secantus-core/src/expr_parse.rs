@@ -710,7 +710,9 @@ impl ProjectionParse {
                     (ProjectionKind::Find, "$elemMatch") => {
                         if let Some(Bson::Document(inner)) = d.get("$elemMatch") {
                             let on_field = bson::doc! { name: { "$elemMatch": inner.clone() } };
-                            crate::query::filter_parses(&on_field, &operand)?;
+                            crate::query::without_schemas(|| {
+                                crate::query::filter_parses(&on_field, &operand)
+                            })?;
                         }
                         return add_node(parent, name, Node::Leaf);
                     }

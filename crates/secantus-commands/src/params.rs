@@ -368,6 +368,20 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         ParamKind::Int32AtLeast(0),
     ),
     ("internalQueryMaxPushBytes", ParamKind::IntAbove(0, true)),
+    (
+        "internalDocumentSourceGraphLookupMaxMemoryBytes",
+        ParamKind::IntAbove(0, false),
+    ),
+    (
+        "internalGraphLookupStageIntermediateDocumentMaxSizeBytes",
+        ParamKind::Int64AtLeast(16_793_600),
+    ),
+    // What a stage must find free on the disk to spill to it, 0 for none
+    // (measured 8.2.11, 2026-12-29).
+    (
+        "internalQuerySpillingMinAvailableDiskSpaceBytes",
+        ParamKind::Int64AtLeast(0),
+    ),
     // The SBE `$group`'s budget, settable at runtime and at startup on
     // mongod 8.2.11 (measured 2026-11-18, RM-612).
     (

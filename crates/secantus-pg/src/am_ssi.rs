@@ -896,6 +896,13 @@ impl AmPlan {
     }
 }
 
+fn without_vectors(d: &Document) -> Document {
+    d.iter()
+        .filter(|(_, v)| !secantus_pgplan::vector::is_vector(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 impl crate::PgHandler {
     fn am_store(&self) -> usize {
         std::sync::Arc::as_ptr(&self.storage) as usize
@@ -1229,14 +1236,14 @@ impl crate::PgHandler {
         num.trim().parse::<usize>().map_or(default, |n| n * mult)
     }
 
-    /// `table`'s rows in heap order, each with its `ctid`.
+    /// `table`'s rows in heap order, each with its `ctid`, but for their
+    /// vectors, which no index here is over and which may be most of a table.
     fn am_rows(&self, table: &str) -> Vec<(u64, Document)> {
         let mut rows: Vec<(u64, Document)> = self
-            .table_docs(table)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|d| Some((crate::heap::ctid_of(&d)? as u64, d)))
-            .collect();
+            .map_rows(table, |_, _, d| {
+                Some((crate::heap::ctid_of(d)? as u64, without_vectors(d)))
+            })
+            .unwrap_or_default();
         rows.sort_by_key(|(c, _)| *c);
         rows
     }

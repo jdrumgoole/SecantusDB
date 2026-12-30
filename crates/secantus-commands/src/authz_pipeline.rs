@@ -218,8 +218,8 @@ pub(crate) fn walk(
 
 /// What an `aggregate` needs: `find` on its collection unless the first
 /// stage reads something else (`$collStats`, `$listCatalog`,
-/// `$listSearchIndexes`), nothing for the collection-less `aggregate: 1`,
-/// and then what every stage needs.
+/// `$listSearchIndexes`), nothing for
+/// the collection-less `aggregate: 1`, and then what every stage needs.
 pub(crate) fn aggregate(doc: &Document, db: &str, caller: &[(String, String)]) -> Vec<Need> {
     let collection = doc.get_str("aggregate").ok();
     let bypass = truthy(doc.get("bypassDocumentValidation"));

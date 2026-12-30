@@ -30,7 +30,16 @@ use crate::{Result, StorageError};
 /// The layout version this build writes and reads. Every change to the
 /// on-disk layout moves it on (each phase of the storage-model plan does),
 /// and a store at any other version is refused.
-pub const STORE_FORMAT_VERSION: u32 = 16;
+///
+/// 16: a compound index's keys are mongod's (fields of one array element by
+/// element). 17: a PostgreSQL timestamp's key has its microseconds. A store in
+/// format 15 or 16 is read, and its indexes re-keyed as it opens
+/// ([`StoreKind::Upgrade`]), unless it holds SQL tables: it is then refused.
+pub const STORE_FORMAT_VERSION: u32 = 17;
+
+/// The earliest version this build opens: from it on the layout is this one's,
+/// and without SQL tables only index entries differ.
+pub const REKEYED_FORMAT_VERSION: u32 = 15;
 
 /// The file holding [`STORE_FORMAT_VERSION`] in a SecantusDB-written store.
 pub const FORMAT_FILE: &str = "secantus.format";
@@ -75,6 +84,9 @@ pub enum StoreKind {
     Created,
     /// A store this build wrote, at [`STORE_FORMAT_VERSION`].
     Current,
+    /// A store a build from [`REKEYED_FORMAT_VERSION`] on wrote. The open re-keys
+    /// its indexes and then [`mark_opened`] moves it on.
+    Upgrade,
     /// A store mongod wrote (`storage.bson`, no [`FORMAT_FILE`]) holding
     /// nothing [`catalog_findings`] refuses, or one whose log needs
     /// recovery first (a killed mongod), which is checked once WiredTiger
@@ -146,6 +158,10 @@ pub(crate) fn prepare_store(home: &Path, has_wt: bool) -> Result<StoreKind> {
         Ok(STORE_FORMAT_VERSION) => {
             fs::create_dir_all(home.join(JOURNAL_DIR)).map_err(|e| io_error(home, e))?;
             Ok(StoreKind::Current)
+        }
+        Ok(REKEYED_FORMAT_VERSION..STORE_FORMAT_VERSION) => {
+            fs::create_dir_all(home.join(JOURNAL_DIR)).map_err(|e| io_error(home, e))?;
+            Ok(StoreKind::Upgrade)
         }
         Ok(other) => Err(StorageError::Internal(format!(
             "the store at {} is in SecantusDB store format {other}; this build reads \
@@ -260,8 +276,9 @@ pub(crate) fn written_by_mongod_since(home: &Path, findings: &[String]) -> Stora
     ))
 }
 
-/// Write [`FORMAT_FILE`] into a store mongod wrote, once this server has
-/// opened it: from then on it is a store of this format.
+/// Write [`FORMAT_FILE`] into a store mongod wrote, or one of
+/// [`REKEYED_FORMAT_VERSION`], once this server has opened it: from then on
+/// it is a store of this format.
 pub fn mark_opened(home: &Path) -> Result<()> {
     write_atomically(
         &home.join(FORMAT_FILE),
@@ -723,7 +740,15 @@ mod tests {
     }
 
     #[test]
-    fn the_previous_layouts_are_refused_and_this_one_is_format_16() {
+    fn the_previous_layouts_are_refused_and_this_one_is_format_17() {
+        // Format 16 kept a PostgreSQL timestamp key as its milliseconds alone;
+        // format 17 has its microseconds in the key, and writes the bounds of
+        // a `tstzrange` with their `+00`. A store with no SQL table in it is
+        // opened (`Storage::upgrade_index_keys`).
+        // Format 15 keyed a compound index over fields of one array with
+        // the product of their values; format 16 keys them element by
+        // element as mongod does. The layout is the same, so a format-15
+        // store is opened and re-keyed rather than refused.
         // Format 14 keyed no document that holds nothing under the wildcard
         // field of a compound wildcard index, where mongod keys one whose
         // other fields are there (RM-1115); format 15 does, so a read
@@ -757,20 +782,29 @@ mod tests {
         // bytes and the clean-close marker in this server's own table.
         // Format 6 held a document in its table as `[id_key length][id_key]
         // [BSON]`; format 7 stores the document alone, as mongod does.
-        // Format 15 kept a PostgreSQL timestamp key as its milliseconds alone;
-        // format 16 has its microseconds in the key, and writes the bounds of
-        // a `tstzrange` with their `+00`.
-        assert_eq!(STORE_FORMAT_VERSION, 16);
-        for old in [
-            "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
-        ] {
+        assert_eq!(STORE_FORMAT_VERSION, 17);
+        for old in ["4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"] {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("WiredTiger.wt"), b"").unwrap();
             fs::write(dir.path().join(STORAGE_BSON), mongod_storage_bson()).unwrap();
             fs::write(dir.path().join(FORMAT_FILE), format!("{old}\n")).unwrap();
             let err = prepare(dir.path()).unwrap_err().to_string();
             assert!(err.contains(&format!("store format {old}")), "{err}");
-            assert!(err.contains("format 16 only"), "{err}");
+            assert!(err.contains("format 17 only"), "{err}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("WiredTiger.wt"), b"").unwrap();
+        fs::write(dir.path().join(STORAGE_BSON), mongod_storage_bson()).unwrap();
+        for old in ["15\n", "16\n"] {
+            fs::write(dir.path().join(FORMAT_FILE), old).unwrap();
+            assert_eq!(prepare(dir.path()).unwrap(), StoreKind::Upgrade);
+            // Only the open that finished re-keying moves it on.
+            assert_eq!(
+                fs::read_to_string(dir.path().join(FORMAT_FILE)).unwrap(),
+                old
+            );
+            mark_opened(dir.path()).unwrap();
+            assert_eq!(prepare(dir.path()).unwrap(), StoreKind::Current);
         }
     }
 }

@@ -773,7 +773,7 @@ fn uses(e: &Expr, frame: u32) -> usize {
     n
 }
 
-fn walk(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+pub(super) fn walk(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match e {
         Expr::Func(_, args) => args.iter().for_each(|a| walk(a, f)),

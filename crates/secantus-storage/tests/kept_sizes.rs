@@ -239,21 +239,30 @@ impl Drop for Home {
 #[derive(Clone, Copy, Debug)]
 struct Mode {
     data_nonlogged: bool,
+    oplog_nonlogged: bool,
     member: Option<bool>,
 }
 
-const MODES: [Mode; 3] = [
+const MODES: [Mode; 4] = [
     Mode {
         data_nonlogged: false,
+        oplog_nonlogged: false,
         member: None,
     },
     Mode {
         data_nonlogged: true,
+        oplog_nonlogged: false,
         member: None,
     },
     Mode {
         data_nonlogged: true,
+        oplog_nonlogged: false,
         member: Some(true),
+    },
+    Mode {
+        data_nonlogged: false,
+        oplog_nonlogged: true,
+        member: None,
     },
 ];
 
@@ -269,9 +278,7 @@ fn open_on(files: Arc<dyn FileSystem>, mode: Mode) -> (Storage, Home) {
             durable: Some(true),
             files: Some(Files(files)),
             data_nonlogged: Some(mode.data_nonlogged),
-            // Data that is not logged is recovered from the oplog, which has
-            // to be. Where the data is, the environment's lane chooses.
-            oplog_nonlogged: mode.data_nonlogged.then_some(false),
+            oplog_nonlogged: Some(mode.oplog_nonlogged),
             replica_set: mode.member,
             checkpoint_seconds: Some(1),
             oplog_size_bytes: Some(1 << 20),
@@ -433,6 +440,7 @@ fn a_copy_taken_at_any_moment_knows_its_sizes() {
                 let what = format!("{mode:?}, copy {n}");
                 check(&copied, &what);
                 assert_eq!(copied.size_recounts(), 0, "{what} was counted");
+                assert_eq!(copied.keeps_oplog_size().unwrap(), !mode.oplog_nonlogged);
                 // And what is written on goes on from there.
                 let mut r = Random(n + 1);
                 for _ in 0..50 {

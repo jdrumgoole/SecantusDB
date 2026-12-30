@@ -125,7 +125,7 @@ fn nearest(st: &Storage, coll: &str, q: &[f32], ef: usize) -> Vec<i64> {
     let q: Vec<u8> = q.iter().flat_map(|x| x.to_le_bytes()).collect();
     let mut out = Vec::new();
     st.vector_search("d", coll, &graph_name(st, coll), &q, ef, &mut |b| {
-        let d: Document = bson::from_slice(b).unwrap();
+        let d: Document = bson::from_slice(&b).unwrap();
         out.push(d.get_i64("_id").unwrap());
         true
     })
@@ -199,10 +199,12 @@ fn a_graph_holds_what_is_written_while_it_is_built() {
     let st = open(&home);
     insert(&st, 0..1500);
     create(&st, "one");
-    // Open from before the build until after it.
+    // Open from before the build until after it, on a row the writes below,
+    // which go on for as long as the build does, never come to.
+    let held = 1_000_000_000;
     let mut open_txn = st.begin_user_transaction().unwrap();
     st.with_user_transaction(&mut open_txn, || {
-        st.insert("d", "c", vec![row(9_000, 0)], true).unwrap();
+        st.insert("d", "c", vec![row(held, 0)], true).unwrap();
     })
     .unwrap();
     let (built, at) = (AtomicBool::new(false), AtomicU64::new(0));
@@ -230,7 +232,7 @@ fn a_graph_holds_what_is_written_while_it_is_built() {
     let changed = (end - 1500).min(700);
     agrees(&st, "c", |i| i64::from(i < changed), 0..700);
     agrees(&st, "c", |_| 0, 1500..end);
-    assert_eq!(nearest(&st, "c", &vector(9_000, 0), 40)[0], 9_000);
+    assert_eq!(nearest(&st, "c", &vector(held, 0), 40)[0], held);
     drop(st);
     std::fs::remove_dir_all(&home).unwrap();
 }
@@ -323,7 +325,7 @@ fn a_document_is_in_the_graph_of_its_kind_of_vector() {
     {
         let mut got = Vec::new();
         st.vector_search("d", "c", &g.name, q, 400, &mut |b| {
-            let d: Document = bson::from_slice(b).unwrap();
+            let d: Document = bson::from_slice(&b).unwrap();
             got.push(d.get_i64("_id").unwrap());
             true
         })

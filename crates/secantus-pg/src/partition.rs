@@ -309,7 +309,7 @@ impl PgHandler {
 
     /// The condition over the ROOT's rows selecting exactly `part`'s: its
     /// own bound AND every ancestor's.
-    fn partition_path_condition(&self, part: &TableDef) -> PgWireResult<String> {
+    pub(crate) fn partition_path_condition(&self, part: &TableDef) -> PgWireResult<String> {
         let mut conds = Vec::new();
         let mut cur = part.clone();
         for _ in 0..64 {
@@ -881,7 +881,12 @@ impl PgHandler {
         Ok(())
     }
 
-    fn row_satisfies(&self, def: &TableDef, cond: &str, row: &Document) -> PgWireResult<bool> {
+    pub(crate) fn row_satisfies(
+        &self,
+        def: &TableDef,
+        cond: &str,
+        row: &Document,
+    ) -> PgWireResult<bool> {
         let expr = secantus_pgplan::plan_check_expression(cond, def).map_err(|e| Self::err(&e))?;
         Ok(
             secantus_pgplan::apply_row_expr(&expr, row).map_err(|e| Self::err(&e))?

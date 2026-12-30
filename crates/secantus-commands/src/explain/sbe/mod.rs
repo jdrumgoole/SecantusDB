@@ -41,6 +41,7 @@ mod index_join;
 mod lookup;
 mod print;
 mod stage;
+mod tally;
 
 use bson::{doc, Bson, Document};
 use expr::Slot;
@@ -49,7 +50,7 @@ pub(crate) use find::Merge;
 pub(crate) use group::{Front, Seek};
 pub(crate) use index_join::{seekable_keys, ForeignIndex};
 pub(crate) use lookup::Join;
-pub(crate) use stage::IndexKeys;
+pub(crate) use stage::{refusing_sort, IndexKeys};
 use stage::{Counted, Stage};
 
 /// A built slot-based plan.
@@ -348,6 +349,26 @@ impl Plan {
         hash_join_pings_under(&self.root, &counted, &mut total).then_some(total)
     }
 
+    /// Many documents, as the plan is run over them for its counts alone: of
+    /// the fields those go by. None at all where the process has no memory
+    /// for the run, which is then refused. `None`: as they are.
+    fn lean(&self, docs: &[Document]) -> Option<Vec<Document>> {
+        /// More than this is worth a second look.
+        const MANY: usize = 16 << 20;
+        let bytes: usize = docs.iter().map(secantus_core::memlimit::bson_len).sum();
+        if bytes < MANY || self.eof {
+            return None;
+        }
+        let Some(names) = self.root.counts_by() else {
+            return (!super::held_again(docs)).then(Vec::new);
+        };
+        let of = |doc: &Document| {
+            let kept = |name: &String| Some((name.clone(), doc.get(name)?.clone()));
+            names.iter().filter_map(kept).collect()
+        };
+        Some(docs.iter().map(of).collect())
+    }
+
     /// Run the plan over `docs` and report it as `executionStats`; returns
     /// the stats and what the plan produced.
     pub fn execution_stats(
@@ -396,7 +417,20 @@ impl Plan {
             };
             (stages, 0, 0, 0)
         } else {
-            let (rows, mut counted) = self.root.run(docs, None);
+            let tallied = tally::tally(&self.root, docs);
+            debug_assert!(
+                docs.len() > 1_000
+                    || tallied.as_ref().is_none_or(|t| {
+                        format!("{t:?}") == format!("{:?}", self.root.run(docs, None).1)
+                    }),
+                "a stage counts otherwise a row at a time"
+            );
+            let lean = match &tallied {
+                Some(_) => None,
+                None => self.lean(docs),
+            };
+            let docs = lean.as_deref().unwrap_or(docs);
+            let mut counted = tallied.unwrap_or_else(|| self.root.run(docs, None).1);
             failure = failed_in(&counted).cloned();
             if failure.is_some() {
                 // The run stopped at the row a projection failed on: no
@@ -411,7 +445,7 @@ impl Plan {
                 }
                 unclosed(&mut counted);
             }
-            let n = rows.len() as i64;
+            let n = counted.returned;
             let (produced, saves, eof) = match pull {
                 Pull::Whole | Pull::Find => (n, None, true),
                 Pull::Batches { limit, handed } => {

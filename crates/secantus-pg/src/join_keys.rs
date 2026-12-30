@@ -20,7 +20,7 @@ use secantus_pgplan::joins::{JoinKind, JoinNode, JoinRows, SEP};
 use secantus_pgplan::{Select, Statement};
 use secantus_storage::first_rows::IndexRows;
 
-use crate::{decode_doc, PgHandler};
+use crate::{decode_row, PgHandler};
 
 /// A side that reads one table: its plan, the table, and the columns it gives.
 type Leaf<'a> = (&'a Select, &'a TableDef, &'a [(String, String)]);
@@ -245,7 +245,7 @@ impl PgHandler {
             return Ok(None);
         }
         rows.iter()
-            .map(|b| decode_doc(b).map_err(|e| Self::storage_err("could not decode a row", e)))
+            .map(|b| decode_row(b).map_err(|e| Self::storage_err("could not decode a row", e)))
             .collect::<PgWireResult<Vec<_>>>()
             .map(Some)
     }

@@ -325,17 +325,18 @@ pub fn array_filters_problem(filters: &[Document]) -> Option<CommandError> {
     let failed = |m: String| CommandError::new(9, "FailedToParse", m);
     let mut seen: Vec<String> = Vec::new();
     for f in filters {
-        if let Some((code @ 5_729_100, why)) = secantus_core::query::parse_refusal(f) {
+        // As mongod parses any filter that is no query of a collection
+        // (measured 8.2.11, 2026-12-30).
+        let parsed = secantus_core::query::without_schemas(|| {
+            secantus_core::query::inner_filter_parses(f, None)
+        });
+        let refused = match &parsed {
+            Err(fault) => fault.as_mongo().map(|(code, why)| (code, why.to_string())),
+            Ok(()) => crate::near::misplaced_near(f),
+        };
+        if let Some((code, why)) = refused {
             let name = crate::util::error_code_name(code);
             return Some(CommandError::new(code, name, format!("{PARSE}{why}")));
-        }
-        if let Some(op) = secantus_core::query::first_unknown_operator(f) {
-            return Some(bad_value(format!("{PARSE}unknown operator: {op}")));
-        }
-        if crate::text::holds(f) {
-            return Some(bad_value(format!(
-                "{PARSE}$text is not allowed in this context"
-            )));
         }
         let idents = secantus_core::update::extract_af_identifiers(f);
         let ident = match idents.as_slice() {
@@ -3910,6 +3911,11 @@ fn stage_field_problem(name: &str, spec: &Bson) -> Option<(i32, String)> {
         if let Some(problem) = window_stage_field_type_problem(name, field, value) {
             return Some(problem);
         }
+        if name == "$graphLookup" {
+            if let Some(problem) = graph_lookup_field_problem(field, value) {
+                return Some(problem);
+            }
+        }
         // mongod's IDL parses `$densify.range` as it reads it, so its own
         // unknown and missing fields are named in document order (8.2.11,
         // RM-716).
@@ -3971,23 +3977,10 @@ fn stage_field_problem(name: &str, spec: &Bson) -> Option<(i32, String)> {
             "$bucketAuto requires 'groupBy' and 'buckets' to be specified".to_string(),
         ));
     }
-    if name == "$graphLookup"
-        && ![
-            "from",
-            "as",
-            "startWith",
-            "connectFromField",
-            "connectToField",
-        ]
-        .iter()
-        .all(|f| d.contains_key(*f))
-    {
-        return Some((
-            40105,
-            "$graphLookup requires 'from', 'as', 'startWith', 'connectFromField', \
-             and 'connectToField' to be specified."
-                .to_string(),
-        ));
+    if name == "$graphLookup" {
+        if let Some(problem) = graph_lookup_names_problem(d) {
+            return Some(problem);
+        }
     }
     // `$densify` requires a `range` as well as a `field` (measured 8.2.11).
     let required = match (name, required) {
@@ -4088,6 +4081,94 @@ pub(crate) fn window_stage_field_type_problem(
             bson_type_name(value)
         ),
     ))
+}
+
+/// What is wrong with a field of a `$graphLookup`, as mongod finds it when it
+/// reaches the field; the names of the fields it cannot do without are looked
+/// at last ([`graph_lookup_names_problem`]). Measured 8.2.11, 2026-12-29.
+fn graph_lookup_field_problem(field: &str, value: &Bson) -> Option<(i32, String)> {
+    match (field, value) {
+        ("maxDepth", _) => {
+            let Some(depth) = secantus_core::hashed::safe_number_long(value) else {
+                return Some((
+                    40100,
+                    format!(
+                        "maxDepth must be numeric, found type: {}",
+                        bson_type_name(value)
+                    ),
+                ));
+            };
+            if depth < 0 {
+                return Some((
+                    40101,
+                    format!("maxDepth requires a nonnegative argument, found: {depth}"),
+                ));
+            }
+            let key = |v: &Bson| secantus_core::pulled::gkey(v).ok();
+            (key(value) != key(&Bson::Int64(depth))).then(|| {
+                (
+                    40102,
+                    format!("maxDepth could not be represented as a long long: {depth}"),
+                )
+            })
+        }
+        ("as" | "connectFromField" | "connectToField" | "depthField", Bson::String(path)) => (field
+            == "depthField")
+            .then(|| path_problem(path))
+            .flatten(),
+        ("restrictSearchWithMatch", Bson::Document(_)) => None,
+        ("restrictSearchWithMatch", _) => Some((
+            40185,
+            format!(
+                "restrictSearchWithMatch must be an object, found {}",
+                bson_type_name(value)
+            ),
+        )),
+        ("as" | "connectFromField" | "connectToField" | "depthField", _) => Some((
+            40103,
+            format!(
+                "expected string as argument for {field}, found: {}",
+                bson_type_name(value)
+            ),
+        )),
+        _ => None,
+    }
+}
+
+/// A `$graphLookup`'s names, once its last field is read: one that is empty
+/// is one that is not there.
+fn graph_lookup_names_problem(d: &Document) -> Option<(i32, String)> {
+    [
+        "from",
+        "as",
+        "startWith",
+        "connectFromField",
+        "connectToField",
+    ]
+    .iter()
+    .any(|f| d.get(*f).is_none() || d.get_str(f) == Ok(""))
+    .then(|| {
+        (
+            40105,
+            "$graphLookup requires 'from', 'as', 'startWith', 'connectFromField', \
+                 and 'connectToField' to be specified."
+                .to_string(),
+        )
+    })
+    .or_else(|| {
+        ["as", "connectFromField", "connectToField"]
+            .iter()
+            .find_map(|f| path_problem(d.get_str(f).ok()?))
+    })
+}
+
+/// What is wrong with a field path.
+fn path_problem(path: &str) -> Option<(i32, String)> {
+    use secantus_core::fallback::Fallback;
+    match secantus_core::expr_parse::field_path_error(path)? {
+        Fallback::Mongo { code, message, .. } => Some((code, message)),
+        _ => None,
+    }
 }
 
 /// A `$lookup` field of the wrong type, as mongod's IDL names it: `let` must

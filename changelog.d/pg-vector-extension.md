@@ -18,7 +18,11 @@ computed by AVX2, AVX-512 or NEON code chosen at run time.
   (`m`, `ef_construction`, `hnsw.ef_search`), limits, messages and cost
   estimates; on expressions, with predicates, built by several workers, and
   `CONCURRENTLY`. An index is in step with its table after a rollback or a
-  crash without a rebuild, and opening a database reads nothing of it.
+  crash without a rebuild, and opening a database reads nothing of it. The
+  parts of a graph that searches have read stay in memory, within a quarter of
+  the WiredTiger cache's size and 256 MB. A graph that outgrows
+  `maintenance_work_mem` is finished in a temporary file, with pgvector's
+  notice, and each page of the index is written once.
 - `secantus-vector`: a crate of vector distances and graph algorithms with no
   storage in it, for both servers.
 - `DROP EXTENSION` finds the objects that depend on the extension's members:
@@ -39,3 +43,20 @@ computed by AVX2, AVX-512 or NEON code chosen at run time.
   statistics views.
 - A `LIMIT` or `OFFSET` parameter is described as `bigint`, and one compared
   with a distance as `double precision`, not `text`.
+- The first write to a table after a start, `VACUUM`, `ANALYZE` and a scan
+  whose `WHERE` or `ORDER BY ... LIMIT` keeps few rows no longer hold the
+  whole table in memory, which ended a server held to a memory limit; and a
+  read error there fails the statement
+  (`secantus-pg/tests/table_memory.rs`).
+- A statement that does need more memory than such a server has is refused
+  (53200) in more places: while it decodes, rewrites, inserts, updates or
+  deletes rows, and before a large transaction commits, when it can still be
+  rolled back (`secantus-storage/tests/commit_memory.rs`). The server's own
+  records are never refused.
+- A large transaction no longer makes the cache of such a server grow to
+  several times what it writes.
+- The cloud worker gives back at once the memory WiredTiger frees, and its
+  files stay within `--worker-disk-mb`.
+- Autovacuum vacuums and analyzes a table with an index on an expression over
+  an extension's or a user's type; it failed with `0A000`
+  (`secantus-pg/tests/vector.rs`).

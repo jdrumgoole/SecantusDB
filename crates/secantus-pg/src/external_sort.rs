@@ -322,7 +322,11 @@ impl RunBuilder {
             let mut d = decode_doc(&blob).map_err(|e| format!("could not decode a row: {e}"))?;
             prepare(&mut d)?;
             let bytes = match &self.tuple {
-                Some(tuple) => tuple.space(&d).unwrap_or(blob.len()),
+                Some(tuple) => {
+                    let bytes = tuple.space(&d).unwrap_or(blob.len());
+                    drop_unread(&mut d, tuple);
+                    bytes
+                }
                 None => blob.len(),
             };
             self.push(d, bytes)?;
@@ -434,6 +438,25 @@ impl RunBuilder {
         }
         sorted.open(runs_in.into_iter().map(|(_, f)| f).collect())?;
         Ok(sorted)
+    }
+}
+
+/// Drop the wide values of a row that no column of its sort `tuple` has: the
+/// tuple's space, which decides when the rows go to tape, is without them.
+fn drop_unread(d: &mut Document, tuple: &crate::join_analyze::SortTuple) {
+    const WIDE: usize = 1024;
+    let unread: Vec<String> = d
+        .iter()
+        .filter(|(_, v)| match v {
+            Bson::Binary(b) => b.bytes.len() > WIDE,
+            Bson::String(s) => s.len() > WIDE,
+            _ => false,
+        })
+        .filter(|(k, _)| tuple.fields().all(|f| f != *k))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in unread {
+        d.remove(k);
     }
 }
 

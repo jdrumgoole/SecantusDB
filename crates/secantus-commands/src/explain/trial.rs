@@ -75,6 +75,10 @@ struct Stage<'a> {
     /// The error a computed projection raised on a document, `(code,
     /// message)`: the run stops there, as mongod's executor does.
     error: Option<(i32, String)>,
+    /// A sort that may not spill: the row it could not hold, and, run again,
+    /// the row to fail at.
+    refused: Option<usize>,
+    refuses_at: Option<usize>,
 }
 
 impl<'a> Stage<'a> {
@@ -163,6 +167,8 @@ impl<'a> Stage<'a> {
             },
             evaluates: false,
             error: None,
+            refused: None,
+            refuses_at: None,
         })
     }
 
@@ -171,6 +177,20 @@ impl<'a> Stage<'a> {
     fn evaluate(&mut self) {
         self.evaluates = true;
         self.inputs.iter_mut().for_each(Stage::evaluate);
+    }
+
+    /// The row at which the tree's sort had more than it may hold.
+    fn refused(&self) -> Option<usize> {
+        self.refused
+            .or_else(|| self.inputs.iter().find_map(Stage::refused))
+    }
+
+    /// Have the tree's sort fail as it takes the row at `at`.
+    fn refuse_at(&mut self, at: usize) {
+        if matches!(self.node, Node::Sort { .. }) {
+            self.refuses_at = Some(at);
+        }
+        self.inputs.iter_mut().for_each(|i| i.refuse_at(at));
     }
 
     /// The error a projection or a filter in the tree failed with.
@@ -442,7 +462,16 @@ impl<'a> Stage<'a> {
             } => {
                 if self.buffer.is_none() {
                     match self.inputs[0].work(env) {
-                        Work::Advanced(row) => self.pending.push(row),
+                        Work::Advanced(row) => {
+                            if self.refuses_at == Some(self.pending.len()) {
+                                let budget = secantus_core::memlimit::budgets().sort;
+                                self.error =
+                                    secantus_core::sorter::refused(budget, limit.is_some())
+                                        .as_mongo()
+                                        .map(|(code, message)| (code, message.to_string()));
+                            }
+                            self.pending.push(row);
+                        }
                         Work::NeedTime => {}
                         Work::Eof => {
                             let mut all = std::mem::take(&mut self.pending);
@@ -451,7 +480,7 @@ impl<'a> Stage<'a> {
                             let keys = super::exec::key_members(pattern, &all, env, |r| {
                                 self.inputs[0].found(r)
                             });
-                            super::exec::sort_stats(
+                            let failed = super::exec::sort_stats(
                                 &mut self.extra,
                                 pattern,
                                 *limit,
@@ -461,6 +490,7 @@ impl<'a> Stage<'a> {
                                 *keeps_metadata,
                                 env,
                             );
+                            self.refused = failed.filter(|_| self.evaluates);
                             if let Some(n) = limit {
                                 all.truncate((*n).max(0) as usize);
                             }
@@ -1119,12 +1149,24 @@ pub(crate) fn failed_through(plan: &Node, env: &Env, tried: i64) -> Option<(Stat
         failed: Some(&failed),
         ..*env
     };
-    let mut cache = Entries::new();
-    let mut stage = Stage::new(plan, env, &mut cache)?;
-    stage.evaluate();
-    while stage.failure().is_none()
-        && (!matches!(stage.work(env), Work::Eof) || stage.works <= tried)
-    {}
+    let run = |refuse: Option<usize>| {
+        let mut cache = Entries::new();
+        let mut stage = Stage::new(plan, env, &mut cache)?;
+        stage.evaluate();
+        if let Some(at) = refuse {
+            stage.refuse_at(at);
+        }
+        while stage.failure().is_none()
+            && (!matches!(stage.work(env), Work::Eof) || stage.works <= tried)
+        {}
+        Some(stage)
+    };
+    let mut stage = run(None)?;
+    // A sort finds what it may not hold only once it has all its input here:
+    // run again, it stops where that was met.
+    if let (None, Some(at)) = (stage.failure(), stage.refused()) {
+        stage = run(Some(at))?;
+    }
     let failure = stage.failure()?.clone();
     Some((stage.stats(), failure))
 }
