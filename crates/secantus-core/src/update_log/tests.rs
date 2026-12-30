@@ -7,7 +7,7 @@ fn d(old: Document, new: Document) -> Document {
 }
 
 fn bytes_of(value: &Bson) -> Vec<u8> {
-    bson::to_vec(&doc! { "": value.clone() }).unwrap()
+    crate::bsondoc::to_vec(&doc! { "": value.clone() }).unwrap()
 }
 
 /// `depth` containers inside one another around `inside`.
@@ -203,8 +203,8 @@ mod sizes {
         let difference = difference.unwrap();
         let size = difference.size;
         let written = difference.into_document();
-        assert_eq!(size, bson::to_vec(&written).unwrap().len());
-        assert_eq!(new_size, bson::to_vec(&new).unwrap().len());
+        assert_eq!(size, crate::bsondoc::to_vec(&written).unwrap().len());
+        assert_eq!(new_size, crate::bsondoc::to_vec(&new).unwrap().len());
         assert!(written.contains_key("sk0"));
     }
 

@@ -400,7 +400,7 @@ impl<T: Text> Reader<'_, '_, T> {
         raw.extend([raw_type::POINTER, 0]);
         raw.extend(value);
         raw.push(0);
-        let doc = Document::from_reader(raw.as_slice());
+        let doc = crate::bsondoc::from_bytes(&raw);
         let pointer = doc.ok().and_then(|mut doc| doc.remove(""));
         pointer.ok_or(KeyError::Unsupported("DBPointer that `bson` does not read"))
     }

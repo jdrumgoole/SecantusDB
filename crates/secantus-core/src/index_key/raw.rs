@@ -281,7 +281,7 @@ pub fn lone_value(v: &Bson) -> Result<Vec<u8>, KeyError> {
     // byte is after it.
     let mut doc = Document::new();
     doc.insert("", v.clone());
-    let raw = bson::to_vec(&doc).unwrap_or_default();
+    let raw = crate::bsondoc::to_vec(&doc).unwrap_or_default();
     let value = raw.get(6..raw.len().saturating_sub(1));
     value.map(<[u8]>::to_vec).ok_or(DAMAGED)
 }

@@ -669,7 +669,7 @@ fn payload(v: &Bson) -> Vec<u8> {
 fn bson_agrees_with_the_bson_crate() {
     for v in texts() {
         // The crate sorts the options, which does not change their length.
-        let theirs = bson::to_vec(&doc! {"": v.clone()}).unwrap();
+        let theirs = crate::bsondoc::to_vec(&doc! {"": v.clone()}).unwrap();
         let ours = swap_options(&payload(&v), b"\0xi\0", b"\0ix\0");
         assert_eq!(ours, theirs[6..theirs.len() - 1]);
     }
@@ -688,7 +688,7 @@ fn texts() -> Vec<Bson> {
     let pointer = |namespace: &str| {
         let head = [&unhex("1a000000 0c00 03000000")[..], namespace.as_bytes()].concat();
         let raw = [&head[..], &[0], &[7; 12], &[0]].concat();
-        let mut doc = bson::Document::from_reader(&raw[..]).unwrap();
+        let mut doc = crate::bsondoc::from_bytes(&raw).unwrap();
         doc.remove("").unwrap()
     };
     let scope = doc! {

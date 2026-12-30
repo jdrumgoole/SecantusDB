@@ -139,7 +139,7 @@ fn values_the_cases_do_not_print() {
     let mut raw = vec![26, 0, 0, 0, 0x0c, 0, 3, 0, 0, 0, b'a', b'b', 0];
     raw.extend([0x11; 12]);
     raw.push(0);
-    let pointer = Document::from_reader(&raw[..]).unwrap();
+    let pointer = crate::bsondoc::from_bytes(&raw).unwrap();
     let id = "11".repeat(12);
     let pointer = pointer.get("").unwrap().clone();
     assert_eq!(printed(pointer), format!("DBRef(\"ab\", {id})"));
