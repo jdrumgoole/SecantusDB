@@ -12,6 +12,8 @@
 //! validator, and the translation of index keys between the collection and
 //! its buckets. Shapes were read from `mongod` 8.2.11.
 
+use std::collections::HashMap;
+
 use std::cmp::Ordering;
 
 use bson::spec::BinarySubtype;
@@ -91,7 +93,7 @@ pub(crate) enum Schema {
     #[default]
     Unset,
     Value(i32),
-    Object(Vec<(String, Schema)>),
+    Object(HashMap<String, Schema>),
     Array(Vec<Schema>),
 }
 
@@ -125,7 +127,7 @@ impl Schema {
         match v {
             Bson::Document(d) => {
                 if matches!(self, Schema::Unset) {
-                    *self = Schema::Object(Vec::new());
+                    *self = Schema::Object(HashMap::new());
                 }
                 let Schema::Object(fields) = self else {
                     return false;
@@ -160,22 +162,20 @@ impl Schema {
         }
     }
 
-    fn field<'a>(fields: &'a mut Vec<(String, Schema)>, name: &str) -> &'a mut Schema {
-        let at = match fields.iter().position(|(k, _)| k == name) {
-            Some(at) => at,
-            None => {
-                fields.push((name.to_string(), Schema::Unset));
-                fields.len() - 1
-            }
-        };
-        &mut fields[at].1
+    /// (By name, so that a document of many fields costs in step with them:
+    /// issue #3117.)
+    fn field<'a>(fields: &'a mut HashMap<String, Schema>, name: &str) -> &'a mut Schema {
+        if !fields.contains_key(name) {
+            fields.insert(name.to_string(), Schema::Unset);
+        }
+        fields.get_mut(name).expect("just put there")
     }
 
     /// Take a document in whole: `Schema::parseFromBSON` takes a bucket's
     /// `control.min` and `control.max` this way.
     pub(crate) fn take_all(&mut self, doc: &Document) -> bool {
         if matches!(self, Schema::Unset) {
-            *self = Schema::Object(Vec::new());
+            *self = Schema::Object(HashMap::new());
         }
         let Schema::Object(fields) = self else {
             return false;
@@ -186,7 +186,7 @@ impl Schema {
     /// Take a measurement in, its meta field left out.
     pub(crate) fn take(&mut self, doc: &Document, layout: &Layout) -> bool {
         if matches!(self, Schema::Unset) {
-            *self = Schema::Object(Vec::new());
+            *self = Schema::Object(HashMap::new());
         }
         let Schema::Object(fields) = self else {
             return false;
