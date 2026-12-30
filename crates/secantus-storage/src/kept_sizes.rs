@@ -17,7 +17,8 @@
 //! moves the sizes again as it writes the rows. mongod's collections of
 //! `local` are logged either way, so theirs are counted (they are small).
 //!
-//! The oplog is logged whatever the data is, so its own size is kept apart:
+//! The oplog is logged whatever the data is, unless `oplog_nonlogged` made it
+//! otherwise (it is counted at each open then), so its own size is kept apart:
 //! [`OPLOG_KEY`] in the size storer's private table holds the size of the
 //! entries through one position. A checkpoint moves the position on, and
 //! pruning takes away what it removed.

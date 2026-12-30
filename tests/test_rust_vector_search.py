@@ -19,7 +19,12 @@ from pymongo import MongoClient
 from pymongo.errors import OperationFailure
 from pymongo.operations import SearchIndexModel
 
-from tests.backlog.conftest import rust_mongo_server
+from tests.backlog.conftest import RS_BINARY, rust_mongo_server
+
+# CI's `test` job builds no server; the `mdb-binary` job runs this file.
+pytestmark = pytest.mark.skipif(
+    not RS_BINARY.exists(), reason=f"{RS_BINARY} is not built (./inv rust-binary-build)"
+)
 
 DIMENSIONS = 8
 COUNT = 400

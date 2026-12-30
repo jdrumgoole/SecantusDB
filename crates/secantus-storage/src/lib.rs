@@ -9341,23 +9341,26 @@ fn set_table_logging(home: &str, opts: &StorageOptions, nonlogged: bool) -> Resu
 /// WiredTiger's metadata records the catalog table's file; `None` for a
 /// store that has none yet.
 fn stored_data_logging(session: &Session) -> Result<Option<bool>> {
-    let cur = session.open_cursor("metadata:", None)?;
     // This server's registry, else mongod's catalog, which a store mongod
     // made has alone (unlogged in a replica set's store, measured 8.2.11).
     for table in [COLL_TABLE, mdb_catalog::CATALOG_TABLE] {
-        let file = table.replacen("table:", "file:", 1) + ".wt";
-        cur.reset()?;
-        cur.set_key_s(&file);
-        match cur.search() {
-            Ok(()) => {
-                let config = cur.get_value_s()?;
-                return Ok(Some(config.contains("log=(enabled=false)")));
-            }
-            Err(e) if e.is_not_found() => {}
-            Err(e) => return Err(e.into()),
+        if let Some(unlogged) = table_unlogged(session, table)? {
+            return Ok(Some(unlogged));
         }
     }
     Ok(None)
+}
+
+/// Whether `table` was created without logging, as WiredTiger's metadata
+/// records its file; `None` if there is no such table.
+fn table_unlogged(session: &Session, table: &str) -> Result<Option<bool>> {
+    let cur = session.open_cursor("metadata:", None)?;
+    cur.set_key_s(&(table.replacen("table:", "file:", 1) + ".wt"));
+    match cur.search() {
+        Ok(()) => Ok(Some(cur.get_value_s()?.contains("log=(enabled=false)"))),
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The oplog's counters as the table leaves them: the clock resumes after the
@@ -19203,7 +19206,10 @@ impl Storage {
         let mut kept_oplog = None;
         if self.files.is_some() {
             let cut = self.open_record.oplog_truncation.as_ref();
-            if cut.is_none_or(|t| t.removed == 0) {
+            // The kept size is logged. An oplog that is not goes back to the
+            // last checkpoint without it, so that one is counted.
+            let went_back = table_unlogged(&session, &self.oplog_uri)? == Some(true);
+            if !went_back && cut.is_none_or(|t| t.removed == 0) {
                 kept_oplog = kept_sizes::oplog_size(&session)?;
             }
             self.open_kept_sizes(&session, trusted, &placements)?;
@@ -24062,7 +24068,7 @@ impl Storage {
                 docs.set_key_ssq(db, coll, &rid);
                 docs.search()?;
                 found.docs += 1;
-                let blob = docs.get_value_u()?.as_slice().to_vec();
+                let blob = docs.get_value_u()?.to_vec();
                 let raw = bson::RawDocument::from_bytes(&blob)
                     .map_err(|_| StorageError::QueryUnsupported)?;
                 let keep =

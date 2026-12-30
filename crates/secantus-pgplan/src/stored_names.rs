@@ -28,6 +28,11 @@ impl Storing {
     }
 }
 
+/// Is what is printed now kept, to be read under any search path?
+pub(crate) fn storing() -> bool {
+    STORING.with(std::cell::Cell::get)
+}
+
 impl Drop for Storing {
     fn drop(&mut self) {
         STORING.with(|s| s.set(self.0));
@@ -37,7 +42,7 @@ impl Drop for Storing {
 /// A user function's name as `generate_function_name` prints it, or with its
 /// schema while its call is being stored.
 pub(crate) fn function_text(schema: &str, name: &str) -> String {
-    if !STORING.with(std::cell::Cell::get) && function_is_visible(schema, name) {
+    if !storing() && function_is_visible(schema, name) {
         crate::scalar::quote_identifier(name)
     } else {
         dotted(schema, name)

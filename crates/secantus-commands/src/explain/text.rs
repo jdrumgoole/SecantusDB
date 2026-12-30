@@ -501,7 +501,10 @@ fn sorted(storage: &dyn Storage, found: Vec<Found>, ask: &Ask) -> Result<Rows, S
             if let Some(score) = score {
                 doc.insert(SCORE, *score);
             }
-            Ok((rid.clone(), bson::to_vec(&doc).map_err(failed)?))
+            Ok((
+                rid.clone(),
+                secantus_core::bsondoc::to_vec(&doc).map_err(failed)?,
+            ))
         })
         .collect::<Result<Rows, StorageError>>()?;
     let mut held: HashMap<RecordId, Vec<u8>> = bare(found).into_iter().collect();

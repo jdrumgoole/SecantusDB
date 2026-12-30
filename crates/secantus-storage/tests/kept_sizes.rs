@@ -269,6 +269,9 @@ fn open_on(files: Arc<dyn FileSystem>, mode: Mode) -> (Storage, Home) {
             durable: Some(true),
             files: Some(Files(files)),
             data_nonlogged: Some(mode.data_nonlogged),
+            // Data that is not logged is recovered from the oplog, which has
+            // to be. Where the data is, the environment's lane chooses.
+            oplog_nonlogged: mode.data_nonlogged.then_some(false),
             replica_set: mode.member,
             checkpoint_seconds: Some(1),
             oplog_size_bytes: Some(1 << 20),

@@ -402,6 +402,8 @@ fn display_type(t: &str) -> String {
     match t {
         "bpchar" => "bpchar".into(),
         "bpchar[]" => "bpchar[]".into(),
+        // What is stored names its schema (`stored_names`).
+        other if crate::stored_names::storing() => crate::display_type(other),
         other => crate::format_type_be(other),
     }
 }

@@ -5307,7 +5307,7 @@ impl AggStream {
             }
             e
         };
-        let built = built.map_err(&refused);
+        let built = built.map_err(refused);
         let Some((mut inner, _)) = built? else {
             self.counted = false;
             return Ok(());
@@ -5340,7 +5340,7 @@ impl AggStream {
                 source
                     .read_ahead_trial(storage)
                     .map_err(|e| crate::util::read_error_on_namespace(e, "aggregate", &self.ns))
-                    .map_err(&refused)?;
+                    .map_err(refused)?;
             }
             self.live.push((at, inner));
             return self.step_sub_pipeline(storage, at);
@@ -5402,7 +5402,7 @@ impl AggStream {
                 }
             }
         };
-        let drained = drained.map_err(&refused);
+        let drained = drained.map_err(refused);
         self.sub_ticks[at] = inner.ticks;
         // A document that finds the cache in the other state than the first
         // one did is not modelled.

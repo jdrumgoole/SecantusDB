@@ -151,7 +151,7 @@ fn converse(client: &mut (impl Read + Write)) -> io::Result<()> {
 /// One command and its reply. A refusal is this module's own mistake, and
 /// is reported as one.
 fn call(client: &mut (impl Read + Write), command: &Document) -> io::Result<()> {
-    let body = bson::to_vec(command).map_err(io::Error::other)?;
+    let body = secantus_commands::bsondoc::to_vec(command).map_err(io::Error::other)?;
     let mut message = Vec::with_capacity(body.len() + 21);
     // OP_MSG: length, request id, response to, opcode, flags; one body section.
     for n in [(body.len() + 21) as i32, 1, 0, 2013, 0] {
@@ -165,7 +165,7 @@ fn call(client: &mut (impl Read + Write), command: &Document) -> io::Result<()> 
     let length = i32::from_le_bytes([head[0], head[1], head[2], head[3]]);
     let mut body = vec![0u8; usize::try_from(length).unwrap_or(0).saturating_sub(21)];
     client.read_exact(&mut body)?;
-    let reply: Document = bson::from_slice(&body).map_err(io::Error::other)?;
+    let reply = secantus_commands::bsondoc::from_bytes(&body).map_err(io::Error::other)?;
     match reply.get("ok") {
         Some(bson::Bson::Double(ok)) if *ok == 1.0 && !reply.contains_key("writeErrors") => Ok(()),
         _ => Err(io::Error::other(format!("preparing: {reply}"))),
