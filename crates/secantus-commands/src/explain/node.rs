@@ -398,11 +398,16 @@ pub(crate) struct OplogScan {
     pub waits: bool,
 }
 
+/// What a stage tests each document by. Shared, since a query is planned as
+/// up to 64 candidates that are each copied on their way to a trial, and the
+/// filter can be most of a 16 MB message.
+pub(crate) type Filter = Option<Arc<Document>>;
+
 /// A stage of the plan.
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
     CollScan {
-        filter: Option<Document>,
+        filter: Filter,
         backward: bool,
         /// A scan of the oplog.
         oplog: Option<OplogScan>,
@@ -412,7 +417,7 @@ pub(crate) enum Node {
     },
     IxScan(IxScan),
     Fetch {
-        filter: Option<Document>,
+        filter: Filter,
         input: Box<Node>,
     },
     Or(Vec<Node>),
@@ -594,7 +599,7 @@ impl Node {
         }
     }
 
-    pub fn fetch(filter: Option<Document>, input: Node) -> Node {
+    pub fn fetch(filter: Filter, input: Node) -> Node {
         Node::Fetch {
             filter,
             input: Box::new(input),

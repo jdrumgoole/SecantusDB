@@ -415,47 +415,61 @@ pub(super) fn out_of_time() -> bool {
 /// `MatchExpression::sortTree` over a tree built unsorted: every `$and`,
 /// `$or` and `$nor` lists its children in mongod's order.
 pub(super) fn sort_tree(node: Document) -> Document {
-    // A predicate that holds a tree of its own sorts it too.
-    if let [(path, Bson::Document(pred))] = node.iter().collect::<Vec<_>>()[..] {
-        if !path.starts_with('$') && pred.len() == 1 {
-            if let Some((op, Bson::Document(inner))) = pred.iter().next() {
-                if matches!(op.as_str(), "$elemMatch" | "$_internalSchemaObjectMatch") {
-                    let mut kept = Document::new();
-                    kept.insert(op.clone(), sort_tree(inner.clone()));
-                    let mut out = Document::new();
-                    out.insert(path.clone(), kept);
-                    return out;
-                }
-            }
-        }
-    }
-    let [(key, Bson::Array(children))] = node.iter().collect::<Vec<_>>()[..] else {
-        return node;
-    };
-    if !matches!(key.as_str(), "$and" | "$or" | "$nor") {
+    if node.len() != 1 {
         return node;
     }
-    let mut kept: Vec<Document> = children
-        .iter()
-        .filter_map(Bson::as_document)
-        .cloned()
-        .map(sort_tree)
-        .collect();
-    // An `$alwaysTrue` child prints `{}` and sorts as the empty `$and` it is.
-    let rank = |d: &Document| {
-        if d.is_empty() {
-            doc! { "$and": [] }
-        } else {
-            d.clone()
-        }
-    };
-    kept.sort_by(|a, b| compare_clauses(&rank(a), &rank(b)));
     let mut out = Document::new();
-    out.insert(
-        key.clone(),
-        kept.into_iter().map(Bson::Document).collect::<Vec<_>>(),
-    );
+    for (key, value) in node {
+        let value = match value {
+            Bson::Array(children) if matches!(key.as_str(), "$and" | "$or" | "$nor") => {
+                let kept: Vec<Document> = children
+                    .into_iter()
+                    .filter_map(into_document)
+                    .map(sort_tree)
+                    .collect();
+                // An `$alwaysTrue` child prints `{}` and sorts as the empty
+                // `$and` it is.
+                sort_clauses(kept, &doc! { "$and": [] })
+            }
+            // A predicate that holds a tree of its own sorts it too.
+            Bson::Document(pred) if !key.starts_with('$') && pred.len() == 1 => pred
+                .into_iter()
+                .map(|(op, inner)| match inner {
+                    Bson::Document(inner)
+                        if matches!(op.as_str(), "$elemMatch" | "$_internalSchemaObjectMatch") =>
+                    {
+                        (op, Bson::Document(sort_tree(inner)))
+                    }
+                    inner => (op, inner),
+                })
+                .collect::<Document>()
+                .into(),
+            value => value,
+        };
+        out.insert(key, value);
+    }
     out
+}
+
+fn into_document(value: Bson) -> Option<Document> {
+    match value {
+        Bson::Document(d) => Some(d),
+        _ => None,
+    }
+}
+
+/// `clauses` in mongod's order ([`compare_clauses`]), one of no fields
+/// placed as `empty` is. Each clause's rank is worked out once.
+fn sort_clauses(clauses: Vec<Document>, empty: &Document) -> Bson {
+    let read = |d: &Document| clause_order(if d.is_empty() { empty } else { d });
+    let mut ranked: Vec<_> = clauses.into_iter().map(|d| (read(&d), d)).collect();
+    ranked.sort_by(|(x, a), (y, b)| {
+        x.cmp(y).then_with(|| {
+            let of = |d| if Document::is_empty(d) { empty } else { d };
+            compare_children(of(a), of(b))
+        })
+    });
+    Bson::Array(ranked.into_iter().map(|(_, d)| d.into()).collect())
 }
 
 /// mongod's optimisation of the parsed tree (8.2.11, measured 2026-10-20):
@@ -465,38 +479,36 @@ pub(super) fn sort_tree(node: Document) -> Document {
 /// as a pattern); and a node left with one child is that child, a lone
 /// `$in` of one value being its equality.
 fn optimize(node: Document, sorted_in: bool) -> Document {
-    let Some((key, Bson::Array(children))) = node.iter().next().filter(|_| node.len() == 1) else {
-        return node;
-    };
-    let kind = key.clone();
-    if kind != "$and" && kind != "$or" {
+    if node.len() != 1
+        || !matches!(node.iter().next(), Some((k, Bson::Array(_))) if k == "$and" || k == "$or")
+    {
         return node;
     }
+    let Some((kind, Bson::Array(children))) = node.into_iter().next() else {
+        return Document::new();
+    };
     let mut flat: Vec<Document> = Vec::new();
-    for child in children.iter().filter_map(Bson::as_document) {
-        let child = optimize(child.clone(), sorted_in);
-        match child.get(&kind) {
-            Some(Bson::Array(inner)) if child.len() == 1 => {
-                flat.extend(inner.iter().filter_map(Bson::as_document).cloned());
+    for child in children.into_iter().filter_map(into_document) {
+        let mut child = optimize(child, sorted_in);
+        if child.len() == 1 && matches!(child.get(&kind), Some(Bson::Array(_))) {
+            if let Some(Bson::Array(inner)) = child.remove(&kind) {
+                flat.extend(inner.into_iter().filter_map(into_document));
             }
-            _ => flat.push(child),
+        } else {
+            flat.push(child);
         }
     }
     if kind == "$or" {
         flat = group_equalities(flat, sorted_in);
     }
-    let mut kept: Vec<Document> = Vec::new();
-    for child in flat {
-        if !kept.iter().any(|k| same_clause(k, &child)) {
-            kept.push(child);
-        }
-    }
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = flat;
+    kept.retain(|child| seen.insert(clause_key(child)));
     if kept.len() == 1 {
         let only = kept.pop().expect("one");
         return if kind == "$or" { single_in(only) } else { only };
     }
-    kept.sort_by(compare_clauses);
-    doc! { kind: kept.into_iter().map(Bson::Document).collect::<Vec<_>>() }
+    doc! { kind: sort_clauses(kept, &Document::new()) }
 }
 
 /// `filter` with each `$jsonSchema` replaced by what mongod parses it into
@@ -544,32 +556,35 @@ fn with_schemas_parsed(filter: &Document) -> Document {
 /// `$exists` comes before `$not` of a type test, and of two `$or`s the one
 /// whose first differing child sorts first.
 fn compare_clauses(a: &Document, b: &Document) -> std::cmp::Ordering {
-    // A `$not` is a node with no path of its own: it sorts by what it
-    // negates (`{a: {$not: {$in: ..}}}` after `{d: {$not: {$gt: ..}}}`,
-    // measured 8.2.11, 2026-11-24).
-    let rank = |d: &Document| {
-        let (kind, path, extra) = secantus_core::clause_rank(d);
-        let negated = d
-            .values()
-            .next()
-            .and_then(Bson::as_document)
-            .is_some_and(|p| d.len() == 1 && p.len() == 1 && p.contains_key("$not"));
-        (kind, if negated { String::new() } else { path }, extra)
-    };
-    let order = rank(a).cmp(&rank(b));
-    if order != std::cmp::Ordering::Equal {
-        return order;
-    }
-    let children = |d: &Document| -> Option<Vec<Document>> {
-        let [(key, value)] = d.iter().collect::<Vec<_>>()[..] else {
-            return None;
-        };
+    clause_order(a)
+        .cmp(&clause_order(b))
+        .then_with(|| compare_children(a, b))
+}
+
+/// What [`compare_clauses`] compares first. A `$not` is a node with no path
+/// of its own: it sorts by what it negates (`{a: {$not: {$in: ..}}}` after
+/// `{d: {$not: {$gt: ..}}}`, measured 8.2.11, 2026-11-24).
+fn clause_order(d: &Document) -> (i32, String, u8) {
+    let (kind, path, extra) = secantus_core::clause_rank(d);
+    let negated = d
+        .values()
+        .next()
+        .and_then(Bson::as_document)
+        .is_some_and(|p| d.len() == 1 && p.len() == 1 && p.contains_key("$not"));
+    (kind, if negated { String::new() } else { path }, extra)
+}
+
+/// Two clauses of one rank, by their children.
+fn compare_children(a: &Document, b: &Document) -> std::cmp::Ordering {
+    use std::borrow::Cow;
+    fn children(d: &Document) -> Option<Vec<Cow<'_, Document>>> {
+        let (key, value) = d.iter().next().filter(|_| d.len() == 1)?;
         match value {
             Bson::Array(items) if key.starts_with('$') => Some(
                 items
                     .iter()
                     .filter_map(Bson::as_document)
-                    .cloned()
+                    .map(Cow::Borrowed)
                     .collect(),
             ),
             Bson::Document(pred) if !key.starts_with('$') => {
@@ -577,15 +592,15 @@ fn compare_clauses(a: &Document, b: &Document) -> std::cmp::Ordering {
                     (Some(Bson::Document(inner)), _) => {
                         let mut one = Document::new();
                         one.insert(key.clone(), inner.clone());
-                        Some(vec![one])
+                        Some(vec![Cow::Owned(one)])
                     }
-                    (_, Some(Bson::Document(inner))) => Some(vec![inner.clone()]),
+                    (_, Some(Bson::Document(inner))) => Some(vec![Cow::Borrowed(inner)]),
                     _ => None,
                 }
             }
             _ => None,
         }
-    };
+    }
     match (children(a), children(b)) {
         (Some(x), Some(y)) => x
             .iter()
@@ -687,24 +702,38 @@ fn single_in(clause: Document) -> Document {
     }
 }
 
-/// Whether two clauses are one predicate: the same shape, values equal as
-/// mongod compares them.
-pub(super) fn same_clause(a: &Document, b: &Document) -> bool {
-    fn same(a: &Bson, b: &Bson) -> bool {
-        match (a, b) {
-            (Bson::Document(x), Bson::Document(y)) => {
-                x.len() == y.len()
-                    && x.iter()
-                        .zip(y.iter())
-                        .all(|((kx, vx), (ky, vy))| kx == ky && same(vx, vy))
-            }
-            (Bson::Array(x), Bson::Array(y)) => {
-                x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| same(p, q))
-            }
-            _ => sort_key(a) == sort_key(b),
+/// A clause as bytes that two clauses share when they are one predicate: the
+/// same shape, values equal as mongod compares them.
+pub(super) fn clause_key(clause: &Document) -> Vec<u8> {
+    fn sized(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend((bytes.len() as u64).to_le_bytes());
+        out.extend(bytes);
+    }
+    fn document(out: &mut Vec<u8>, d: &Document) {
+        out.push(b'{');
+        out.extend((d.len() as u64).to_le_bytes());
+        for (k, v) in d {
+            sized(out, k.as_bytes());
+            value(out, v);
         }
     }
-    same(&Bson::Document(a.clone()), &Bson::Document(b.clone()))
+    fn value(out: &mut Vec<u8>, v: &Bson) {
+        match v {
+            Bson::Document(d) => document(out, d),
+            Bson::Array(items) => {
+                out.push(b'[');
+                out.extend((items.len() as u64).to_le_bytes());
+                items.iter().for_each(|v| value(out, v));
+            }
+            scalar => {
+                out.push(b'=');
+                sized(out, &sort_key(scalar));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    document(&mut out, clause);
+    out
 }
 
 #[cfg(test)]

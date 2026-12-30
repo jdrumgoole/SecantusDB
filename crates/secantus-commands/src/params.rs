@@ -365,6 +365,10 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         "internalQueryMaxAddToSetBytes",
         ParamKind::IntAbove(0, false),
     ),
+    // Past it a new plan cache entry keeps no debug information (bounds and
+    // default measured on 8.2.12, 2026-12-30).
+    (PLAN_CACHE_DEBUG_BYTES, ParamKind::Int64AtLeast(0)),
+    (PLAN_CACHE_ENTRIES, ParamKind::Int32AtLeast(0)),
     (
         "internalQueryMaxConcatArraysBytes",
         ParamKind::IntAbove(0, false),
@@ -434,6 +438,12 @@ const BATCH_USER_DELETES: &str = "batchUserMultiDeletes";
 const BATCH_TIME_MS: &str = "batchedDeletesTargetBatchTimeMS";
 const BATCH_DOCS: &str = "batchedDeletesTargetBatchDocs";
 const STAGED_DOC_BYTES: &str = "batchedDeletesTargetStagedDocBytes";
+
+/// The size of the plan caches past which a new entry keeps no debug
+/// information (`explain::plan_cache`).
+const PLAN_CACHE_DEBUG_BYTES: &str = "internalQueryCacheMaxSizeBytesBeforeStripDebugInfo";
+/// How many entries the plan cache keeps for one collection.
+const PLAN_CACHE_ENTRIES: &str = "internalQueryCacheMaxEntriesPerCollection";
 
 /// mongod's highest log level; `setParameter` clamps rather than refusing.
 const MAX_LOG_LEVEL: i32 = 5;
@@ -619,6 +629,12 @@ impl ServerParams {
         }
         if let (MAX_LOG_SIZE_KB, Bson::Int32(kb)) = (name, &value) {
             crate::logbuf::set_max_attr_kb(*kb);
+        }
+        if let (PLAN_CACHE_DEBUG_BYTES, Bson::Int64(bytes)) = (name, &value) {
+            crate::explain::plan_cache::set_debug_info_limit(*bytes);
+        }
+        if let (PLAN_CACHE_ENTRIES, Bson::Int32(n)) = (name, &value) {
+            crate::explain::plan_cache::set_max_entries(*n, None);
         }
         self.set(name, value);
     }
@@ -1616,6 +1632,12 @@ pub fn set_parameter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
                     }
                 }
                 (MAX_LOG_SIZE_KB, Bson::Int32(kb)) => crate::logbuf::set_max_attr_kb(*kb),
+                (PLAN_CACHE_DEBUG_BYTES, Bson::Int64(bytes)) => {
+                    crate::explain::plan_cache::set_debug_info_limit(*bytes);
+                }
+                (PLAN_CACHE_ENTRIES, Bson::Int32(n)) => {
+                    crate::explain::plan_cache::set_max_entries(*n, ctx.storage.as_deref());
+                }
                 ("notablescan", Bson::Boolean(on)) => {
                     if let Some(s) = store.as_ref() {
                         s.notablescan

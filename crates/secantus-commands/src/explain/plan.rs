@@ -11,7 +11,7 @@
 
 use super::bounds::{intersect, leaf_bounds, union, Ctx, Interval, Tight};
 use super::exec::Env;
-use super::node::{IndexInfo, IxScan, Node, OplogScan, RidRange, Stats};
+use super::node::{Filter, IndexInfo, IxScan, Node, OplogScan, RidRange, Stats};
 use crate::storage::StorageError;
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
@@ -815,7 +815,7 @@ fn over_reach<T>(
 #[derive(Clone)]
 struct Access {
     scan: Node,
-    fetch_filter: Option<Document>,
+    fetch_filter: Filter,
     /// The scan reads index keys, so documents need a FETCH.
     indexed: bool,
     /// The one index read, when there is exactly one.
@@ -1321,7 +1321,7 @@ pub(crate) fn or_tags(q: &Query, winner: &Node) -> Option<OrTags> {
     let inputs = loop {
         match node {
             Node::Fetch { filter, input } => {
-                above.extend(filter.iter().flat_map(clauses));
+                above.extend(filter.as_deref().into_iter().flat_map(clauses));
                 node = input;
             }
             Node::Sort { input, .. }
@@ -2094,7 +2094,7 @@ fn index_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Op
 /// The access through one index: its scan, and what the fetch rechecks.
 fn access_of(chosen: IndexUse, parts: &[Document], q: &Query) -> Access {
     let sort = sort_of(q);
-    let fetch_filter = residual(&chosen, parts);
+    let fetch_filter = residual(&chosen, parts).map(Arc::new);
     let index = chosen.index.clone();
     if q.min_max {
         // A sort the index gives walks it that way between `min` and `max`
@@ -2193,6 +2193,12 @@ enum OrChoice<'a> {
 /// (`internalQueryEnumerationMaxOrSolutions`).
 const MAX_OR_SOLUTIONS: usize = 10;
 
+/// mongod's cap on the plans it enumerates for one query
+/// (`internalQueryPlannerMaxIndexedSolutions`; measured 8.2.12, 2026-12-30:
+/// 200 `$or`s side by side, each with an index for its branches, are 64
+/// plans).
+const MAX_INDEXED_SOLUTIONS: usize = 64;
+
 /// The `$or` among `parts` that holds a `$text`: every plan of the query
 /// reads it, a `$text` being a predicate only its index answers. One that is
 /// all of the query is the subplanner's, unless its score is read (measured
@@ -2235,7 +2241,7 @@ fn text_or_plans(
             Access {
                 sorted: matches!(scan, Node::SortMerge { .. }),
                 scan,
-                fetch_filter: assemble(above),
+                fetch_filter: assemble(above).map(Arc::new),
                 indexed: true,
                 index: None,
                 subplan: rest.is_empty(),
@@ -2560,6 +2566,42 @@ fn elem_match_paths(path: &str, value: &Bson, named: &mut BTreeSet<String>) {
     }
 }
 
+/// The paths the clauses of an `$or`'s branch name themselves: an index on
+/// none of them does not read it.
+fn named_paths(branch: &Document) -> BTreeSet<String> {
+    fn add(clause: &Document, named: &mut BTreeSet<String>) {
+        for (k, v) in clause {
+            if !k.starts_with('$') {
+                elem_match_paths(k, v, named);
+            }
+        }
+    }
+    let mut named = BTreeSet::new();
+    match branch.get_array("$and") {
+        Ok(parts) if branch.len() == 1 => {
+            for p in parts.iter().filter_map(Bson::as_document) {
+                add(p, &mut named);
+            }
+        }
+        _ => add(branch, &mut named),
+    }
+    named
+}
+
+/// Whether each of an `$or`'s branches names a field of some index. One that
+/// does not leaves the `$or` unread, which settles it before the clauses
+/// beside it are copied for its branches: a filter may hold thousands.
+fn each_names_an_index(branches: &[Bson], catalog: &[Arc<IndexInfo>]) -> bool {
+    branches.iter().all(|b| {
+        b.as_document().is_some_and(|b| {
+            let named = named_paths(b);
+            catalog
+                .iter()
+                .any(|ix| ix.fields().iter().any(|(f, _)| named.contains(*f)))
+        })
+    })
+}
+
 /// The fields a clause names, beneath its logical operators.
 fn clause_fields(clause: &Document) -> Vec<String> {
     let mut out = Vec::new();
@@ -2635,14 +2677,7 @@ fn or_access_as(
             .iter()
             .flat_map(|p| p.keys().filter(|k| !k.starts_with('$')).cloned())
             .collect();
-        let mut named: BTreeSet<String> = BTreeSet::new();
-        for p in &parts {
-            for (k, v) in p {
-                if !k.starts_with('$') {
-                    elem_match_paths(k, v, &mut named);
-                }
-            }
-        }
+        let named = named_paths(doc);
         // Only predicates are pushed down: another `$or` beside this one is
         // rechecked above it (measured 8.2.11, RM-894: `OR(a_1, b_1)` under
         // a FETCH, with `a_1_c_1` and `b_1_c_1` there to take its `c`).
@@ -2818,7 +2853,12 @@ fn or_access_as(
         let mut took_outside = false;
         let mut pushed: Vec<Document> = Vec::new();
         if !outer.is_empty() {
-            let mut left: Vec<Document> = access.fetch_filter.iter().flat_map(clauses).collect();
+            let mut left: Vec<Document> = access
+                .fetch_filter
+                .as_deref()
+                .into_iter()
+                .flat_map(clauses)
+                .collect();
             if let Node::IxScan(ix) = &access.scan {
                 left.extend(ix.filter.iter().flat_map(clauses));
             }
@@ -2907,7 +2947,8 @@ fn or_access_as(
                 |c: &Document| (outer.contains(c) || sorted.contains(c)) && !kept.contains(c);
             access.fetch_filter = access
                 .fetch_filter
-                .and_then(|f| assemble(clauses(&f).into_iter().filter(|c| !is_outer(c)).collect()));
+                .and_then(|f| assemble(clauses(&f).into_iter().filter(|c| !is_outer(c)).collect()))
+                .map(Arc::new);
             pushed_inexact = access
                 .fetch_filter
                 .as_ref()
@@ -2994,7 +3035,7 @@ fn or_access_as(
         return (scans.pop()).map(|(_, (scan, filter))| (scan, filter, rechecked));
     }
     let fetched = |(scan, filter): (Node, Option<Document>)| match filter {
-        Some(f) => Node::fetch(Some(f), scan),
+        Some(f) => Node::fetch(Some(Arc::new(f)), scan),
         None => scan,
     };
     // The access planner holds a scan the leaves of one index share until a
@@ -3083,7 +3124,8 @@ fn text_branch(
         // The clauses beside the `$or` are tested above it.
         let (mut own, left): (Vec<_>, _) = access
             .fetch_filter
-            .iter()
+            .as_deref()
+            .into_iter()
             .flat_map(clauses)
             .partition(|c| parts.contains(c) || sorted.contains(c));
         // What an `$expr` derived is taken out as the filter is built.
@@ -3091,7 +3133,7 @@ fn text_branch(
             own.extend(parts.iter().filter(|c| is_expr_twin(c)).cloned());
         }
         let node = match assemble(own) {
-            Some(filter) => Node::fetch(Some(filter), access.scan),
+            Some(filter) => Node::fetch(Some(Arc::new(filter)), access.scan),
             None => access.scan,
         };
         (tag, node, left)
@@ -3224,7 +3266,7 @@ fn collapse_equivalent_scans(inputs: Vec<Node>) -> Vec<Node> {
         match node {
             Node::IxScan(ix) => Some((ix, None)),
             Node::Fetch { filter, input } => match input.as_ref() {
-                Node::IxScan(ix) => Some((ix, filter.as_ref())),
+                Node::IxScan(ix) => Some((ix, filter.as_deref())),
                 _ => None,
             },
             _ => None,
@@ -3260,7 +3302,7 @@ fn collapse_equivalent_scans(inputs: Vec<Node>) -> Vec<Node> {
                 // and a bare scan stays bare.
                 let fetched = matches!(out.last(), Some(Node::Fetch { .. }));
                 Some(match filter {
-                    Some(f) => Node::fetch(Some(f), Node::IxScan(joined)),
+                    Some(f) => Node::fetch(Some(Arc::new(f)), Node::IxScan(joined)),
                     None if fetched => Node::fetch(None, Node::IxScan(joined)),
                     None => Node::IxScan(joined),
                 })
@@ -3363,7 +3405,7 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
     };
     let collscan = |subplan: bool, backward: bool| Access {
         scan: Node::CollScan {
-            filter: whole(),
+            filter: whole().map(Arc::new),
             backward,
             range: None,
             oplog: oplog(backward),
@@ -3415,7 +3457,7 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
                     whole: !q.min_max,
                     ..IxScan::full(ix.clone())
                 }),
-                fetch_filter: whole(),
+                fetch_filter: whole().map(Arc::new),
                 indexed: true,
                 index: Some(ix.clone()),
                 sorted: false,
@@ -3494,7 +3536,7 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
                         if inputs.iter().all(|n| matches!(n, Node::CollScan { .. })));
                     return Access {
                         scan,
-                        fetch_filter,
+                        fetch_filter: fetch_filter.map(Arc::new),
                         indexed,
                         index: None,
                         sorted,
@@ -3530,6 +3572,12 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
         let Ok(branches) = clause.get_array("$or") else {
             continue;
         };
+        if parts.len() > 1 && !each_names_an_index(branches, catalog) {
+            continue;
+        }
+        if super::parsed::out_of_time() {
+            break;
+        }
         let mut rest: Vec<Document> = parts
             .iter()
             .enumerate()
@@ -3544,7 +3592,7 @@ fn access(q: &Query, catalog: &[Arc<IndexInfo>], cluster: Option<&Arc<IndexInfo>
             let sorted = matches!(scan, Node::SortMerge { .. });
             return Access {
                 scan,
-                fetch_filter: assemble(rest),
+                fetch_filter: assemble(rest).map(Arc::new),
                 indexed: true,
                 index: None,
                 sorted,
@@ -3674,7 +3722,7 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
     let fetch_filter = if rest.is_empty() {
         None
     } else {
-        assemble(rest)
+        assemble(rest).map(Arc::new)
     };
     // A `2d` ring scans every key of the other fields and filters them by
     // the predicates the index decides (a `2dsphere` ring bounds them).
@@ -3771,7 +3819,7 @@ fn text_access(parts: &[Document], q: &Query) -> Option<Result<Access, &'static 
             input: Box::new(input),
         },
         indexed: fetch_filter.is_some(),
-        fetch_filter,
+        fetch_filter: fetch_filter.map(Arc::new),
         index: None,
         sorted: false,
         subplan: false,
@@ -4189,6 +4237,7 @@ fn sort_walks(
     let Some(sort) = sort_of(q) else {
         return Vec::new();
     };
+    let filter = filter.map(Arc::new);
     let full = |ix: &Arc<IndexInfo>| vec![vec![Interval::all()]; ix.key.len()];
     catalog
         .iter()
@@ -4461,7 +4510,7 @@ fn index_plans(
         let own: BTreeSet<usize> = group.clone().flat_map(|at| tagged[at].clone()).collect();
         out.push((
             Access {
-                fetch_filter: assemble(own_first(parts, &own, &scans)),
+                fetch_filter: assemble(own_first(parts, &own, &scans)).map(Arc::new),
                 scan: Node::AndSorted(scans),
                 indexed: true,
                 index: None,
@@ -4514,7 +4563,7 @@ fn index_plans(
             let own: BTreeSet<usize> = tagged[x].union(&tagged[y]).copied().collect();
             out.push((
                 Access {
-                    fetch_filter: assemble(own_first(parts, &own, &scans)),
+                    fetch_filter: assemble(own_first(parts, &own, &scans)).map(Arc::new),
                     scan: Node::AndSorted(scans),
                     indexed: true,
                     index: None,
@@ -4565,7 +4614,7 @@ fn index_plans(
                 sorted_ors.push((
                     Access {
                         scan: Node::AndSorted(vec![or.scan.clone(), single.0.scan.clone()]),
-                        fetch_filter: assemble(parts.to_vec()),
+                        fetch_filter: assemble(parts.to_vec()).map(Arc::new),
                         indexed: true,
                         index: None,
                         sorted: false,
@@ -4578,6 +4627,7 @@ fn index_plans(
     }
     out.extend(sorted_ors);
     out.splice(0..0, ors.into_iter().map(|a| (a, None)));
+    out.truncate(MAX_INDEXED_SOLUTIONS);
     if sort_of(q).is_some() && !out.iter().any(|(a, _)| a.sorted) {
         out.extend(
             sort_walks(q, catalog, filter, false)
@@ -4666,6 +4716,12 @@ fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Ac
         let Ok(branches) = part.get_array("$or") else {
             continue;
         };
+        if parts.len() > 1 && !each_names_an_index(branches, catalog) {
+            continue;
+        }
+        if ors.len() >= MAX_INDEXED_SOLUTIONS || super::parsed::out_of_time() {
+            break;
+        }
         let rest: Vec<Document> = parts
             .iter()
             .enumerate()
@@ -4685,7 +4741,7 @@ fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Ac
             let (scan, recheck) = match (scan, recheck) {
                 (scan @ Node::IxScan(_), Some(recheck)) if !rest.is_empty() => (
                     Node::Fetch {
-                        filter: Some(recheck),
+                        filter: Some(Arc::new(recheck)),
                         input: Box::new(scan),
                     },
                     None,
@@ -4711,7 +4767,7 @@ fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Ac
                     if serves_sort(&ix.index, &ix.bounds, sort, q.collation).is_some());
             ors.push(Access {
                 scan,
-                fetch_filter: assemble(rest),
+                fetch_filter: assemble(rest).map(Arc::new),
                 indexed: true,
                 index: None,
                 sorted,
@@ -5009,6 +5065,16 @@ fn tried_by(
         })
         .collect();
     ranked.swap(0, at);
+    // Behind a blocking winner that returned nothing comes its backup, the
+    // first plan that does not block (measured 8.2.12, 2026-12-30: three
+    // `$or`s side by side, sorted by `a` over `a_1` and `b_1`, list the walk
+    // of `a_1` first among the rejected plans and its place takes the
+    // second `$or`).
+    if super::order::has_sort(&ranked[0].plan) && ranked[0].stats.n_returned == 0 {
+        if let Some(backup) = ranked.iter().position(|r| !super::order::has_sort(&r.plan)) {
+            ranked.swap(1, backup);
+        }
+    }
     *trial.ranked.borrow_mut() = ranked;
     Some((at, outcome))
 }
@@ -5579,6 +5645,12 @@ fn sorts_for_write(read: Node) -> Node {
 /// write plan alike (`findAndModify` of `{x: 3, y: 0}` over `x_1` and `y_1`
 /// counts 14, as a `find` of it does, RM-1103).
 fn note_enumerated(q: &Query, catalog: &[Arc<IndexInfo>], node: &Node) {
+    // The checks are made once per operation, and nothing else reads the
+    // count: a plan after them (index-use counting, the `Slow query` line)
+    // would work it out for nobody, at the cost of the plan itself.
+    if CHECKED.with(std::cell::Cell::get) {
+        return;
+    }
     // The express executor serves a query on one `_id` before the planner
     // runs, sorted or not: it enumerates no plan, so the candidates the
     // port's list holds (an index's walk for a sort) cost no check
@@ -5589,11 +5661,10 @@ fn note_enumerated(q: &Query, catalog: &[Arc<IndexInfo>], node: &Node) {
         return;
     }
     if DEPTH.with(std::cell::Cell::get) == 1 {
-        let rooted = clauses(q.canonical)
-            .iter()
-            .any(|c| c.len() == 1 && c.contains_key("$or"));
+        let parts = clauses(q.canonical);
+        let rooted = parts.iter().any(|c| c.len() == 1 && c.contains_key("$or"));
         // A `$near` has one plan, whose scan the enumerator's list holds.
-        let mandatory = all_mandatory(&clauses(q.canonical));
+        let mandatory = all_mandatory(&parts);
         if MULTI.with(std::cell::Cell::get) || rooted || mandatory {
             let scans = enumerated_scans(q, catalog, Some(node));
             ENUMERATED.with(|e| e.set(scans));
@@ -6581,7 +6652,7 @@ fn clustered_scan(
     };
     Some(Access {
         scan: Node::CollScan {
-            filter,
+            filter: filter.map(Arc::new),
             // The direction follows the sort only where the query's
             // collation is the table's (`determineClusteredScanDirection`,
             // r8.2.11): beside another one the scan reads forward though

@@ -2626,7 +2626,7 @@ fn stage_of(
             // The scan's own filter: mongod does not recheck an `_id`
             // comparison its bounds decided, so NaN is ordered there and
             // the string range takes its far end (RM-948).
-            let mut scan = CollScan::new(*backward, filter.clone(), false);
+            let mut scan = CollScan::new(*backward, filter.as_deref().cloned(), false);
             scan.range = Some(range.clone());
             Some(Stage::Coll(scan))
         }
@@ -2643,7 +2643,7 @@ fn stage_of(
             };
             let filter = match command {
                 Some(c) => Some(c.clone()),
-                None => filter.clone(),
+                None => filter.as_deref().cloned(),
             };
             Some(Stage::Fetch {
                 filter: filter.map(Matcher::from),
@@ -3189,10 +3189,10 @@ impl Stream {
         // filter; a bare scan at the top is wrapped in a reading FETCH.
         let top = match node {
             Node::Fetch { filter: own, .. } if runs_expr(filter) => {
-                Some(in_plan_order(own.as_ref(), filter))
+                Some(in_plan_order(own.as_deref(), filter))
             }
             Node::CollScan { filter: own, .. } if runs_expr(filter) => {
-                Some(own.clone().unwrap_or_default())
+                Some(own.as_deref().cloned().unwrap_or_default())
             }
             Node::Fetch { .. } | Node::CollScan { .. } => Some(command.clone().unwrap_or_default()),
             _ => None,

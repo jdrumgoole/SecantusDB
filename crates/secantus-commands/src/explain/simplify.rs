@@ -149,6 +149,8 @@ fn opaque(d: &Document) -> bool {
 #[derive(Default)]
 struct Reader {
     leaves: Vec<Document>,
+    /// Each leaf's place in `leaves`, by its [`clause_key`](super::parsed::clause_key).
+    bits: std::collections::HashMap<Vec<u8>, usize>,
     size: usize,
     conflict: Option<Conflict>,
     aborted: bool,
@@ -242,14 +244,14 @@ impl Reader {
             self.aborted = true;
             return;
         }
-        let known = self
-            .leaves
-            .iter()
-            .position(|l| super::parsed::same_clause(l, &leaf));
-        let bit = known.unwrap_or_else(|| {
+        let next = self.leaves.len();
+        let bit = *self
+            .bits
+            .entry(super::parsed::clause_key(&leaf))
+            .or_insert(next);
+        if bit == next {
             self.leaves.push(leaf);
-            self.leaves.len() - 1
-        });
+        }
         if self.leaves.len() >= MAX_PREDICATES {
             self.aborted = true;
             return;

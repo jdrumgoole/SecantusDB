@@ -136,6 +136,7 @@ Open items by date (`Backlog-ID:` lines on `main`):
 - Both backlog files hold only `Scope decision` lines: no `Backlog-ID:`.
 - `Tests` on `main` green for 50 consecutive pushes, with no test left out
   to get there.
+- No open `security` issue on the MongoDB server.
 - The weekly runs green on all three platforms for two consecutive weeks,
   with every started test accounted for, and every gauge reporting a number.
 - A release of both servers, built by Actions, installed and smoked on
