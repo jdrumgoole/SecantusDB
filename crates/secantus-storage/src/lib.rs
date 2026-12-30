@@ -72,10 +72,10 @@ pub mod share_locks;
 pub mod spill;
 
 mod adopt;
-mod implication;
 mod index_build;
 mod ixkeys;
 mod lockfile;
+mod partial_cover;
 pub use lockfile::LockFileRecord;
 pub mod mdb_catalog;
 mod scan_bounds;
@@ -5640,89 +5640,24 @@ fn is_op_doc(v: &Bson) -> bool {
     matches!(v, Bson::Document(d) if !d.is_empty() && d.keys().all(|k| k.starts_with('$')))
 }
 
-/// Does a single query constraint `(qop, qv)` guarantee the partial bound
-/// `(pop, pv)`? Comparison uses `encode_value` so it follows MongoDB's
-/// cross-type BSON sort order. Returns `false` for any pairing it can't prove
-/// (soundness over completeness). Mirrors `storage._op_implies_bound`.
-/// The BSON comparison bracket of an `encode_value` result.
-///
-/// `sortkey`'s layout is `<rank_byte><payload>`, so the leading byte IS the type
-/// rank — and the numeric types deliberately share one, exactly like mongod's
-/// "numbers compare with numbers" bracket.
-fn type_bracket(encoded: &[u8]) -> i16 {
-    encoded.first().map_or(-1, |b| i16::from(*b))
+/// Whether an index partial on `partial` holds every document `query` can match,
+/// under the collation of the query in hand. An index of another collation is
+/// kept from the planner before this is asked.
+pub fn query_implies_partial(query: &Document, partial: &Document) -> bool {
+    struct Engine;
+    impl partial_cover::Values for Engine {
+        fn compare(&self, a: &Bson, b: &Bson) -> std::cmp::Ordering {
+            secantus_core::order::cmp(a, b)
+        }
+        fn matches(&self, doc: &Document, filter: &Document) -> bool {
+            // A filter that cannot be evaluated proves nothing.
+            query_matches(doc, filter, &Vars::new(), None).unwrap_or(false)
+        }
+    }
+    let _collated =
+        with_query_collation(|c| c.map(|c| secantus_core::collation::activate(Some(c))));
+    partial_cover::covers(query, partial, &Engine)
 }
-
-fn op_implies_bound(qop: &str, qv: &Bson, pop: &str, pv: &Bson) -> bool {
-    let (a, b) = match (
-        sortkey::encode_value(qv, None),
-        sortkey::encode_value(pv, None),
-    ) {
-        (Ok(a), Ok(b)) => (a, b),
-        _ => return false,
-    };
-    // The range operators are TYPE-BRACKETED: `{b: {$gt: 0}}` matches numbers
-    // greater than zero and NOTHING of another type, even though a string sorts
-    // above every number in BSON order. Comparing across brackets is what a
-    // plain `encode_value` byte compare does, and it made this claim that
-    // `{b: "x"}` implies `{b: {$gt: 0}}` — so a partial index on that filter was
-    // used for a query whose matching documents it does not contain, and
-    // `find({a: 5, b: "x"})` returned NOTHING. Measured against mongod 8.2.11;
-    // the Python server carried the same bug (`storage._op_implies_bound`).
-    // NaN satisfies NO range comparison -- `{b: {$lte: 1.5}}` and even
-    // `{b: {$gte: -Infinity}}` exclude it -- but it IS equal to itself, so
-    // `{b: NaN}` matches. The byte compare cannot see that: NaN's sort key
-    // orders below every number, so this concluded `{b: NaN}` implies
-    // `{b: {$lte: 1.5}}`, used a partial index that does not contain the
-    // document, and `find({b: NaN})` returned NOTHING where a collection scan
-    // and mongod both return it. Silent data loss on BOTH servers; measured
-    // 8.2.11, 2026-09-03.
-    //
-    // The type bracket below does NOT catch it -- NaN is inside the numeric
-    // bracket, and that comment's "within one bracket the byte compare is
-    // exactly right" has this one exception.
-    if pop != "$eq"
-        && (secantus_core::query::is_nan_bson(qv) || secantus_core::query::is_nan_bson(pv))
-    {
-        return false;
-    }
-    if pop != "$eq" && type_bracket(&a) != type_bracket(&b) {
-        return false;
-    }
-    // Documents and arrays need no refusal of their own here: KeyStrings
-    // order them by value like every other type, so the bracket check above
-    // is the whole story.
-    let (le, lt, ge, gt, eq) = (a <= b, a < b, a >= b, a > b, a == b);
-    match pop {
-        // query upper-bounds the field; need its max <= / < pv.
-        "$lte" | "$lt" => match qop {
-            "$eq" | "$lte" => {
-                if pop == "$lte" {
-                    le
-                } else {
-                    lt
-                }
-            }
-            "$lt" => le, // a < qv <= pv => a < pv => a <= pv (and a < pv for $lt)
-            _ => false,
-        },
-        "$gte" | "$gt" => match qop {
-            "$eq" | "$gte" => {
-                if pop == "$gte" {
-                    ge
-                } else {
-                    gt
-                }
-            }
-            "$gt" => ge,
-            _ => false,
-        },
-        "$eq" => qop == "$eq" && eq,
-        _ => false,
-    }
-}
-
-pub use implication::query_implies_partial;
 
 /// `(field, direction)` if `sort` is a single `±1` field (not operator-prefixed),
 /// else `(None, 0)`. Mirrors `storage._single_sort_spec`.
