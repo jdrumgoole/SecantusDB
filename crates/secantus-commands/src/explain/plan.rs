@@ -968,6 +968,42 @@ fn leaves_of(parts: &[Document]) -> Vec<Leaf> {
     out
 }
 
+/// Whether an entry of a `2d` index decides `pred` on a field other than the
+/// geo one.
+fn decided_on_flat_entry(pred: &Document) -> bool {
+    let ctx = Ctx {
+        multikey: false,
+        sparse: false,
+        collated: false,
+        plain_strings: true,
+        keys_only: false,
+    };
+    leaf_bounds(pred, ctx)
+        .is_some_and(|(_, tight)| matches!(tight, Tight::Exact | Tight::IndexFilter))
+}
+
+/// The clauses of `filter` the entries of a `2d` index decide, as a field
+/// and what is asked of it: what mongod puts on the scans of its rings, and
+/// not on the documents they fetch.
+pub(crate) fn decided_on_flat_entries(
+    fields: &[String],
+    geo_at: usize,
+    filter: &Document,
+) -> Vec<(String, Document)> {
+    leaves_of(&clauses(&super::parsed::normalized(filter)))
+        .into_iter()
+        .filter(|l| !l.derived)
+        .filter(|l| {
+            fields
+                .iter()
+                .enumerate()
+                .any(|(at, f)| at != geo_at && *f == l.path)
+        })
+        .filter(|l| decided_on_flat_entry(&l.pred))
+        .map(|l| (l.path, l.pred))
+        .collect()
+}
+
 fn collation_differs(index: &IndexInfo, query: Option<&Collation>) -> bool {
     match (&index.collation, query) {
         (None, None) => false,
@@ -1063,6 +1099,18 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
             } else {
                 bounds.push(vec![Interval::all()]);
             }
+            continue;
+        }
+        // A `2d` index holds an array of values as one: mongod reads its
+        // other fields end to end and filters the entries instead.
+        if index.geo.as_ref().is_some_and(|g| !g.is_sphere()) {
+            for leaf in leaves.iter().filter(|l| l.path == field && !l.derived) {
+                if decided_on_flat_entry(&leaf.pred) {
+                    on_key.insert(leaf.clause);
+                    tagged.insert(leaf.clause);
+                }
+            }
+            bounds.push(vec![Interval::all()]);
             continue;
         }
         let multikey = !index.multikey_paths[pos].is_empty();
@@ -5117,8 +5165,19 @@ fn note_enumerated(q: &Query, catalog: &[Arc<IndexInfo>], node: &Node) {
 /// The plan for a `find`-shaped query over a collection that exists.
 pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
     let _timing = timing();
-    let node = find_plan(q, catalog);
-    note_enumerated(q, catalog, &node);
+    let node = if super::parsed::out_of_time() {
+        Node::CollScan {
+            filter: None,
+            backward: false,
+            range: None,
+            oplog: None,
+        }
+    } else {
+        find_plan(q, catalog)
+    };
+    if !super::parsed::out_of_time() {
+        note_enumerated(q, catalog, &node);
+    }
     // `min` / `max` bound the hinted index's scan directly, and the planner
     // counts no scan for it (mongod 8.2.11 counted 4 where a scan counts 5,
     // 2026-12-10).

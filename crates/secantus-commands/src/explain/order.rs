@@ -2512,6 +2512,9 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
             return Some(ran.indexes);
         }
     }
+    if parsed::out_of_time() {
+        return None;
+    }
     // A read of everything in storage order reads no index.
     if ask.filter.is_empty()
         && ask.sort.is_none_or(|s| s.is_empty())
