@@ -3545,7 +3545,9 @@ impl BucketAcc {
                 // `$group`'s does (measured 8.2.12, one to six kept).
                 n_memory_refusal(
                     if *last { "$lastN" } else { "$firstN" },
-                    memlimit::LAYOUT.first_last_n + *mem + 32 * kept.len().saturating_sub(1),
+                    memlimit::LAYOUT.first_last_n_by_place
+                        + *mem
+                        + 32 * kept.len().saturating_sub(1),
                 )?;
             }
             BucketAcc::Merged { merged, set_at } => {

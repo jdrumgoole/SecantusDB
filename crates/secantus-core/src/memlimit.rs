@@ -129,6 +129,11 @@ pub(crate) struct Layout {
     /// groups of one 1000-byte string, CI 2026-11-13, which the libstdc++
     /// deque's 80 bytes and tree's 48 account for).
     pub first_last_n: usize,
+    /// The `$firstN` / `$lastN` of a `$bucketAuto`, which orders its values
+    /// by place: the platforms differ by a tree, not a deque (measured
+    /// 8.2.12 from the least `internalQueryTopNAccumulatorBytes`, macOS and
+    /// Linux, 2026-12-30).
+    pub first_last_n_by_place: usize,
     pub min_max_n: usize,
     pub top_bottom_n: usize,
     /// The classic accumulators whose size is Linux's and macOS's alike and
@@ -189,6 +194,7 @@ pub(crate) const LIBSTDCXX: Layout = Layout {
     dense_rank: 368,
     document_number: 368,
     first_last_n: 200,
+    first_last_n_by_place: 192,
     min_max_n: 168,
     top_bottom_n: 544,
     avg: 152,
@@ -232,6 +238,7 @@ pub(crate) const LIBCXX_ARM64: Layout = Layout {
     dense_rank: 336,
     document_number: 336,
     first_last_n: 168,
+    first_last_n_by_place: 168,
     min_max_n: 152,
     top_bottom_n: 472,
     avg: 152,
@@ -274,6 +281,8 @@ pub(crate) const MSVC_X86_64: Layout = Layout {
     dense_rank: 368,
     document_number: 368,
     first_last_n: 192,
+    // Not measured.
+    first_last_n_by_place: 192,
     min_max_n: 176,
     top_bottom_n: 520,
     avg: 184,
