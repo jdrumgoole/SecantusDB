@@ -48,3 +48,11 @@ def test_a_directory_cmake_never_configured_is_left_alone(tmp_path: Path) -> Non
 
     assert rust_tasks._drop_foreign_cmake_cache(build, src) is False
     assert (build / "notes.txt").exists()
+
+
+def test_the_compressor_headers_the_build_names_are_there() -> None:
+    args = dict(a[2:].split("=", 1) for a in rust_tasks._wt_compressor_args())
+    for name in ("HAVE_LIBSNAPPY", "HAVE_LIBZSTD", "HAVE_LIBZ"):
+        header = Path(args[name])
+        assert header.is_file(), header
+        assert header.parent == Path(args[f"{name}_INCLUDES"])
