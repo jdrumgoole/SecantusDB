@@ -3803,7 +3803,7 @@ fn index_build_problem(spec: &Document) -> Option<BuildProblem> {
                 other = true;
             }
         }
-        if let Err((code, why)) = secantus_core::geoshape::flat_index(spec) {
+        if let Err((code, why)) = secantus_core::geoindex::Grid::from_options(spec) {
             return refused(code, why);
         }
     }

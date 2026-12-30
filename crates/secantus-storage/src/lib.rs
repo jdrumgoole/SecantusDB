@@ -2939,8 +2939,8 @@ impl IdIndex {
 /// The key value a geo index holds for one of its cells: a `2d` geohash is
 /// BinData of subtype 128 holding the 64-bit hash big-endian (`appendHashMin`),
 /// a `2dsphere` cell the S2 cell id as a NumberLong (index version 3).
-fn geo_part_value(part: &secantus_core::geoorder::KeyPart) -> Bson {
-    use secantus_core::geoorder::KeyPart;
+fn geo_part_value(part: &secantus_core::geoindex::KeyPart) -> Bson {
+    use secantus_core::geoindex::KeyPart;
     match part {
         KeyPart::Cell(c) => Bson::Int64(*c),
         KeyPart::Hash(h) => Bson::Binary(Binary {
@@ -2957,13 +2957,9 @@ fn index_holds_prefix(cur: &Cursor, seed: &[u8]) -> Result<bool> {
 }
 
 /// The geo index's cells for the value at `field`, distinct and in the order
-/// the covering gave them.
-fn geo_cells(index: &secantus_core::geoorder::GeoIndex, doc: &Document) -> Vec<Bson> {
-    index
-        .geo_key_parts(doc)
-        .iter()
-        .map(geo_part_value)
-        .collect()
+/// an index holds them.
+fn geo_cells(index: &secantus_core::geoindex::GeoIndex, doc: &Document) -> Vec<Bson> {
+    index.geo_parts(doc).iter().map(geo_part_value).collect()
 }
 
 /// A `2d` geohash index's parameters (field + bucketing range / precision).
@@ -2973,7 +2969,7 @@ struct Geo2d {
     lo: f64,
     hi: f64,
     /// The index as mongod keys it.
-    index: secantus_core::geoorder::GeoIndex,
+    index: secantus_core::geoindex::GeoIndex,
 }
 
 impl Geo2d {
@@ -2996,7 +2992,7 @@ impl Geo2d {
                         if at == self.index.geo_at {
                             return cell.clone();
                         }
-                        secantus_core::geoorder::GeoIndex::flat_value(doc, field)
+                        secantus_core::geoindex::keys::flat_value(doc, field)
                     })
                     .collect()
             })
@@ -3024,7 +3020,7 @@ fn parse_geo_2d(key_spec: &Document, opts: &Document) -> Option<Geo2d> {
     // The options read as mongod's converter reads them. `createIndexes`
     // refuses a spec they do not make a converter for; a store written
     // before it did may still hold one, read as it was then.
-    let params = secantus_core::geoshape::flat_index(opts).unwrap_or_else(|_| {
+    let grid = secantus_core::geoindex::Grid::from_options(opts).unwrap_or_else(|_| {
         let numf = |k: &str, default: f64| -> f64 {
             match opts.get(k) {
                 Some(Bson::Double(x)) => *x,
@@ -3038,27 +3034,14 @@ fn parse_geo_2d(key_spec: &Document, opts: &Document) -> Option<Geo2d> {
             Some(Bson::Int64(b)) => (*b).clamp(1, 32) as u32,
             _ => 26,
         };
-        secantus_core::geoshape::FlatIndex {
-            bits,
-            min: numf("min", -180.0),
-            max: numf("max", 180.0),
-        }
+        secantus_core::geoindex::Grid::new(bits, numf("min", -180.0), numf("max", 180.0))
     });
+    let kind = secantus_core::geoindex::Kind::Flat(grid);
     Some(Geo2d {
         field: field.clone(),
-        lo: params.min,
-        hi: params.max,
-        index: secantus_core::geoorder::GeoIndex {
-            name: String::new(),
-            kind: secantus_core::geoorder::Kind::Flat(secantus_core::geohash2d::Converter::new(
-                params.bits,
-                params.min,
-                params.max,
-            )),
-            fields: key_spec.keys().cloned().collect(),
-            descending: secantus_core::geoorder::descending_fields(key_spec),
-            geo_at,
-        },
+        lo: grid.min,
+        hi: grid.max,
+        index: secantus_core::geoindex::GeoIndex::new("", key_spec, geo_at, kind),
     })
 }
 
@@ -3067,7 +3050,7 @@ fn parse_geo_2d(key_spec: &Document, opts: &Document) -> Option<Geo2d> {
 struct GeoSphere {
     field: String,
     /// The index as mongod keys it.
-    index: secantus_core::geoorder::GeoIndex,
+    index: secantus_core::geoindex::GeoIndex,
 }
 
 impl GeoSphere {
@@ -3106,12 +3089,11 @@ impl GeoSphere {
 
     /// The distinct values a field other than the geo one holds for `doc`.
     fn trailing_values(doc: &Document, field: &str) -> Vec<Bson> {
-        let mut values: Vec<Bson> =
-            secantus_core::geoorder::extract_elements_along_path(doc, field, true, true)
-                .0
-                .into_iter()
-                .cloned()
-                .collect();
+        let mut values: Vec<Bson> = secantus_core::geoindex::values_on_path(doc, field, true, true)
+            .0
+            .into_iter()
+            .cloned()
+            .collect();
         values.sort_by(order::cmp);
         values.dedup_by(|a, b| order::cmp(a, b) == std::cmp::Ordering::Equal);
         if values.is_empty() {
@@ -3161,13 +3143,12 @@ fn parse_geo_sphere(key_spec: &Document, opts: &Document) -> Option<GeoSphere> {
         .find(|(_, (_, v))| v.as_str() == Some("2dsphere"))?;
     Some(GeoSphere {
         field: field.clone(),
-        index: secantus_core::geoorder::GeoIndex {
-            name: String::new(),
-            kind: secantus_core::geoorder::sphere_kind(opts),
-            fields: key_spec.keys().cloned().collect(),
-            descending: secantus_core::geoorder::descending_fields(key_spec),
+        index: secantus_core::geoindex::GeoIndex::new(
+            "",
+            key_spec,
             geo_at,
-        },
+            secantus_core::geoindex::sphere_options(opts),
+        ),
     })
 }
 
@@ -4763,7 +4744,7 @@ fn multikey_components(doc: &Document, key_spec: &Document) -> Vec<Vec<String>> 
                 if is_geo(v) {
                     BTreeSet::new()
                 } else {
-                    secantus_core::geoorder::extract_elements_along_path(doc, field, true, true).1
+                    secantus_core::geoindex::values_on_path(doc, field, true, true).1
                 }
             })
             .collect()
@@ -24533,10 +24514,13 @@ impl Storage {
         // its documents hold, and a pair of coordinates is an array a scan
         // would take for a multikey path that mongod never records: what
         // the row records (several locations in one document) is all of it.
-        let geo_alone = key_spec.len() == 1
-            && key_spec
-                .values()
-                .all(|kind| matches!(kind.as_str(), Some("2d" | "2dsphere")));
+        // A `2d` index keeps its other fields whole in a key, so an array in
+        // one of them is no path either.
+        let geo_alone = key_spec.values().any(|kind| kind.as_str() == Some("2d"))
+            || (key_spec.len() == 1
+                && key_spec
+                    .values()
+                    .all(|kind| kind.as_str() == Some("2dsphere")));
         let recorded = geo_alone
             || row_opts
                 .as_ref()
@@ -27648,7 +27632,7 @@ impl Storage {
             Some(x) => x,
             None => return Ok(None),
         };
-        let secantus_core::geoorder::Kind::Flat(conv) = &g.index.kind else {
+        let secantus_core::geoindex::Kind::Flat(grid) = &g.index.kind else {
             return Ok(None);
         };
         // The geohash is the key's first field: a scan of a range of it.
@@ -27659,26 +27643,35 @@ impl Storage {
             Some(b) => b,
             None => return Ok(None),
         };
-        // Both corners of the box: every
-        // point of the box hashes between them (the hash is interleaved
-        // coordinate bits, which only grow with either coordinate).
-        // A box reaching past the range (a `$centerSphere` over the
-        // antimeridian wraps round it) is the whole range.
+        // A `$centerSphere` reaching past the range (over the antimeridian,
+        // say) is the whole range. Any other shape is the ranges of cells
+        // mongod reads for it: they decide the order the documents come in,
+        // where one has several points.
         if [min_x, min_y, max_x, max_y].iter().any(|v| v.is_nan()) {
             return Ok(None);
         }
         let inside = |v: f64| v >= g.lo && v <= g.hi;
-        let (min_x, min_y, max_x, max_y) = if [min_x, min_y, max_x, max_y].into_iter().all(inside) {
-            (min_x, min_y, max_x, max_y)
+        let past = ![min_x, min_y, max_x, max_y].into_iter().all(inside);
+        let ranges = if past && within.contains_key("$centerSphere") {
+            let (Some(lo), Some(hi)) = (grid.cell(g.lo, g.lo), grid.cell(g.hi, g.hi)) else {
+                return Ok(None);
+            };
+            vec![(lo.first(), hi.last())]
         } else {
-            (g.lo, g.lo, g.hi, g.hi)
+            match g
+                .index
+                .predicate_bounds("$geoWithin", &Bson::Document(within.clone()))
+            {
+                Some(secantus_core::geoindex::FieldBounds::Hashes(ranges)) => ranges,
+                _ => return Ok(None),
+            }
         };
-        let (Some(lo), Some(hi)) = (conv.hash(min_x, min_y), conv.hash(max_x, max_y)) else {
-            return Ok(None);
-        };
-        let lo = geo_part_value(&secantus_core::geoorder::KeyPart::Hash(lo.hash_min()));
-        let hi = geo_part_value(&secantus_core::geoorder::KeyPart::Hash(hi.hash_max()));
-        Ok(Some((name, shape, vec![(lo, hi)])))
+        let value = |h| geo_part_value(&secantus_core::geoindex::KeyPart::Hash(h));
+        let cells = ranges
+            .into_iter()
+            .map(|(lo, hi)| (value(lo), value(hi)))
+            .collect();
+        Ok(Some((name, shape, cells)))
     }
 
     /// Find the `2dsphere` index covering `field`, as `(index_name, params)`.
@@ -27760,7 +27753,7 @@ impl Storage {
         if gs.index.geo_at != 0 {
             return Ok(None);
         }
-        let Some(secantus_core::geoorder::FieldBounds::Cells(intervals)) = gs
+        let Some(secantus_core::geoindex::FieldBounds::Cells(intervals)) = gs
             .index
             .predicate_bounds("$geoWithin", &Bson::Document(within.clone()))
         else {
