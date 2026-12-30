@@ -136,6 +136,16 @@ def test_a_refusal(searched: Any, beside_mongot: Any, pipeline: Any) -> None:
     same(ours, theirs)
 
 
+def test_a_field_not_given_is_for_mongot_to_refuse(searched: Any, beside_mongot: Any) -> None:
+    """mongod asks `mongot` even so, and here the stand-in answers. This
+    server's own search says what is missing."""
+    for spec in ({}, {k: v for k, v in SEARCH["$vectorSearch"].items() if k != "limit"}):
+        theirs = _batch(beside_mongot, [{"$vectorSearch": spec}])
+        assert theirs[0] != "err", theirs
+        ours = _batch(searched, [{"$vectorSearch": spec}])
+        assert ours[0] == "err" and "is required" in str(ours), ours
+
+
 @pytest.mark.parametrize("level", ["local", "available", "majority", "snapshot", "linearizable"])
 @pytest.mark.parametrize("stage", [SEARCH, {"$listSearchIndexes": {"name": "none"}}], ids=repr)
 def test_a_read_concern(searched: Any, beside_mongot: Any, stage: Any, level: str) -> None:

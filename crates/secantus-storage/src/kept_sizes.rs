@@ -38,6 +38,9 @@ pub(crate) const TABLE: &str = "table:secantus_kept_sizes";
 pub(crate) const TABLE_CFG: &str = "key_format=u,value_format=u";
 
 /// The one row that says the table holds every size: written with the first.
+/// Its value is the number after every row's that was taken away. A number is
+/// not used again: a row taken away at a timestamp leaves it on the key, and
+/// WiredTiger refuses a write there that has none.
 const COMPLETE: &[u8] = b"a";
 /// `b` and a namespace: its sizes, as last added up.
 const SUM: u8 = b'b';
@@ -109,6 +112,17 @@ fn decode(d: &Document) -> Result<CollectionSizes> {
     })
 }
 
+/// The number [`COMPLETE`] holds, or 0 when there is none.
+fn first_unused(value: &[u8]) -> Result<u64> {
+    match value {
+        [] => Ok(0),
+        n => n
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| damaged("the next row's number")),
+    }
+}
+
 fn encode_move(moved: &Sizes) -> Result<Vec<u8>> {
     let all: Vec<Bson> = moved
         .iter()
@@ -158,8 +172,15 @@ impl Kept {
             }
             rows.insert(number(&key)?);
         }
+        cur.reset()?;
+        cur.set_key_u(COMPLETE);
+        let unused = match cur.search() {
+            Ok(()) => first_unused(&cur.get_value_u()?)?,
+            Err(e) if e.is_not_found() => 0,
+            Err(e) => return Err(e.into()),
+        };
         Ok(Kept {
-            next: AtomicU64::new(rows.last().map_or(0, |n| n + 1)),
+            next: AtomicU64::new(rows.last().map_or(0, |n| n + 1).max(unused)),
             rows: Mutex::new(rows),
         })
     }
@@ -295,6 +316,10 @@ impl Kept {
             cur.set_key_u(&move_key(*n));
             cur.remove()?;
         }
+        cur.reset()?;
+        cur.set_key_u(COMPLETE);
+        cur.set_value_u(&self.next.load(Ordering::Relaxed).to_be_bytes());
+        cur.insert()?;
         Ok(done)
     }
 
@@ -342,8 +367,15 @@ pub(crate) fn restart(
 ) -> Result<()> {
     let cur = session.open_cursor(TABLE, None)?;
     let mut old = Vec::new();
+    let mut unused = 0;
     while cur.next()? {
-        old.push(cur.get_key_u()?);
+        let key = cur.get_key_u()?;
+        match key.first() {
+            Some(&SUM) => {}
+            Some(&MOVE) => unused = unused.max(number(&key)? + 1),
+            _ => unused = unused.max(first_unused(&cur.get_value_u()?)?),
+        }
+        old.push(key);
     }
     for key in old {
         cur.reset()?;
@@ -358,7 +390,7 @@ pub(crate) fn restart(
     }
     cur.reset()?;
     cur.set_key_u(COMPLETE);
-    cur.set_value_u(&[]);
+    cur.set_value_u(&unused.to_be_bytes());
     cur.insert()?;
     Ok(())
 }
