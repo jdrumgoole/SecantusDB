@@ -20,7 +20,8 @@
 //! The oplog is logged whatever the data is, so its own size is kept apart:
 //! [`OPLOG_KEY`] in the size storer's private table holds the size of the
 //! entries through one position. A checkpoint moves the position on, and
-//! pruning takes away what it removed.
+//! pruning takes away what it removed. An oplog made without logging goes back
+//! to the last checkpoint in a crash, and is counted at each open instead.
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};

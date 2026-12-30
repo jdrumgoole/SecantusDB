@@ -9431,23 +9431,26 @@ fn set_table_logging(home: &str, opts: &StorageOptions, nonlogged: bool) -> Resu
 /// WiredTiger's metadata records the catalog table's file; `None` for a
 /// store that has none yet.
 fn stored_data_logging(session: &Session) -> Result<Option<bool>> {
-    let cur = session.open_cursor("metadata:", None)?;
     // This server's registry, else mongod's catalog, which a store mongod
     // made has alone (unlogged in a replica set's store, measured 8.2.11).
     for table in [COLL_TABLE, mdb_catalog::CATALOG_TABLE] {
-        let file = table.replacen("table:", "file:", 1) + ".wt";
-        cur.reset()?;
-        cur.set_key_s(&file);
-        match cur.search() {
-            Ok(()) => {
-                let config = cur.get_value_s()?;
-                return Ok(Some(config.contains("log=(enabled=false)")));
-            }
-            Err(e) if e.is_not_found() => {}
-            Err(e) => return Err(e.into()),
+        if let Some(unlogged) = made_without_logging(session, table)? {
+            return Ok(Some(unlogged));
         }
     }
     Ok(None)
+}
+
+/// Whether a table was created without logging, as WiredTiger's metadata
+/// records its file; `None` for a table that is not there.
+fn made_without_logging(session: &Session, table: &str) -> Result<Option<bool>> {
+    let cur = session.open_cursor("metadata:", None)?;
+    cur.set_key_s(&(table.replacen("table:", "file:", 1) + ".wt"));
+    match cur.search() {
+        Ok(()) => Ok(Some(cur.get_value_s()?.contains("log=(enabled=false)"))),
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The oplog's counters as the table leaves them: the clock resumes after the
@@ -19228,6 +19231,13 @@ impl Storage {
         self.sizes.recounts()
     }
 
+    /// Whether the oplog's size is kept through a crash, or counted at each
+    /// open.
+    pub fn keeps_oplog_size(&self) -> Result<bool> {
+        let session = self.conn.open_session()?;
+        Ok(kept_sizes::oplog_size(&session)?.is_some())
+    }
+
     /// How many rows of the kept sizes wait to be added up, for tests.
     #[doc(hidden)]
     pub fn kept_size_rows(&self) -> usize {
@@ -19299,10 +19309,16 @@ impl Storage {
         let trusted = self
             .sizes
             .load(&session, fingerprint, &placements, &self.oplog_uri)?;
+        // Its kept size is logged, so the two part at a crash that takes a
+        // non-logged oplog back to the last checkpoint: that one is counted.
+        let keep_oplog =
+            self.files.is_some() && made_without_logging(&session, &self.oplog_uri)? == Some(false);
+        if !keep_oplog {
+            kept_sizes::set_oplog_size(&session, None)?;
+        }
         if self.files.is_none() {
             // Nothing will keep the table in step. `force`: it may not be
             // there, or be what a kill left of it.
-            kept_sizes::set_oplog_size(&session, None)?;
             session.drop_table(kept_sizes::TABLE, Some("force=true"))?;
         }
         let mut kept_oplog = None;
@@ -19329,7 +19345,7 @@ impl Storage {
                 None => count_oplog_entries(&session, &self.oplog_uri, 0, i64::MAX)?,
             },
         };
-        if self.files.is_some() && kept_oplog.is_none() {
+        if keep_oplog && kept_oplog.is_none() {
             let through = scan_max_oplog_seq(&session, &self.oplog_uri);
             kept_sizes::set_oplog_size(
                 &session,
