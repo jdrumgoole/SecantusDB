@@ -36,7 +36,7 @@ fn names(v: &Bson, under: &str, out: &mut BTreeSet<String>) -> bool {
             parts(s, out);
             true
         }
-        Bson::Array(items) => items.iter().all(|v| names(v, under, out)),
+        Bson::Array(items) => items.iter().all(|v| names(v, "", out)),
         Bson::Document(d) => d.iter().all(|(k, v)| {
             parts(k, out);
             !UNNAMED.contains(&k.as_str()) && names(v, k, out)
@@ -100,6 +100,7 @@ mod tests {
             doc! { "$project": { "n": { "$bsonSize": "$$ROOT" } } },
             doc! { "$match": { "$expr": { "$eq": ["$$ROOT", { "a": 1 }] } } },
             doc! { "$replaceRoot": { "newRoot": { "$mergeObjects": ["$$ROOT", "$a"] } } },
+            doc! { "$match": { "$expr": { "$max": ["$$ROOT", "$a"] } } },
             doc! { "$match": { "$where": "this.a" } },
         ] {
             assert_eq!(read(stage.clone()), None, "{stage}");
