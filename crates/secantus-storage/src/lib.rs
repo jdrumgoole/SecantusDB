@@ -5874,6 +5874,7 @@ fn sort_values_are_nested(blobs: &[Vec<u8>], spec: &[(String, i32)]) -> bool {
 fn order_by_key_pattern_if_text(
     docs: Vec<Vec<u8>>,
     spec: &[(String, i32)],
+    collation: Option<&Collation>,
 ) -> Result<Vec<Vec<u8>>> {
     let mut decoded = Vec::with_capacity(docs.len());
     let mut text = false;
@@ -5899,7 +5900,7 @@ fn order_by_key_pattern_if_text(
     }
     let mut keyed: Vec<(Vec<SortPart>, Vec<u8>)> = Vec::with_capacity(docs.len());
     for (d, blob) in decoded.iter().zip(docs) {
-        keyed.push((sort_key(d, spec, None)?, blob));
+        keyed.push((sort_key(d, spec, collation)?, blob));
     }
     keyed.sort_by(|a, b| compare_sort_keys(&a.0, &b.0, spec));
     Ok(keyed.into_iter().map(|(_, b)| b).collect())
@@ -20212,43 +20213,36 @@ impl Storage {
         db: &str,
         coll: &str,
     ) -> Result<Vec<(String, Document, Document)>> {
-        let mut indexes = self.iter_indexes(session, db, coll)?;
+        let mut indexes = self.hintable_indexes(session, db, coll)?;
         indexes.retain(|(_, _, opts)| {
-            !opts.get_bool("hidden").unwrap_or(false)
-                && index_ready(opts)
-                && query_reads_keys_of(
-                    index_key_collation(opts).as_ref(),
-                    opts.contains_key(COLLATION_KEYS),
-                )
-                && !(query_collated()
-                    && opts
-                        .get_document("partialFilterExpression")
-                        .is_ok_and(|d| !d.is_empty()))
-                && index_serves_this_thread(opts)
+            query_reads_keys_of(
+                index_key_collation(opts).as_ref(),
+                opts.contains_key(COLLATION_KEYS),
+            ) && !(query_collated()
+                && opts
+                    .get_document("partialFilterExpression")
+                    .is_ok_and(|d| !d.is_empty()))
         });
         Ok(indexes)
     }
 
-    /// Whether a hint names an index keyed by a collation. Such an index is
-    /// real, so the hint is accepted, but its entries are collation sort keys
-    /// the planner cannot bound: the query is answered by a scan, which
-    /// returns the same documents.
-    fn is_collation_keyed(
+    /// The indexes a hint may name: every index that is not hidden, whatever
+    /// collation its entries are keyed by. mongod reads the index hinted even
+    /// when its keys cannot bound the query, so the index still decides which
+    /// documents there are (a sparse or partial one).
+    fn hintable_indexes(
         &self,
         session: &Session,
         db: &str,
         coll: &str,
-        named: impl Fn(&str, &Document) -> bool,
-    ) -> Result<bool> {
-        Ok(self
-            .iter_indexes(session, db, coll)?
-            .iter()
-            .any(|(n, k, o)| {
-                o.contains_key(COLLATION_KEYS)
-                    && !o.get_bool("hidden").unwrap_or(false)
-                    && index_ready(o)
-                    && named(n, k)
-            }))
+    ) -> Result<Vec<(String, Document, Document)>> {
+        let mut indexes = self.iter_indexes(session, db, coll)?;
+        indexes.retain(|(_, _, opts)| {
+            !opts.get_bool("hidden").unwrap_or(false)
+                && index_ready(opts)
+                && index_serves_this_thread(opts)
+        });
+        Ok(indexes)
     }
 
     /// [`Self::index_descs`] without the hidden indexes (see
@@ -23165,10 +23159,10 @@ impl Storage {
         // Under a collation the router reads only the indexes keyed by exactly
         // that collation (`route_under`, RM-094): their bounds and their order
         // are the collation's. Every candidate is still matched below with the
-        // collation, so a read wider than the predicate stays right. A hint
-        // under a collation is still answered by a scan.
+        // collation, so a read wider than the predicate stays right. A hinted
+        // index is walked whole, whatever its collation, and gives the sort
+        // only when it is the query's.
         let _routing = route_under(coll_opt);
-        let force_collscan = coll_opt.is_some() && hint.is_some();
 
         // A block's own rows laid over this snapshot (`with_read_overlay`):
         // no index can be trusted for them, so the overlaid table is scanned
@@ -23186,12 +23180,11 @@ impl Storage {
                 blobs.reverse();
             }
             blobs
-        } else if force_collscan {
-            self.scan_blobs_natural(&session, db, coll)?
         } else if let Some(h) = hint {
             let resolved = self.resolve_hint(&session, db, coll, h)?;
-            let (cands, ord) =
-                self.candidates_from_hint(&session, db, coll, &resolved, sort_field, sort_dir)?;
+            let (cands, ord) = self.candidates_from_hint(
+                &session, db, coll, &resolved, sort_field, sort_dir, coll_opt,
+            )?;
             in_sort_order = ord;
             cands
         } else if let Some(id_keys) = {
@@ -24000,7 +23993,7 @@ impl Storage {
         if let Some(h) = hint {
             if let ResolvedHint::Named(name) = self.resolve_hint(&session, db, coll, h)? {
                 let found = self
-                    .visible_indexes(&session, db, coll)?
+                    .hintable_indexes(&session, db, coll)?
                     .into_iter()
                     .find(|(n, _, _)| n == &name);
                 if let Some((_, key_spec, opts)) = found {
@@ -26062,7 +26055,7 @@ impl Storage {
                 // The hinted read returns documents; each one's row is found
                 // again through its `_id`.
                 let (blobs, _) =
-                    self.candidates_from_hint(session, db, coll, &resolved, None, 1)?;
+                    self.candidates_from_hint(session, db, coll, &resolved, None, 1, None)?;
                 let mut out = Vec::with_capacity(blobs.len());
                 for blob in blobs {
                     let doc = decode_doc(&blob)?;
@@ -26748,9 +26741,6 @@ impl Storage {
         coll: &str,
         hint: &Hint,
     ) -> Result<ResolvedHint> {
-        // A hint names any index the collection has, whatever the query's
-        // collation: it is resolved as it was before collated routing (RM-094).
-        let _plain = route_under(None);
         // A hint is validated during query PLANNING, and there is nothing to
         // plan against when the collection does not exist -- so mongod accepts
         // any hint there and returns an empty result. Measured 8.2.11
@@ -26787,13 +26777,10 @@ impl Storage {
                 if *s == id_name {
                     return Ok(ResolvedHint::IdIndex);
                 }
-                for (name, _k, _o) in self.visible_indexes(session, db, coll)? {
+                for (name, _k, _o) in self.hintable_indexes(session, db, coll)? {
                     if &name == s {
                         return Ok(ResolvedHint::Named(name));
                     }
-                }
-                if self.is_collation_keyed(session, db, coll, |n, _| n == s)? {
-                    return Ok(ResolvedHint::Natural);
                 }
                 Err(StorageError::BadHint(format!(
                     "hint {s:?} does not correspond to an existing index"
@@ -26809,16 +26796,13 @@ impl Storage {
                     }
                     return Ok(ResolvedHint::Natural);
                 }
-                if spec.len() == 1 && spec.get("_id").and_then(direction_of) == Some(1) {
+                if secantus_core::order::same_key_pattern(spec, &bson::doc! {"_id": 1}) {
                     return Ok(ResolvedHint::IdIndex);
                 }
-                for (name, key_spec, _o) in self.visible_indexes(session, db, coll)? {
-                    if &key_spec == spec {
+                for (name, key_spec, _o) in self.hintable_indexes(session, db, coll)? {
+                    if secantus_core::order::same_key_pattern(&key_spec, spec) {
                         return Ok(ResolvedHint::Named(name));
                     }
-                }
-                if self.is_collation_keyed(session, db, coll, |_, k| k == spec)? {
-                    return Ok(ResolvedHint::Natural);
                 }
                 // `{spec:?}` was Rust's `Debug` on a `Document`, which leaked
                 // the RUST TYPE NAMES to the client:
@@ -26837,7 +26821,9 @@ impl Storage {
     }
 
     /// Candidate doc blobs for a resolved hint, plus whether they're already in
-    /// the requested sort order. Mirrors `storage._candidates_from_hint`.
+    /// the requested sort order under `collation`, the query's. Mirrors
+    /// `storage._candidates_from_hint`.
+    #[allow(clippy::too_many_arguments)]
     fn candidates_from_hint(
         &self,
         session: &Session,
@@ -26846,6 +26832,7 @@ impl Storage {
         resolved: &ResolvedHint,
         sort_field: Option<&str>,
         sort_dir: i32,
+        collation: Option<&Collation>,
     ) -> Result<(Vec<Vec<u8>>, bool)> {
         match resolved {
             // `$natural` is insertion order — walk the natural-order index.
@@ -26858,7 +26845,7 @@ impl Storage {
             ResolvedHint::IdIndex => {
                 // The doc table is keyed by id_key, so this scan IS _id order.
                 let mut docs = self.scan_blobs(session, db, coll)?;
-                let in_order = sort_field == Some("_id");
+                let in_order = sort_field == Some("_id") && collation.is_none();
                 if in_order && sort_dir == -1 {
                     docs.reverse();
                 }
@@ -26867,7 +26854,7 @@ impl Storage {
             ResolvedHint::Named(name) => {
                 let mut leading: Option<(String, i32)> = None;
                 let mut found: Option<(Document, Document)> = None;
-                for (n, key_spec, o) in self.visible_indexes(session, db, coll)? {
+                for (n, key_spec, o) in self.hintable_indexes(session, db, coll)? {
                     if &n == name {
                         // The keys of a hashed field order nothing.
                         if let Some((f, dv)) = key_spec
@@ -26881,16 +26868,33 @@ impl Storage {
                         break;
                     }
                 }
+                // The entries follow the index's own collation, which orders the
+                // query's sort only when the two are the same.
+                let keyed_by = found.as_ref().and_then(|(_, o)| index_key_collation(o));
+                let same_order =
+                    found
+                        .as_ref()
+                        .is_some_and(|(_, o)| match (collation, &keyed_by) {
+                            (None, None) => !o.contains_key(COLLATION_KEYS),
+                            (Some(a), Some(b)) => a.same(b),
+                            _ => false,
+                        });
                 if let Some((key_spec, opts)) = &found {
-                    if let Some(docs) =
-                        self.multikey_hint_docs(session, db, coll, key_spec, opts)?
-                    {
+                    if let Some(docs) = self.multikey_hint_docs(
+                        session,
+                        db,
+                        coll,
+                        key_spec,
+                        opts,
+                        keyed_by.as_ref(),
+                    )? {
                         // Already in the index's own order; only a forward
                         // sort on its leading field is satisfied by that.
-                        let in_order = matches!(
-                            (&leading, sort_field),
-                            (Some((f, d)), Some(sf)) if f == sf && *d == sort_dir
-                        );
+                        let in_order = same_order
+                            && matches!(
+                                (&leading, sort_field),
+                                (Some((f, d)), Some(sf)) if f == sf && *d == sort_dir
+                            );
                         return Ok((docs, in_order));
                     }
                 }
@@ -26910,7 +26914,8 @@ impl Storage {
                             let mut keyed: Vec<(Vec<SortPart>, Vec<u8>)> =
                                 Vec::with_capacity(docs.len());
                             for blob in docs {
-                                keyed.push((sort_key(&decode_doc(&blob)?, &spec, None)?, blob));
+                                let key = sort_key(&decode_doc(&blob)?, &spec, keyed_by.as_ref())?;
+                                keyed.push((key, blob));
                             }
                             keyed.sort_by(|a, b| compare_sort_keys(&a.0, &b.0, &spec));
                             docs = keyed.into_iter().map(|(_, b)| b).collect();
@@ -26918,7 +26923,7 @@ impl Storage {
                     }
                 }
                 let in_order = match (&leading, sort_field) {
-                    (Some((f, _)), Some(sf)) => f == sf,
+                    (Some((f, _)), Some(sf)) => same_order && f == sf,
                     _ => false,
                 };
                 if in_order && sort_dir != leading.as_ref().map(|l| l.1).unwrap_or(1) {
@@ -26950,6 +26955,7 @@ impl Storage {
         coll: &str,
         key_spec: &Document,
         opts: &Document,
+        keyed_by: Option<&Collation>,
     ) -> Result<Option<Vec<Vec<u8>>>> {
         if !opts.get_bool("multikey").unwrap_or(false) {
             return Ok(None);
@@ -26978,7 +26984,7 @@ impl Storage {
                     continue;
                 }
             }
-            keyed.push((sort_key(&d, &spec, None)?, blob));
+            keyed.push((sort_key(&d, &spec, keyed_by)?, blob));
         }
         // Stable, so equal keys stay in RecordId order -- as in the entries.
         keyed.sort_by(|a, b| compare_sort_keys(&a.0, &b.0, &spec));
@@ -27017,9 +27023,9 @@ impl Storage {
         // inverted bytes, which do not reverse a prefix: inverted, "s" still
         // comes before "sa", where the index order has "sa" first. Such a walk
         // is put in the key pattern's order before it is used as one.
-        if let Some(spec) = self.descending_text_spec(session, db, coll, name)? {
+        if let Some((spec, keyed_by)) = self.descending_text_spec(session, db, coll, name)? {
             let docs = self.docs_by_recordids(session, db, coll, &recordids)?;
-            let mut docs = order_by_key_pattern_if_text(docs, &spec)?;
+            let mut docs = order_by_key_pattern_if_text(docs, &spec, keyed_by.as_ref())?;
             if reverse {
                 docs.reverse();
             }
@@ -27032,14 +27038,16 @@ impl Storage {
     }
 
     /// The key pattern of index `name` when it has a descending column and is
-    /// not multikey: the walks whose order `walk_index_in_order` checks.
+    /// not multikey: the walks whose order `walk_index_in_order` checks. With
+    /// it, the collation the index is keyed by.
+    #[allow(clippy::type_complexity)]
     fn descending_text_spec(
         &self,
         session: &Session,
         db: &str,
         coll: &str,
         name: &str,
-    ) -> Result<Option<Vec<(String, i32)>>> {
+    ) -> Result<Option<(Vec<(String, i32)>, Option<Collation>)>> {
         for (n, key, opts) in self.iter_indexes(session, db, coll)? {
             if n != name {
                 continue;
@@ -27051,9 +27059,9 @@ impl Storage {
                 .iter()
                 .map(|(f, d)| direction_of(d).map(|di| (f.clone(), di)))
                 .collect();
-            return Ok(spec.filter(|p| {
-                p.iter().all(|(_, d)| d.abs() == 1) && p.iter().any(|(_, d)| *d == -1)
-            }));
+            return Ok(spec
+                .filter(|p| p.iter().all(|(_, d)| d.abs() == 1) && p.iter().any(|(_, d)| *d == -1))
+                .map(|p| (p, index_key_collation(&opts))));
         }
         Ok(None)
     }
@@ -27534,20 +27542,23 @@ impl Storage {
                 continue;
             };
             let shape = self.index_shape(session, db, coll, &desc.name)?;
-            let mut seen: HashSet<i64> = HashSet::new();
+            // The entries hash the value's collation key when the index has a
+            // collation, which is then the query's (RM-094). They are read in
+            // the index's order, which is the hashes'.
+            let mut hashes: Vec<i64> = values
+                .into_iter()
+                .filter_map(|v| {
+                    match secantus_core::hashed::index_key(Some(v), desc.collation.as_ref()) {
+                        Bson::Int64(h) => Some(h),
+                        _ => None,
+                    }
+                })
+                .collect();
+            hashes.sort_unstable();
+            hashes.dedup();
             let mut rids: Vec<RecordId> = Vec::new();
             let mut got: HashSet<RecordId> = HashSet::new();
-            for v in values {
-                // The entries hash the value's collation key when the index
-                // has a collation, which is then the query's (RM-094).
-                let Bson::Int64(h) =
-                    secantus_core::hashed::index_key(Some(v), desc.collation.as_ref())
-                else {
-                    continue;
-                };
-                if !seen.insert(h) {
-                    continue;
-                }
+            for h in hashes {
                 for rid in self.scan_index_for_id_keys(
                     session,
                     db,

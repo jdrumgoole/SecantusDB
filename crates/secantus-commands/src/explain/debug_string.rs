@@ -94,6 +94,29 @@ impl<'a> CanonicalQuery<'a> {
     }
 }
 
+/// An index as mongod's planner prints one of its entries: `spec`, its
+/// description, and whether some document has several keys in it (measured
+/// 8.2.11, 2026-12-30).
+pub(crate) fn index_entry_text(spec: &Document, multikey: bool) -> String {
+    let key = spec.get("key").map_or_else(|| "{}".to_string(), value);
+    let mut out = format!("kp: {key}");
+    let flags = [
+        (multikey, " multikey"),
+        (spec.get_bool("sparse") == Ok(true), " sparse"),
+        (spec.get_bool("unique") == Ok(true), " unique"),
+    ];
+    for (_, flag) in flags.iter().filter(|(on, _)| *on) {
+        out.push_str(flag);
+    }
+    let name = spec.get_str("name").unwrap_or_default();
+    out.push_str(&format!(" name: '({name}, )'"));
+    if let Ok(partial) = spec.get_document("partialFilterExpression") {
+        out.push_str(&format!(" filterExpr: {}", debug_string(partial)));
+    }
+    out.push_str(&format!(" io: {}", value(&Bson::Document(spec.clone()))));
+    out
+}
+
 /// The query tree of `filter`, one `\n`-terminated line per node.
 pub(crate) fn debug_string(filter: &Document) -> String {
     let parsed = super::parsed::parsed_query_as_written(filter);
