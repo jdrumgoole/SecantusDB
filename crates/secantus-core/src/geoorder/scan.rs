@@ -351,9 +351,9 @@ pub(crate) struct IndexScan<'a> {
     single: bool,
     started: bool,
     done: bool,
-    /// A key filter, per field (`Full`: none), as mongod puts a `2d`
-    /// index's other fields' predicates on its ring scans.
-    filter: Option<Vec<FieldBounds>>,
+    /// Whether the entry of an owner passes the scan's filter, as mongod
+    /// puts a `2d` index's other fields' predicates on its ring scans.
+    filter: Option<&'a dyn Fn(usize) -> bool>,
     pub counts: ScanCounts,
 }
 
@@ -393,7 +393,7 @@ impl<'a> IndexScan<'a> {
         }
     }
 
-    pub(crate) fn with_filter(mut self, filter: Vec<FieldBounds>) -> Self {
+    pub(crate) fn with_filter(mut self, filter: &'a dyn Fn(usize) -> bool) -> Self {
         self.filter = Some(filter);
         self
     }
@@ -453,8 +453,7 @@ impl<'a> IndexScan<'a> {
             }
             Check::Valid => {
                 if let Some(filter) = &self.filter {
-                    let key = &self.entries[at].0;
-                    if !filter.iter().zip(key).all(|(b, p)| b.admits(p)) {
+                    if !filter(self.entries[at].1) {
                         self.counts.need_time += 1;
                         return Step::NeedTime;
                     }

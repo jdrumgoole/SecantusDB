@@ -109,7 +109,8 @@ fn in_bounds(p: P) -> Parsed<P> {
     } else {
         bad(format!(
             "Longitude/latitude is out of bounds, lng: {} lat: {}",
-            p.0, p.1
+            crate::numeric::format_double_g(p.0),
+            crate::numeric::format_double_g(p.1)
         ))
     }
 }
@@ -155,7 +156,8 @@ fn degrees(p: P) -> String {
     format!("[{:.7}, {:.7}]", p.1, p.0)
 }
 
-/// One loop of a GeoJSON polygon, without its closing vertex.
+/// One loop of a GeoJSON polygon, without its closing vertex or one given
+/// twice in a row.
 fn polygon_loop(v: &Bson) -> Parsed<Vec<P>> {
     loop_quoting(v, v)
 }
@@ -163,58 +165,155 @@ fn polygon_loop(v: &Bson) -> Parsed<Vec<P>> {
 /// [`polygon_loop`], quoting `shown` where mongod quotes more than the loop
 /// (a big polygon's errors quote all its coordinates).
 fn loop_quoting(v: &Bson, shown: &Bson) -> Parsed<Vec<P>> {
-    let mut points = vertices(v)?;
-    if points.len() < 2 || points.first() != points.last() {
+    let points = vertices(v)?;
+    if points.is_empty() {
+        return bad(format!("Loop has no vertices: {}", coordinates(v)));
+    }
+    if points.first() != points.last() {
         return bad(format!(
             "Loop is not closed, first vertex does not equal last vertex: {}",
             coordinates(v)
         ));
     }
-    points.pop();
-    let mut unique: Vec<P> = Vec::new();
-    for p in &points {
-        if !unique.contains(p) {
-            unique.push(*p);
-        }
-    }
-    if unique.len() < 3 {
+    // mongod counts and numbers the vertices with one twice in a row counted
+    // once and the closing one left out, so a ring of one point has none; it
+    // refuses one that comes back before it looks for edges that cross
+    // (measured 8.2.12, 2026-12-30).
+    let ring = distinct(&points);
+    let count = if ring.len() == 1 { 0 } else { ring.len() };
+    if count < 3 {
         return bad(format!(
-            "Loop must have at least 3 different vertices, {} unique vertices were provided: {}",
-            unique.len(),
+            "Loop must have at least 3 different vertices, {count} unique vertices were \
+             provided: {}",
             coordinates(shown)
         ));
     }
-    let n = points.len();
-    let edge = |i: usize| (points[i], points[(i + 1) % n]);
-    for i in 0..n {
-        for j in i + 2..n {
-            if i == 0 && j == n - 1 {
-                continue;
-            }
-            let ((a, b), (c, d)) = (edge(i), edge(j));
-            if sphere::arcs_cross(
-                sphere::unit(a),
-                sphere::unit(b),
-                sphere::unit(c),
-                sphere::unit(d),
-            ) {
+    let mut seen = std::collections::HashMap::new();
+    for (at, p) in ring.iter().enumerate() {
+        if let Some(first) = seen.insert(bits(sphere::unit(*p)), at) {
+            return bad(format!(
+                "Loop is not valid: {} Duplicate vertices: {first} and {at}",
+                coordinates(shown)
+            ));
+        }
+    }
+    let units: Vec<sphere::V> = ring.iter().map(|p| sphere::unit(*p)).collect();
+    if let Some((i, j)) = sphere::first_crossing(&units)? {
+        let n = ring.len();
+        let end = |at: usize| degrees(ring[at % n]);
+        return bad(format!(
+            "Loop is not valid: {} Edges {i} and {j} cross. Edge locations in degrees: \
+             {}-{} and {}-{}",
+            coordinates(shown),
+            end(i),
+            end(i + 1),
+            end(j),
+            end(j + 1)
+        ));
+    }
+    Ok(ring)
+}
+
+/// A point's coordinates as a key: -0.0 and 0.0 are one.
+fn bits(p: sphere::V) -> [u64; 3] {
+    p.map(|x| (x + 0.0).to_bits())
+}
+
+/// A ring without the vertices that repeat the one before them.
+fn distinct(ring: &[P]) -> Vec<P> {
+    let same = |a: P, b: P| bits(sphere::unit(a)) == bits(sphere::unit(b));
+    let mut out: Vec<P> = Vec::with_capacity(ring.len());
+    for p in ring {
+        if out.last().is_none_or(|last| !same(*last, *p)) {
+            out.push(*p);
+        }
+    }
+    while out.len() > 1 && same(out[0], out[out.len() - 1]) {
+        out.pop();
+    }
+    out
+}
+
+/// What a check that may run long answers once the operation is killed or
+/// out of time. The command is answered with that error, not this one
+/// (`deadline::tripped`).
+fn interruptible() -> Parsed<()> {
+    match crate::deadline::poll() {
+        Ok(()) => Ok(()),
+        Err(e) => Err(Fallback::mongo(
+            crate::deadline::MaxTimeMsExpired::CODE,
+            e.to_string(),
+        )),
+    }
+}
+
+/// The rings of a polygon, in the order mongod checks them (measured 8.2.12,
+/// 2026-12-30): each a loop and, after the first, inside the first; then
+/// together, no edge twice, no two boundaries crossing and no hole inside
+/// another.
+fn rings_of(whole: &Bson, given: &[Bson]) -> Parsed<Vec<Vec<P>>> {
+    use crate::s2legacy::{loops::Loop, point::Point};
+    let mut rings: Vec<Vec<P>> = Vec::with_capacity(given.len());
+    let mut loops: Vec<Loop> = Vec::with_capacity(given.len());
+    for one in given {
+        interruptible()?;
+        let ring = polygon_loop(one)?;
+        if given.len() > 1 {
+            let mut turned = Loop::new(ring.iter().map(|p| Point(sphere::unit(*p))).collect());
+            turned.normalize();
+            if loops
+                .first()
+                .is_some_and(|outer| !outer.contains_loop(&turned))
+            {
                 return bad(format!(
-                    "Loop is not valid: {} Edges {i} and {j} cross. Edge locations in degrees: \
-                     {}-{} and {}-{}",
-                    coordinates(shown),
-                    degrees(a),
-                    degrees(b),
-                    degrees(c),
-                    degrees(d)
+                    "Secondary loops not contained by first exterior loop - secondary loops must \
+                     be holes: {} first loop: {}",
+                    coordinates(one),
+                    coordinates(&given[0])
+                ));
+            }
+            loops.push(turned);
+        }
+        rings.push(ring);
+    }
+    let invalid = |why: String| bad(format!("Polygon isn't valid: {why} {}", coordinates(whole)));
+    let mut edges = std::collections::HashMap::new();
+    for (i, ring) in loops.iter().enumerate() {
+        for at in 0..ring.num_vertices() {
+            let (a, b) = (bits(ring.vertex(at).0), bits(ring.vertex(at + 1).0));
+            for key in [(a, b), (b, a)] {
+                if let Some((other, edge)) = edges.insert(key, (i, at)) {
+                    return invalid(format!(
+                        "Duplicate edge: loop {i}, edge {at} and loop {other}, edge {edge}"
+                    ));
+                }
+            }
+        }
+    }
+    for (i, a) in loops.iter().enumerate() {
+        for (j, b) in loops.iter().enumerate().skip(i + 1) {
+            interruptible()?;
+            if a.contains_or_crosses(b) < 0 {
+                return invalid(format!("Loop {i} crosses loop {j}"));
+            }
+        }
+    }
+    for (i, a) in loops.iter().enumerate().skip(1) {
+        for (j, b) in loops.iter().enumerate().skip(1) {
+            interruptible()?;
+            if i != j && a.contains_nested(b) {
+                return bad(format!(
+                    "Polygon interior loops cannot be nested: {}",
+                    coordinates(whole)
                 ));
             }
         }
     }
-    Ok(points)
+    Ok(rings)
 }
 
 fn polygon(v: Option<&Bson>) -> Parsed<Geom> {
-    let Some(Bson::Array(loops)) = v else {
+    let Some(whole @ Bson::Array(loops)) = v else {
         return bad(format!(
             "Polygon coordinates must be an array, instead got type {}",
             type_of(v)
@@ -223,9 +322,7 @@ fn polygon(v: Option<&Bson>) -> Parsed<Geom> {
     if loops.is_empty() {
         return bad("Polygon has no loops.");
     }
-    Ok(Geom::Polygon(
-        loops.iter().map(polygon_loop).collect::<Parsed<_>>()?,
-    ))
+    Ok(Geom::Polygon(rings_of(whole, loops)?))
 }
 
 /// A polygon under the `strictwinding` crs (`parseBigSimplePolygonCoordinates`).
@@ -1113,21 +1210,59 @@ pub(crate) mod sphere {
         to_arc(p, a, b) <= NEAR
     }
 
-    /// Whether two arcs cross away from their ends.
-    pub fn arcs_cross(a: V, b: V, c: V, d: V) -> bool {
-        let (n1, n2) = (cross(a, b), cross(c, d));
-        let x = cross(n1, n2);
-        let len = norm(x);
-        if len < 1e-15 {
-            return false;
-        }
-        let x = scaled(x, 1.0 / len);
-        let inner = |p: V| {
-            between(p, a, b)
-                && between(p, c, d)
-                && [a, b, c, d].iter().all(|end| angle(p, *end) > NEAR)
+    /// The first two edges of a loop that cross, by the number of the one and
+    /// then of the other; edges that share a vertex do not.
+    pub fn first_crossing(points: &[V]) -> super::Parsed<Option<(usize, usize)>> {
+        use crate::s2legacy::{edge::EdgeCrosser, point::Point};
+        let n = points.len();
+        let edge = |i: usize| (points[i], points[(i + 1) % n]);
+        // The span of each edge along each axis: its ends', and as far beyond
+        // as an arc bulges from its chord. Only edges whose spans meet are
+        // looked at, taken in order along the axis their spans fill least.
+        let spans: Vec<[(f64, f64); 3]> = (0..n)
+            .map(|i| {
+                let (a, b) = edge(i);
+                let chord = norm([b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
+                let bulge = 1.0 - (1.0 - (chord * chord / 4.0).min(1.0)).sqrt() + 4.0 * NEAR;
+                std::array::from_fn(|k| (a[k].min(b[k]) - bulge, a[k].max(b[k]) + bulge))
+            })
+            .collect();
+        let filled = |k: usize| {
+            let (mut lo, mut hi, mut sum) = (f64::MAX, f64::MIN, 0.0);
+            for s in &spans {
+                (lo, hi, sum) = (lo.min(s[k].0), hi.max(s[k].1), sum + s[k].1 - s[k].0);
+            }
+            sum / (hi - lo)
         };
-        inner(x) || inner(scaled(x, -1.0))
+        let axis = (0..3)
+            .min_by(|a, b| filled(*a).total_cmp(&filled(*b)))
+            .unwrap_or(0);
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|a, b| spans[*a][axis].0.total_cmp(&spans[*b][axis].0));
+        let mut first: Option<(usize, usize)> = None;
+        for (at, &x) in order.iter().enumerate() {
+            for &y in &order[at + 1..] {
+                super::interruptible()?;
+                if spans[y][axis].0 > spans[x][axis].1 {
+                    break;
+                }
+                let (i, j) = (x.min(y), x.max(y));
+                if j == i + 1 || (i == 0 && j == n - 1) || first.is_some_and(|f| f <= (i, j)) {
+                    continue;
+                }
+                let apart =
+                    |k: usize| spans[i][k].0 > spans[j][k].1 || spans[j][k].0 > spans[i][k].1;
+                if (0..3).any(apart) {
+                    continue;
+                }
+                let ((a, b), (c, d)) = (edge(i), edge(j));
+                let mut crosser = EdgeCrosser::new(Point(a), Point(b), Point(c));
+                if crosser.robust_crossing(Point(d)) > 0 {
+                    first = Some((i, j));
+                }
+            }
+        }
+        Ok(first)
     }
 
     /// `a` x `b`, written as S2's `RobustCrossProd` writes it, `(b + a) x
@@ -1157,67 +1292,30 @@ pub(crate) mod sphere {
 
     // ------------------------------------------------------------- loops
 
-    /// A loop with its inside on the left of its edges, and points just
-    /// inside it to count edge crossings from.
+    /// A loop with its inside on the left of its edges, and the same loop as
+    /// S2 keeps it, which says what is inside it.
     pub struct Ring {
         v: Vec<V>,
-        inside: Vec<V>,
-    }
-
-    /// The angle a path turns through at `b`, left positive.
-    fn turn(a: V, b: V, c: V) -> f64 {
-        let (x, y) = (cross(a, b), cross(b, c));
-        let angle = norm(cross(x, y)).atan2(dot(x, y));
-        if dot(cross(a, b), c) > 0.0 {
-            angle
-        } else {
-            -angle
-        }
+        area: crate::s2legacy::loops::Loop,
     }
 
     impl Ring {
         /// A loop as given: its inside on the left, whatever its size.
         fn as_given(v: Vec<V>) -> Ring {
-            let n = v.len();
-            let mut inside: Vec<(f64, V)> = Vec::new();
-            for i in 0..n {
-                let (a, b) = (v[i], v[(i + 1) % n]);
-                let mid = sum(a, b);
-                let left = cross(a, b);
-                if norm(mid) == 0.0 || norm(left) == 0.0 {
-                    continue;
-                }
-                let mid = normalized(mid);
-                // Off the middle of an edge, towards its left, by less than
-                // the way to any other edge.
-                let room = (0..n)
-                    .filter(|j| *j != i)
-                    .map(|j| to_arc(mid, v[j], v[(j + 1) % n]))
-                    .fold(angle(a, b) / 2.0, f64::min);
-                if room <= 0.0 {
-                    continue;
-                }
-                let q = normalized(sum(mid, scaled(normalized(left), room / 4.0)));
-                inside.push((room, q));
-            }
-            inside.sort_by(|x, y| y.0.total_cmp(&x.0));
-            Ring {
-                v,
-                inside: inside.into_iter().map(|(_, q)| q).collect(),
-            }
+            use crate::s2legacy::{loops::Loop, point::Point};
+            let area = Loop::new(v.iter().map(|p| Point(*p)).collect());
+            Ring { v, area }
         }
 
         /// A loop of a GeoJSON polygon: the side no larger than a hemisphere
         /// (`S2Loop::Normalize`).
-        fn smaller_side(mut v: Vec<V>) -> Ring {
-            let n = v.len();
-            let turning: f64 = (0..n)
-                .map(|i| turn(v[(i + n - 1) % n], v[i], v[(i + 1) % n]))
-                .sum();
-            if turning < -1e-14 {
-                v.reverse();
+        fn smaller_side(v: Vec<V>) -> Ring {
+            let mut ring = Ring::as_given(v);
+            ring.area.normalize();
+            for (i, p) in ring.v.iter_mut().enumerate() {
+                *p = ring.area.vertex(i).0;
             }
-            Ring::as_given(v)
+            ring
         }
 
         fn edges(&self) -> impl Iterator<Item = (V, V)> + '_ {
@@ -1225,23 +1323,10 @@ pub(crate) mod sphere {
             (0..n).map(move |i| (self.v[i], self.v[(i + 1) % n]))
         }
 
-        /// Whether `p` is inside the loop (its boundary aside): an even number
-        /// of edges between it and a point known to be inside.
+        /// Whether `p` is inside the loop (`S2Loop::Contains`): a point on
+        /// its boundary is in it or in the loop on the other side.
         fn contains(&self, p: V) -> bool {
-            for q in &self.inside {
-                if angle(*q, p) > std::f64::consts::PI - 1e-6 {
-                    continue;
-                }
-                // A path through a vertex would count its two edges as
-                // one crossing or none: take another.
-                let path = cross(*q, p);
-                if self.v.iter().any(|v| dot(path, *v) == 0.0) {
-                    continue;
-                }
-                let crossings = self.edges().filter(|(a, b)| crosses(*q, p, *a, *b)).count();
-                return crossings % 2 == 0;
-            }
-            false
+            self.area.contains_point(crate::s2legacy::point::Point(p))
         }
 
         fn on_boundary(&self, p: V) -> bool {
@@ -1362,17 +1447,6 @@ pub(crate) mod sphere {
                 })
         }
 
-        /// Whether a polygon may meet the cell (`S2Polygon::MayIntersect`).
-        fn meets_polygon(&self, rings: &[Ring]) -> bool {
-            self.corners().iter().any(|c| polygon_contains(rings, *c))
-                || rings.iter().any(|ring| {
-                    ring.v.iter().any(|p| self.contains(*p))
-                        || ring
-                            .edges()
-                            .any(|(a, b)| self.edges().iter().any(|(c, d)| crosses(a, b, *c, *d)))
-                })
-        }
-
         /// The normal of edge `k`, pointing into the cell (`S2Cell::GetEdgeRaw`).
         fn edge_normal(&self, k: usize) -> V {
             let (f, u, v) = (self.face, self.u, self.v);
@@ -1457,12 +1531,23 @@ pub(crate) mod sphere {
             .collect()
     }
 
-    /// Inside the polygon, its boundary aside.
+    /// Whether a point is in the polygon (`S2Polygon::Contains`): of a point
+    /// on the boundary, in it or not as S2 decides.
     fn polygon_contains(rings: &[Ring], p: V) -> bool {
         let Some((outer, holes)) = rings.split_first() else {
             return false;
         };
         outer.contains(p) && !holes.iter().any(|hole| hole.contains(p))
+    }
+
+    /// Whether the leaf cell `p` falls in may meet the polygon
+    /// (`S2Polygon::MayIntersect`).
+    fn cell_meets_polygon(p: V, rings: &[Ring]) -> bool {
+        use crate::s2legacy::{loops::shell_may_intersect_cell, point::Point, Cell};
+        rings.split_first().is_some_and(|(outer, holes)| {
+            let cell = Cell::from_point(Point(p));
+            shell_may_intersect_cell(&outer.area, holes.iter().map(|h| &h.area), &cell)
+        })
     }
 
     /// Inside the polygon or on its boundary; a hole's boundary is the
@@ -1520,7 +1605,7 @@ pub(crate) mod sphere {
                 Leaf::of(*p).meets_line(l)
             }
             (Part::Point(p), Part::Polygon(rings)) | (Part::Polygon(rings), Part::Point(p)) => {
-                Leaf::of(*p).meets_polygon(rings)
+                cell_meets_polygon(*p, rings)
             }
             (Part::Line(l), Part::Polygon(rings)) | (Part::Polygon(rings), Part::Line(l)) => {
                 line_meets_polygon(l, rings)
@@ -1548,48 +1633,28 @@ pub(crate) mod sphere {
         })
     }
 
-    /// Strictly inside the polygon: in it, and not on its boundary.
-    fn well_inside(rings: &[Ring], p: V) -> bool {
-        polygon_contains(rings, p) && !rings.iter().any(|ring| ring.on_boundary(p))
-    }
-
     /// Whether some of a line is inside a polygon: mongod's
     /// `polygonLineIntersection`, which clips the line to the polygon with
     /// `S2Polygon::IntersectWithPolyline` and asks whether anything is left
     /// (a line along the boundary meets it only where S2's crossing rules
     /// put some of it inside; measured 8.2.11).
     fn line_meets_polygon(line: &[V], rings: &[Ring]) -> bool {
-        use crate::s2legacy::loops::{Loop, Polygon};
         use crate::s2legacy::point::Point;
-        let loops: Vec<Loop> = rings
-            .iter()
-            .map(|ring| {
-                let mut l = Loop::new(ring.v.iter().map(|v| Point(*v)).collect());
-                l.normalize();
-                l
-            })
-            .collect();
-        let polygon = Polygon::new(loops);
+        let polygon = s2_polygon(rings);
         let points: Vec<Point> = line.iter().map(|v| Point(*v)).collect();
         polygon.clips_polyline(&points)
+    }
+
+    /// The polygon as S2 keeps it.
+    fn s2_polygon(rings: &[Ring]) -> crate::s2legacy::loops::Polygon {
+        crate::s2legacy::loops::Polygon::new(rings.iter().map(|ring| ring.area.clone()).collect())
     }
 
     /// Whether the insides of two polygons overlap (`S2Polygon::Intersects`):
     /// sharing a boundary is not enough, unless an edge is shared the same
     /// way round, with both insides on its left.
     fn polygons_meet(x: &[Ring], y: &[Ring]) -> bool {
-        let ex: Vec<(V, V)> = x.iter().flat_map(|r| r.edges()).collect();
-        let ey: Vec<(V, V)> = y.iter().flat_map(|r| r.edges()).collect();
-        x.iter()
-            .flat_map(|r| r.v.iter())
-            .any(|p| well_inside(y, *p))
-            || y.iter()
-                .flat_map(|r| r.v.iter())
-                .any(|p| well_inside(x, *p))
-            || ex.iter().any(|(a, b)| {
-                ey.iter()
-                    .any(|(c, d)| (a, b) == (c, d) || crosses(*a, *b, *c, *d))
-            })
+        s2_polygon(x).intersects_polygon(&s2_polygon(y))
     }
 
     /// Whether two geometries have a point in common.
@@ -1605,31 +1670,20 @@ pub(crate) mod sphere {
     /// holds it or may meet its leaf cell.
     fn part_in_polygon(part: &Part, rings: &[Ring]) -> bool {
         if let Part::Point(p) = part {
-            return polygon_contains(rings, *p) || Leaf::of(*p).meets_polygon(rings);
+            return polygon_contains(rings, *p) || cell_meets_polygon(*p, rings);
         }
-        if !part_points(part).iter().all(|p| in_polygon(*p, rings)) {
-            return false;
-        }
-        // A polygon that has one of the area's holes inside it is not in
-        // the area, though every vertex of it is.
-        if let Part::Polygon(own) = part {
-            let swallowed = |hole: &Ring| {
-                hole.v
+        let area = s2_polygon(rings);
+        match part {
+            Part::Polygon(own) => area.contains_polygon(&s2_polygon(own)),
+            Part::Line(line) => {
+                let line: Vec<_> = line
                     .iter()
-                    .any(|p| own.first().is_some_and(|outer| outer.contains(*p)))
-                    || hole
-                        .v
-                        .iter()
-                        .all(|p| own.iter().any(|ring| ring.on_boundary(*p)))
-            };
-            if rings.iter().skip(1).any(swallowed) {
-                return false;
+                    .map(|v| crate::s2legacy::point::Point(*v))
+                    .collect();
+                area.covers_polyline(&line)
             }
+            Part::Point(_) => false,
         }
-        let boundary: Vec<(V, V)> = rings.iter().flat_map(|r| r.edges()).collect();
-        !part_edges(part)
-            .iter()
-            .any(|(a, b)| boundary.iter().any(|(c, d)| arcs_cross(*a, *b, *c, *d)))
     }
 
     /// Whether every piece of `inner` lies wholly in one polygon of `area`.

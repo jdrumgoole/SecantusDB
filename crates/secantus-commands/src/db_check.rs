@@ -91,7 +91,48 @@ struct HealthLogShared {
 #[derive(Default)]
 struct HealthLogState {
     stopping: bool,
-    queue: VecDeque<(Arc<dyn Storage>, Document)>,
+    queue: VecDeque<Buffered>,
+    /// The bytes of the records in `queue`.
+    bytes: usize,
+}
+
+/// A record waiting for the writer, with its size.
+struct Buffered {
+    storage: Arc<dyn Storage>,
+    record: Document,
+    size: usize,
+}
+
+/// How much may wait for the health log's writer. A check that finds this
+/// much waiting writes the oldest records itself after it adds its own, so
+/// checks that log faster than one thread writes are slowed to its pace
+/// instead of filling the memory (#3795). No record is dropped.
+const HEALTH_LOG_BUFFER_RECORDS: usize = 1_000;
+const HEALTH_LOG_BUFFER_BYTES: usize = 10 * 1024 * 1024;
+
+impl HealthLogState {
+    fn push(&mut self, next: Buffered) {
+        self.bytes += next.size;
+        self.queue.push_back(next);
+    }
+
+    fn pop(&mut self) -> Option<Buffered> {
+        let next = self.queue.pop_front()?;
+        self.bytes -= next.size;
+        Some(next)
+    }
+
+    /// The oldest records, taken out until what is left is within bounds.
+    fn overflow(&mut self) -> Vec<Buffered> {
+        let mut out = Vec::new();
+        while self.queue.len() > HEALTH_LOG_BUFFER_RECORDS || self.bytes > HEALTH_LOG_BUFFER_BYTES {
+            match self.pop() {
+                Some(oldest) => out.push(oldest),
+                None => break,
+            }
+        }
+        out
+    }
 }
 
 impl HealthLogWriter {
@@ -113,9 +154,19 @@ impl HealthLogWriter {
                     }
                 }
                 if thread.is_some() {
-                    state.queue.push_back((storage.clone(), record));
+                    let size = crate::bsondoc::to_vec(&record).map_or(0, |bytes| bytes.len());
+                    state.push(Buffered {
+                        storage: storage.clone(),
+                        record,
+                        size,
+                    });
+                    let overflow = state.overflow();
                     drop(state);
+                    drop(thread);
                     self.shared.wake.notify_one();
+                    for oldest in overflow {
+                        write_buffered(oldest);
+                    }
                     return Ok(());
                 }
             }
@@ -125,10 +176,10 @@ impl HealthLogWriter {
 
     fn run(shared: &HealthLogShared) {
         loop {
-            let (storage, record) = {
+            let next = {
                 let mut state = lock(&shared.state);
                 loop {
-                    if let Some(next) = state.queue.pop_front() {
+                    if let Some(next) = state.pop() {
                         break next;
                     }
                     // What is buffered is written before the thread ends.
@@ -138,9 +189,7 @@ impl HealthLogWriter {
                     state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            if let Err(e) = insert_healthlog(storage.as_ref(), record) {
-                eprintln!("secantus: dbCheck could not write its health log: {e:?}");
-            }
+            write_buffered(next);
         }
     }
 
@@ -1686,6 +1735,14 @@ fn healthlog(
         );
     }
     runs.health_log.log(storage, record)
+}
+
+/// Write a record that had been buffered. The check it is from may be over,
+/// so a failure is the server's to report.
+fn write_buffered(next: Buffered) {
+    if let Err(e) = insert_healthlog(next.storage.as_ref(), next.record) {
+        eprintln!("secantus: dbCheck could not write its health log: {e:?}");
+    }
 }
 
 fn insert_healthlog(storage: &dyn crate::Storage, record: Document) -> Result<(), CommandError> {

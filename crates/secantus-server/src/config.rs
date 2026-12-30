@@ -105,6 +105,9 @@ pub struct ResolvedConfig {
 
     /// The Unix domain socket; `None` is `--nounixsocket`.
     pub unix_socket: Option<crate::UnixSocketOptions>,
+
+    /// `--maxConns`, as given.
+    pub max_conns: Option<i32>,
 }
 
 /// The memory the machine, or the container's limit, gives this process.
@@ -139,6 +142,51 @@ fn memory_bytes() -> Option<u64> {
 
 #[cfg(not(unix))]
 fn memory_bytes() -> Option<u64> {
+    None
+}
+
+/// How many connections may be open at once, `asked` being `--maxConns`.
+///
+/// mongod allows 0.8 of the smaller of half the open-file limit and one for
+/// each 64 KiB of memory, the container's limit included, and takes a
+/// request above that, or a negative one, as that (measured 8.2.12,
+/// 2026-12-30: 1024 files give 409 and 65,536 give 26,214; 1,048,576 files
+/// give 49,981 with 3,998,492 kB of memory and 13,107 with 1 GiB).
+pub(crate) fn max_connections(asked: Option<i32>) -> usize {
+    let allowed = connection_allowance(open_file_limit(), memory_bytes());
+    match asked.and_then(|n| usize::try_from(n).ok()) {
+        Some(n) => n.min(allowed),
+        None => allowed,
+    }
+}
+
+fn connection_allowance(files: Option<u64>, memory: Option<u64>) -> usize {
+    // mongod's documented ceiling where the system sets none.
+    const NO_LIMIT: usize = 1_000_000;
+    // Half the files is a whole number (1023 files give 408); the memory's
+    // share is not.
+    let by_files = files.map(|n| (n / 2) as f64);
+    let by_memory = memory.map(|n| n as f64 / (64.0 * 1024.0));
+    match by_files.into_iter().chain(by_memory).reduce(f64::min) {
+        Some(n) => (n * 0.8) as usize,
+        None => NO_LIMIT,
+    }
+}
+
+/// The soft limit on open files; `None` where there is none.
+#[cfg(unix)]
+fn open_file_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a live `rlimit` for the call to fill.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    (read == 0 && limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur)
+}
+
+#[cfg(not(unix))]
+fn open_file_limit() -> Option<u64> {
     None
 }
 
@@ -193,6 +241,7 @@ impl Default for ResolvedConfig {
             tls_require_client_cert: false,
             set_parameters: Vec::new(),
             unix_socket: Some(crate::UnixSocketOptions::default()),
+            max_conns: None,
         }
     }
 }
@@ -231,6 +280,8 @@ pub struct ConfigOverrides {
     pub set_parameters: Option<Vec<String>>,
     /// The Unix socket the command line asks for (`Some(None)` is none).
     pub unix_socket: Option<Option<crate::UnixSocketOptions>>,
+    /// `--maxConns` / `[server] max_conns`.
+    pub max_conns: Option<i32>,
 }
 
 impl ConfigOverrides {
@@ -303,6 +354,9 @@ impl ConfigOverrides {
             base.tls_ca_file = Some(v.clone());
         }
         set_copy!(tls_require_client_cert);
+        if let Some(v) = self.max_conns {
+            base.max_conns = Some(v);
+        }
         if let Some(v) = &self.unix_socket {
             base.unix_socket = v.clone();
         }
@@ -425,6 +479,12 @@ pub fn parse_str(text: &str, label: &str) -> Result<ConfigOverrides, String> {
     if let Some(server) = get_table(&table, "server", label)? {
         for (key, val) in server {
             match key.as_str() {
+                "max_conns" => {
+                    let n = as_u32(val, "server", key, label)?;
+                    let n =
+                        i32::try_from(n).map_err(|_| format!("{label}: max_conns is too large"))?;
+                    out.max_conns = Some(crate::args::check_max_conns(n)?);
+                }
                 "host" => out.host = Some(as_string(val, "server", key, label)?),
                 "port" => out.port = Some(as_u16(val, "server", key, label)?),
                 "storage_path" => out.storage_path = Some(as_string(val, "server", key, label)?),
@@ -635,6 +695,43 @@ fn as_usize(v: &toml::Value, table: &str, key: &str, label: &str) -> Result<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The limits mongod 8.2.12 reported under each (2026-12-30).
+    #[test]
+    fn the_connection_allowance_is_mongods() {
+        let gib = 1024 * 1024 * 1024;
+        for (files, memory, want) in [
+            (Some(256), Some(32 * gib), 102),
+            (Some(1000), Some(32 * gib), 400),
+            (Some(1023), Some(32 * gib), 408),
+            (Some(1024), Some(32 * gib), 409),
+            (Some(4096), Some(32 * gib), 1638),
+            (Some(65_536), Some(3_998_492 * 1024), 26_214),
+            (Some(1_048_576), Some(3_998_492 * 1024), 49_981),
+            (Some(1_048_576), Some(gib), 13_107),
+            (Some(1_048_576), Some(32 * gib), 419_430),
+            (None, None, 1_000_000),
+        ] {
+            assert_eq!(
+                connection_allowance(files, memory),
+                want,
+                "{files:?} {memory:?}"
+            );
+        }
+        assert_eq!(max_connections(Some(7)), 7);
+        assert_eq!(max_connections(Some(-1)), max_connections(None));
+        assert_eq!(max_connections(Some(i32::MAX)), max_connections(None));
+    }
+
+    #[test]
+    fn max_conns_in_the_file_is_checked_as_the_flag_is() {
+        assert_eq!(
+            parse("[server]\nmax_conns = 7\n").unwrap().max_conns,
+            Some(7)
+        );
+        let err = parse("[server]\nmax_conns = 4\n").unwrap_err();
+        assert!(err.contains("at least 5"), "{err}");
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 

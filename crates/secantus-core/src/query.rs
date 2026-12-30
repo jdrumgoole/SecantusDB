@@ -2169,32 +2169,11 @@ fn repr_at(v: &Bson, level: usize) -> String {
     }
 }
 
-/// A double as mongod echoes it in a PARSE error: the shortest round-trip form,
-/// keeping a whole double's `.0`. Rust's `{}` already drops nothing and prints
-/// `1e20` as `100000000000000000000`, so the exponent form is applied by hand
-/// at the same threshold Python's `repr` uses.
+/// A double as mongod echoes it in a PARSE error: sixteen significant
+/// digits, keeping a whole double's `.0` (measured 8.2.12: `9.8` is
+/// `9.800000000000001`).
 pub fn fmt_double_parse(d: f64) -> String {
-    if d.is_nan() {
-        return "nan".to_string();
-    }
-    if d.is_infinite() {
-        return (if d > 0.0 { "inf" } else { "-inf" }).to_string();
-    }
-    let abs = d.abs();
-    if d != 0.0 && !(1e-4..1e16).contains(&abs) {
-        let text = format!("{d:e}");
-        // Rust writes `1e20`; the form here is `1e+20`.
-        return match text.split_once('e') {
-            Some((m, exp)) if !exp.starts_with('-') => format!("{m}e+{exp}"),
-            _ => text,
-        };
-    }
-    let text = format!("{d}");
-    if text.contains(['.', 'e']) {
-        text
-    } else {
-        format!("{text}.0")
-    }
+    crate::numeric::format_double_spec(d)
 }
 
 pub fn bson_type_name(v: &Bson) -> &'static str {
@@ -2723,7 +2702,7 @@ pub fn mod_int(val: &Bson) -> Result<Option<i64>, Fallback> {
 /// A whole `Decimal128` is accepted. `None` means "not a numeric argument at
 /// all", which each caller words differently. Mirrors
 /// `secantus.bsontypes.coerce_int64_argument`.
-pub(crate) fn coerce_int64_argument(value: &Bson, label: &str) -> Option<Result<i64, Fallback>> {
+pub fn coerce_int64_argument(value: &Bson, label: &str) -> Option<Result<i64, Fallback>> {
     let bad = |msg: String| Some(Err(Fallback::mongo(9, msg)));
     match value {
         Bson::Boolean(_) => None,

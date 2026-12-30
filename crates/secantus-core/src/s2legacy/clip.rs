@@ -8,6 +8,12 @@ use super::edge::{vertex_crossing, EdgeCrosser};
 use super::loops::Polygon;
 use super::point::{ordered_ccw, robust_cross_prod, Point};
 
+/// `S2EdgeUtil::kIntersectionTolerance`, the radius within which two
+/// vertices are one of what is left of a polyline, the polygon taken away.
+/// Of the part inside, only a piece that starts where it ends is none (measured 8.2.12: a line
+/// that ends on an edge meets the polygon and also lies in it).
+const MERGE_RADIUS: f64 = 1.5e-15;
+
 fn add(a: Point, b: Point) -> Point {
     Point([a.0[0] + b.0[0], a.0[1] + b.0[1], a.0[2] + b.0[2]])
 }
@@ -115,11 +121,24 @@ impl Polygon {
     /// Whether `IntersectWithPolyline` would return any polyline: some
     /// piece of `line` lies in the polygon.
     pub fn clips_polyline(&self, line: &[Point]) -> bool {
+        self.keeps_some(line, false)
+    }
+
+    /// Whether `SubtractFromPolyline` would return none: no piece of `line`
+    /// lies out of the polygon.
+    pub fn covers_polyline(&self, line: &[Point]) -> bool {
+        !self.keeps_some(line, true)
+    }
+
+    /// `InternalClipPolyline`: whether some piece of `line` lies in the
+    /// polygon, or out of it when `invert`.
+    fn keeps_some(&self, line: &[Point], invert: bool) -> bool {
         if line.len() < 2 {
             return false;
         }
         let edges = self.index_edges();
-        let mut inside = self.contains_point(line[0]);
+        let mut inside = self.contains_point(line[0]) ^ invert;
+        let mut previous: Option<Point> = None;
         for pair in line.windows(2) {
             let (a0, a1) = (pair[0], pair[1]);
             let mut xs: Vec<(f64, Point)> = Vec::new();
@@ -144,11 +163,24 @@ impl Polygon {
                 xs.push((1.0, a1));
             }
             xs.sort_by(pair_order);
-            if xs
-                .chunks(2)
-                .any(|p| p.len() == 2 && (p[0].0 != p[1].0 || p[0].1 != p[1].1))
-            {
-                return true;
+            for &[(t0, v0), (t1, v1)] in xs.as_chunks::<2>().0 {
+                if t0 == t1 && v0 == v1 {
+                    continue;
+                }
+                if !invert {
+                    return true;
+                }
+                // A piece joins the one before it when they are no further
+                // apart than the merge radius, and a vertex that near the
+                // last is left out: one vertex is no polyline.
+                let last = match previous {
+                    Some(v) if v.angle(v0) <= MERGE_RADIUS => v,
+                    _ => v0,
+                };
+                if last.angle(v1) > MERGE_RADIUS {
+                    return true;
+                }
+                previous = Some(last);
             }
         }
         false

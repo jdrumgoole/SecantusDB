@@ -2950,27 +2950,19 @@ fn geo_part_value(part: &secantus_core::geoorder::KeyPart) -> Bson {
     }
 }
 
+/// Whether some entry of the index `cur` reads begins with `seed`.
+fn index_holds_prefix(cur: &Cursor, seed: &[u8]) -> Result<bool> {
+    Ok(seek_ge(cur, seed)? && cur.with_key_u(|key| key.starts_with(seed))?)
+}
+
 /// The geo index's cells for the value at `field`, distinct and in the order
 /// the covering gave them.
 fn geo_cells(index: &secantus_core::geoorder::GeoIndex, doc: &Document) -> Vec<Bson> {
-    let mut out: Vec<Bson> = Vec::new();
-    for part in index.geo_key_parts(doc) {
-        let cell = geo_part_value(&part);
-        if !out.contains(&cell) {
-            out.push(cell);
-        }
-    }
-    out
-}
-
-/// `dps::extractAllElementsAlongPath` into a `BSONElementSet`: the values at
-/// `path`, an array on the way or at its end contributing each of its
-/// elements (a nested array whole), distinct and in BSON order.
-fn extract_elements(doc: &Document, path: &str) -> Vec<Bson> {
-    let mut out = secantus_core::geoorder::elements_along_path(doc, path, true);
-    out.sort_by(order::cmp);
-    out.dedup_by(|a, b| order::cmp(a, b) == std::cmp::Ordering::Equal);
-    out
+    index
+        .geo_key_parts(doc)
+        .iter()
+        .map(geo_part_value)
+        .collect()
 }
 
 /// A `2d` geohash index's parameters (field + bucketing range / precision).
@@ -3003,12 +2995,7 @@ impl Geo2d {
                         if at == self.index.geo_at {
                             return cell.clone();
                         }
-                        let mut found = extract_elements(doc, field);
-                        match found.len() {
-                            0 => Bson::Null,
-                            1 => found.remove(0),
-                            _ => Bson::Array(found),
-                        }
+                        secantus_core::geoorder::GeoIndex::flat_value(doc, field)
                     })
                     .collect()
             })
@@ -27918,31 +27905,36 @@ impl Storage {
         // element (or `undefined`), the points mongod's bounds name. Each
         // combination is read in turn, the RecordIds kept once.
         if values.iter().any(|v| matches!(v, Bson::Array(_))) {
-            let mut probes: Vec<Vec<Bson>> = vec![Vec::new()];
-            for v in values {
-                let alternatives = match v {
-                    Bson::Array(items) => {
-                        vec![v.clone(), items.first().cloned().unwrap_or(Bson::Undefined)]
-                    }
-                    other => vec![other.clone()],
-                };
-                probes = probes
-                    .into_iter()
-                    .flat_map(|p| {
-                        alternatives.iter().map(move |a| {
-                            let mut p = p.clone();
-                            p.push(a.clone());
-                            p
-                        })
-                    })
-                    .collect();
-            }
+            note_routed(name);
+            let cur = open_index_cursor(session, db, coll, name, None)?;
             let mut seen: HashSet<RecordId> = HashSet::new();
             let mut out = Vec::new();
-            for probe in probes {
-                for rid in
-                    self.scan_index_holding(session, db, coll, name, shape, &probe, prefix)?
-                {
+            // Depth first, the array's own entries before its first
+            // element's. A choice no entry begins with is left there, so
+            // what is read follows the entries and not the combinations,
+            // which double with each array.
+            let mut open: Vec<Vec<Bson>> = vec![Vec::new()];
+            while let Some(mut held) = open.pop() {
+                if deadline::check().is_err() {
+                    return Err(StorageError::MaxTimeExpired);
+                }
+                if held.len() < values.len() {
+                    if !held.is_empty() && !index_holds_prefix(&cur, &shape.prefix(&held)?)? {
+                        continue;
+                    }
+                    match &values[held.len()] {
+                        Bson::Array(items) => {
+                            let mut first = held.clone();
+                            first.push(items.first().cloned().unwrap_or(Bson::Undefined));
+                            open.push(first);
+                            held.push(values[held.len()].clone());
+                        }
+                        other => held.push(other.clone()),
+                    }
+                    open.push(held);
+                    continue;
+                }
+                for rid in self.scan_index_holding(session, db, coll, name, shape, &held, prefix)? {
                     if seen.insert(rid.clone()) {
                         out.push(rid);
                     }

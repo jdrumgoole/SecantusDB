@@ -23,6 +23,7 @@
 pub mod absl_hash;
 pub mod aggregate;
 pub mod array_keys;
+pub mod bounded_sort;
 pub mod bsoncolumn;
 pub mod bsondoc;
 pub mod buckets;

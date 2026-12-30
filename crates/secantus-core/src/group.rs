@@ -427,11 +427,11 @@ pub(crate) enum Acc {
     // operand is skipped; a non-null, non-document operand defers to Python
     // (which raises Location 40400). An all-missing group still yields `{}`.
     MergeObjects(Document),
-    // `$stdDevPop` / `$stdDevSamp`: collect the numeric values, compute at
-    // finalize. `pop` selects population (÷n, 0 for a single value) vs sample
-    // (÷n-1, null for <2 values). Field stays absent when no numeric value seen.
+    // `$stdDevPop` / `$stdDevSamp`: Welford's running state over the numeric
+    // values. `pop` selects population (÷n, 0 for a single value) vs sample
+    // (÷n-1, null for <2 values).
     StdDev {
-        values: Vec<f64>,
+        state: Welford,
         pop: bool,
     },
     // `$firstN` / `$lastN` / `$maxN` / `$minN` accumulators: collect the per-doc
@@ -439,9 +439,8 @@ pub(crate) enum Acc {
     // the first `apply` (constant across the group). `$firstN`/`$lastN` keep null
     // values; `$maxN`/`$minN` drop them (mongod-faithful, three-way verified).
     //
-    // The classic engine keeps only what mongod's keeps (at most `n`; see
-    // [`classic_nelem_take`]) and `mem` is its estimate of those values;
-    // SBE keeps every value and leaves `mem` at 0.
+    // At most `n` values are kept, as mongod's engines keep them
+    // ([`nelem_take`]), and `mem` is the running engine's estimate of those.
     NElem {
         kind: NElemKind,
         n: Option<usize>,
@@ -456,18 +455,18 @@ pub(crate) enum Acc {
     // An invalid spec defers to Python, which raises mongod's exact error.
     //
     // `digest` is mongod's t-digest, fed as the values arrive: a `$group`
-    // answers, counts its memory and spills from it, a window from `values`.
+    // answers, counts its memory and spills from it. A window answers from
+    // `values`, which only it keeps ([`keep_values`]).
     Percentile {
         is_median: bool,
         ps: Option<Vec<f64>>,
-        values: Vec<f64>,
+        values: Option<Vec<f64>>,
         digest: crate::tdigest::TDigest,
     },
-    // `$top` / `$bottom` / `$topN` / `$bottomN`: collect `(sortBy-values, output)`
-    // per doc; at finalize stable-sort by the `sortBy` directions and take the
-    // top/bottom output(s). `n` and the sort directions are parsed on first apply.
-    // As for `NElem`, the classic engine keeps only mongod's kept items
-    // ([`classic_topn_take`]), with their estimate in `mem`.
+    // `$top` / `$bottom` / `$topN` / `$bottomN`: the best `n` of the
+    // `(sortBy-values, output)` pairs, kept as mongod's engines keep them
+    // ([`topn_take`]), with their estimate in `mem`. `n` and the sort
+    // directions are parsed on first apply.
     TopN {
         kind: TopNKind,
         n: Option<usize>,
@@ -737,11 +736,11 @@ pub(crate) fn new_acc(op: &str) -> R<Acc> {
         "$addToSet" => Acc::AddToSet(Capped::default()),
         "$mergeObjects" => Acc::MergeObjects(Document::new()),
         "$stdDevPop" => Acc::StdDev {
-            values: Vec::new(),
+            state: Welford::default(),
             pop: true,
         },
         "$stdDevSamp" => Acc::StdDev {
-            values: Vec::new(),
+            state: Welford::default(),
             pop: false,
         },
         "$firstN" => Acc::NElem {
@@ -799,13 +798,13 @@ pub(crate) fn new_acc(op: &str) -> R<Acc> {
         "$median" => Acc::Percentile {
             is_median: true,
             ps: None,
-            values: Vec::new(),
+            values: None,
             digest: crate::tdigest::TDigest::new(),
         },
         "$percentile" => Acc::Percentile {
             is_median: false,
             ps: None,
-            values: Vec::new(),
+            values: None,
             digest: crate::tdigest::TDigest::new(),
         },
         "$concatArrays" => Acc::ConcatArrays(Capped::default()),
@@ -813,6 +812,15 @@ pub(crate) fn new_acc(op: &str) -> R<Acc> {
         "$accumulator" => Acc::Script,
         _ => return Err(Fallback::Defer), // unsupported accumulator -> Python (raises or handles)
     })
+}
+
+/// Have a `$median` / `$percentile` keep every value it takes, which a
+/// window answers from: a `$group` answers from the digest alone, and would
+/// hold eight bytes for every document otherwise.
+pub(crate) fn keep_values(acc: &mut Acc) {
+    if let Acc::Percentile { values, .. } = acc {
+        values.get_or_insert_with(Vec::new);
+    }
 }
 
 /// A fresh accumulator to merge spilled states into: mongod's
@@ -1022,7 +1030,7 @@ pub(crate) fn apply_acc(acc: &mut Acc, arg: &Bson, doc: &Document, vars: &Vars) 
             }
         }
         Acc::Script => return Err(no_script_engine()),
-        Acc::StdDev { values, .. } => {
+        Acc::StdDev { state, .. } => {
             // mongod counts only int / long / double / decimal. bool, null,
             // string, array and document values are silently *skipped*, not
             // errors (probed 6.0.16: `$stdDevPop` over [5, "x", 7] is 1.0, and
@@ -1047,7 +1055,7 @@ pub(crate) fn apply_acc(acc: &mut Acc, arg: &Bson, doc: &Document, vars: &Vars) 
                 _ => None,
             });
             if let Some(f) = f {
-                values.push(f);
+                state.take(f);
             }
         }
         Acc::Percentile {
@@ -1063,7 +1071,9 @@ pub(crate) fn apply_acc(acc: &mut Acc, arg: &Bson, doc: &Document, vars: &Vars) 
             }
             let v = eval(input, doc, vars)?;
             if let Some(f) = percentile_f64(&v) {
-                values.push(f);
+                if let Some(values) = values {
+                    values.push(f);
+                }
                 digest.incorporate(f);
             }
         }
@@ -1079,11 +1089,7 @@ pub(crate) fn apply_acc(acc: &mut Acc, arg: &Bson, doc: &Document, vars: &Vars) 
             let nn = group_n(d.get("n").ok_or(Fallback::Defer)?, vars)?;
             *n = Some(nn);
             let v = eval(d.get("input").ok_or(Fallback::Defer)?, doc, vars)?;
-            if crate::sbe::active() {
-                vals.push(v);
-            } else {
-                classic_nelem_take(*kind, nn, vals, mem, v)?;
-            }
+            nelem_take(*kind, nn, vals, mem, v)?;
         }
         Acc::TopN {
             kind,
@@ -1147,11 +1153,7 @@ pub(crate) fn apply_acc(acc: &mut Acc, arg: &Bson, doc: &Document, vars: &Vars) 
                 })
                 .collect();
             let output = eval(d.get("output").unwrap(), doc, vars)?;
-            if crate::sbe::active() {
-                items.push((sort_vals, output));
-            } else {
-                classic_topn_take(*kind, nn, dirs, items, mem, (sort_vals, output))?;
-            }
+            topn_take(*kind, nn, dirs, items, mem, (sort_vals, output))?;
         }
     }
     Ok(())
@@ -1457,10 +1459,34 @@ pub(crate) fn window_top_bottom_sizes(arg: &Bson, doc: &Document, vars: &Vars) -
     Some(memlimit::VALUE + built + topn_item_size(&item, &dirs))
 }
 
-/// One document into a classic `$top` / `$bottom` (N): mongod's map keeps
-/// at most `n` items, an item it drops releasing its memory (8.2.11's
-/// `SimpleMemoryUsageToken`), so `mem` is the kept items' estimate.
-fn classic_topn_take(
+/// What an engine counts for an item its `$top` / `$bottom` (N) keeps:
+/// [`topn_item_size`], or SBE's sizes of the key and the output, a compound
+/// key being an array of its parts (measured 8.2.12 from the least limits
+/// that let one item through).
+fn topn_engine_size(item: &Keyed, dirs: &[bool]) -> usize {
+    if !crate::sbe::active() {
+        return topn_item_size(item, dirs);
+    }
+    let parts: usize = item
+        .0
+        .iter()
+        .zip(dirs)
+        .map(|(k, desc)| memlimit::sbe_size(&crate::order::sort_repr(k.clone(), *desc)))
+        .sum();
+    let key = if item.0.len() == 1 {
+        parts
+    } else {
+        memlimit::SBE_ARRAY + parts
+    };
+    key + memlimit::sbe_size(&item.1)
+}
+
+/// One document into a `$top` / `$bottom` (N): mongod keeps at most `n`
+/// items, an item it drops releasing its memory (8.2.11's
+/// `SimpleMemoryUsageToken`), so `mem` is the kept items' estimate. The
+/// classic engine keeps them in sort order, SBE as a heap that
+/// [`sbe_top_bottom_n`] sorts at the end.
+pub(crate) fn topn_take(
     kind: TopNKind,
     n: usize,
     dirs: &[bool],
@@ -1472,11 +1498,16 @@ fn classic_topn_take(
         return Err(Fallback::Defer);
     }
     let top = matches!(kind, TopNKind::Top | TopNKind::TopN);
-    let size = topn_item_size(&item, dirs);
-    if let Some(out) = classic_top_bottom_step(items, item, n, top, dirs) {
+    let size = topn_engine_size(&item, dirs);
+    let taken = if crate::sbe::active() {
+        sbe_top_bottom_step(items, item, n, top, dirs)
+    } else {
+        classic_top_bottom_step(items, item, n, top, dirs)
+    };
+    if let Some(out) = taken {
         *mem += size;
         if let Some(out) = out {
-            *mem -= topn_item_size(&out, dirs);
+            *mem -= topn_engine_size(&out, dirs);
         }
     }
     Ok(())
@@ -1492,6 +1523,27 @@ pub(crate) fn sbe_top_bottom_n(
     top: bool,
     dirs: &[bool],
 ) -> Vec<Keyed> {
+    // A heap `topn_take` kept is taken again unchanged: no item is better
+    // placed above its parent than where it stands.
+    let mut heap: Vec<Keyed> = Vec::new();
+    for item in items {
+        sbe_top_bottom_step(&mut heap, item, n, top, dirs);
+    }
+    crate::stl::sort_unless_libcxx(&mut heap, &|a: &Keyed, b: &Keyed| {
+        pattern_cmp(&a.0, &b.0, dirs) == Ordering::Less
+    });
+    heap
+}
+
+/// One document into an SBE `$top` / `$bottom` (N)'s heap: `None` when the
+/// heap does not take it, else the item it displaced, if any.
+fn sbe_top_bottom_step(
+    heap: &mut Vec<Keyed>,
+    item: Keyed,
+    n: usize,
+    top: bool,
+    dirs: &[bool],
+) -> Option<Option<Keyed>> {
     let heap_less = |a: &Keyed, b: &Keyed| {
         let o = pattern_cmp(&a.0, &b.0, dirs);
         if top {
@@ -1500,21 +1552,30 @@ pub(crate) fn sbe_top_bottom_n(
             o == Ordering::Greater
         }
     };
-    let mut heap: Vec<Keyed> = Vec::new();
-    for item in items {
-        if heap.len() < n {
-            heap.push(item);
-            crate::stl::push_heap(&mut heap, &heap_less);
-        } else if !heap.is_empty() && heap_less(&item, &heap[0]) {
-            crate::stl::pop_heap(&mut heap, &heap_less);
-            *heap.last_mut().expect("full") = item;
-            crate::stl::push_heap(&mut heap, &heap_less);
-        }
+    heap_step(heap, item, n, &heap_less)
+}
+
+/// One value into a heap of at most `n` whose root is the worst kept: taken
+/// while there is room, and then in the root's place when it is `better`.
+/// `None` when it is not taken, else the value it displaced, if any.
+fn heap_step<T>(
+    heap: &mut Vec<T>,
+    v: T,
+    n: usize,
+    better: &impl Fn(&T, &T) -> bool,
+) -> Option<Option<T>> {
+    if heap.len() < n {
+        heap.push(v);
+        crate::stl::push_heap(heap, better);
+        return Some(None);
     }
-    crate::stl::sort_unless_libcxx(&mut heap, &|a: &Keyed, b: &Keyed| {
-        pattern_cmp(&a.0, &b.0, dirs) == Ordering::Less
-    });
-    heap
+    if heap.is_empty() || !better(&v, &heap[0]) {
+        return None;
+    }
+    crate::stl::pop_heap(heap, better);
+    let out = std::mem::replace(heap.last_mut().expect("full"), v);
+    crate::stl::push_heap(heap, better);
+    Some(Some(out))
 }
 
 /// Finalize an N-element accumulator to its result list. `$firstN`/`$lastN` keep
@@ -1590,16 +1651,17 @@ fn classic_min_max_step(
     Some(out)
 }
 
-/// One value into a classic `$firstN` / `$lastN` / `$maxN` / `$minN`, as
-/// mongod's classic accumulator takes it (`AccumulatorFirstLastN` /
+/// One value into a `$firstN` / `$lastN` / `$maxN` / `$minN`, as mongod's
+/// accumulator takes it (`AccumulatorFirstLastN` /
 /// `AccumulatorMinMaxN::_processValue`, 8.2.11): it keeps at most `n` values
 /// -- the first, the last, the largest or the smallest; `$maxN` / `$minN`
-/// skip a null -- and counts each one it keeps at its `getApproximateSize`,
+/// skip a null -- and counts each one it keeps at the engine's size of it,
 /// released when the value goes, so `mem` is the kept values' estimate.
 /// `vals` holds what [`nelem_result`] finalizes to the same answer: the kept
-/// values, in the multimap's order for `$maxN` / `$minN`, and for `$lastN`
-/// the last `n` of what it holds (trimmed from the front in batches).
-fn classic_nelem_take(
+/// values, for `$maxN` / `$minN` in the classic multimap's order or as SBE's
+/// heap, and for `$lastN` the last `n` of what it holds (trimmed from the
+/// front in batches).
+pub(crate) fn nelem_take(
     kind: NElemKind,
     n: usize,
     vals: &mut Vec<Bson>,
@@ -1609,15 +1671,15 @@ fn classic_nelem_take(
     match kind {
         NElemKind::First => {
             if vals.len() < n {
-                *mem += memlimit::classic_size(&v);
+                *mem += memlimit::engine_size(&v);
                 vals.push(v);
             }
         }
         NElemKind::Last => {
-            *mem += memlimit::classic_size(&v);
+            *mem += memlimit::engine_size(&v);
             vals.push(v);
             if vals.len() > n {
-                *mem -= memlimit::classic_size(&vals[vals.len() - 1 - n]);
+                *mem -= memlimit::engine_size(&vals[vals.len() - 1 - n]);
                 if vals.len() >= 2 * n {
                     vals.drain(..vals.len() - n);
                 }
@@ -1630,11 +1692,17 @@ fn classic_nelem_take(
             if !crate::order::is_sortable(&v) {
                 return Err(Fallback::Defer);
             }
-            let size = memlimit::classic_size(&v);
-            if let Some(out) = classic_min_max_step(vals, v, n, matches!(kind, NElemKind::Max)) {
+            let size = memlimit::engine_size(&v);
+            let largest = matches!(kind, NElemKind::Max);
+            let taken = if crate::sbe::active() {
+                sbe_min_max_step(vals, v, n, largest)
+            } else {
+                classic_min_max_step(vals, v, n, largest)
+            };
+            if let Some(out) = taken {
                 *mem += size;
                 if let Some(out) = out {
-                    *mem -= memlimit::classic_size(&out);
+                    *mem -= memlimit::engine_size(&out);
                 }
             }
         }
@@ -1642,76 +1710,228 @@ fn classic_nelem_take(
     Ok(())
 }
 
+/// Count again what an N accumulator read back from disk keeps.
+pub(crate) fn count_n_memory(acc: &mut Acc) {
+    match acc {
+        Acc::NElem { vals, mem, n, .. } => {
+            // A `$lastN` holds values it no longer keeps.
+            let from = n.map_or(0, |n| vals.len().saturating_sub(n));
+            *mem = vals[from..].iter().map(memlimit::engine_size).sum();
+        }
+        Acc::TopN {
+            items, dirs, mem, ..
+        } => *mem = items.iter().map(|i| topn_engine_size(i, dirs)).sum(),
+        _ => {}
+    }
+}
+
+/// Where an N accumulator runs, which decides whether and by what name it
+/// is refused for its memory (measured 8.2.12).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NHost {
+    /// A `$group`: `$firstN` / `$lastN` of one is run as `$first` / `$last`,
+    /// which nothing limits, and `$topN` / `$bottomN` of one as `$top` /
+    /// `$bottom`.
+    Group,
+    /// Any other accumulator or window function: run as it is written.
+    AsWritten,
+}
+
+/// Refuse (146) an N accumulator that keeps more than
+/// `internalQueryTopNAccumulatorBytes`: spilling the stage would not make
+/// one accumulator smaller. SBE refuses when what it keeps REACHES the
+/// limit, the classic engine when it and the accumulator pass it.
+pub(crate) fn check_n_memory(acc: &Acc, host: NHost) -> R<()> {
+    let (mem, one) = match acc {
+        Acc::NElem { mem, n, .. } | Acc::TopN { mem, n, .. } => (*mem, *n == Some(1)),
+        _ => return Ok(()),
+    };
+    let one = one && host == NHost::Group;
+    let limit = memlimit::budgets().top_n;
+    let name = match acc {
+        Acc::NElem { kind, .. } => match kind {
+            NElemKind::First | NElemKind::Last if one => return Ok(()),
+            NElemKind::First => "$firstN",
+            NElemKind::Last => "$lastN",
+            NElemKind::Max => "$maxN",
+            NElemKind::Min => "$minN",
+        },
+        Acc::TopN { kind, .. } => match kind {
+            TopNKind::TopN if !one => "$topN",
+            TopNKind::BottomN if !one => "$bottomN",
+            TopNKind::Top | TopNKind::TopN => "$top",
+            TopNKind::Bottom | TopNKind::BottomN => "$bottom",
+        },
+        _ => return Ok(()),
+    };
+    if crate::sbe::active() {
+        if mem >= limit {
+            return Err(Fallback::mongo(
+                146,
+                format!(
+                    "Accumulator used too much memory and spilling to disk cannot reduce memory \
+                     consumption any further. Memory limit: {limit} bytes"
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    n_memory_refusal(name, classic_base(acc) + mem)
+}
+
+/// The array forms of `$firstN` / `$lastN` / `$maxN` / `$minN`: mongod runs
+/// the accumulator over the array's elements, in the classic engine.
+pub(crate) fn n_of_array(kind: NElemKind, n: usize, values: Vec<Bson>) -> R<Vec<Bson>> {
+    let _classic = crate::sbe::enter(false);
+    let mut acc = Acc::NElem {
+        kind,
+        n: Some(n),
+        vals: Vec::new(),
+        mem: 0,
+    };
+    for v in values {
+        if let Acc::NElem { vals, mem, .. } = &mut acc {
+            nelem_take(kind, n, vals, mem, v)?;
+        }
+        check_n_memory(&acc, NHost::AsWritten)?;
+    }
+    match acc {
+        Acc::NElem { vals, .. } => nelem_result(kind, n, vals),
+        _ => unreachable!("built above"),
+    }
+}
+
+/// What a `$top` / `$bottom` (N) whose window drops documents keeps for
+/// `doc`: every document of the window is an item ([`topn_item_size`]).
+pub(crate) fn window_top_bottom_item(arg: &Bson, doc: &Document, vars: &Vars) -> Option<usize> {
+    let mut acc = new_acc("$top").ok()?;
+    let d = arg.as_document()?;
+    let mut one = d.clone();
+    one.remove("n");
+    let _classic = crate::sbe::enter(false);
+    apply_acc(&mut acc, &Bson::Document(one), doc, vars).ok()?;
+    match acc {
+        Acc::TopN { mem, .. } => Some(mem),
+        _ => None,
+    }
+}
+
+/// The classic engine's refusal of an N accumulator named `name` that
+/// counts `used` bytes, if that is over the limit.
+pub(crate) fn n_memory_refusal(name: &str, used: usize) -> R<()> {
+    let limit = memlimit::budgets().top_n;
+    if used <= limit {
+        return Ok(());
+    }
+    Err(Fallback::mongo(
+        146,
+        format!(
+            "{name} used too much memory and spilling to disk cannot reduce memory consumption \
+             any further. Used: {used} bytes. Memory limit: {limit} bytes"
+        ),
+    ))
+}
+
 /// `$maxN` / `$minN` as SBE keeps them (`aggMinMaxN`, 8.2.11): a heap of at
 /// most `n` values whose root is the worst kept; a value replaces the root
 /// when it is strictly better, and the heap is sorted best first at the end.
 pub(crate) fn sbe_min_max_n(vals: Vec<Bson>, n: usize, largest: bool) -> Vec<Bson> {
-    let better = |a: &Bson, b: &Bson| {
-        let o = crate::order::cmp(a, b);
-        if largest {
-            o == Ordering::Greater
-        } else {
-            o == Ordering::Less
-        }
-    };
+    // As for `sbe_top_bottom_n`, a heap already kept is taken unchanged.
     let mut heap: Vec<Bson> = Vec::new();
     for v in vals {
-        if heap.len() < n {
-            heap.push(v);
-            crate::stl::push_heap(&mut heap, &better);
-        } else if !heap.is_empty() && better(&v, &heap[0]) {
-            crate::stl::pop_heap(&mut heap, &better);
-            *heap.last_mut().expect("full") = v;
-            crate::stl::push_heap(&mut heap, &better);
-        }
+        sbe_min_max_step(&mut heap, v, n, largest);
     }
-    crate::stl::sort_unless_libcxx(&mut heap, &better);
+    crate::stl::sort_unless_libcxx(&mut heap, &|a: &Bson, b: &Bson| {
+        better_extreme(a, b, largest)
+    });
     heap
 }
 
-/// Population / sample standard deviation as SBE computes it: Welford's
-/// algorithm in doubles, a decimal taken as its nearest double, each step a
-/// separate VM operation, so the `m2` update is a multiply and then an add,
-/// never fused (`vm_arith.cpp`, `aggStdDevImpl`, 8.2.11).
-pub(crate) fn std_dev_sbe(values: &[f64], pop: bool) -> Option<f64> {
-    let n = values.len();
-    if n == 0 || (!pop && n < 2) {
-        return None;
+fn better_extreme(a: &Bson, b: &Bson, largest: bool) -> bool {
+    let o = crate::order::cmp(a, b);
+    if largest {
+        o == Ordering::Greater
+    } else {
+        o == Ordering::Less
     }
-    let (mut mean, mut m2) = (0.0f64, 0.0f64);
-    for (i, &x) in values.iter().enumerate() {
-        let delta = x - mean;
-        mean += delta / (i + 1) as f64;
-        let product = delta * (x - mean);
-        m2 += std::hint::black_box(product);
-    }
-    let denom = if pop { n } else { n - 1 } as f64;
-    Some((m2 / denom).sqrt())
+}
+
+/// One value into an SBE `$maxN` / `$minN`'s heap ([`heap_step`]).
+fn sbe_min_max_step(
+    heap: &mut Vec<Bson>,
+    v: Bson,
+    n: usize,
+    largest: bool,
+) -> Option<Option<Bson>> {
+    heap_step(heap, v, n, &|a: &Bson, b: &Bson| {
+        better_extreme(a, b, largest)
+    })
 }
 
 /// Population / sample standard deviation as mongod computes it: Welford's
-/// online algorithm in document order, the `m2` update a multiply and then
-/// an add, as mongod's Linux build -- the exemplar -- compiles it (RM-231:
-/// matches 8.2.12 on Linux x86-64 bit for bit on 300 random value sets; the
-/// macOS arm64 build fuses the step into one rounding and differs on 60). `None` for an empty set, and for a sample (`pop == false`)
-/// with fewer than 2 values. Shared with the EXPRESSION forms in
-/// `expressions.rs`, so the two cannot answer different numbers.
-pub(crate) fn std_dev(values: &[f64], pop: bool) -> Option<f64> {
-    let n = values.len();
-    if n == 0 || (!pop && n < 2) {
-        return None;
-    }
-    let (mut mean, mut m2) = (0.0f64, 0.0f64);
-    for (i, &x) in values.iter().enumerate() {
-        let delta = x - mean;
+/// online algorithm in document order, in doubles, the `m2` update a multiply
+/// and then an add, as mongod's Linux build -- the exemplar -- compiles it
+/// (RM-231: matches 8.2.12 on Linux x86-64 bit for bit on 300 random value
+/// sets; the macOS arm64 build fuses the step into one rounding and differs
+/// on 60). SBE's `aggStdDevImpl` takes the same steps as separate VM
+/// operations.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Welford {
+    pub(crate) count: i64,
+    pub(crate) mean: f64,
+    pub(crate) m2: f64,
+}
+
+impl Welford {
+    pub(crate) fn take(&mut self, x: f64) {
+        self.count += 1;
+        let delta = x - self.mean;
         // mongod skips a zero step (`accumulator_std_dev.cpp`).
         if delta != 0.0 {
-            mean += delta / (i + 1) as f64;
-            m2 += delta * (x - mean);
+            self.mean += delta / self.count as f64;
+            self.m2 += delta * (x - self.mean);
         }
     }
-    let denom = if pop { n } else { n - 1 } as f64;
-    Some((m2 / denom).sqrt())
+
+    /// Another's state added to this one. The engines add the same terms in
+    /// different orders, which the last digits show (mongod 8.2.12 over 60
+    /// groups of 60 random values spilled in two runs: this order gives all
+    /// 60 slot-based answers, the classic order 58).
+    pub(crate) fn merge(&mut self, other: Welford) {
+        if other.count == 0 {
+            return;
+        }
+        let delta = other.mean - self.mean;
+        let count = other.count + self.count;
+        let (held, came) = (self.count as f64, other.count as f64);
+        if delta != 0.0 {
+            self.mean = ((held * self.mean) + (came * other.mean)) / count as f64;
+            let between = delta * delta * (held * came / count as f64);
+            self.m2 = if crate::sbe::active() {
+                self.m2 + (between + other.m2)
+            } else {
+                self.m2 + between + other.m2
+            };
+        } else {
+            self.m2 += other.m2;
+        }
+        self.count = count;
+    }
+
+    /// `None` with no value, and for a sample (`pop == false`) with fewer
+    /// than two.
+    pub(crate) fn answer(&self, pop: bool) -> Option<f64> {
+        let over = if pop { self.count } else { self.count - 1 };
+        (over > 0).then(|| (self.m2 / over as f64).sqrt())
+    }
+}
+
+/// [`Welford`] over `values`: the EXPRESSION forms in `expressions.rs`, so
+/// the two cannot answer different numbers.
+pub(crate) fn std_dev(values: &[f64], pop: bool) -> Option<f64> {
+    let mut state = Welford::default();
+    values.iter().for_each(|x| state.take(*x));
+    state.answer(pop)
 }
 
 /// `$min` / `$max`: ignore null / missing and order every other value by BSON
@@ -1796,16 +2016,14 @@ pub(crate) fn finalize(id: Bson, accs: Vec<(&str, Acc)>) -> R<Document> {
                 out.insert(field.to_string(), Bson::Array(items.items));
             }
             Acc::Script => return Err(no_script_engine()),
-            Acc::StdDev { values, pop } => {
+            Acc::StdDev { state, pop } => {
                 // mongod always emits the field, answering `null` when the group
                 // held no numeric value. Omitting it (which the pure code also
                 // did) dropped a key mongod always sends.
-                let v = if crate::sbe::active() {
-                    std_dev_sbe(&values, pop)
-                } else {
-                    std_dev(&values, pop)
-                };
-                out.insert(field.to_string(), v.map_or(Bson::Null, Bson::Double));
+                out.insert(
+                    field.to_string(),
+                    state.answer(pop).map_or(Bson::Null, Bson::Double),
+                );
             }
             Acc::Percentile {
                 is_median,
@@ -1863,13 +2081,13 @@ pub(crate) fn finalize_window_value(acc: Acc) -> R<Bson> {
         Acc::ConcatArrays(items) | Acc::SetUnion(items) => Bson::Array(items.items),
         Acc::Script => return Err(no_script_engine()),
         // A window writes a value into every row: empty / degenerate -> null.
-        Acc::StdDev { values, pop } => std_dev(&values, pop).map_or(Bson::Null, Bson::Double),
+        Acc::StdDev { state, pop } => state.answer(pop).map_or(Bson::Null, Bson::Double),
         Acc::Percentile {
             is_median,
             ps,
             values,
             ..
-        } => percentile_finalize(is_median, ps, values),
+        } => percentile_finalize(is_median, ps, values.unwrap_or_default()),
         Acc::NElem { kind, n, vals, .. } => Bson::Array(nelem_result(kind, n.unwrap_or(0), vals)?),
         Acc::TopN {
             kind,
@@ -2784,6 +3002,7 @@ fn run_group(
         for (j, (c, acc)) in compiled.iter().zip(states[idx].iter_mut()).enumerate() {
             let before = acc_memory(acc);
             apply_acc(acc, c.arg, d, vars)?;
+            check_n_memory(acc, NHost::Group)?;
             // The `$first` of a whole field holds the `Value` the document
             // kept it in, which shares its storage (RM-1100).
             let shared = match (&input_stores, began, c.op, c.arg.as_str()) {
@@ -3196,6 +3415,7 @@ fn accumulate_into(
     for d in docs {
         for (_field, arg, acc) in compiled.iter_mut() {
             apply_acc(acc, arg, d, vars)?;
+            check_n_memory(acc, NHost::Group)?;
         }
     }
     let paired: Vec<(&str, Acc)> = compiled.into_iter().map(|(f, _a, acc)| (f, acc)).collect();
@@ -3230,6 +3450,8 @@ enum BucketAcc {
         last: bool,
         n: usize,
         kept: std::collections::BTreeMap<usize, Bson>,
+        /// The kept values' sizes.
+        mem: usize,
     },
     /// `$mergeObjects`, with the place of the document that FIRST set each
     /// field. A later one replaces the value only from a higher place than
@@ -3256,6 +3478,7 @@ impl BucketAcc {
                 last: op == "$lastN",
                 n: 0,
                 kept: std::collections::BTreeMap::new(),
+                mem: 0,
             },
             "$mergeObjects" => BucketAcc::Merged {
                 merged: Document::new(),
@@ -3267,7 +3490,10 @@ impl BucketAcc {
 
     fn apply(&mut self, arg: &Bson, from: &BucketDoc, vars: &Vars) -> R<()> {
         match self {
-            BucketAcc::Sorted(acc) => apply_acc(acc, arg, from.doc, vars)?,
+            BucketAcc::Sorted(acc) => {
+                apply_acc(acc, arg, from.doc, vars)?;
+                check_n_memory(acc, NHost::AsWritten)?;
+            }
             BucketAcc::Elements { acc, at } => {
                 apply_acc(acc, arg, from.doc, vars)?;
                 if let Acc::Push(list) | Acc::ConcatArrays(list) = acc {
@@ -3283,20 +3509,30 @@ impl BucketAcc {
                     *best = Some((from.at, v));
                 }
             }
-            BucketAcc::Ends { last, n, kept } => {
+            BucketAcc::Ends { last, n, kept, mem } => {
                 let Bson::Document(d) = arg else {
                     return Err(Fallback::Defer);
                 };
                 *n = group_n(d.get("n").ok_or(Fallback::Defer)?, vars)?;
                 let v = eval(d.get("input").ok_or(Fallback::Defer)?, from.doc, vars)?;
+                *mem += memlimit::classic_size(&v);
                 kept.insert(from.at, v);
                 if kept.len() > *n {
-                    if *last {
-                        kept.pop_first();
+                    let out = if *last {
+                        kept.pop_first()
                     } else {
-                        kept.pop_last();
-                    }
+                        kept.pop_last()
+                    };
+                    *mem -= out.map_or(0, |(_, v)| memlimit::classic_size(&v));
                 }
+                // Each value after the first counts 32 bytes more than a
+                // `$group`'s does (measured 8.2.12, one to six kept).
+                n_memory_refusal(
+                    if *last { "$lastN" } else { "$firstN" },
+                    memlimit::LAYOUT.first_last_n_by_place
+                        + *mem
+                        + 32 * kept.len().saturating_sub(1),
+                )?;
             }
             BucketAcc::Merged { merged, set_at } => {
                 match eval_or_missing(arg, from.doc, vars)? {
@@ -3355,7 +3591,7 @@ impl BucketAcc {
                     Acc::First(v)
                 }
             }
-            BucketAcc::Ends { last, n, kept } => Acc::NElem {
+            BucketAcc::Ends { last, n, kept, .. } => Acc::NElem {
                 kind: if last {
                     NElemKind::Last
                 } else {
@@ -4807,7 +5043,7 @@ mod held_value_memory_tests {
             for n in [1, 2, 3, 5, 200] {
                 let (mut kept, mut mem) = (Vec::new(), 0);
                 for v in values() {
-                    classic_nelem_take(kind, n, &mut kept, &mut mem, v).unwrap();
+                    nelem_take(kind, n, &mut kept, &mut mem, v).unwrap();
                 }
                 let held = nelem_result(kind, n, kept).unwrap();
                 assert_eq!(held, nelem_result(kind, n, values()).unwrap());
@@ -4841,7 +5077,7 @@ mod held_value_memory_tests {
                 };
                 let (mut kept, mut mem) = (Vec::new(), 0);
                 for item in items.clone() {
-                    classic_topn_take(kind, n, &dirs, &mut kept, &mut mem, item).unwrap();
+                    topn_take(kind, n, &dirs, &mut kept, &mut mem, item).unwrap();
                 }
                 let sizes: usize = kept.iter().map(|k| topn_item_size(k, &dirs)).sum();
                 assert_eq!(mem, sizes);

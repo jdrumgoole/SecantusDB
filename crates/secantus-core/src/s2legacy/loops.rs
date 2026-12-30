@@ -317,6 +317,34 @@ impl Loop {
     }
 }
 
+/// `S2Polygon::MayIntersect(cell)` of a polygon that is one shell, the first
+/// loop, and holes in it, none nested: the answer of [`Polygon`], without
+/// sorting the loops into one.
+pub fn shell_may_intersect_cell<'a>(
+    shell: &'a Loop,
+    holes: impl ExactSizeIterator<Item = &'a Loop>,
+    cell: &Cell,
+) -> bool {
+    if holes.len() == 0 {
+        return shell.may_intersect_cell(cell);
+    }
+    if !shell.bound.intersects(cell.rect_bound()) {
+        return false;
+    }
+    let cell = Loop::from_cell(cell);
+    let mut inside = false;
+    for l in std::iter::once(shell).chain(holes) {
+        if l.contains_loop(&cell) {
+            inside ^= true;
+        } else if !cell.contains_loop(l) && l.intersects_loop(&cell) {
+            return true;
+        }
+    }
+    inside
+        || cell.contains_loop(shell)
+        || (!shell.contains_loop(&cell) && cell.intersects_loop(shell))
+}
+
 #[derive(Clone, Debug)]
 pub struct Polygon {
     pub loops: Vec<Loop>,
@@ -338,7 +366,7 @@ impl Polygon {
         }
         let mut order = Vec::with_capacity(n);
         let mut depths = vec![0; n];
-        init_loop(&children, root, -1, &mut order, &mut depths);
+        init_loops(&children, root, &mut order, &mut depths);
         let mut out: Vec<Loop> = order
             .into_iter()
             .map(|i| {
@@ -418,7 +446,7 @@ impl Polygon {
             .any(|l| self.intersects_shell(l))
     }
 
-    fn contains_polygon(&self, b: &Polygon) -> bool {
+    pub fn contains_polygon(&self, b: &Polygon) -> bool {
         if self.loops.len() == 1 && b.loops.len() == 1 {
             return self.loops[0].contains_loop(&b.loops[0]);
         }
@@ -431,7 +459,7 @@ impl Polygon {
         self.contains_all_shells(b) && b.excludes_all_holes(self)
     }
 
-    fn intersects_polygon(&self, b: &Polygon) -> bool {
+    pub fn intersects_polygon(&self, b: &Polygon) -> bool {
         if self.loops.len() == 1 && b.loops.len() == 1 {
             return self.loops[0].intersects_loop(&b.loops[0]);
         }
@@ -509,7 +537,7 @@ impl Polygon {
 
 impl Loop {
     /// `ContainsOrCrosses`: 1 contains, 0 neither, -1 the boundaries cross.
-    fn contains_or_crosses(&self, b: &Loop) -> i32 {
+    pub fn contains_or_crosses(&self, b: &Loop) -> i32 {
         if !self.bound.intersects(b.bound) {
             return 0;
         }
@@ -633,43 +661,30 @@ fn wedge_relation(a0: Point, ab1: Point, a2: Point, b0: Point, b2: Point) -> Wed
     }
 }
 
-/// `S2Polygon::InsertLoop`.
-fn insert_loop(loops: &[Loop], children: &mut [Vec<usize>], new_loop: usize, parent: usize) {
-    let n = loops.len();
-    for &child in children[parent].clone().iter() {
-        if loops[child].contains_nested(&loops[new_loop]) {
-            insert_loop(loops, children, new_loop, child);
-            return;
-        }
+/// `S2Polygon::InsertLoop`, down the nested loops without recursing: how
+/// many there are is up to the client.
+fn insert_loop(loops: &[Loop], children: &mut [Vec<usize>], new_loop: usize, mut parent: usize) {
+    while let Some(child) = children[parent]
+        .iter()
+        .copied()
+        .find(|&child| loops[child].contains_nested(&loops[new_loop]))
+    {
+        parent = child;
     }
-    let mut moved = Vec::new();
-    let mut i = 0;
-    while i < children[parent].len() {
-        let child = children[parent][i];
-        if child != n && loops[new_loop].contains_nested(&loops[child]) {
-            moved.push(child);
-            children[parent].remove(i);
-        } else {
-            i += 1;
-        }
-    }
-    children[new_loop].extend(moved);
+    let (moved, kept) = std::mem::take(&mut children[parent])
+        .into_iter()
+        .partition(|&child| loops[new_loop].contains_nested(&loops[child]));
+    children[parent] = kept;
+    children[new_loop] = moved;
     children[parent].push(new_loop);
 }
 
 /// `S2Polygon::InitLoop`: depth-first, parents before their children.
-fn init_loop(
-    children: &[Vec<usize>],
-    at: usize,
-    depth: i32,
-    order: &mut Vec<usize>,
-    depths: &mut [i32],
-) {
-    if at != children.len() - 1 {
+fn init_loops(children: &[Vec<usize>], root: usize, order: &mut Vec<usize>, depths: &mut [i32]) {
+    let mut next: Vec<(usize, i32)> = children[root].iter().rev().map(|&c| (c, 0)).collect();
+    while let Some((at, depth)) = next.pop() {
         depths[at] = depth;
         order.push(at);
-    }
-    for &child in &children[at] {
-        init_loop(children, child, depth + 1, order, depths);
+        next.extend(children[at].iter().rev().map(|&c| (c, depth + 1)));
     }
 }
