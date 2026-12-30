@@ -221,7 +221,19 @@ mod platform {
 
 impl Host {
     pub(crate) fn read() -> Host {
-        platform::read()
+        let host = platform::read();
+        match secantus_core::process_memory::given() {
+            Some(bytes) => host.within(bytes),
+            None => host,
+        }
+    }
+
+    /// A process that was given `bytes` of its host's memory
+    /// ([`secantus_core::process_memory`]) is limited as one in a cgroup is.
+    fn within(mut self, bytes: u64) -> Host {
+        self.mem_limit_bytes = Some(self.mem_limit_bytes.map_or(bytes, |b| b.min(bytes)));
+        self.mem_limit_mb = self.mem_limit_bytes.map(to_mb);
+        self
     }
 }
 
@@ -240,6 +252,21 @@ pub fn mem_limit_mb() -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_given_less_than_its_host_has_sizes_itself_by_that() {
+        let mut host = platform::read();
+        for (has, limit) in [
+            (Some(16_758_403_072), 928),
+            (Some(512 << 20), 512),
+            (None, 928),
+        ] {
+            host.mem_limit_bytes = has;
+            host = host.within(928 << 20);
+            assert_eq!(host.mem_limit_mb, Some(limit));
+            assert_eq!(host.mem_limit_bytes, Some((limit as u64) << 20));
+        }
+    }
 
     /// RM-657: the memory is kept in bytes, so 1% of it is not rounded to
     /// whole MiB first. CI's runner: `MemTotal: 16365628 kB`.

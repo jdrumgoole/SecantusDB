@@ -10,6 +10,8 @@ struct Watch {
     statm: File,
     /// The resident size, in pages, past which there is none left.
     limit: u64,
+    /// What it was given, in bytes.
+    given: u64,
     /// Return what is free inside the process to the host.
     give_back: fn(),
 }
@@ -38,6 +40,7 @@ pub fn watch(limit: u64, give_back: fn()) -> std::io::Result<()> {
     let _ = WATCH.set(Watch {
         statm,
         limit: now + limit / PAGE as u64,
+        given: limit,
         give_back,
     });
     Ok(())
@@ -126,6 +129,12 @@ pub fn limited() -> bool {
     WATCH.get().is_some()
 }
 
+/// The limit [`watch`] was given, in bytes: what this process sizes its parts
+/// by, whatever its host has.
+pub fn given() -> Option<u64> {
+    WATCH.get().map(|w| w.given)
+}
+
 /// Whether the operation running on this thread may take `bytes` more, asked
 /// before it makes one value of a size that matters. If not, it must end.
 pub fn room_for(bytes: usize) -> bool {
@@ -188,7 +197,9 @@ mod tests {
         // No other test of this crate makes a watch, and none holds this much.
         let limit = 512 << 20;
         assert!(!exhausted(), "nobody watches");
+        assert_eq!(given(), None);
         watch(limit, || {}).unwrap();
+        assert_eq!(given(), Some(limit));
         assert!(!exhausted());
         assert!(!room_for(limit as usize + PAGE) && take_refused() && !take_refused());
         let taken = vec![1_u8; limit as usize + (64 << 20)];
