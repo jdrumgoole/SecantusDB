@@ -16,6 +16,12 @@
 //! Elements go in as their type byte and value bytes (the element without
 //! its field name).
 
+/// The BSON type of code with scope, which no column holds.
+pub const CODE_WITH_SCOPE: u8 = 0x0F;
+
+/// `mongod`'s message for one (`InvalidBSONColumn`, 364).
+pub const NO_CODE_WITH_SCOPE: &str = "CodeWScope is not a valid BSONColumn element type";
+
 /// One element: its BSON type byte and its value bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Element<'a> {
@@ -1911,7 +1917,7 @@ impl ColumnBuilder {
     }
 }
 
-pub use decoding::{decode, DecodeError, Value};
+pub use decoding::{decode, DecodeError, Value, Values};
 
 /// The decoder, apart from the builder's own helpers.
 mod decoding {
@@ -1928,6 +1934,19 @@ mod decoding {
     pub struct Value {
         pub ty: u8,
         pub value: Vec<u8>,
+    }
+
+    impl Value {
+        /// The value as BSON; `None` when its bytes are not a value.
+        pub fn to_bson(&self) -> Option<bson::Bson> {
+            let mut raw = Vec::with_capacity(self.value.len() + 7);
+            raw.extend_from_slice(&((self.value.len() + 7) as i32).to_le_bytes());
+            raw.push(self.ty);
+            raw.push(0);
+            raw.extend_from_slice(&self.value);
+            raw.push(0);
+            crate::bsondoc::from_bytes(&raw).ok()?.remove("")
+        }
     }
 
     /// Why a column does not decode: `mongod`'s assertion code and message.
@@ -2256,6 +2275,14 @@ mod decoding {
                 if buf.len() < 2 || buf[1] != 0 {
                     return Err(invalid(6067602));
                 }
+                // mongod's columns hold no code with scope since 8.2.12
+                // (SERVER-129139).
+                if control == CODE_WITH_SCOPE {
+                    return Err(DecodeError {
+                        code: 364,
+                        message: NO_CODE_WITH_SCOPE,
+                    });
+                }
                 let size = value_size(control, &buf[2..]).ok_or_else(|| invalid(6067602))?;
                 let v = Value {
                     ty: control,
@@ -2464,13 +2491,23 @@ mod decoding {
         Ok(out)
     }
 
+    /// How deeply a column's reference object may nest: what mongod's
+    /// validator lets into a message (measured 8.2.11, 2026-12-29).
+    const MAX_REFERENCE_DEPTH: usize = 200;
+
     /// `BSONObjTraversal` over the reference object: one stream per scalar,
     /// each set up from the reference's own value (`loadUncompressed`).
+    /// `depth` containers are around `doc`; every other walk of the
+    /// reference follows the nodes made here, so this bounds them all.
     fn reference_nodes(
         doc: &[u8],
         arrays: bool,
+        depth: usize,
         states: &mut Vec<DecodingState>,
     ) -> Result<Vec<RefNode>, DecodeError> {
+        if depth > MAX_REFERENCE_DEPTH {
+            return Err(invalid(6067610));
+        }
         let mut out = Vec::new();
         for (ty, name, value) in elements(doc)? {
             if ty == OBJECT || (arrays && ty == ARRAY) {
@@ -2478,7 +2515,7 @@ mod decoding {
                     name: name.to_vec(),
                     ty,
                     allow_empty: is_empty_doc(value),
-                    children: reference_nodes(value, arrays, states)?,
+                    children: reference_nodes(value, arrays, depth + 1, states)?,
                 });
             } else {
                 let mut s = DecodingState::new();
@@ -2585,28 +2622,66 @@ mod decoding {
     }
 
     /// Decode a column (the bytes of a BSON binary of subtype 7) into its
-    /// values, in order: `mongod`'s `BSONColumn` iterator.
+    /// values, in order.
     pub fn decode(buf: &[u8]) -> Result<Vec<Option<Value>>, DecodeError> {
-        if buf.is_empty() {
-            return Err(invalid(6067609));
+        Values::new(buf)?.collect()
+    }
+
+    /// A column's values, decoded one at a time: `mongod`'s `BSONColumn`
+    /// iterator. A few bytes can stand for thousands of values, so a reader
+    /// takes the ones it needs rather than the whole column. An error ends
+    /// it.
+    pub struct Values<B> {
+        buf: B,
+        control: usize,
+        regular: DecodingState,
+        interleaved: Option<Interleaved>,
+        /// The last value given, which a new regular section starts from.
+        last: Option<Value>,
+        done: bool,
+    }
+
+    impl<B: AsRef<[u8]>> Values<B> {
+        pub fn new(buf: B) -> Result<Self, DecodeError> {
+            if buf.as_ref().is_empty() {
+                return Err(invalid(6067609));
+            }
+            Ok(Values {
+                buf,
+                control: 0,
+                regular: DecodingState::new(),
+                interleaved: None,
+                last: None,
+                done: false,
+            })
         }
-        let mut out: Vec<Option<Value>> = Vec::new();
-        let mut control = 0usize;
-        let mut regular = DecodingState::new();
-        let mut interleaved: Option<Interleaved> = None;
-        loop {
-            if let Some(il) = &mut interleaved {
-                let mut fields = Vec::new();
-                let mut processed = 0;
-                let more = interleaved_fields(
-                    &il.nodes,
-                    &mut il.states,
-                    buf,
-                    &mut control,
-                    &mut processed,
-                    &mut fields,
-                )?;
-                if !more {
+
+        /// The next value (`None` inside for a skip), or `None` at the end.
+        fn advance(&mut self) -> Result<Option<Option<Value>>, DecodeError> {
+            let buf = self.buf.as_ref();
+            loop {
+                if let Some(il) = &mut self.interleaved {
+                    let mut fields = Vec::new();
+                    let mut processed = 0;
+                    let more = interleaved_fields(
+                        &il.nodes,
+                        &mut il.states,
+                        buf,
+                        &mut self.control,
+                        &mut processed,
+                        &mut fields,
+                    )?;
+                    if more {
+                        return Ok(Some((!fields.is_empty()).then(|| {
+                            let mut value = ((fields.len() + 5) as i32).to_le_bytes().to_vec();
+                            value.extend_from_slice(&fields);
+                            value.push(0);
+                            Value {
+                                ty: il.root_ty,
+                                value,
+                            }
+                        })));
+                    }
                     if processed != 0 {
                         return Err(invalid(6067604));
                     }
@@ -2617,63 +2692,70 @@ mod decoding {
                         }
                     }
                     // Back to regular mode, the last object as the previous value.
-                    regular = DecodingState::new();
-                    regular.last = out.last().cloned().flatten();
-                    interleaved = None;
+                    self.regular = DecodingState::new();
+                    self.regular.last = self.last.clone();
+                    self.interleaved = None;
                     continue;
                 }
-                out.push(if fields.is_empty() {
-                    None
-                } else {
-                    let mut value = ((fields.len() + 5) as i32).to_le_bytes().to_vec();
-                    value.extend_from_slice(&fields);
-                    value.push(0);
-                    Some(Value {
-                        ty: il.root_ty,
-                        value,
-                    })
-                });
-                continue;
-            }
-            if regular.decoder.next_in_block()? {
-                out.push(regular.load_delta()?);
-                continue;
-            }
-            let Some(&c) = buf.get(control) else {
-                return Err(invalid(6067602));
-            };
-            if c == EOO {
-                if control + 1 != buf.len() {
-                    return Err(invalid(7482200));
+                if self.regular.decoder.next_in_block()? {
+                    return self.regular.load_delta().map(Some);
                 }
-                return Ok(out);
-            }
-            if is_interleaved_control(c) {
-                let reference = &buf[control + 1..];
-                let mut states = Vec::new();
-                let nodes = reference_nodes(reference, c != INTERLEAVED_LEGACY, &mut states)?;
-                if states.is_empty() {
-                    return Err(invalid(6067610));
+                let Some(&c) = buf.get(self.control) else {
+                    return Err(invalid(6067602));
+                };
+                if c == EOO {
+                    if self.control + 1 != buf.len() {
+                        return Err(invalid(7482200));
+                    }
+                    return Ok(None);
                 }
-                let ref_len = le_i32_at(reference, 0).unwrap_or(0) as usize;
-                control += 1 + ref_len;
-                if control >= buf.len() || buf[control] == EOO {
-                    return Err(invalid(9232700));
+                if is_interleaved_control(c) {
+                    let reference = &buf[self.control + 1..];
+                    let mut states = Vec::new();
+                    let nodes =
+                        reference_nodes(reference, c != INTERLEAVED_LEGACY, 0, &mut states)?;
+                    if states.is_empty() {
+                        return Err(DecodeError {
+                            code: 6067610,
+                            message: "Invalid BSONColumn encoding",
+                        });
+                    }
+                    let ref_len = le_i32_at(reference, 0).unwrap_or(0) as usize;
+                    self.control += 1 + ref_len;
+                    if self.control >= buf.len() || buf[self.control] == EOO {
+                        return Err(invalid(9232700));
+                    }
+                    self.interleaved = Some(Interleaved {
+                        states,
+                        nodes,
+                        root_ty: if c == INTERLEAVED_ARRAY_ROOT {
+                            ARRAY
+                        } else {
+                            OBJECT
+                        },
+                    });
+                    continue;
                 }
-                interleaved = Some(Interleaved {
-                    states,
-                    nodes,
-                    root_ty: if c == INTERLEAVED_ARRAY_ROOT {
-                        ARRAY
-                    } else {
-                        OBJECT
-                    },
-                });
-                continue;
+                let (v, size) = self.regular.load_control(&buf[self.control..])?;
+                self.control += size;
+                return Ok(Some(v));
             }
-            let (v, size) = regular.load_control(&buf[control..])?;
-            control += size;
-            out.push(v);
+        }
+    }
+
+    impl<B: AsRef<[u8]>> Iterator for Values<B> {
+        type Item = Result<Option<Value>, DecodeError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.done {
+                return None;
+            }
+            let next = self.advance();
+            match &next {
+                Ok(Some(v)) => self.last = v.clone(),
+                _ => self.done = true,
+            }
+            next.transpose()
         }
     }
 }

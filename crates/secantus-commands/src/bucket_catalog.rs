@@ -270,6 +270,9 @@ struct Bucket {
     rollover: Reason,
     kept_open_for_large: bool,
     sorted: bool,
+    /// A reopened bucket's `control.closed: false`, which an update leaves:
+    /// whether it stands before the count.
+    not_closed: Option<bool>,
     /// The data columns, in the order the bucket document holds them.
     columns: Vec<(String, ColumnBuilder)>,
     /// The columns' bytes after the last commit (`_compressedSize`).
@@ -439,6 +442,9 @@ fn close_open(coll: &mut Collection, mem: &mut MemState, at: usize) -> Bucket {
 /// The server's bucket catalog (`GlobalBucketCatalog`).
 pub struct BucketCatalog {
     inner: Mutex<Inner>,
+    /// The bucket collections, by UUID, that have held a date a bucket `_id`
+    /// cannot order ([`crate::ts_store::extended_range`]).
+    extended: Mutex<HashSet<Vec<u8>>>,
 }
 
 impl Default for BucketCatalog {
@@ -456,7 +462,18 @@ impl BucketCatalog {
                 id_counter: u64::from_le_bytes(seed) ^ std::process::id() as u64,
                 ..Inner::default()
             }),
+            extended: Mutex::default(),
         }
+    }
+
+    pub(crate) fn is_extended(&self, uuid: &[u8]) -> bool {
+        let set = self.extended.lock().unwrap_or_else(|p| p.into_inner());
+        set.contains(uuid)
+    }
+
+    pub(crate) fn set_extended(&self, uuid: &[u8]) {
+        let mut set = self.extended.lock().unwrap_or_else(|p| p.into_inner());
+        set.insert(uuid.to_vec());
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -815,6 +832,8 @@ pub(crate) struct Target<'a> {
     pub coll: &'a str,
     pub layout: &'a Layout,
     pub expiry: Expiry,
+    /// Whether a reopened bucket is held to the bucket schema alone.
+    pub lax: bool,
 }
 
 impl Target<'_> {
@@ -859,6 +878,14 @@ pub(crate) fn insert(
         expiry: target.expiry,
     };
     let mut outcomes = HashMap::new();
+    let rounding = env.layout.rounding_ms;
+    let in_range = |m: &Measurement| {
+        let start = env.layout.time_of(&m.doc).div_euclid(rounding) * (rounding / 1000);
+        (0..=i64::from(i32::MAX)).contains(&start)
+    };
+    if !batches.iter().flatten().all(in_range) {
+        catalog.set_extended(&uuid);
+    }
     let mut inner = catalog.lock();
     for batch in batches {
         stage_and_commit(&mut inner, &uuid, target, &env, batch, &mut outcomes)?;
@@ -1342,6 +1369,7 @@ fn allocate(
         // The summaries take each field where the measurements first
         // have it (measured 8.2.11); `control.min.<time>` is then the
         // window's start.
+        not_closed: None,
         min: Document::new(),
         max: Document::new(),
         staged: Vec::new(),
@@ -1553,6 +1581,59 @@ fn reopen(
         return Ok(None);
     };
     *opened_due_to_metadata = false;
+    check_version(&found, target)?;
+    // An uncompressed bucket is first compressed where it is stored, whatever
+    // becomes of it then, and mongod looks for a bucket again.
+    let version = found
+        .get_document("control")
+        .ok()
+        .and_then(|c| c.get("version"))
+        .and_then(crate::util::as_i64);
+    if version == Some(1) {
+        let compressed = compress_bucket(&found, env.layout);
+        if let (Some(doc), Some(id)) = (&compressed, found.get("_id")) {
+            target
+                .storage
+                .update_matching(
+                    target.db,
+                    &buckets_ns,
+                    &doc! {"_id": id.clone()},
+                    doc,
+                    false,
+                    false,
+                )
+                .map_err(crate::util::command_error)?;
+            return reopen(
+                inner,
+                uuid,
+                target,
+                env,
+                key,
+                m,
+                t,
+                allow_query,
+                opened_due_to_metadata,
+            );
+        }
+        let Inner {
+            collections,
+            global,
+            mem,
+            ..
+        } = &mut *inner;
+        let coll = coll_of(collections, mem, uuid);
+        if let Some(Bson::ObjectId(id)) = found.get("_id") {
+            coll.frozen.insert(*id);
+        }
+        StatsRef {
+            coll: &mut coll.stats,
+            global,
+        }
+        .inc(Stat::Frozen);
+        return Ok(None);
+    }
+    let validator =
+        crate::ts_buckets::validator_of(target.storage, target.lax, target.db, &buckets_ns);
     let mut bucket = {
         let Inner {
             collections,
@@ -1565,8 +1646,15 @@ fn reopen(
             coll: &mut coll.stats,
             global,
         };
-        let Some(bucket) = rehydrate(&found, uuid, key, env.layout, &coll.frozen, &mut stats)
-        else {
+        let Some(bucket) = rehydrate(
+            &found,
+            uuid,
+            key,
+            env.layout,
+            validator.as_ref(),
+            &mut coll.frozen,
+            &mut stats,
+        ) else {
             return Ok(None);
         };
         if coll.open.iter().any(|b| b.id == bucket.id) {
@@ -1723,6 +1811,112 @@ fn query_candidate(
     Ok(candidates.into_iter().next().map(|c| c.3))
 }
 
+/// A stored bucket's version is one there is a layout for, or the insert
+/// that would reopen the bucket fails (measured 8.2.11, 2026-12-29).
+fn check_version(bucket: &Document, target: &Target<'_>) -> Result<(), CommandError> {
+    let version = bucket
+        .get_document("control")
+        .ok()
+        .and_then(|c| c.get("version"));
+    let known = match version {
+        Some(Bson::Double(d)) => [1.0, 2.0, 3.0].contains(d),
+        Some(v) => matches!(crate::util::as_i64(v), Some(1..=3)),
+        None => false,
+    };
+    if known {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        6540602,
+        "Location6540602",
+        format!(
+            "time-series insert failed: {}.{} :: caused by :: Invalid bucket version",
+            target.db, target.coll
+        ),
+    ))
+}
+
+/// `compressBucket`: the columns of an uncompressed bucket, its measurements
+/// in the order of their times, or `None` when the columns do not line up.
+fn compress_bucket(bucket: &Document, layout: &Layout) -> Option<Document> {
+    let data = compress(bucket.get_document("data").ok()?, layout)?;
+    let Some(Bson::Binary(times)) = data.get(&layout.time) else {
+        return None;
+    };
+    let count = secantus_core::bsoncolumn::Values::new(&times.bytes)
+        .ok()?
+        .count();
+    let mut control = bucket.get_document("control").ok()?.clone();
+    control.insert("version", 2_i32);
+    control.remove("count");
+    control.insert("count", count as i32);
+    let mut out = Document::new();
+    for name in ["_id", "control"] {
+        if let Some(v) = bucket.get(name) {
+            out.insert(name, v.clone());
+        }
+    }
+    out.insert("control", control);
+    for (k, v) in bucket {
+        if !matches!(k.as_str(), "_id" | "control" | "data") {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out.insert("data", data);
+    Some(out)
+}
+
+/// The columns of [`compress_bucket`], the times first.
+fn compress(data: &Document, layout: &Layout) -> Option<Document> {
+    let rows = |v: &Bson| -> Option<Vec<(String, Bson)>> {
+        match v {
+            Bson::Document(d) => Some(d.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+            Bson::Array(a) => Some(
+                a.iter()
+                    .enumerate()
+                    .map(|(i, v)| (i.to_string(), v.clone()))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    };
+    let times = rows(data.get(&layout.time)?)?;
+    let mut order: Vec<usize> = (0..times.len()).collect();
+    order.sort_by(|a, b| secantus_core::order::cmp(&times[*a].1, &times[*b].1));
+    let mut out = Document::new();
+    let columns = data
+        .iter()
+        .filter(|(name, _)| **name == layout.time)
+        .chain(data.iter().filter(|(name, _)| **name != layout.time));
+    for (name, column) in columns {
+        let mut values = rows(column)?.into_iter().peekable();
+        let by_row: Vec<Option<Bson>> = times
+            .iter()
+            .map(|(row, _)| values.next_if(|(k, _)| k == row).map(|(_, v)| v))
+            .collect();
+        if values.next().is_some() {
+            return None;
+        }
+        let mut builder = ColumnBuilder::new();
+        for i in &order {
+            let element = by_row[*i].as_ref().map(element_bytes).transpose().ok()?;
+            builder.append(
+                element
+                    .as_ref()
+                    .map(|(ty, value)| Element { ty: *ty, value }),
+            );
+        }
+        out.insert(
+            name.clone(),
+            Bson::Binary(Binary {
+                subtype: BinarySubtype::Column,
+                bytes: builder.finalize(),
+            }),
+        );
+    }
+    Some(out)
+}
+
 /// `rehydrateBucket`: the in-memory bucket of a stored bucket document, or
 /// `None` when it cannot be reopened.
 fn rehydrate(
@@ -1730,7 +1924,8 @@ fn rehydrate(
     uuid: &[u8],
     key: &[u8],
     layout: &Layout,
-    frozen: &HashSet<ObjectId>,
+    validator: Option<&Document>,
+    frozen: &mut HashSet<ObjectId>,
     stats: &mut StatsRef<'_>,
 ) -> Option<Bucket> {
     let Some(Bson::ObjectId(id)) = doc.get("_id") else {
@@ -1746,10 +1941,28 @@ fn rehydrate(
         stats.inc(Stat::ReopenFailedMarkedFrozen);
         return None;
     }
-    let validator = crate::ts_buckets::validator(&layout.time);
-    if !secantus_core::query::matches(doc, &validator, &secantus_core::vars::Vars::new(), None)
-        .unwrap_or(true)
-    {
+    let bucket = rehydrate_checked(doc, *id, meta, uuid, key, layout, validator, stats);
+    if bucket.is_none() {
+        frozen.insert(*id);
+        stats.inc(Stat::Frozen);
+    }
+    bucket
+}
+
+/// [`rehydrate`] past the checks that leave the bucket as it was: one that
+/// fails from here on is not tried again.
+#[allow(clippy::too_many_arguments)]
+fn rehydrate_checked(
+    doc: &Document,
+    id: ObjectId,
+    meta: Option<Bson>,
+    uuid: &[u8],
+    key: &[u8],
+    layout: &Layout,
+    validator: Option<&Document>,
+    stats: &mut StatsRef<'_>,
+) -> Option<Bucket> {
+    if validator.is_some_and(|v| crate::crud::validation_failure(v, doc).is_some()) {
         stats.inc(Stat::ReopenFailedValidator);
         return None;
     }
@@ -1775,6 +1988,7 @@ fn rehydrate(
         stats.inc(Stat::ReopenFailedSchema);
         return None;
     }
+    let version = control.get("version").and_then(crate::util::as_i64);
     let data = doc.get_document("data").ok()?;
     let Some(Bson::Binary(time_column)) = data.get(&layout.time) else {
         stats.inc(Stat::ReopenFailedUncompressedTime);
@@ -1784,9 +1998,12 @@ fn rehydrate(
         stats.inc(Stat::ReopenFailedUncompressedTime);
         return None;
     }
-    let count = match secantus_core::bsoncolumn::decode(&time_column.bytes) {
-        Ok(values) => values.len() as u64,
-        Err(_) => {
+    let count = match secantus_core::bsoncolumn::Values::new(&time_column.bytes)
+        .and_then(|mut v| v.try_fold(0u64, |n, v| v.map(|_| n + 1)))
+    {
+        Ok(count) if count > 0 => count,
+        // A bucket of no measurements, which ends mongod's process.
+        _ => {
             stats.inc(Stat::ReopenFailedCompression);
             return None;
         }
@@ -1805,19 +2022,36 @@ fn rehydrate(
             stats.inc(Stat::ReopenFailedCompression);
             return None;
         }
-        let Ok(values) = secantus_core::bsoncolumn::decode(&b.bytes) else {
+        let mut builder = ColumnBuilder::new();
+        let mut last = None;
+        let mut len = 0_u64;
+        let read = secantus_core::bsoncolumn::Values::new(&b.bytes).and_then(|mut values| {
+            values.try_for_each(|value| {
+                let value = value?;
+                len += 1;
+                builder.append(value.as_ref().map(|v| Element {
+                    ty: v.ty,
+                    value: &v.value,
+                }));
+                if value.is_some() {
+                    last = value;
+                }
+                Ok(())
+            })
+        });
+        if read.is_err() {
             stats.inc(Stat::ReopenFailedCompression);
             return None;
-        };
-        let mut builder = ColumnBuilder::new();
-        for value in &values {
-            builder.append(value.as_ref().map(|v| Element {
-                ty: v.ty,
-                value: &v.value,
-            }));
+        }
+        // mongod reopens the bucket, finds the columns do not line up when it
+        // adds to them, and freezes it.
+        if len != count {
+            stats.inc(Stat::Reopened);
+            stats.inc(Stat::ReopenFailedMarkedFrozen);
+            return None;
         }
         if name == &layout.time {
-            last_time = values.iter().rev().flatten().next().and_then(|v| {
+            last_time = last.and_then(|v| {
                 (v.ty == 0x09 && v.value.len() == 8)
                     .then(|| i64::from_le_bytes(v.value[..8].try_into().expect("8 bytes")))
             });
@@ -1826,7 +2060,6 @@ fn rehydrate(
         columns.push((name.clone(), builder));
     }
     let size = crate::bsondoc::to_vec(doc).map_or(0, |b| b.len() as i32);
-    let version = control.get("version").and_then(crate::util::as_i64);
     // `generateMinMaxFromBucketDoc` and `generateSchemaFromBucketDoc`: the
     // control document's min then max, the meta field not among them.
     let mut bucket_mem = BucketMem::new(
@@ -1839,7 +2072,7 @@ fn rehydrate(
     bucket_mem.schema.update(min, None);
     bucket_mem.schema.update(max, None);
     Some(Bucket {
-        id: *id,
+        id,
         key: key.to_vec(),
         meta,
         min_time,
@@ -1851,11 +2084,14 @@ fn rehydrate(
         schema,
         rollover: Reason::None,
         kept_open_for_large: false,
-        sorted: version == Some(i64::from(SORTED_VERSION)),
+        sorted: version != Some(i64::from(UNSORTED_VERSION)),
         columns,
         column_bytes,
         measurements_in_columns: count,
         last_time,
+        not_closed: control.contains_key("closed").then(|| {
+            control.keys().position(|k| k == "closed") < control.keys().position(|k| k == "count")
+        }),
         min: min.clone(),
         max: max.clone(),
         staged: Vec::new(),
@@ -1894,6 +2130,13 @@ fn insert_one(bucket: &mut Bucket, doc: &Document, layout: &Layout) -> Result<()
             ));
         }
         let (ty, value) = element_bytes(v)?;
+        if ty == secantus_core::bsoncolumn::CODE_WITH_SCOPE {
+            return Err(CommandError::new(
+                364,
+                "InvalidBSONColumn",
+                secantus_core::bsoncolumn::NO_CODE_WITH_SCOPE,
+            ));
+        }
         let element = Some(Element { ty, value: &value });
         match bucket.columns.iter_mut().find(|(n, _)| n == name) {
             Some((_, builder)) => builder.append(element),
@@ -1954,15 +2197,19 @@ fn bucket_document(bucket: &Bucket) -> Result<Document, CommandError> {
     } else {
         UNSORTED_VERSION
     };
-    let mut doc = doc! {
-        "_id": bucket.id,
-        "control": {
-            "version": version,
-            "min": bucket.min.clone(),
-            "max": bucket.max.clone(),
-            "count": bucket.measurements_in_columns as i32,
-        },
+    let mut control = doc! {
+        "version": version,
+        "min": bucket.min.clone(),
+        "max": bucket.max.clone(),
     };
+    if bucket.not_closed == Some(true) {
+        control.insert("closed", false);
+    }
+    control.insert("count", bucket.measurements_in_columns as i32);
+    if bucket.not_closed == Some(false) {
+        control.insert("closed", false);
+    }
+    let mut doc = doc! {"_id": bucket.id, "control": control};
     if let Some(meta) = &bucket.meta {
         doc.insert("meta", meta.clone());
     }

@@ -1114,7 +1114,7 @@ fn op_matches(
             let Some(arr) = arg.as_array() else {
                 return Err(Fallback::mongo(2, "$in needs an array"));
             };
-            if let Some(hit) = in_set_lookup(arr, values, coll) {
+            if let Some(hit) = in_set_lookup(arr, values, coll, descend) {
                 return Ok(hit);
             }
             in_elements_ok(arr)?;
@@ -1129,7 +1129,7 @@ fn op_matches(
             let Some(arr) = arg.as_array() else {
                 return Err(Fallback::mongo(2, "$nin needs an array"));
             };
-            if let Some(hit) = in_set_lookup(arr, values, coll) {
+            if let Some(hit) = in_set_lookup(arr, values, coll, descend) {
                 return Ok(!hit);
             }
             in_elements_ok(arr)?;
@@ -1276,7 +1276,7 @@ fn plain_scalar(v: &Bson) -> bool {
 }
 
 /// A scan's hashed `$in` / `$nin` lists, by the list's address in its filter.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct InSets {
     sets: std::collections::HashMap<usize, std::collections::HashSet<Vec<u8>>>,
 }
@@ -1346,9 +1346,56 @@ impl Drop for InSetsGuard {
     }
 }
 
+/// A filter a plan keeps between documents, with its large `$in` / `$nin`
+/// lists hashed at the first of them. The lists are found by their address,
+/// so the two live and move together, the filter is never changed, and a copy
+/// hashes its own.
+#[derive(Debug, Default)]
+pub struct Matcher {
+    filter: Document,
+    sets: std::sync::OnceLock<InSets>,
+}
+
+impl From<Document> for Matcher {
+    fn from(filter: Document) -> Self {
+        Matcher {
+            filter,
+            sets: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl Clone for Matcher {
+    fn clone(&self) -> Self {
+        self.filter.clone().into()
+    }
+}
+
+impl std::ops::Deref for Matcher {
+    type Target = Document;
+
+    fn deref(&self) -> &Document {
+        &self.filter
+    }
+}
+
+impl Matcher {
+    /// [`matches_raw`] of this filter, with no collation.
+    pub fn matches_raw(&self, doc: &bson::RawDocument, vars: &Vars) -> R {
+        let sets = self.sets.get_or_init(|| InSets::prepare(&self.filter));
+        let _sets = InSetsGuard::install(sets);
+        matches_raw(doc, &self.filter, vars, None)
+    }
+}
+
 /// `Some(any value is in the list)` when the list was hashed and every value
 /// can be answered from the hash; `None` for the ordinary path.
-fn in_set_lookup(arr: &[Bson], values: &[Cand], coll: Option<&Collation>) -> Option<bool> {
+fn in_set_lookup(
+    arr: &[Bson],
+    values: &[Cand],
+    coll: Option<&Collation>,
+    descend: bool,
+) -> Option<bool> {
     if coll.is_some() {
         return None;
     }
@@ -1360,16 +1407,18 @@ fn in_set_lookup(arr: &[Bson], values: &[Cand], coll: Option<&Collation>) -> Opt
     // `InSets` outlives it (the guard borrows it for its whole life), and the
     // guard restores the previous pointer when it drops.
     let set = unsafe { &*sets }.sets.get(&(arr.as_ptr() as usize))?;
+    // The list holds plain scalars alone, which no array or document equals.
+    let holds = |v: &Bson| match v {
+        Bson::Array(_) | Bson::Document(_) => Some(false),
+        v if plain_scalar(v) => Some(set.contains(&crate::sortkey::encode_value(v, None).ok()?)),
+        _ => None,
+    };
     let mut hit = false;
     for c in values {
-        match c.value {
-            None => {}
-            Some(v) if plain_scalar(v) => {
-                if set.contains(&crate::sortkey::encode_value(v, None).ok()?) {
-                    hit = true;
-                }
-            }
-            Some(_) => return None,
+        let Some(v) = c.value else { continue };
+        hit |= holds(v)?;
+        for e in c.elements(descend).into_iter().flatten() {
+            hit |= holds(e)?;
         }
     }
     Some(hit)
@@ -3830,10 +3879,30 @@ mod in_set_tests {
         values.push(Bson::Double(1.5));
         values.push(Bson::Double(1e40));
         let empty = Document::new();
-        for op in ["$in", "$nin"] {
-            let filter = doc! { "a": { op: list.clone() } };
+        // What no plain scalar equals, and what an array reaches of it.
+        for v in [
+            doc! { "v": { "x": 3 } },
+            doc! { "v": [[3]] },
+            doc! { "v": [{ "x": 3 }, 99] },
+            doc! { "v": [{ "x": 3 }, 3] },
+            doc! { "v": [null, 99] },
+            doc! { "v": [[99], "x"] },
+            doc! { "v": [{ "0": 3 }] },
+        ] {
+            values.push(v.get("v").unwrap().clone());
+        }
+        for (op, path) in [
+            ("$in", "a"),
+            ("$nin", "a"),
+            ("$in", "a.0"),
+            ("$nin", "a.0"),
+            ("$in", "a.x"),
+            ("$nin", "a.x"),
+        ] {
+            let filter = doc! { path: { op: list.clone() } };
             let sets = InSets::prepare(&filter);
             assert!(!sets.is_empty());
+            let owned = Matcher::from(filter.clone());
             let mut docs: Vec<Document> = values.iter().map(|v| doc! { "a": v.clone() }).collect();
             docs.push(doc! { "b": 1 });
             for d in &docs {
@@ -3842,7 +3911,12 @@ mod in_set_tests {
                     let _g = InSetsGuard::install(&sets);
                     matches(d, &filter, &Vars::from(&empty), None).unwrap()
                 };
-                assert_eq!(plain, hashed, "{op} over {d:?}");
+                assert_eq!(plain, hashed, "{op} at {path} over {d:?}");
+                let raw = bson::RawDocumentBuf::from_document(d).unwrap();
+                for m in [&owned, &owned.clone()] {
+                    let kept = m.matches_raw(&raw, &Vars::from(&empty)).unwrap();
+                    assert_eq!(plain, kept, "{op} at {path} over raw {d:?}");
+                }
             }
         }
     }

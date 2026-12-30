@@ -35,15 +35,6 @@ pub fn repl_set_get_rbid(_doc: &Document, _ctx: &mut CommandContext) -> HandlerR
     Ok(doc! {"rbid": 1_i32, "ok": 1.0})
 }
 
-/// `replSetFreeze`: a primary cannot be frozen.
-pub fn repl_set_freeze(_doc: &Document, _ctx: &mut CommandContext) -> HandlerResult {
-    Err(CommandError::new(
-        95,
-        "NotSecondary",
-        "Cannot freeze node when primary or running for election, state: Primary",
-    ))
-}
-
 /// `replSetMaintenance`: a primary cannot enter maintenance mode.
 pub fn repl_set_maintenance(_doc: &Document, _ctx: &mut CommandContext) -> HandlerResult {
     Err(CommandError::new(
@@ -82,7 +73,7 @@ pub fn release_memory(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
             ))
         }
     };
-    let mut released = Vec::new();
+    let mut live = Vec::new();
     let mut not_found = Vec::new();
     for (i, id) in ids.iter().enumerate() {
         let Bson::Int64(id) = id else {
@@ -92,18 +83,47 @@ pub fn release_memory(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
                 "long",
             ));
         };
-        let live = ctx.cursors.as_ref().is_some_and(|c| c.owner(*id).is_some());
-        if live {
-            released.push(Bson::Int64(*id));
-        } else {
-            not_found.push(Bson::Int64(*id));
+        let found = ctx
+            .cursors
+            .as_ref()
+            .and_then(|c| Some((c.owner(*id)?, c.namespace_of(*id)?)));
+        match found {
+            Some((owner, namespace)) => live.push((*id, owner, namespace)),
+            None => not_found.push(Bson::Int64(*id)),
+        }
+    }
+    // `releaseMemoryAnyCursor` on the cluster or on the cursor's namespace,
+    // whoever opened it: no built-in role but `__system` has it, so mongod
+    // 8.2.11 refuses even `root` its own cursor (measured 2026-12-29).
+    if let Some(az) = crate::rbac::enforced(ctx)? {
+        const ANY: [&str; 1] = ["releaseMemoryAnyCursor"];
+        let allowed = az.is_authorized(&crate::privileges::Resource::Cluster, &ANY)
+            || live.iter().all(|(_, _, namespace)| {
+                crate::authz_pipeline::namespace(namespace)
+                    .is_some_and(|target| az.is_authorized(&target, &ANY))
+            });
+        if !allowed {
+            return Err(crate::authz::unauthorized(&ctx.db_name, doc));
+        }
+    }
+    let used = crate::session::request_key(doc, ctx);
+    let mut released = Vec::new();
+    let mut with_errors = Vec::new();
+    for (id, owner, _) in &live {
+        let opened_in = owner.as_ref().map(|o| &o.lsid);
+        match crate::session::session_privilege_problem(opened_in, used.as_ref(), ctx) {
+            Some(e) => with_errors.push(Bson::Document(doc! {
+                "cursorId": *id,
+                "status": { "code": e.code, "codeName": &e.code_name, "errmsg": &e.errmsg },
+            })),
+            None => released.push(Bson::Int64(*id)),
         }
     }
     Ok(doc! {
         "cursorsReleased": released,
         "cursorsNotFound": not_found,
         "cursorsCurrentlyPinned": [],
-        "cursorsWithErrors": [],
+        "cursorsWithErrors": with_errors,
         "ok": 1.0,
     })
 }
@@ -260,7 +280,7 @@ const MD5_FAILED: i32 = 12220700;
 /// mongod's `BSONElement::numberInt`: a number saturated at the int32 range
 /// (a double truncated, a decimal rounded half to even, NaN as 0), anything
 /// else 0.
-fn number_int(v: &Bson) -> i32 {
+pub(crate) fn number_int(v: &Bson) -> i32 {
     let clamp = |n: i64| n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     match v {
         Bson::Int32(n) => *n,

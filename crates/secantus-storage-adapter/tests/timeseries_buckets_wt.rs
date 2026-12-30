@@ -193,7 +193,7 @@ fn the_buckets_are_listed() {
     });
 }
 
-/// A document that is not a bucket is refused by the bucket schema, and
+/// A document that is not a bucket is refused as one, and
 /// dropping the buckets drops the collection.
 #[test]
 fn the_buckets_take_no_document_by_hand() {
@@ -207,15 +207,16 @@ fn the_buckets_take_no_document_by_hand() {
             .as_document()
             .unwrap();
         assert_eq!(error.get_i32("code").ok(), Some(121), "{reply}");
-        let info = error.get_document("errInfo").unwrap();
-        assert_eq!(info.get_i32("failingDocumentId").ok(), Some(1));
+        // mongod 8.2.12 reads the document as a bucket before it checks the
+        // schema 8.2.11 refused it by (measured 2026-12-29).
         assert_eq!(
-            info.get_document("details")
-                .unwrap()
-                .get_str("operatorName")
-                .ok(),
-            Some("$jsonSchema")
+            error.get_str("errmsg").ok(),
+            Some(
+                "Location13111: Bucket _id: 000000000000000000000000 :: caused by :: \
+                 wrong type for field (_id) int != objectId"
+            )
         );
+        assert_eq!(error.get_document("errInfo").unwrap(), &doc! {"_id": 1});
         let count = dispatch(&doc! {"count": "w"}, c);
         assert_eq!(count.get_i32("n").ok(), Some(4));
         let dropped = dispatch(&doc! {"drop": "system.buckets.w"}, c);

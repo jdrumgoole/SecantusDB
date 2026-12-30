@@ -1,19 +1,23 @@
-"""Extract mongod's built-in time-zone database for the Rust MongoDB server.
+"""Extract timelib's time-zone database for the Rust MongoDB server.
 
 mongod does not read the system's zoneinfo: it compiles in timelib's
 `timezonedb.h`, a generated C file holding every zone as TZif data with
 timelib's own preamble. The Rust server answers time-zone questions from the
-SAME data (RM-249; decided by Joe, 2026-10-22), so this script copies it out of
-mongod's source at a release tag, byte for byte:
+SAME data (RM-249; decided by Joe, 2026-10-22). This script takes it from
+timelib's own repository (https://github.com/derickr/timelib) at a release tag,
+byte for byte:
 
     crates/secantus-core/tzdata/timezonedb.bin   the zone data, as compiled
     crates/secantus-core/tzdata/timezonedb.idx   "<version>" then one
                                                  "<name>\\t<offset>" per zone
 
-Only the "fat" half of the header is taken: mongod's Bazel build does not
-define TIMELIB_SUPPORT_SLIM_FILE.
+Only the "fat" half of the header is taken, the one timelib compiles when
+TIMELIB_SUPPORT_SLIM_FILE is not defined.
 
-    python tools/timezonedb_extract.py --ref r8.2.11
+timelib 2022.13 carries timezonedb "2024.2", the version mongod 8.2.11 answers
+from. `tools/probes/time_zones.py` checks the zones against a live mongod.
+
+    python tools/timezonedb_extract.py --ref 2022.13 --check
     python tools/timezonedb_extract.py --header path/to/timezonedb.h --check
 """
 
@@ -25,7 +29,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-URL = "https://raw.githubusercontent.com/mongodb/mongo/{ref}/src/third_party/timelib/dist/zones/timezonedb.h"
+URL = "https://raw.githubusercontent.com/derickr/timelib/{ref}/timezonedb.h"
 OUT = Path(__file__).resolve().parent.parent / "crates" / "secantus-core" / "tzdata"
 
 
@@ -54,7 +58,7 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     src = ap.add_mutually_exclusive_group(required=True)
-    src.add_argument("--ref", help="a mongodb/mongo git ref, e.g. r8.2.11")
+    src.add_argument("--ref", help="a timelib release tag, e.g. 2022.13")
     src.add_argument("--header", type=Path, help="a local timezonedb.h")
     ap.add_argument(
         "--check", action="store_true", help="compare with the committed files; write nothing"

@@ -418,3 +418,79 @@ fn a_no_colon_time_is_ten_seconds_early() {
         Ok(at(2026, 1, 1, 10, 30, 15))
     );
 }
+
+/// Arithmetic on numbers near the int64 limits wraps, as mongod's build of
+/// timelib does, and never panics (#1784).
+#[test]
+fn numbers_at_the_limits_do_not_panic() {
+    let numbers = [
+        "9223372036854775807",
+        "-9223372036854775808",
+        "-9223372036854775807",
+        "4611686018427387904",
+        "153722867280912930",
+        "99999999999999",
+        "1317624576693539401",
+        "-1317624576693539401",
+        "2147483648",
+    ];
+    let shapes = [
+        "@N",
+        "@N +1 second",
+        "@N @N",
+        "@N N seconds",
+        "@N.999999",
+        "@N -N seconds",
+        "N seconds",
+        "N minutes",
+        "N hours",
+        "N days",
+        "N weeks",
+        "N fortnights",
+        "N months",
+        "N years",
+        "N weekdays",
+        "N monday",
+        "N usec",
+        "N sat ago",
+        "2020-01-01 N days",
+        "2020-01-01 N months N years",
+        "2020-01-01 N weekdays ago",
+        "first day of N months",
+        "last sat of N months",
+        "2020-01-01 N hours N minutes N seconds",
+        "monday N weeks",
+        "@N first monday of N year",
+        "@N last day of",
+        "@N N weekdays",
+        "N seconds @N",
+        "N sat @N",
+        "N seconds @N N seconds",
+        "N days @N.5",
+        "N usec @N.999999",
+        "@N.999999 N usec",
+        "N months @N.5 N years",
+        "N days N hours @N",
+        "N years N months N days",
+    ];
+    let mut failed = Vec::new();
+    for shape in shapes {
+        for n in numbers {
+            for text in [
+                shape.replace('N', n),
+                shape.replacen('N', n, 1).replace('N', "1"),
+            ] {
+                let ran = std::panic::catch_unwind(|| {
+                    if let Ok(mut t) = mongo_parse(&text) {
+                        update_ts(&mut t);
+                        let _ = millis(&t);
+                    }
+                });
+                if ran.is_err() {
+                    failed.push(text);
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

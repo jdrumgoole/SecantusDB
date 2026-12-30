@@ -936,7 +936,9 @@ fn consult<'a>(
     }
     let catalog = ask_catalog(storage, ask)?;
     let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
-    let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    let implied = super::plan::answered_once(|partial: &Document| {
+        storage.query_implies_partial(ask.filter, partial)
+    });
     let query = |trial| Query {
         canonical: &canonical,
         sort: ask.sort,
@@ -1106,7 +1108,9 @@ impl plan::CacheHook for ReadCache<'_> {
             subplanner: branch,
         };
         let filter = if top { self.ask.filter } else { q.canonical };
-        let implies = |partial: &Document| self.storage.query_implies_partial(filter, partial);
+        let implies = super::plan::answered_once(|partial: &Document| {
+            self.storage.query_implies_partial(filter, partial)
+        });
         let ix = super::cache_key::Indexability {
             catalog: &self.catalog,
             collation: q.collation,
@@ -1332,7 +1336,9 @@ pub(crate) fn through_cache(
     }
     let catalog = ask_catalog(storage, ask)?;
     let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
-    let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    let implied = super::plan::answered_once(|partial: &Document| {
+        storage.query_implies_partial(ask.filter, partial)
+    });
     let query = Query {
         canonical: &canonical,
         sort: ask.sort,
@@ -1542,7 +1548,9 @@ fn planned_stream(
     }
     let catalog = ask_catalog(storage, ask)?;
     let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
-    let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    let implied = super::plan::answered_once(|partial: &Document| {
+        storage.query_implies_partial(ask.filter, partial)
+    });
     let Ok(hint) = resolve_hint(ask.hint, &catalog) else {
         return Ok(None);
     };
@@ -1966,7 +1974,9 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
 
     let catalog = ask_catalog(storage, ask)?;
     let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
-    let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    let implied = super::plan::answered_once(|partial: &Document| {
+        storage.query_implies_partial(ask.filter, partial)
+    });
     let hint = match resolve_hint(ask.hint, &catalog) {
         Ok(h) => h,
         // The store took the hint and the planner does not know it: read as
@@ -2312,7 +2322,9 @@ fn untried_plan(storage: &dyn Storage, ask: &Ask) -> Option<Node> {
         return None;
     }
     let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
-    let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    let implied = super::plan::answered_once(|partial: &Document| {
+        storage.query_implies_partial(ask.filter, partial)
+    });
     let hint = resolve_hint(ask.hint, &catalog).ok()?;
     let query = Query {
         canonical: &canonical,
@@ -2688,7 +2700,9 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
         return None;
     }
     let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
-    let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    let implied = super::plan::answered_once(|partial: &Document| {
+        storage.query_implies_partial(ask.filter, partial)
+    });
     let Ok(hint) = resolve_hint(ask.hint, &catalog) else {
         return None;
     };
@@ -3303,7 +3317,9 @@ fn counted_tried(
         })];
     }
     let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
-    let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    let implied = super::plan::answered_once(|partial: &Document| {
+        storage.query_implies_partial(ask.filter, partial)
+    });
     let Ok(hint) = resolve_hint(ask.hint, &catalog) else {
         return Ok(None);
     };
@@ -4249,7 +4265,9 @@ fn hinted_near_scans_whole_index(
 ) -> Result<bool, StorageError> {
     let catalog = crate::explain::catalog_of_collection(storage, ask.db, ask.coll)?;
     let canonical = crate::explain::parsed_query(ask.filter);
-    let implies = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    let implies = super::plan::answered_once(|partial: &Document| {
+        storage.query_implies_partial(ask.filter, partial)
+    });
     Ok(crate::explain::near_refusal(
         &canonical,
         &near.field,

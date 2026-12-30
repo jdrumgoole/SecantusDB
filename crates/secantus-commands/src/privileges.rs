@@ -227,7 +227,9 @@ fn table_for(db: &str) -> RoleTable {
 /// Whether `role` is a built-in role of `db`: every database has `read`,
 /// `readWrite` and the other five, `admin` alone has `root` and the rest.
 pub(crate) fn builtin_exists(role: &str, db: &str) -> bool {
-    table_for(db).iter().any(|(name, _)| *name == role)
+    // A name no database can have has none (measured 8.2.12, 2026-12-29).
+    let possible = !db.is_empty() && !db.contains(['/', '\\', '.', ' ', '"', '\0']);
+    possible && table_for(db).iter().any(|(name, _)| *name == role)
 }
 
 /// The built-in roles `db` has.
@@ -293,7 +295,10 @@ pub(crate) fn check_privileges_shape(
                     for (k, v) in res {
                         match (k.as_str(), v) {
                             (_, Bson::Null) => {}
-                            ("db" | "collection" | "system_buckets", Bson::String(_)) => {}
+                            ("db", Bson::String(db)) => {
+                                crate::ddl_checks::check_db_length_and_nul(db)?
+                            }
+                            ("collection" | "system_buckets", Bson::String(_)) => {}
                             ("db" | "collection" | "system_buckets", v) => {
                                 return Err(wrong_type(
                                     &format!("{path}.resource.{k}"),
@@ -397,6 +402,27 @@ fn parse_resource(res: &Document) -> Result<Resource, CommandError> {
             return Err(e);
         }
         return Ok(Resource::Cluster);
+    }
+    // mongod's `validCollectionName`, where no name at all is every one.
+    if let Some(name) = collection {
+        let no_collection = name.starts_with('.')
+            || name.contains('$')
+            || crate::nul_in_namespace("collection name", name).is_some();
+        if no_collection {
+            return Err(bad_value(format!(
+                "'{name}' is not a valid collection name"
+            )));
+        }
+    }
+    if let Some(e) = bucket.and_then(|b| crate::nul_in_namespace("collection name", b)) {
+        return Err(e);
+    }
+    if let Some(b) = bucket.filter(|b| b.starts_with('.')) {
+        return Err(CommandError::new(
+            73,
+            "InvalidNamespace",
+            format!("Collection names cannot start with '.': {b}"),
+        ));
     }
     if let Some(bucket) = bucket {
         if collection.is_some() {

@@ -38,7 +38,9 @@ pub(crate) fn scan_values(
         return Ok(None);
     }
     let canonical = parsed::parsed_query_under(ask.filter, ask.collation);
-    let implied = |partial: &Document| storage.query_implies_partial(ask.filter, partial);
+    let implied = super::plan::answered_once(|partial: &Document| {
+        storage.query_implies_partial(ask.filter, partial)
+    });
     let Ok(hint) = resolve_hint(ask.hint, &catalog) else {
         return Ok(None);
     };

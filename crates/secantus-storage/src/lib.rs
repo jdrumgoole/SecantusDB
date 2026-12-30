@@ -79,6 +79,7 @@ mod implication;
 mod index_build;
 mod ixkeys;
 mod kept_sizes;
+mod key_upgrade;
 mod lockfile;
 pub use lockfile::LockFileRecord;
 pub mod mdb_catalog;
@@ -2542,9 +2543,11 @@ fn id_key_of_blob(blob: &[u8]) -> Result<Vec<u8>> {
 }
 
 const IDX_TABLE: &str = "table:secantus_indexes";
-/// Ceiling on the number of keys one doc may contribute to a compound index
-/// when more than one indexed field is array-valued (the cartesian product).
-const MAX_COMPOUND_KEYS: usize = 10_000;
+/// mongod's `indexMaxNumGeneratedKeysPerDocument`: a document that would
+/// give a `2dsphere` index more keys is refused (201). A B-tree index has no
+/// limit (mongod 8.2.11 indexes a 200,000-element array). No key is ever
+/// dropped to stay under it.
+const MAX_GENERATED_KEYS: usize = 100_000;
 
 // The oplog is `local.oplog.rs`, one WiredTiger table in its own
 // `collection-<UUID>` ident, as mongod keeps it (phase 4b of
@@ -3094,7 +3097,7 @@ impl IndexDesc {
                 let values = if at == w.at {
                     None
                 } else {
-                    Some(index_field_values(doc, field, false).0)
+                    Some(secantus_core::index_keys::field_keys(doc, field, false).mongod)
                 };
                 keys = keys
                     .into_iter()
@@ -3196,23 +3199,13 @@ impl IndexDesc {
             paths[w.at] = arrays.into_iter().collect();
             return (makes, paths);
         }
-        for (field, parts) in self.key_spec.keys().zip(paths.iter_mut()) {
-            if self
-                .geo_sphere
-                .as_ref()
-                .is_some_and(|gs| gs.field == *field)
-            {
-                continue;
-            }
-            array_components(doc, field, parts);
-        }
+        paths = multikey_components(doc, &self.key_spec);
         if let Some(gs) = &self.geo_sphere {
             if gs.cell_count(doc) > 1 {
                 paths[gs.index.geo_at].push(gs.field.clone());
             }
-            return (paths.iter().any(|p| !p.is_empty()), paths);
         }
-        (doc_makes_multikey(doc, &self.key_spec), paths)
+        (paths.iter().any(|p| !p.is_empty()), paths)
     }
 }
 
@@ -3411,30 +3404,7 @@ fn geo_cells(index: &secantus_core::geoorder::GeoIndex, doc: &Document) -> Vec<B
 /// `path`, an array on the way or at its end contributing each of its
 /// elements (a nested array whole), distinct and in BSON order.
 fn extract_elements(doc: &Document, path: &str) -> Vec<Bson> {
-    fn walk(d: &Document, parts: &[&str], out: &mut Vec<Bson>) {
-        let Some(v) = d.get(parts[0]) else { return };
-        if parts.len() == 1 {
-            match v {
-                Bson::Array(items) => out.extend(items.iter().cloned()),
-                other => out.push(other.clone()),
-            }
-            return;
-        }
-        match v {
-            Bson::Document(inner) => walk(inner, &parts[1..], out),
-            Bson::Array(items) => {
-                for item in items {
-                    if let Bson::Document(inner) = item {
-                        walk(inner, &parts[1..], out);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let parts: Vec<&str> = path.split('.').collect();
-    let mut out = Vec::new();
-    walk(doc, &parts, &mut out);
+    let mut out = secantus_core::geoorder::elements_along_path(doc, path, true);
     out.sort_by(order::cmp);
     out.dedup_by(|a, b| order::cmp(a, b) == std::cmp::Ordering::Equal);
     out
@@ -3553,9 +3523,10 @@ impl GeoSphere {
     /// The keys `doc` holds in the index, each as one value per key field:
     /// the geo field's S2 cell ids (a point its leaf cell at the finest
     /// level, any other geometry its covering between the coarsest and the
-    /// finest) crossed with the other fields' values as any index keys them
-    /// (an array's elements, `undefined` for an empty one, a null for a
-    /// missing field). A document with no geo value holds no key.
+    /// finest) crossed with the other fields' values as `getS2Keys` takes
+    /// them: every value along the path, each on its own -- two fields under
+    /// one array ARE combined here, unlike a B-tree index -- and a null
+    /// where there is none. A document with no geo value holds no key.
     fn key_values(&self, doc: &Document) -> Vec<Vec<Bson>> {
         let cells = geo_cells(&self.index, doc);
         if cells.is_empty() {
@@ -3566,7 +3537,7 @@ impl GeoSphere {
             let values = if at == self.index.geo_at {
                 cells.clone()
             } else {
-                index_field_values(doc, field, false).0
+                Self::trailing_values(doc, field)
             };
             keys = keys
                 .into_iter()
@@ -3580,6 +3551,45 @@ impl GeoSphere {
                 .collect();
         }
         keys
+    }
+
+    /// The distinct values a field other than the geo one holds for `doc`.
+    fn trailing_values(doc: &Document, field: &str) -> Vec<Bson> {
+        let mut values: Vec<Bson> =
+            secantus_core::geoorder::extract_elements_along_path(doc, field, true, true)
+                .0
+                .into_iter()
+                .cloned()
+                .collect();
+        values.sort_by(order::cmp);
+        values.dedup_by(|a, b| order::cmp(a, b) == std::cmp::Ordering::Equal);
+        if values.is_empty() {
+            values.push(Bson::Null);
+        }
+        values
+    }
+
+    /// Why `doc` would give the index more keys than mongod generates for
+    /// one document.
+    fn too_many_keys(&self, doc: &Document) -> Option<String> {
+        // mongod counts as it expands each field, a document with no geo
+        // value among them (8.2.11: an array of 100,001 alone is refused).
+        let cells = geo_cells(&self.index, doc).len().max(1);
+        let count = self
+            .index
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at != self.index.geo_at)
+            .fold(cells, |n, (_, field)| {
+                n.saturating_mul(Self::trailing_values(doc, field).len())
+            });
+        (count > MAX_GENERATED_KEYS).then(|| {
+            format!(
+                "Insert of geo object exceeded maximum number of generated keys: {}",
+                secantus_core::query::bson_object_repr(doc)
+            )
+        })
     }
 
     /// How many cells the geo field holds for `doc`: more than one makes the
@@ -4793,19 +4803,6 @@ fn compound_join(parts: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// Candidate index values for `field` in `doc`, plus whether the field makes
-/// the index multikey: mongod's keys (`secantus_core::index_keys`: an array
-/// leaf's elements, `undefined` for an empty one, null for an element on the
-/// way that does not reach the leaf unless the index is `sparse`, null for a
-/// missing path), and nothing else: mongod's `validate` counts any other
-/// entry as an extra key (storage-model phase 7, which dropped the
-/// whole-array key this store also wrote; an equality on an array probes the
-/// array and its first element, as mongod's bounds do).
-fn index_field_values(doc: &Document, field: &str, sparse: bool) -> (Vec<Bson>, bool) {
-    let keys = secantus_core::index_keys::field_keys(doc, field, sparse);
-    (keys.mongod, keys.multikey)
-}
-
 /// `has_path` that descends into arrays — the sparse-index gate. A sparse index
 /// must cover `{"prices": [{"owner": x}]}` for the path `prices.owner`, which
 /// plain `has_path` reports as missing. Mirrors `storage._index_field_exists`.
@@ -5140,6 +5137,12 @@ fn geo_key_problem(doc: &Document, descs: &[IndexDesc], walk: bool) -> Option<(i
         if let Some(why) = hashed_array_problem(doc, &desc.key_spec) {
             return Some((16766, why));
         }
+        if let Some(why) = walk
+            .then(|| wildcard_array_problem(doc, &desc.key_spec))
+            .flatten()
+        {
+            return Some((7246301, why));
+        }
         if let Some(found) = walk
             .then(|| key_walk_problem(doc, &desc.key_spec))
             .flatten()
@@ -5154,6 +5157,9 @@ fn geo_key_problem(doc: &Document, descs: &[IndexDesc], walk: bool) -> Option<(i
                 secantus_core::geoshape::sphere_key_problem(&gs.field, get_path(doc, &gs.field));
             if let Some(why) = why {
                 return Some((16755, no_geo_keys(doc, &why)));
+            }
+            if let Some(why) = gs.too_many_keys(doc) {
+                return Some((201, why));
             }
         }
         if let Some(g) = &desc.geo_2d {
@@ -5181,6 +5187,21 @@ fn hashed_array_problem(doc: &Document, key_spec: &Document) -> Option<String> {
             format!("Error: hashed indexes do not currently support array values. Found array at path: {at}")
         })
     })
+}
+
+/// Why a compound wildcard index cannot hold `doc`: an array on the path of
+/// one of its other fields (mongod 8.2.11, 2026-12-29: `{a: [1]}` under
+/// `{a: 1, "w.$**": 1}` is 7246301).
+fn wildcard_array_problem(doc: &Document, key_spec: &Document) -> Option<String> {
+    let wild = |f: &str| f.contains("$**");
+    if !key_spec.keys().any(|f| wild(f)) {
+        return None;
+    }
+    key_spec
+        .keys()
+        .filter(|f| !wild(f))
+        .find(|f| secantus_core::index_keys::field_keys(doc, f, false).multikey)
+        .map(|f| format!("field {f} cannot be indexed as an array (multikey)"))
 }
 
 /// Why mongod's B-tree key generator cannot make the keys of `doc` for an
@@ -5250,8 +5271,6 @@ struct MultikeyPaths {
     paths: Vec<Vec<String>>,
 }
 
-/// Add to `out` the components of `path` at which `doc` holds an array:
-/// `a.b` over `{a: [{b: [1]}]}` gives `a` and `a.b`.
 /// The multikey paths an index's catalog row records (RM-055): per key
 /// field, the array prefixes any document has held there. mongod keeps them
 /// in its catalog and never shrinks them, so a path outlives the array that
@@ -5276,29 +5295,51 @@ fn stored_multikey_paths(opts: &Document, key_spec: &Document) -> Vec<Vec<String
         .collect()
 }
 
-fn array_components(doc: &Document, path: &str, out: &mut Vec<String>) {
-    fn in_doc(d: &Document, parts: &[&str], at: usize, out: &mut Vec<String>) {
-        if at == parts.len() {
-            return;
-        }
-        match d.get(parts[at]) {
-            Some(Bson::Array(items)) => {
-                let prefix = parts[..=at].join(".");
-                if !out.contains(&prefix) {
-                    out.push(prefix);
+/// Per field of `key_spec`, the array prefixes `doc` expands on its path:
+/// what it adds to mongod's `multikeyPaths`. A component read as a position
+/// in an array expands nothing. A `2dsphere` index's other fields are walked
+/// as `getS2Keys` walks them; its geo field is the caller's.
+fn multikey_components(doc: &Document, key_spec: &Document) -> Vec<Vec<String>> {
+    let fields: Vec<&str> = key_spec.keys().map(String::as_str).collect();
+    let is_geo = |v: &Bson| v.as_str() == Some("2dsphere");
+    let positions: Vec<BTreeSet<usize>> = if key_spec.values().any(is_geo) {
+        key_spec
+            .iter()
+            .map(|(field, v)| {
+                if is_geo(v) {
+                    BTreeSet::new()
+                } else {
+                    secantus_core::geoorder::extract_elements_along_path(doc, field, true, true).1
                 }
-                for item in items {
-                    if let Bson::Document(inner) = item {
-                        in_doc(inner, parts, at + 1, out);
-                    }
-                }
-            }
-            Some(Bson::Document(inner)) => in_doc(inner, parts, at + 1, out),
-            _ => {}
+            })
+            .collect()
+    } else {
+        match secantus_core::btree_keys(doc, &fields, false) {
+            Ok(keys) => keys.multikey,
+            // A document the generator refuses, held by an index all the
+            // same ([`combined_keys`]): each path on its own.
+            Err(_) => fields
+                .iter()
+                .map(|field| {
+                    secantus_core::btree_keys(doc, std::slice::from_ref(field), false)
+                        .ok()
+                        .and_then(|mut k| k.multikey.pop())
+                        .unwrap_or_default()
+                })
+                .collect(),
         }
-    }
-    let parts: Vec<&str> = path.split('.').collect();
-    in_doc(doc, &parts, 0, out);
+    };
+    fields
+        .iter()
+        .zip(positions)
+        .map(|(field, at)| {
+            let parts: Vec<&str> = field.split('.').collect();
+            at.into_iter()
+                .filter(|i| *i < parts.len())
+                .map(|i| parts[..=i].join("."))
+                .collect()
+        })
+        .collect()
 }
 
 /// Which index's entries the router read for the query in hand.
@@ -5900,45 +5941,17 @@ impl TakenSource {
     }
 }
 
+#[cfg(test)]
 fn doc_makes_multikey(doc: &Document, key_spec: &Document) -> bool {
-    key_spec.keys().any(|f| index_field_values(doc, f, false).1)
+    multikey_components(doc, key_spec)
+        .iter()
+        .any(|parts| !parts.is_empty())
 }
 
-/// How many keys mongod holds for `doc` in an index on `key_spec`: for each
-/// field, one per distinct value (an array's elements, or one for an empty
-/// array or a missing field, and a null for an element on the way that does
-/// not reach the leaf) (none on a sparse index), and their product across the fields. An index holds
-/// no whole-array entry: that is not one of mongod's keys.
-fn reference_key_count(
-    doc: &Document,
-    key_spec: &Document,
-    sparse: bool,
-    coll: Option<&Collation>,
-) -> i64 {
-    key_spec
-        .keys()
-        .map(|field| {
-            let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            let mut unencodable = 0i64;
-            for v in secantus_core::index_keys::field_keys(doc, field, sparse).mongod {
-                match enc_dir_c(&v, 1, coll) {
-                    Ok(key) => {
-                        seen.insert(key);
-                    }
-                    Err(_) => unencodable += 1,
-                }
-            }
-            (seen.len() as i64 + unencodable).max(1)
-        })
-        .product()
-}
-
-/// All byte-keys `doc` contributes to an index under `key_spec`. Scalars give
-/// one key; arrays give one key per (deduped) element and no whole-array key
-/// (mongod's keys); compound indexes take the cartesian product
-/// across each field's candidate values. A `sparse` index produces no keys only
-/// when the doc has NONE of the indexed fields (see `sparse_covers`). Missing
-/// fields otherwise encode as `null`. Mirrors `storage._index_key_variants`.
+/// All byte-keys `doc` contributes to an index under `key_spec`: mongod's
+/// (`BtreeKeyGenerator`, `secantus_core::btree_keys`). Fields that share an
+/// array are keyed element by element, never combined across elements.
+/// Mirrors `storage._index_key_variants`.
 #[cfg(test)]
 fn index_key_variants(doc: &Document, key_spec: &Document, sparse: bool) -> Result<Vec<Vec<u8>>> {
     index_key_variants_c(doc, key_spec, sparse, None)
@@ -5977,10 +5990,6 @@ fn index_key_values_c(
         return Ok(Vec::new());
     }
 
-    // Per-field candidate values (see `index_field_values`), deduped on their
-    // encoded bytes so a repeated array element doesn't inflate the compound
-    // cartesian product below.
-    let mut per_field: Vec<Vec<Bson>> = Vec::with_capacity(fields.len());
     if let Some(why) = hashed_array_problem(doc, key_spec) {
         return Err(StorageError::QueryError {
             code: 16766,
@@ -5988,78 +5997,55 @@ fn index_key_values_c(
             exec: false,
         });
     }
-    for ((f, d), spec) in fields.iter().zip(key_spec.values()) {
-        if secantus_core::hashed::is_hashed_spec(spec) {
-            // The key is the value's hash: a `NumberLong`, a missing field
-            // hashed as null.
-            per_field.push(vec![secantus_core::hashed::index_key(
-                get_path(doc, f),
-                coll,
-            )]);
-            continue;
+    let paths: Vec<&str> = fields.iter().map(|(f, _)| f.as_str()).collect();
+    // A hashed field's key is the value's hash: a `NumberLong`, a missing
+    // field hashed as null.
+    let hashed: Vec<Option<Bson>> = key_spec
+        .iter()
+        .map(|(f, spec)| {
+            secantus_core::hashed::is_hashed_spec(spec)
+                .then(|| secantus_core::hashed::index_key(get_path(doc, f), coll))
+        })
+        .collect();
+    let combined;
+    let tuples: Vec<Vec<&Bson>> = match secantus_core::btree_keys(doc, &paths, sparse) {
+        Ok(keys) => keys.keys,
+        // Two different arrays, which mongod's generator refuses: an index
+        // still holds a row the PostgreSQL server wrote, whose array columns
+        // are values, under every combination -- or the write is refused.
+        Err(_) => {
+            combined =
+                secantus_core::index_keys::combined_keys(doc, &paths, sparse, MAX_GENERATED_KEYS)
+                    .ok_or_else(|| StorageError::QueryError {
+                    code: 201,
+                    errmsg: format!(
+                        "Index on {paths:?} would need more than {MAX_GENERATED_KEYS} keys \
+                             for one row"
+                    ),
+                    exec: false,
+                })?;
+            combined.iter().map(|key| key.iter().collect()).collect()
         }
-        let (cands, _multikey) = index_field_values(doc, f, sparse);
-        if cands.len() == 1 {
-            per_field.push(cands);
-            continue;
-        }
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
-        let mut uniq: Vec<Bson> = Vec::new();
-        for cand in cands {
-            let eb = enc_dir_c(&cand, *d, coll)?;
-            if seen.insert(eb) {
-                uniq.push(cand);
-            }
-        }
-        per_field.push(uniq);
-    }
-
-    if fields.len() == 1 {
-        let d = fields[0].1;
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
-        let mut keys: Vec<(Vec<u8>, Vec<Bson>)> = Vec::new();
-        for val in &per_field[0] {
-            let kb = enc_dir_c(val, d, coll)?;
-            if seen.insert(kb.clone()) {
-                keys.push((kb, vec![val.clone()]));
-            }
-        }
-        return Ok(keys);
-    }
-
-    // Compound: cartesian product across the per-field candidate lists.
-    // Capped at MAX_COMPOUND_KEYS to avoid exponential blowup when multiple
-    // fields are array-valued (real mongod rejects compound multikey on >1
-    // array field; we accept it but bound the work).
-    let mut combos: Vec<Vec<&Bson>> = vec![Vec::new()];
-    for cand in &per_field {
-        let new_size = combos.len().saturating_mul(cand.len());
-        let mut next: Vec<Vec<&Bson>> = Vec::with_capacity(new_size.min(MAX_COMPOUND_KEYS + 1));
-        for combo in &combos {
-            for v in cand {
-                if next.len() >= MAX_COMPOUND_KEYS {
-                    break;
-                }
-                let mut c = combo.clone();
-                c.push(v);
-                next.push(c);
-            }
-            if next.len() >= MAX_COMPOUND_KEYS {
-                break;
-            }
-        }
-        combos = next;
-    }
+    };
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut keys: Vec<(Vec<u8>, Vec<Bson>)> = Vec::new();
-    for combo in &combos {
-        let mut parts: Vec<Vec<u8>> = Vec::with_capacity(fields.len());
-        for (i, (_f, d)) in fields.iter().enumerate() {
-            parts.push(enc_dir_c(combo[i], *d, coll)?);
-        }
-        let kb = compound_join(&parts);
+    for tuple in tuples {
+        let values: Vec<&Bson> = tuple
+            .into_iter()
+            .zip(&hashed)
+            .map(|(v, h)| h.as_ref().unwrap_or(v))
+            .collect();
+        let kb = if let [value] = values.as_slice() {
+            enc_dir_c(value, fields[0].1, coll)?
+        } else {
+            let mut parts: Vec<Vec<u8>> = Vec::with_capacity(fields.len());
+            for (value, (_f, d)) in values.iter().zip(&fields) {
+                parts.push(enc_dir_c(value, *d, coll)?);
+            }
+            compound_join(&parts)
+        };
         if seen.insert(kb.clone()) {
-            keys.push((kb, combo.iter().map(|v| (*v).clone()).collect()));
+            keys.push((kb, values.into_iter().cloned().collect()));
         }
     }
     Ok(keys)
@@ -6090,51 +6076,11 @@ fn conflict_key_value(
     kb: &[u8],
     coll: Option<&Collation>,
 ) -> Document {
-    let fields: Vec<(&String, i32)> = key_spec
-        .iter()
-        .map(|(k, v)| (k, direction_of(v).unwrap_or(1)))
-        .collect();
-    let per_field: Vec<Vec<Bson>> = fields
-        .iter()
-        .map(|(f, _)| index_field_values(doc, f, false).0)
-        .collect();
-    let combos = per_field.iter().try_fold(1usize, |acc, c| {
-        acc.checked_mul(c.len()).filter(|n| *n <= MAX_COMPOUND_KEYS)
-    });
-    if combos.is_some() {
-        let mut idx = vec![0usize; fields.len()];
-        'outer: loop {
-            let mut parts: Vec<Vec<u8>> = Vec::with_capacity(fields.len());
-            for (i, (_, d)) in fields.iter().enumerate() {
-                match enc_dir_c(&per_field[i][idx[i]], *d, coll) {
-                    Ok(b) => parts.push(b),
-                    Err(_) => break,
-                }
-            }
-            if parts.len() == fields.len() {
-                let cand = if fields.len() == 1 {
-                    parts.remove(0)
-                } else {
-                    compound_join(&parts)
-                };
-                if cand == kb {
-                    let mut out = Document::new();
-                    for (i, (f, _)) in fields.iter().enumerate() {
-                        out.insert((*f).clone(), per_field[i][idx[i]].clone());
-                    }
-                    return out;
-                }
-            }
-            // Odometer over the per-field candidate lists.
-            for i in (0..fields.len()).rev() {
-                idx[i] += 1;
-                if idx[i] < per_field[i].len() {
-                    continue 'outer;
-                }
-                idx[i] = 0;
-            }
-            break;
-        }
+    let found = index_key_values_c(doc, key_spec, false, coll)
+        .ok()
+        .and_then(|keys| keys.into_iter().find(|(key, _)| key == kb));
+    if let Some((_, values)) = found {
+        return key_spec.keys().cloned().zip(values).collect();
     }
     let mut out = Document::new();
     for f in key_spec.keys() {
@@ -10174,9 +10120,15 @@ impl Storage {
         // store's format and lay out a new one BEFORE WiredTiger opens it,
         // which would refuse an earlier layout's files with a bare EACCES;
         // and keep the log where mongod does, snappy-compressed.
-        let mongod_store = !in_memory
-            && store_format::prepare_store(std::path::Path::new(home), !new_store)?
-                == store_format::StoreKind::Mongod;
+        let kind = if in_memory {
+            None
+        } else {
+            let home = std::path::Path::new(home);
+            Some(store_format::prepare_store(home, !new_store)?)
+        };
+        let mongod_store = kind == Some(store_format::StoreKind::Mongod);
+        // A store of an earlier format, which may hold keys of it.
+        let rekey = kind == Some(store_format::StoreKind::Upgrade);
         let config = store_format::mongod_log_config(config);
         let config = config.as_str();
         let wt_started = Instant::now();
@@ -10571,6 +10523,12 @@ impl Storage {
         for ident in &unbuilt_graphs {
             storage.begin_vector_side(ident, None);
         }
+        // Before the oplog is replayed onto the indexes, and before anything
+        // is served (`key_upgrade`).
+        if rekey {
+            storage.refuse_earlier_sql_tables()?;
+            storage.upgrade_index_keys()?;
+        }
         if storage.data_nonlogged {
             // Crash recovery: the data tables rolled back to the last stable
             // checkpoint; the (WAL-logged) oplog has everything. Replay the
@@ -10618,6 +10576,14 @@ impl Storage {
         storage.restart_index_builds()?;
         // A store mongod made is one of this format once it has opened.
         if mongod_store {
+            store_format::mark_opened(std::path::Path::new(home))?;
+        }
+        // The re-keyed entries are on disk before the store says it has
+        // them: a crash before the format file is replaced runs it again.
+        if rekey {
+            // One only the oplog had is there now.
+            storage.refuse_earlier_sql_tables()?;
+            storage.checkpoint_now()?;
             store_format::mark_opened(std::path::Path::new(home))?;
         }
         storage.open_record.open = engine_started.elapsed();
@@ -19145,6 +19111,19 @@ impl Storage {
     /// `local.oplog.rs` reports the synthetic capped shape mongod uses. The
     /// stored `uuid` stays a BSON Binary (the command layer decodes it). Mirrors
     /// `storage.get_collection_options`.
+    /// What keeps `doc` out of `coll`, when that is a time-series
+    /// collection's buckets.
+    fn bucket_key_problem(&self, db: &str, coll: &str, doc: &Document) -> Option<(i32, String)> {
+        let base = coll.strip_prefix("system.buckets.")?;
+        let options = self.get_collection_options(db, base).ok()?;
+        let time = options
+            .get_document("timeseries")
+            .ok()?
+            .get_str("timeField")
+            .ok()?;
+        secantus_core::buckets::key_problem(doc, time).map(|(code, why)| (code, why.to_string()))
+    }
+
     pub fn get_collection_options(&self, db: &str, coll: &str) -> Result<Document> {
         if self.enable_oplog && db == "local" && coll == "oplog.rs" {
             let mut o = Document::new();
@@ -20314,6 +20293,9 @@ impl Storage {
                 {
                     return Err(scan_stopped(scanned, 16755, &no_geo_keys(&d, &why)));
                 }
+                if let Some(why) = gs.too_many_keys(&d) {
+                    return Err(scan_stopped(scanned, 201, &why));
+                }
                 for values in gs.key_values(&d) {
                     out.push(shape.entry(&values, &rid)?);
                 }
@@ -20321,11 +20303,12 @@ impl Storage {
                     multikey = true;
                     sphere_paths[gs.index.geo_at].push(gs.field.clone());
                 }
-                for (at, field) in key_spec.keys().enumerate() {
-                    if at != gs.index.geo_at {
-                        array_components(&d, field, &mut sphere_paths[at]);
-                        multikey |= !sphere_paths[at].is_empty();
-                    }
+                for (parts, add) in sphere_paths
+                    .iter_mut()
+                    .zip(multikey_components(&d, key_spec))
+                {
+                    parts.extend(add);
+                    multikey |= !parts.is_empty();
                 }
             }
             if multikey {
@@ -20421,6 +20404,13 @@ impl Storage {
                         continue;
                     }
                 }
+                if let Some(why) = self
+                    .mongod_keys()
+                    .then(|| wildcard_array_problem(&d, key_spec))
+                    .flatten()
+                {
+                    return Err(scan_stopped(scanned, 7246301, &why));
+                }
                 if let Some((code, why)) = self
                     .mongod_keys()
                     .then(|| key_walk_problem(&d, key_spec))
@@ -20428,13 +20418,15 @@ impl Storage {
                 {
                     return Err(scan_stopped(scanned, code, &why));
                 }
-                if doc_makes_multikey(&d, key_spec) {
-                    multikey = true;
-                    // The array components the catalog's `multikeyPaths`
-                    // records, as a write that makes the index multikey
-                    // records them (`maybe_mark_multikey`).
-                    for (field, parts) in key_spec.keys().zip(paths.iter_mut()) {
-                        array_components(&d, field, parts);
+                // The array components the catalog's `multikeyPaths` records,
+                // as a write that makes the index multikey records them
+                // (`maybe_mark_multikey`).
+                for (parts, add) in paths.iter_mut().zip(multikey_components(&d, key_spec)) {
+                    for path in add {
+                        multikey = true;
+                        if !parts.contains(&path) {
+                            parts.push(path);
+                        }
                     }
                 }
                 for (kb, values) in with_bindata_order(build_order, || {
@@ -22740,13 +22732,9 @@ impl Storage {
         Ok((additions, removals))
     }
 
-    /// The keys mongod holds for `doc` in the index `desc`, as a set: each
-    /// field's distinct keys (an array's elements, `undefined` for an empty
-    /// one, a null for a missing field or an element that does not reach the
-    /// leaf) and their product across the fields, none when the document is
-    /// outside a partial index or holds none of a sparse index's fields. An
-    /// index holds no whole-array key, which is not one of mongod's. A
-    /// geo index: its entries.
+    /// The keys mongod holds for `doc` in the index `desc`, as a set
+    /// ([`index_key_values_c`]), none when the document is outside a partial
+    /// index. A geo or wildcard index: its entries.
     fn reference_keys(&self, doc: &Document, desc: &IndexDesc) -> Result<HashSet<Vec<u8>>> {
         if desc.geo_2d.is_some()
             || desc.geo_sphere.is_some()
@@ -22767,39 +22755,11 @@ impl Storage {
         if !self.doc_in_partial(doc, desc)? {
             return Ok(HashSet::new());
         }
-        if desc.sparse && !sparse_covers(doc, &desc.key_spec) {
-            return Ok(HashSet::new());
-        }
-        let mut combos: Vec<Vec<u8>> = vec![Vec::new()];
-        for (field, dir) in desc.key_spec.iter() {
-            let dir = direction_of(dir).unwrap_or(1);
-            let mut values: Vec<Vec<u8>> = Vec::new();
-            for v in secantus_core::index_keys::field_keys(doc, field, desc.sparse).mongod {
-                let key = with_bindata_order(desc.key_order, || {
-                    enc_dir_c(&v, dir, desc.collation.as_ref())
-                })?;
-                if !values.contains(&key) {
-                    values.push(key);
-                }
-            }
-            if values.is_empty() {
-                values.push(Vec::new());
-            }
-            let mut next = Vec::with_capacity(combos.len() * values.len());
-            for combo in &combos {
-                for v in &values {
-                    if next.len() >= MAX_COMPOUND_KEYS {
-                        break;
-                    }
-                    let mut key = combo.clone();
-                    key.extend_from_slice(&(v.len() as u32).to_be_bytes());
-                    key.extend_from_slice(v);
-                    next.push(key);
-                }
-            }
-            combos = next;
-        }
-        Ok(combos.into_iter().collect())
+        Ok(desc
+            .key_values(doc, desc.sparse)?
+            .into_iter()
+            .map(|(kb, _)| kb)
+            .collect())
     }
 
     /// Count the index keys a write inserted and deleted, as mongod's
@@ -23499,6 +23459,10 @@ impl Storage {
             .collect();
         let mut expected: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
         let mut keys: HashMap<String, i64> = HashMap::new();
+        // A unique index's values, to the record that has each, and the
+        // first pair of records that share one.
+        let mut owners: HashMap<(&str, Vec<u8>), RecordId> = HashMap::new();
+        let mut duplicates: HashMap<&str, String> = HashMap::new();
         let mut ids: HashSet<RecordId> = HashSet::new();
         let (mut records, mut undecodable, mut id_missing) = (0i64, 0i64, 0i64);
         let mut corrupt: Vec<Bson> = Vec::new();
@@ -23535,25 +23499,44 @@ impl Storage {
             }
             for desc in descs.iter().filter(|d| d.vector.is_none()) {
                 let packed = self.packed_entry_keys(&doc, desc, &recordid)?;
-                let held = if desc.geo_2d.is_some()
-                    || desc.geo_sphere.is_some()
-                    || desc.wildcard.is_some()
-                    || desc.text.is_some()
-                {
-                    packed.iter().filter(|e| !is_metadata_entry(e)).count() as i64
-                } else if packed.is_empty() {
-                    0
-                } else {
-                    with_bindata_order(desc.key_order, || {
-                        reference_key_count(
-                            &doc,
-                            &desc.key_spec,
-                            desc.sparse,
-                            desc.collation.as_ref(),
-                        )
-                    })
-                };
+                // The distinct keys the document gives the index.
+                let held = packed
+                    .iter()
+                    .filter(|e| !is_metadata_entry(e))
+                    .map(|e| &e.key)
+                    .collect::<HashSet<_>>()
+                    .len() as i64;
                 *keys.entry(desc.name.clone()).or_default() += held;
+                if desc.unique
+                    && desc.geo_sphere.is_none()
+                    && desc.text.is_none()
+                    && self.doc_in_partial(&doc, desc)?
+                {
+                    let shape = desc.shape();
+                    for (_, values) in desc.key_values(&doc, desc.sparse)? {
+                        let value = shape.exact(&values)?;
+                        let other = owners
+                            .entry((&desc.name, value))
+                            .or_insert_with(|| recordid.clone());
+                        if *other != recordid {
+                            // mongod's wording (measured 8.2.11).
+                            let key: Vec<String> = values
+                                .iter()
+                                .map(|v| format!(": {}", secantus_core::query::bson_value_repr(v)))
+                                .collect();
+                            duplicates.entry(&desc.name).or_insert_with(|| {
+                                format!(
+                                    "Unique index '{}' has duplicate key: {{ {} }}, first record: \
+                                     RecordId({}), second record: RecordId({})",
+                                    desc.name,
+                                    key.join(", "),
+                                    other.as_long().unwrap_or(0),
+                                    recordid.as_long().unwrap_or(0)
+                                )
+                            });
+                        }
+                    }
+                }
                 expected.entry(desc.name.clone()).or_default().extend(
                     packed
                         .into_iter()
@@ -23601,12 +23584,16 @@ impl Storage {
         for desc in &descs {
             let want = expected.get(&desc.name).unwrap_or(&empty);
             let have = actual.remove(&desc.name).unwrap_or_default();
-            indexes.push(Bson::Document(bson::doc! {
+            let mut index = bson::doc! {
                 "name": desc.name.clone(),
                 "keys": keys.get(&desc.name).copied().unwrap_or(0),
                 "missing": want.difference(&have).count() as i64,
                 "extra": have.difference(want).count() as i64,
-            }));
+            };
+            if let Some(why) = duplicates.remove(desc.name.as_str()) {
+                index.insert("duplicate", why);
+            }
+            indexes.push(Bson::Document(index));
         }
         // Entries filed under a name no index has.
         let mut orphaned: Vec<(String, HashSet<Vec<u8>>)> = actual.into_iter().collect();
@@ -25901,8 +25888,12 @@ impl Storage {
                 }
                 continue;
             }
-            for (field, parts) in key_spec.keys().zip(found.iter_mut()) {
-                array_components(&d, field, parts);
+            for (parts, add) in found.iter_mut().zip(multikey_components(&d, key_spec)) {
+                for path in add {
+                    if !parts.contains(&path) {
+                        parts.push(path);
+                    }
+                }
             }
         }
         let mut cache = self
@@ -27218,6 +27209,13 @@ impl Storage {
                         }
                     }
                     let id = new.get("_id").cloned().unwrap();
+                    if let Some((code, errmsg)) = self.bucket_key_problem(db, coll, &new) {
+                        return Err(StorageError::QueryError {
+                            code,
+                            errmsg,
+                            exec: true,
+                        });
+                    }
                     if let Some((code, errmsg)) = geo_key_problem(&new, &descs, self.mongod_keys())
                     {
                         return Err(StorageError::QueryError {
@@ -30167,6 +30165,51 @@ impl Storage {
 
     // --- compound-index routing (Phase 4 sub-phase 2, slice 2c) ---
 
+    /// How many of `fields`, taken in order, one seek of index `name` may
+    /// bound at once. Two fields under one array are keyed element by
+    /// element, while a filter on both may be met by two different elements
+    /// (`{"a.x": 1, "a.y": 2}` matches `{a: [{x: 1}, {y: 2}]}`), so a seek
+    /// for both would leave that document out: fields that share a multikey
+    /// path are not compounded, as mongod's planner does not compound their
+    /// bounds. The rest of the filter is checked against each document.
+    fn compoundable_fields(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+        name: &str,
+        key_spec: &Document,
+        fields: &[&String],
+    ) -> Result<usize> {
+        if fields.len() < 2 || !self.flagged_multikey(session, db, coll, name)? {
+            return Ok(fields.len());
+        }
+        let paths = self.multikey_paths_of(session, db, coll, name, key_spec)?;
+        // A row that records no path at all cannot say which fields share.
+        let known = paths.iter().any(|p| !p.is_empty());
+        let paths_of = |field: &str| {
+            key_spec
+                .keys()
+                .position(|k| k == field)
+                .and_then(|at| paths.get(at))
+        };
+        let shares = |a: &str, b: &str| {
+            if !known {
+                return a.split('.').next() == b.split('.').next();
+            }
+            match (paths_of(a), paths_of(b)) {
+                (Some(a), Some(b)) => a.iter().any(|p| b.contains(p)),
+                _ => true,
+            }
+        };
+        for at in 1..fields.len() {
+            if fields[..at].iter().any(|f| shares(f, fields[at])) {
+                return Ok(at);
+            }
+        }
+        Ok(fields.len())
+    }
+
     /// The index `try_compound_eq_id_keys` would walk for a bare-equality
     /// `filter`: one whose leading fields (set-wise) cover the filter's fields,
     /// preferring the shortest. A partial index is considered only when the
@@ -30279,6 +30322,9 @@ impl Storage {
             )?));
         }
         let shape = self.index_shape(session, db, coll, &name)?;
+        let bounded =
+            self.compoundable_fields(session, db, coll, &name, &key_spec, &prefix_fields)?;
+        let prefix_fields = &prefix_fields[..bounded];
         let values: Vec<Bson> = prefix_fields
             .iter()
             .map(|f| filter.get(f.as_str()).unwrap().clone())
@@ -30380,6 +30426,21 @@ impl Storage {
             .map(|f| eq_fields.get(f.as_str()).unwrap().clone())
             .collect();
         let use_prefix = idx_fields.len() > target + 1;
+        // A column that cannot be bounded with the ones before it: seek
+        // those, and let the filter decide the rest.
+        let bounded =
+            self.compoundable_fields(session, db, coll, &name, &key_spec, &idx_fields[..=target])?;
+        if bounded <= target {
+            return Ok(Some(self.scan_index_for_id_keys(
+                session,
+                db,
+                coll,
+                &name,
+                &shape,
+                &eq_values[..bounded],
+                true,
+            )?));
+        }
 
         // Helper: the pinned columns' values, then this one's.
         let make_values = |v: &Bson| -> Vec<Bson> {
@@ -31130,6 +31191,11 @@ fn validator_holds(
     // mongod evaluates a validator where no interrupt reaches it (RM-313):
     // an error here passes, and an interrupt must not read as one.
     let _opaque = secantus_core::deadline::opaque();
+    // Only the verdict is needed here; the command layer writes the message.
+    let unprinted = |_: &Bson| String::new();
+    if let Some(verdict) = secantus_core::buckets::strict_verdict(validator, doc, &unprinted) {
+        return Ok(verdict.is_none());
+    }
     Ok(query_matches(doc, validator, &Vars::new(), None).unwrap_or(true))
 }
 

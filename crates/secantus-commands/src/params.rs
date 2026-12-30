@@ -218,6 +218,8 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         ParamKind::IntAbove(0, true),
     ),
     ("quiet", ParamKind::Bool),
+    // Read by every write of a bucket by hand (`ts_buckets::write_validator`).
+    (crate::ts_buckets::LAX_VALIDATOR, ParamKind::Bool),
     // The time-series bucket catalog's idle bucket expiry reads this on every
     // insert (`bucket_catalog::Expiry`): a percentage of memory up to 100,
     // bytes above, a long mongod coerces from a number or a bool.

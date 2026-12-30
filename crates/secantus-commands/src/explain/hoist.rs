@@ -1675,14 +1675,25 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
             at += 1;
         }
     }
-    let written_constant = |k: &str| {
+    let written = |k: &str| {
         pipeline
             .iter()
             .filter_map(as_match)
             .any(|m| m.contains_key(k))
     };
+    let writes_constant = written("$alwaysTrue") || written("$alwaysFalse");
+    let written_constant = |k: &str| writes_constant && written(k);
+    // Whether a stage moves is read off the stages up to it, so one that
+    // moved from `at` to `at - 1` changes nothing ahead of `at - 1`: the
+    // walk goes on from there. The first `led` stages are the leading run
+    // as far as it has been read.
+    let mut next = 1;
+    let mut led = 0;
     'again: loop {
-        for at in 1..out.len() {
+        let from = next;
+        led = led.min(from - 1);
+        for at in from..out.len() {
+            next = (at - 1).max(1);
             // A `$match` moves ahead of what it can pass wherever that
             // stands, behind any stage (measured 8.2.11, RM-1073:
             // `[$sample, $unwind, $sort, $match]` lists `$sample`, `$match`,
@@ -1697,7 +1708,7 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
             }
             if is_skip(&out[at])
                 && transforms_one_by_one(&out[at - 1])
-                && out[..at].iter().all(leading)
+                && leads(&out, &mut led, at, leading)
             {
                 out.swap(at - 1, at);
                 continue 'again;
@@ -1710,7 +1721,7 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
                 let Some(moved) = through_replace_root(m, pushed, root) else {
                     continue;
                 };
-                out[at] = out[at - 1].clone();
+                out.swap(at - 1, at);
                 out[at - 1] = Bson::Document(doc! { PUSHED_MATCH: moved });
                 continue 'again;
             }
@@ -1776,19 +1787,15 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
                 1 => parts.remove(0),
                 _ => doc! { "$and": parts.into_iter().map(Bson::Document).collect::<Vec<_>>() },
             };
-            let mut replaced = vec![
-                Bson::Document(
-                    // Every clause moved: one filter, as the `$match` wrote
-                    // it (a rename that names a field twice stays a
-                    // conjunction).
-                    doc! { key: if kept.is_empty() { conjoin(moved) } else { joined(moved) } },
-                ),
-                out[at - 1].clone(),
-            ];
-            if !kept.is_empty() {
-                replaced.push(Bson::Document(doc! { key: joined(kept) }));
+            // Every clause moved: one filter, as the `$match` wrote it (a
+            // rename that names a field twice stays a conjunction).
+            let all = kept.is_empty();
+            let moved = if all { conjoin(moved) } else { joined(moved) };
+            out.swap(at - 1, at);
+            out[at - 1] = Bson::Document(doc! { key: moved });
+            if !all {
+                out.insert(at + 1, Bson::Document(doc! { key: joined(kept) }));
             }
-            out.splice(at - 1..=at, replaced);
             continue 'again;
         }
         break;
@@ -1808,11 +1815,15 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     // ahead as well: the optimizer goes on until nothing moves (measured
     // 8.2.11, RM-1101: `[$sort, $project, {$limit: 4}, {$skip: 2}]` lists
     // what `[$sort, {$limit: 4}, $project, {$skip: 2}]` does).
+    let mut led = 0;
     let mut at = 1;
     while at < out.len() {
-        if is_skip(&out[at]) && transforms_one_by_one(&out[at - 1]) && out[..at].iter().all(leading)
+        if is_skip(&out[at])
+            && transforms_one_by_one(&out[at - 1])
+            && leads(&out, &mut led, at, leading)
         {
             out.swap(at - 1, at);
+            led = led.min(at - 1);
             at = (at - 1).max(1);
         } else {
             at += 1;
@@ -1847,6 +1858,15 @@ fn hoist(pipeline: &[Bson]) -> Vec<Bson> {
     }
     merge_exclusions(&mut out);
     out
+}
+
+/// Whether the first `at` stages are all of the leading run, the first `led`
+/// being known to be; `led` grows by what is read.
+fn leads(stages: &[Bson], led: &mut usize, at: usize, leading: impl Fn(&Bson) -> bool) -> bool {
+    while *led < at && leading(&stages[*led]) {
+        *led += 1;
+    }
+    *led >= at
 }
 
 /// Whether `stages[at]` is a `$sort` that goes ahead of the `$unwind` right

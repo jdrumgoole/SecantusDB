@@ -215,20 +215,38 @@ pub(crate) fn values_at(doc: &Document, path: &str) -> (Vec<Bson>, Vec<String>) 
 
 /// Which components of each key field hold an array in some document.
 pub(crate) fn multikey_paths(docs: &[Document], key: &Document) -> Vec<Vec<String>> {
-    key.keys()
-        .map(|field| {
-            let mut found: Vec<String> = Vec::new();
-            for doc in docs {
-                for part in values_at(doc, field).1 {
-                    if !found.contains(&part) {
-                        found.push(part);
-                    }
+    let fields: Vec<&str> = key.keys().map(|k| &**k).collect();
+    let mut found: Vec<Vec<String>> = vec![Vec::new(); fields.len()];
+    for doc in docs {
+        // mongod's: a position read in an array expands nothing
+        // (`secantus_core::btree_keys`). A document it refuses (two arrays,
+        // which only a geo or hashed index holds): each path on its own.
+        let per_field: Vec<Vec<String>> = match secantus_core::btree_keys(doc, &fields, false) {
+            Ok(keys) => fields
+                .iter()
+                .zip(keys.multikey)
+                .map(|(field, at)| {
+                    let parts: Vec<&str> = field.split('.').collect();
+                    at.into_iter()
+                        .filter(|i| *i < parts.len())
+                        .map(|i| parts[..=i].join("."))
+                        .collect()
+                })
+                .collect(),
+            Err(_) => fields.iter().map(|field| values_at(doc, field).1).collect(),
+        };
+        for (have, new) in found.iter_mut().zip(per_field) {
+            for part in new {
+                if !have.contains(&part) {
+                    have.push(part);
                 }
             }
-            found.sort();
-            found
-        })
-        .collect()
+        }
+    }
+    for parts in &mut found {
+        parts.sort();
+    }
+    found
 }
 
 /// One index entry: the key per field in SCAN order, and the document.
@@ -440,77 +458,32 @@ pub(crate) fn entries(index: &IndexInfo, backward: bool, env: &Env) -> Vec<Entry
             out.extend(keys.into_iter().map(|k| (k, row)));
             continue;
         }
-        // A sparse index keys a document that holds any of its fields, and
-        // keys no null for an array element without the path (`[6, 2]` or
-        // `{}` under `a.b`), as the stored index does
-        // (`index_keys::field_keys`; mongod 8.2.11, RM-993).
-        let per_field: Vec<Vec<Bson>> = if index.sparse {
-            if fields
-                .iter()
-                .all(|(field, _)| secantus_core::get_path_values(doc, field).0.is_empty())
-            {
-                continue;
-            }
-            fields
-                .iter()
-                .map(|(field, _)| secantus_core::index_keys::field_keys(doc, field, true).mongod)
-                .collect()
-        } else {
-            fields
-                .iter()
-                .map(|(field, _)| values_at(doc, field).0)
-                .collect()
-        };
-        // A hashed field's key is the hash of its value.
-        let per_field: Vec<Vec<Bson>> = per_field
+        // mongod's keys: fields that share an array are keyed element by
+        // element, and a sparse index keys nothing where no field reaches a
+        // value (`secantus_core::btree_keys`).
+        let paths: Vec<&str> = fields.iter().map(|(field, _)| &**field).collect();
+        let tuples = secantus_core::index_keys::key_tuples(doc, &paths, index.sparse);
+        let mut keys: Vec<Vec<Vec<u8>>> = tuples
             .into_iter()
-            .enumerate()
-            .map(|(pos, values)| {
-                if index.is_hashed(pos) {
-                    vec![hashed_key(index, fields[pos].0, doc)]
-                } else {
-                    values
-                }
+            .map(|tuple| {
+                tuple
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pos, value)| {
+                        // A hashed field's key is the hash of its value.
+                        let value = if index.is_hashed(pos) {
+                            hashed_key(index, fields[pos].0, doc)
+                        } else {
+                            value
+                        };
+                        directed(&value, reversed(fields[pos].1), collation)
+                    })
+                    .collect()
             })
             .collect();
-        // One value a field: one key, built directly.
-        if per_field.iter().all(|values| values.len() <= 1) {
-            let key = per_field
-                .iter()
-                .zip(&fields)
-                .map(|(values, (_, dir))| {
-                    directed(
-                        values.first().unwrap_or(&Bson::Null),
-                        reversed(*dir),
-                        collation,
-                    )
-                })
-                .collect();
-            out.push((key, row));
-            continue;
-        }
-        let mut keys: Vec<Vec<Vec<u8>>> = vec![vec![]];
-        for (values, (_, dir)) in per_field.iter().zip(&fields) {
-            let mut encoded: Vec<Vec<u8>> = if values.is_empty() {
-                vec![directed(&Bson::Null, reversed(*dir), collation)]
-            } else {
-                values
-                    .iter()
-                    .map(|v| directed(v, reversed(*dir), collation))
-                    .collect()
-            };
-            encoded.sort();
-            encoded.dedup();
-            keys = keys
-                .into_iter()
-                .flat_map(|k| {
-                    encoded.iter().map(move |e| {
-                        let mut next = k.clone();
-                        next.push(e.clone());
-                        next
-                    })
-                })
-                .collect();
+        if keys.len() > 1 {
+            keys.sort();
+            keys.dedup();
         }
         out.extend(keys.into_iter().map(|k| (k, row)));
     }
@@ -617,11 +590,61 @@ pub(crate) fn distinct_entries(ix: &IxScan, width: usize, env: &Env) -> Vec<(usi
     out
 }
 
-/// One field's intervals in scan order: `(low, inclusive, high, inclusive)`.
-pub(crate) type Ranges = Vec<(Vec<u8>, bool, Vec<u8>, bool)>;
+/// One interval: `(low, inclusive, high, inclusive)`.
+type Range = (Vec<u8>, bool, Vec<u8>, bool);
+
+/// One field's intervals in scan order, by their low ends.
+pub(crate) struct Ranges {
+    list: Vec<Range>,
+    /// No two overlap, so one search finds the only one that can hold a key.
+    apart: bool,
+}
+
+impl std::ops::Deref for Ranges {
+    type Target = [Range];
+
+    fn deref(&self) -> &[Range] {
+        &self.list
+    }
+}
+
+impl Ranges {
+    fn new(mut list: Vec<Range>) -> Ranges {
+        list.sort();
+        let apart = list.iter().all(|r| r.0 <= r.2)
+            && list
+                .windows(2)
+                .all(|w| w[0].2 < w[1].0 || (w[0].2 == w[1].0 && !(w[0].3 && w[1].1)));
+        Ranges { list, apart }
+    }
+
+    /// How many intervals start at `part` or before it.
+    fn started(&self, part: &[u8]) -> usize {
+        self.list.partition_point(|r| r.0.as_slice() <= part)
+    }
+
+    fn hold(&self, part: &[u8]) -> bool {
+        let started = &self.list[..self.started(part)];
+        if self.apart {
+            started.last().is_some_and(|r| inside(part, r))
+        } else {
+            started.iter().any(|r| inside(part, r))
+        }
+    }
+
+    /// The first interval that starts past `part`. At one low end an
+    /// exclusive interval is listed before an inclusive one.
+    fn first_after(&self, part: &[u8]) -> Option<&Range> {
+        let at = self.list.partition_point(|r| r.0.as_slice() < part);
+        match self.list.get(at) {
+            Some(r) if r.0.as_slice() == part && !r.1 => Some(r),
+            _ => self.list.get(self.started(part)),
+        }
+    }
+}
 
 pub(crate) fn ranges(list: &[Interval], reversed: bool, collation: Option<&Collation>) -> Ranges {
-    let mut out: Ranges = list
+    let list = list
         .iter()
         .map(|i| {
             if reversed {
@@ -641,8 +664,7 @@ pub(crate) fn ranges(list: &[Interval], reversed: bool, collation: Option<&Colla
             }
         })
         .collect();
-    out.sort();
-    out
+    Ranges::new(list)
 }
 
 fn inside(key: &[u8], r: &(Vec<u8>, bool, Vec<u8>, bool)) -> bool {
@@ -837,7 +859,7 @@ impl Scan {
         // `IndexBoundsChecker::getStartSeekPoint` finds no start when a
         // field has no interval, and `IndexScan` is at EOF before it reads a
         // key (measured 8.2.11: `{a: {$gte: 99, $lt: 5}}` examines 0). RM-995.
-        let done = ranges.iter().any(Vec::is_empty);
+        let done = ranges.iter().any(|list| list.is_empty());
         Scan {
             entries: all,
             after_run,
@@ -926,16 +948,11 @@ pub(crate) fn contiguous(bounds: &[Vec<Interval>]) -> bool {
 /// The first field whose key is outside `ranges`, and whether a later
 /// interval of that field could still be reached.
 pub(crate) fn outside_of(ranges: &[Ranges], key: &[Vec<u8>]) -> Option<(usize, bool)> {
-    for (f, (part, list)) in key.iter().zip(ranges).enumerate() {
-        if list.iter().any(|r| inside(part, r)) {
-            continue;
-        }
-        let ahead = list
-            .iter()
-            .any(|r| part.as_slice() < r.0.as_slice() || (!r.1 && part == &r.0));
-        return Some((f, ahead));
-    }
-    None
+    key.iter()
+        .zip(ranges)
+        .enumerate()
+        .find(|(_, (part, list))| !list.hold(part))
+        .map(|(f, (part, list))| (f, list.first_after(part).is_some()))
 }
 
 impl Scan {
@@ -1048,8 +1065,7 @@ impl Scan {
                 // start, and the first interval's start of each later field.
                 let part = &key[field];
                 let next = self.ranges[field]
-                    .iter()
-                    .find(|r| part.as_slice() < r.0.as_slice() || (!r.1 && part == &r.0))
+                    .first_after(part)
                     .map(|r| (r.0.clone(), r.1));
                 let mut start: Vec<(Vec<u8>, bool)> =
                     key[..field].iter().map(|k| (k.clone(), true)).collect();

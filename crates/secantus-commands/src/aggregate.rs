@@ -325,6 +325,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // stages, before it parses their expressions (RM-362).
     if let Ok(storage) = ctx.storage() {
         crate::opdebug::note_resolved_views(storage, &ctx.db_name, coll.as_deref(), &pipeline);
+        crate::pipeline_limits::check_views(storage, &ctx.db_name, &pipeline)?;
     }
     // Its accesses end before it runs (`topstats`); its `explain` counts
     // them itself.
@@ -1833,8 +1834,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     let result = result.map_err(|mut e| {
         // A `$out` / `$merge` refused by a user write block is the
-        // executor's error, as on mongod (8.2.11).
-        if e.code == 371 && !e.errmsg.starts_with("Executor error") {
+        // executor's error, as on mongod (8.2.11), and so is a measurement
+        // that no column holds (8.2.12).
+        if matches!(e.code, 364 | 371) && !e.errmsg.starts_with("Executor error") {
             e.errmsg = format!(
                 "Executor error during aggregate command on namespace: {ns} :: caused by :: {}",
                 e.errmsg
@@ -2890,8 +2892,89 @@ fn source_stage_problem(
                 ));
             }
         }
+        if name != "$currentOp" {
+            check_session_spec(name, options)?;
+        }
     }
     Ok(())
+}
+
+/// `$listSessions` and `$listLocalSessions` take `{allUsers: bool, users:
+/// [{user, db}]}`, one or the other (measured 8.2.12, 2026-12-29). A list of
+/// the wrong shape was read as naming nobody.
+fn check_session_spec(stage: &str, spec: &Document) -> Result<(), CommandError> {
+    let missing = |field: &str| {
+        CommandError::new(
+            40414,
+            "IDLFailedToParse",
+            format!("BSON field '{stage}.users.{field}' is missing but a required field"),
+        )
+    };
+    let wrong = |field: &str, value: &Bson, expected: &str| {
+        crate::umc::wrong_type(
+            &format!("{stage}.{field}"),
+            value,
+            &format!("type '{expected}'"),
+        )
+    };
+    for (field, value) in spec {
+        match (field.as_str(), value) {
+            (_, Bson::Null) => {}
+            ("allUsers", Bson::Boolean(_)) => {}
+            ("allUsers", v) => return Err(wrong(field, v, "bool")),
+            ("users", Bson::Array(users)) => {
+                for (i, user) in users.iter().enumerate() {
+                    if matches!(user, Bson::Null) {
+                        continue;
+                    }
+                    let Bson::Document(user) = user else {
+                        return Err(wrong(&format!("users.{i}"), user, "object"));
+                    };
+                    for (key, value) in user {
+                        match (key.as_str(), value) {
+                            ("user" | "db", Bson::String(_) | Bson::Null) => {}
+                            ("user" | "db", v) => {
+                                return Err(wrong(&format!("users.{key}"), v, "string"))
+                            }
+                            _ => {
+                                return Err(CommandError::new(
+                                    40415,
+                                    "IDLUnknownField",
+                                    format!(
+                                        "BSON field '{stage}.users.{key}' is an unknown field."
+                                    ),
+                                ))
+                            }
+                        }
+                    }
+                    for required in ["db", "user"] {
+                        if user.get_str(required).is_err() {
+                            return Err(missing(required));
+                        }
+                    }
+                }
+            }
+            ("users", v) => return Err(wrong(field, v, "array")),
+            (_, Bson::Document(_)) => {}
+            (_, v) => return Err(wrong(field, v, "object")),
+        }
+    }
+    let users = spec.get_array("users").map_or(&[][..], Vec::as_slice);
+    if spec.get_bool("allUsers") == Ok(true) && !users.is_empty() {
+        return Err(CommandError::new(
+            12,
+            "UnsupportedFormat",
+            format!(
+                "{stage} may not specify {{allUsers:true}} and {{users:[...]}} at the same time"
+            ),
+        ));
+    }
+    users
+        .iter()
+        .filter_map(Bson::as_document)
+        .try_for_each(|u| {
+            crate::ddl_checks::check_principal_db(u.get_str("db").unwrap_or_default())
+        })
 }
 
 /// The sessions the server has seen (id, last use, whose), and the
@@ -2920,6 +3003,8 @@ fn session_owner_filter(spec: Option<&Bson>) -> impl Fn(&[u8]) -> bool {
             .map(|(db, user)| crate::session::user_digest(&[(db.to_string(), user.to_string())]))
             .collect()
     });
+    // An empty list is no list (8.2.11).
+    let named = named.filter(|users| !users.is_empty());
     let caller = SESSIONS.with(|sessions| sessions.borrow().1.clone());
     move |uid: &[u8]| {
         all || named.as_ref().map_or(uid == caller.as_slice(), |users| {
@@ -6156,6 +6241,21 @@ fn apply_storage_stage(
             ));
         }
     }
+    // Optimized for each outer document, what a join reads of a time-series
+    // collection fails as the executor's error.
+    if matches!(name, "$lookup" | "$graphLookup") && !docs.is_empty() {
+        if let Some(join) = spec.and_then(Bson::as_document) {
+            crate::timeseries::check_join_dates(storage, db, join).map_err(|mut e| {
+                e.errmsg = format!(
+                    "Executor error during aggregate command on namespace: {db}.{} :: caused by \
+                     :: {}",
+                    coll.unwrap_or_default(),
+                    e.errmsg
+                );
+                e
+            })?;
+        }
+    }
     match name {
         "$lookup" => {
             // The pipeline is optimized for each outer document, so a constant
@@ -7139,6 +7239,7 @@ pub(crate) fn resolve_view(
     pipeline: Vec<Bson>,
 ) -> Result<(String, Vec<Bson>), CommandError> {
     let mut coll = coll.to_string();
+    let own = pipeline.len();
     let mut combined = pipeline;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
@@ -7172,6 +7273,10 @@ pub(crate) fn resolve_view(
             break;
         }
         coll = view_on.to_string();
+    }
+    if combined.len() > own {
+        crate::pipeline_limits::check_written(combined.len() - own)?;
+        crate::pipeline_limits::check_views(storage, db, &combined)?;
     }
     crate::pipeline_limits::check_parsed(&combined)?;
     Ok((coll, combined))

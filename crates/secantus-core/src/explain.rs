@@ -1041,17 +1041,13 @@ fn lone_in(clause: Document) -> Document {
     let Ok(values) = pred.get_array("$in") else {
         return clause;
     };
-    let mut distinct: Vec<&Bson> = Vec::new();
-    for v in values {
-        if !distinct
+    let same = |one: &Bson| {
+        values
             .iter()
-            .any(|d| crate::order::cmp(d, v) == std::cmp::Ordering::Equal)
-        {
-            distinct.push(v);
-        }
-    }
-    match distinct[..] {
-        [one] if !matches!(one, Bson::RegularExpression(_)) => equal_to(path, one),
+            .all(|v| crate::order::cmp(one, v) == std::cmp::Ordering::Equal)
+    };
+    match values.first() {
+        Some(one) if !matches!(one, Bson::RegularExpression(_)) && same(one) => equal_to(path, one),
         _ => clause,
     }
 }
@@ -1059,14 +1055,18 @@ fn lone_in(clause: Document) -> Document {
 fn or_as_in(children: Vec<Document>) -> Document {
     let mut paths: Vec<(String, Vec<(Document, Bson)>)> = Vec::new();
     let mut others: Vec<Document> = Vec::new();
+    let mut place: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for child in children {
         let Some((path, value)) = in_member(&child) else {
             others.push(child);
             continue;
         };
-        match paths.iter_mut().find(|(p, _)| *p == path) {
-            Some((_, members)) => members.push((child, value)),
-            None => paths.push((path, vec![(child, value)])),
+        match place.get(&path) {
+            Some(at) => paths[*at].1.push((child, value)),
+            None => {
+                place.insert(path.clone(), paths.len());
+                paths.push((path, vec![(child, value)]));
+            }
         }
     }
     let mut ins: Vec<Document> = Vec::new();

@@ -696,12 +696,18 @@ impl<'a> Merge<'a> {
             }
             // A write round per document, as mongod takes them.
             let _rounds = crate::lock_manager::write_rounds(&merge.db, &merge.coll, chunk.len());
-            let reply =
-                match crate::crud::update_in(&command, &merge.db, storage, false, None, Err(false))
-                {
-                    Ok(reply) => reply,
-                    Err(e) => return Err(self.during(e)),
-                };
+            let reply = match crate::crud::update_in(
+                &command,
+                &merge.db,
+                storage,
+                false,
+                false,
+                None,
+                Err(false),
+            ) {
+                Ok(reply) => reply,
+                Err(e) => return Err(self.during(e)),
+            };
             if reply.ok_number().unwrap_or(0.0) != 1.0 {
                 return Err(self.during(write_error_of(&reply)));
             }

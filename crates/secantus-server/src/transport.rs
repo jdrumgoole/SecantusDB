@@ -138,7 +138,14 @@ pub(crate) fn bind_unix(
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(named(e)),
         _ => {}
     }
-    let listener = UnixListener::bind(&path).map_err(named)?;
+    // The socket is made for its owner alone, as mongod's is: `bind` gives it
+    // what the umask leaves, and until the call below others could connect
+    // (#3452). What another thread creates meanwhile is only more private.
+    // SAFETY: `umask` cannot fail and touches no memory.
+    let umask = unsafe { libc::umask(0o077) };
+    let bound = UnixListener::bind(&path);
+    unsafe { libc::umask(umask) };
+    let listener = bound.map_err(named)?;
     // From here an early return removes the file.
     let file = SocketFile(path.clone());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(options.permissions))

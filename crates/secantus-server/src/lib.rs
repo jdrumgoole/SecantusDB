@@ -2108,7 +2108,7 @@ fn serve<S: Read + Write>(
                 let mut ctx = make_context(conn_id, shared, conn_auth, &peer_cert_dn);
                 ctx.db_name = db_from_namespace(query.full_collection_name);
                 ctx.op_query = true;
-                let reply = dispatch(&request, &mut ctx);
+                let reply = guarded_dispatch(&request, &mut ctx);
                 // A `closeConnection` failpoint drops the socket without
                 // replying -- on the legacy handshake too, which is where the
                 // SDAM spec tests aim it (pymongo's `{ismaster: 1}`). Replying
@@ -2357,6 +2357,22 @@ fn merge_op_msg_body(msg: &OpMsg) -> Result<(Document, Option<RawInsertDocs>), W
     Ok((body, raw_insert))
 }
 
+/// `dispatch`, with a panic in a handler answered as an `InternalError`
+/// rather than unwinding the connection's thread and dropping the socket with
+/// no reply. Every handler is contracted to return a `CommandError` instead,
+/// so this is for the one that breaks it.
+fn guarded_dispatch(request: &Document, ctx: &mut CommandContext) -> Document {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(request, ctx)))
+        .unwrap_or_else(|_| {
+            doc! {
+                "ok": 0.0,
+                "errmsg": "internal server error",
+                "code": 1,
+                "codeName": "InternalError",
+            }
+        })
+}
+
 /// Dispatch one request, returning the reply plus whether the connection should
 /// be dropped (a `closeConnection` failpoint fired — the reply is discarded).
 fn run_dispatch(
@@ -2372,12 +2388,6 @@ fn run_dispatch(
     if let Ok(db) = request.get_str("$db") {
         ctx.db_name = db.to_string();
     }
-    // Defense-in-depth: every handler is contracted to return a `CommandError`
-    // rather than panic, and the known interior-NUL vector is rejected earlier
-    // in `dispatch_inner` (#139). But if any handler ever panics, catch it here
-    // and reply with a wire-level `InternalError` instead of letting the panic
-    // unwind the connection thread and drop the socket with no reply — matching
-    // the Python server's dispatch-level catch-all.
     let started = std::time::Instant::now();
     secantus_commands::query_stats::before_operation(request, &ctx);
     secantus_commands::lock_manager::begin_operation();
@@ -2385,16 +2395,7 @@ fn run_dispatch(
     // (RM-721).
     secantus_commands::seed_model::begin(request);
     secantus_commands::spill_into(shared.spill_dir.clone());
-    let reply =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(request, &mut ctx)))
-            .unwrap_or_else(|_| {
-                let mut d = Document::new();
-                d.insert("ok", 0.0_f64);
-                d.insert("errmsg", "internal server error");
-                d.insert("code", 1_i32);
-                d.insert("codeName", "InternalError");
-                d
-            });
+    let reply = guarded_dispatch(request, &mut ctx);
     secantus_commands::seed_model::end(request, &reply);
     // A periodic job's period is a server parameter, and a new one changes
     // the wait already under way, as mongod's `PeriodicJob::setPeriod` does.
@@ -2939,7 +2940,8 @@ fn send_bad_value<S: Write>(
         }
         WireError::Malformed(fault) => {
             let id = printed_id(fault.id.as_deref());
-            (22, "InvalidBSON", fault.message(id.as_deref()))
+            let (code, name) = fault.code();
+            (code, name, fault.message(id.as_deref()))
         }
         _ => (2, "BadValue", format!("invalid BSON in body: {err}")),
     };

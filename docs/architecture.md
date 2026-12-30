@@ -51,7 +51,7 @@ The PostgreSQL server shares the storage layer with the MongoDB server. From
 ## Storage
 
 Both servers share one storage format on WiredTiger, the same engine `mongod`
-ships, laid out as `mongod` 8.2 lays it out (store format 16):
+ships, laid out as `mongod` 8.2 lays it out (store format 17):
 
 - **`_mdb_catalog` lists every collection and index with its ident.** Each
   collection is a table of its own, keyed by RecordId (so walking it gives

@@ -15,7 +15,9 @@ printed there: `BSONObj::toString`, names unquoted and the session id as
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import json
 import os
 import re
 import subprocess
@@ -27,6 +29,7 @@ from typing import Any
 import pymongo
 import pymongo.errors
 import pytest
+from bson.binary import Binary
 
 from tests.backlog.conftest import rust_mongo_server
 from tests.mongod_live.conftest import same
@@ -160,4 +163,44 @@ def test_a_user_command_is_logged_and_refused_with_its_password_snipped(tmp_path
         theirs = _measured(host, port, pid)
     assert theirs["passwords in the log"] == [], theirs
     assert theirs["logged pwd"] == ["xxx"] * 5, theirs
+    same(ours, theirs)
+
+
+def test_a_login_payload_is_logged_snipped(rust_mongo: Any, mongod: Any) -> None:
+    """A `saslStart` or `saslContinue` payload, which for `PLAIN` is the
+    password itself (#2165; measured mongod 8.2.12, 2026-12-29)."""
+    commands = [
+        {
+            "saslStart": 1,
+            "mechanism": "SCRAM-SHA-256",
+            "payload": Binary(b"n,,n=nobody,r=" + _SECRET.encode()),
+        },
+        {"saslContinue": 1, "conversationId": 1, "payload": Binary(_SECRET.encode())},
+        {"saslStart": 1, "mechanism": "PLAIN", "payload": Binary(b"\0u\0" + _SECRET.encode())},
+        {
+            "saslStart": 1,
+            "mechanism": "PLAIN",
+            "payload": base64.b64encode(_SECRET.encode()).decode(),
+        },
+    ]
+
+    def run(client: Any) -> Any:
+        client.admin.command({"profile": 2, "slowms": 0})
+        for command in commands:
+            client.admin.command(command, check=False)
+        log = client.admin.command({"getLog": "global"})["log"]
+        client.admin.command({"profile": 0, "slowms": 100})
+        profiled = [entry.get("command", {}) for entry in client.admin["system.profile"].find()]
+        logged = [
+            entry["attr"]["command"]
+            for entry in map(json.loads, log)
+            if entry.get("msg") == "Slow query" and "command" in entry["attr"]
+        ]
+        return [
+            [c["payload"] for c in where if {"saslStart", "saslContinue"} & c.keys()]
+            for where in (logged, profiled)
+        ]
+
+    ours, theirs = run(rust_mongo), run(mongod)
+    assert set(theirs[0]) == {"xxx"}, theirs
     same(ours, theirs)
