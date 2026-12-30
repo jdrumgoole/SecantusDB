@@ -21,6 +21,7 @@ from pymongo.errors import OperationFailure
 from tests.mongod_live.conftest import same
 
 _GEO = {"type": "Point", "coordinates": [1, 1]}
+_SPHERE = ("g", "2dsphere")
 
 
 def _attempt(call: Any) -> Any:
@@ -86,14 +87,19 @@ SHAPES: list[tuple[str, list[tuple[str, Any]], dict[str, Any], list[dict[str, An
     ("parallel_within", _keys("a.x", "a.y"), {}, [{"a": [{"x": [1], "y": [2]}]}]),
     ("many", _keys("a", "b"), {}, [{"a": list(range(20000)), "b": 1}]),
     ("hashed", [("h", "hashed"), ("a.x", 1)], {}, [{"a": {"x": 1}}, {"a": [{"x": 1}]}]),
-    ("sphere", [("g", "2dsphere"), *_keys("a.x", "a.y")], {}, [{"g": _GEO, "a": [{"x": 1}, {"y": 2}]}]),
-    ("sphere_product", [("g", "2dsphere"), *_keys("a.x", "a.y")], {}, [{"g": _GEO, "a": _pairs(4, "x", "y")}]),
-    ("sphere_empty", [("g", "2dsphere"), *_keys("a.x")], {}, [{"g": _GEO, "a": [{"x": []}, {"x": 3}]}]),
-    ("sphere_position", [("g", "2dsphere"), *_keys("a.0")], {}, [{"g": _GEO, "a": [[1, 2], 3]}]),
-    ("sphere_limit", [("g", "2dsphere"), *_keys("a", "b")], {}, [
-        {"g": _GEO, "a": list(range(1000)), "b": list(range(100))},
-        {"g": _GEO, "a": list(range(1000)), "b": list(range(101))},
-    ]),
+    ("sphere", [_SPHERE, *_keys("a.x", "a.y")], {}, [{"g": _GEO, "a": [{"x": 1}, {"y": 2}]}]),
+    ("product", [_SPHERE, *_keys("a.x", "a.y")], {}, [{"g": _GEO, "a": _pairs(4, "x", "y")}]),
+    ("sphere_empty", [_SPHERE, *_keys("a.x")], {}, [{"g": _GEO, "a": [{"x": []}, {"x": 3}]}]),
+    ("sphere_position", [_SPHERE, *_keys("a.0")], {}, [{"g": _GEO, "a": [[1, 2], 3]}]),
+    (
+        "sphere_limit",
+        [_SPHERE, *_keys("a", "b")],
+        {},
+        [
+            {"g": _GEO, "a": list(range(1000)), "b": list(range(100))},
+            {"g": _GEO, "a": list(range(1000)), "b": list(range(101))},
+        ],
+    ),
     ("wildcard_beside", _keys("a", "w.$**"), {}, [{"a": [1], "w": 1}, {"a": 1, "w": {"q": [1]}}]),
 ]
 
@@ -106,7 +112,8 @@ def _shape_answers(client: Any) -> Any:
         coll = db[name]
         coll.create_index(SON(key), name="i", **options)
         inserted = [
-            _attempt(lambda d=d, n=n: coll.insert_one({"_id": n, **d})) for n, d in enumerate(docs)
+            _attempt(lambda c=coll, d=d, n=n: c.insert_one({"_id": n, **d}))
+            for n, d in enumerate(docs)
         ]
         found = _state(db, name)
         # An index built over the documents holds what one maintained does.
@@ -188,9 +195,7 @@ def _unique(client: Any) -> Any:
         {"a": [{"x": 1}]},
         {"a": [{"y": 2}, {"x": 7}]},
     ]
-    return [
-        [_attempt(lambda d=d, c=c: c.insert_one(dict(d))) for d in docs] for c in (db.c, db.s)
-    ]
+    return [[_attempt(lambda d=d, c=c: c.insert_one(dict(d))) for d in docs] for c in (db.c, db.s)]
 
 
 def test_a_unique_index_takes_what_mongods_takes(rust_mongo: Any, mongod: Any) -> None:
@@ -239,7 +244,7 @@ def _random_answers(client: Any, cases: list[Any], check_scan: bool) -> Any:
     for at, (paths, options, docs, queries) in enumerate(cases):
         coll = db[f"c{at}"]
         coll.create_index(_keys(*paths), name="i", **options)
-        inserted = [_attempt(lambda d=d: coll.insert_one(dict(d))) for d in docs]
+        inserted = [_attempt(lambda c=coll, d=d: c.insert_one(dict(d))) for d in docs]
         found = []
         for q in queries:
             through = _find(coll, q, "i")
@@ -256,5 +261,5 @@ def test_random_documents_and_indexes(rust_mongo: Any, mongod: Any) -> None:
     cases = _cases(20261229, 300)
     ours = _random_answers(rust_mongo, cases, check_scan=True)
     theirs = _random_answers(mongod, cases, check_scan=False)
-    for case, a, b in zip(cases, ours, theirs):
+    for case, a, b in zip(cases, ours, theirs, strict=True):
         same([list(case[:3]), case[3], a], [list(case[:3]), case[3], b])
