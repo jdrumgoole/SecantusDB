@@ -2885,6 +2885,8 @@ fn session_owner_filter(spec: Option<&Bson>) -> impl Fn(&[u8]) -> bool {
             .map(|(db, user)| crate::session::user_digest(&[(db.to_string(), user.to_string())]))
             .collect()
     });
+    // An empty list is no list (8.2.11).
+    let named = named.filter(|users| !users.is_empty());
     let caller = SESSIONS.with(|sessions| sessions.borrow().1.clone());
     move |uid: &[u8]| {
         all || named.as_ref().map_or(uid == caller.as_slice(), |users| {

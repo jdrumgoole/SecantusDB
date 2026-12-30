@@ -48,12 +48,15 @@ fn truthy(value: Option<&Bson>) -> bool {
 /// needs), `$collStats` / `$indexStats` / `$planCacheStats` read the
 /// collection's own statistics, `$currentOp` and `$listLocalSessions` need
 /// the cluster only to see other users', and `$changeStream` needs
-/// `changeStream` and `find` on what it watches.
+/// `changeStream` and `find` on what it watches. A stage in the pipeline of
+/// a `$lookup` or `$unionWith` is a stage on the collection that one names.
+/// `caller` is who asks, as `(db, user)`.
 pub(crate) fn walk(
     pipeline: &[Bson],
     db: &str,
     collection: Option<&str>,
     bypass: bool,
+    caller: &[(String, String)],
     needs: &mut Vec<Need>,
 ) {
     let own = || collection.map(|c| ns(db, c));
@@ -90,7 +93,14 @@ pub(crate) fn walk(
                         need(needs, from, &["find"]);
                     }
                     if let Some(Bson::Array(sub)) = d.get("pipeline") {
-                        walk(sub, db, collection, bypass, needs);
+                        let (on_db, on) = match d.get("from") {
+                            Some(Bson::Document(f)) => {
+                                (f.get_str("db").unwrap_or(db), f.get_str("coll").ok())
+                            }
+                            Some(Bson::String(from)) => (db, Some(from.as_str())),
+                            _ => (db, None),
+                        };
+                        walk(sub, on_db, on, bypass, caller, needs);
                     }
                 }
             }
@@ -101,7 +111,7 @@ pub(crate) fn walk(
                         need(needs, ns(db, coll), &["find"]);
                     }
                     if let Some(Bson::Array(sub)) = d.get("pipeline") {
-                        walk(sub, db, collection, bypass, needs);
+                        walk(sub, db, d.get_str("coll").ok(), bypass, caller, needs);
                     }
                 }
                 _ => {}
@@ -110,7 +120,7 @@ pub(crate) fn walk(
                 if let Bson::Document(d) = spec {
                     for (_, branch) in d {
                         if let Bson::Array(sub) = branch {
-                            walk(sub, db, collection, bypass, needs);
+                            walk(sub, db, collection, bypass, caller, needs);
                         }
                     }
                 }
@@ -154,9 +164,39 @@ pub(crate) fn walk(
                     need(needs, Resource::Cluster, &["queryStatsRead"]);
                 }
             }
+            // One collection's entries, or the whole catalog: what
+            // `readAnyDatabase` lists by (measured 8.2.11, 2026-12-29).
+            "$listCatalog" => {
+                const LISTS: [&str; 2] = ["listCollections", "listIndexes"];
+                match own() {
+                    Some(target) => need(needs, target, &LISTS),
+                    None => {
+                        need(needs, Resource::Cluster, &["listDatabases"]);
+                        need(needs, any_normal(), &LISTS);
+                        need(needs, ns("", "system.js"), &LISTS);
+                        let buckets = Resource::SystemBuckets {
+                            db: String::new(),
+                            bucket: String::new(),
+                        };
+                        need(needs, buckets, &LISTS);
+                    }
+                }
+            }
+            // Everyone's sessions, or those of anyone but the caller.
             "$listLocalSessions" | "$listSessions" => {
-                let all = spec.as_document().and_then(|d| d.get("allUsers"));
-                if truthy(all) {
+                let spec = spec.as_document();
+                let all = spec.and_then(|d| d.get("allUsers"));
+                let others = spec
+                    .and_then(|d| d.get_array("users").ok())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Bson::as_document)
+                    .any(|u| {
+                        !caller.iter().any(|(db, user)| {
+                            u.get_str("db") == Ok(db) && u.get_str("user") == Ok(user)
+                        })
+                    });
+                if truthy(all) || others {
                     need(needs, Resource::Cluster, &["listSessions"]);
                 }
             }
@@ -177,10 +217,10 @@ pub(crate) fn walk(
 }
 
 /// What an `aggregate` needs: `find` on its collection unless the first
-/// stage reads something else (`$collStats`, `$indexStats`,
-/// `$listSearchIndexes`), nothing for
-/// the collection-less `aggregate: 1`, and then what every stage needs.
-pub(crate) fn aggregate(doc: &Document, db: &str) -> Vec<Need> {
+/// stage reads something else (`$collStats`, `$listCatalog`,
+/// `$listSearchIndexes`), nothing for the collection-less `aggregate: 1`,
+/// and then what every stage needs.
+pub(crate) fn aggregate(doc: &Document, db: &str, caller: &[(String, String)]) -> Vec<Need> {
     let collection = doc.get_str("aggregate").ok();
     let bypass = truthy(doc.get("bypassDocumentValidation"));
     let pipeline: &[Bson] = match doc.get("pipeline") {
@@ -199,13 +239,15 @@ pub(crate) fn aggregate(doc: &Document, db: &str) -> Vec<Need> {
             Some("$indexStats") => Some("indexStats"),
             // It reads no document (mongod 8.2.11, 2026-12-29).
             Some("$listSearchIndexes") => None,
+            // `walk` says what these need.
+            Some("$listCatalog" | "$listSessions") => None,
             _ => Some("find"),
         };
         if let Some(action) = action {
             need(&mut needs, ns(db, coll), &[action]);
         }
     }
-    walk(pipeline, db, collection, bypass, &mut needs);
+    walk(pipeline, db, collection, bypass, caller, &mut needs);
     needs
 }
 
@@ -323,6 +365,7 @@ mod tests {
                 ]}},
             ]},
             "shop",
+            &[],
         );
         assert!(has(&needs, ns("shop", "orders"), &["find"]));
         assert!(has(&needs, ns("warehouse", "t"), &["insert", "remove"]));
@@ -337,22 +380,26 @@ mod tests {
         let stats = aggregate(
             &doc! {"aggregate": "c", "pipeline": [{"$collStats": {}}], "cursor": {}},
             "t",
+            &[],
         );
         assert!(has(&stats, ns("t", "c"), &["collStats"]));
         assert!(!has(&stats, ns("t", "c"), &["find"]));
         let own = aggregate(
             &doc! {"aggregate": 1, "pipeline": [{"$currentOp": {}}], "cursor": {}},
             "admin",
+            &[],
         );
         assert!(own.is_empty());
         let all = aggregate(
             &doc! {"aggregate": 1, "pipeline": [{"$currentOp": {"allUsers": true}}], "cursor": {}},
             "admin",
+            &[],
         );
         assert_eq!(all, vec![(Resource::Cluster, vec!["inprog"])]);
         let stream = aggregate(
             &doc! {"aggregate": 1, "pipeline": [{"$changeStream": {"allChangesForCluster": true}}]},
             "admin",
+            &[],
         );
         assert_eq!(stream, vec![(any_normal(), vec!["changeStream", "find"])]);
     }
@@ -365,6 +412,7 @@ mod tests {
         let plain = aggregate(
             &doc! {"aggregate": 1, "pipeline": [{"$queryStats": {}}], "cursor": {}},
             "admin",
+            &[],
         );
         assert!(has(&plain, Resource::Cluster, &["queryStatsRead"]));
         assert!(has(
@@ -381,6 +429,7 @@ mod tests {
                 "algorithm": "hmac-sha-256", "hmacKey": key,
             }}}], "cursor": {}},
             "admin",
+            &[],
         );
         assert_eq!(
             transformed,
