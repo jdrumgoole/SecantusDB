@@ -26,6 +26,8 @@ pub mod scan;
 
 use crate::geohash2d::{Box2, Converter, GeoHash, R2Region};
 use crate::s2legacy::{CellId, LatLngRect, Region, RegionCoverer};
+use std::collections::BTreeSet;
+
 use bson::{Bson, Document};
 use std::cmp::Ordering;
 
@@ -112,34 +114,91 @@ pub fn descending_fields(key: &Document) -> Vec<bool> {
 }
 
 /// The values at `path` the way `dps::extractAllElementsAlongPath` finds
-/// them: an array on the way contributes each of its documents' values; one
-/// at the end contributes its elements when `expand_trailing`, else itself.
-pub fn elements_along_path(doc: &Document, path: &str, expand_trailing: bool) -> Vec<Bson> {
-    fn walk(d: &Document, parts: &[&str], expand_trailing: bool, out: &mut Vec<Bson>) {
-        let Some(v) = d.get(parts[0]) else { return };
-        if parts.len() == 1 {
-            match v {
-                Bson::Array(items) if expand_trailing => out.extend(items.iter().cloned()),
-                other => out.push(other.clone()),
+/// them: an array on the way contributes each of its members' values (read
+/// at a position when the next component is one), and one at the end its
+/// elements when `expand_trailing`, else itself. With `empty_is_undefined`,
+/// an empty array expanded at the end gives `undefined`, as a `2dsphere`
+/// index keys it; a `2d` index takes nothing from it. Also the components
+/// (by position) at which an array was expanded.
+pub fn extract_elements_along_path<'a>(
+    doc: &'a Document,
+    path: &str,
+    expand_trailing: bool,
+    empty_is_undefined: bool,
+) -> (Vec<&'a Bson>, BTreeSet<usize>) {
+    static UNDEFINED: Bson = Bson::Undefined;
+    enum Node<'a> {
+        Doc(&'a Document),
+        Arr(&'a [Bson]),
+    }
+    struct Walk<'a> {
+        expand: bool,
+        undefined: bool,
+        out: Vec<&'a Bson>,
+        arrays: BTreeSet<usize>,
+    }
+    impl<'a> Walk<'a> {
+        fn get(node: &Node<'a>, name: &str) -> Option<&'a Bson> {
+            match node {
+                Node::Doc(d) => d.get(name),
+                Node::Arr(a) => crate::paths::index_component(name).and_then(|i| a.get(i)),
             }
-            return;
         }
-        match v {
-            Bson::Document(inner) => walk(inner, &parts[1..], expand_trailing, out),
-            Bson::Array(items) => {
-                for item in items {
-                    if let Bson::Document(inner) = item {
-                        walk(inner, &parts[1..], expand_trailing, out);
+        fn walk(&mut self, node: Node<'a>, path: &str, depth: usize) {
+            if let Some(found) = Self::get(&node, path) {
+                match found {
+                    Bson::Array(items) if self.expand => {
+                        if items.is_empty() && self.undefined {
+                            self.out.push(&UNDEFINED);
+                        }
+                        self.out.extend(items.iter());
+                        self.arrays.insert(depth);
+                    }
+                    other => self.out.push(other),
+                }
+                return;
+            }
+            let Some((left, next)) = path.split_once('.') else {
+                return;
+            };
+            match Self::get(&node, left) {
+                Some(Bson::Document(d)) => self.walk(Node::Doc(d), next, depth + 1),
+                Some(Bson::Array(a)) => {
+                    let head = next.split('.').next().unwrap_or(next);
+                    if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
+                        self.walk(Node::Arr(a), next, depth + 1);
+                    } else {
+                        for member in a {
+                            match member {
+                                Bson::Document(d) => self.walk(Node::Doc(d), next, depth + 1),
+                                Bson::Array(a) => self.walk(Node::Arr(a), next, depth + 1),
+                                _ => {}
+                            }
+                        }
+                        self.arrays.insert(depth);
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
-    let parts: Vec<&str> = path.split('.').collect();
-    let mut out = Vec::new();
-    walk(doc, &parts, expand_trailing, &mut out);
-    out
+    let mut walk = Walk {
+        expand: expand_trailing,
+        undefined: empty_is_undefined,
+        out: Vec::new(),
+        arrays: BTreeSet::new(),
+    };
+    walk.walk(Node::Doc(doc), path, 0);
+    (walk.out, walk.arrays)
+}
+
+/// [`extract_elements_along_path`]'s values, owned.
+pub fn elements_along_path(doc: &Document, path: &str, expand_trailing: bool) -> Vec<Bson> {
+    extract_elements_along_path(doc, path, expand_trailing, false)
+        .0
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 fn as_i64(v: &Bson) -> Option<i64> {
@@ -285,15 +344,11 @@ impl GeoIndex {
             let parts: Vec<KeyPart> = if at == self.geo_at {
                 self.geo_key_parts(doc)
             } else {
-                let mut values = elements_along_path(doc, field, true);
+                let sphere = self.is_sphere();
+                let mut values = extract_elements_along_path(doc, field, true, sphere).0;
                 if values.is_empty() {
-                    values = if crate::get_path(doc, field)
-                        .is_some_and(|v| matches!(v, Bson::Array(a) if a.is_empty()))
-                    {
-                        vec![Bson::Undefined]
-                    } else {
-                        vec![Bson::Null]
-                    };
+                    static NULL: Bson = Bson::Null;
+                    values.push(&NULL);
                 }
                 values
                     .iter()

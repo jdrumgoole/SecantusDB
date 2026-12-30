@@ -195,16 +195,41 @@ pub fn parallel_arrays_message(found: &str, first: &str) -> String {
 /// What mongod's key generator refuses to index `doc` under the key-pattern
 /// paths `paths`, or `None` (see [`sort_key_refusal`] for the walk).
 pub fn key_walk_refusal<'a>(doc: &'a Document, paths: &[&'a str]) -> Option<KeyWalkRefusal<'a>> {
-    let fields: Vec<Option<KeyPath<'a>>> = paths
-        .iter()
-        .map(|p| {
-            Some(KeyPath {
-                path: p,
-                positional: None,
-            })
-        })
-        .collect();
-    refusal_walk(Container::Doc(doc), &fields)
+    KeyWalk { sink: None }.run(doc, paths).err()
+}
+
+/// The keys mongod's B-tree key generator makes for one document.
+pub struct BtreeKeys<'a> {
+    /// One value per key path, per key, in the walk's order; a key can
+    /// repeat. A missing value is null, an empty leaf array `undefined`.
+    pub keys: Vec<Vec<&'a Bson>>,
+    /// Per key path, the components (by position) at which an array was
+    /// expanded: mongod's `multikeyPaths`. A component read as a position
+    /// in an array expands nothing.
+    pub multikey: Vec<std::collections::BTreeSet<usize>>,
+}
+
+/// The keys `doc` gives an index on `paths`: mongod's
+/// `BtreeKeyGenerator::getKeys`. Paths sharing an array are expanded
+/// together, element by element; two different arrays are refused. A sparse
+/// index keys nothing where none of its paths reaches a value.
+pub fn btree_keys<'a>(
+    doc: &'a Document,
+    paths: &[&'a str],
+    sparse: bool,
+) -> Result<BtreeKeys<'a>, KeyWalkRefusal<'a>> {
+    let mut sink = KeySink {
+        sparse,
+        out: BtreeKeys {
+            keys: Vec::new(),
+            multikey: vec![Default::default(); paths.len()],
+        },
+    };
+    KeyWalk {
+        sink: Some(&mut sink),
+    }
+    .run(doc, paths)?;
+    Ok(sink.out)
 }
 
 /// How many of `paths` meet an array in `doc`: the first array along the
@@ -221,11 +246,21 @@ pub fn sort_paths_meeting_arrays(doc: &Document, paths: &[&str]) -> usize {
         .count()
 }
 
-/// What one sort path still has to resolve at a level of [`refusal_walk`].
+/// What one key path still has to resolve at a level of [`KeyWalk`].
 #[derive(Clone, Copy)]
 struct KeyPath<'a> {
     path: &'a str,
+    /// The position, among the components of the whole path, of the first
+    /// component of `path`.
+    depth: usize,
     positional: Option<Positional<'a>>,
+}
+
+/// One key path at a level: still walking, or its value found.
+#[derive(Clone, Copy)]
+enum PathState<'a> {
+    Walking(KeyPath<'a>),
+    Found(&'a Bson),
 }
 
 /// The positional reading of a path's next component over the array the
@@ -238,6 +273,9 @@ struct Positional<'a> {
     /// The field name of `dotted`, as mongod prints it in a message.
     dotted_name: &'a str,
     rest: &'a str,
+    /// `dotted` is the positionally read element itself and that is an
+    /// array: a key holds it whole, its elements not expanded.
+    nested: bool,
 }
 
 /// What a level reads its components from. An array is read only through a
@@ -282,77 +320,171 @@ fn along_path<'a>(c: Container<'a>, path: &'a str) -> (Option<&'a Bson>, &'a str
     (v, rest)
 }
 
-fn refusal_walk<'a>(
-    obj: Container<'a>,
-    fields: &[Option<KeyPath<'a>>],
-) -> Option<KeyWalkRefusal<'a>> {
-    let mut array: Option<(&'a Vec<Bson>, &'a str)> = None;
-    let mut through: Vec<(usize, &'a str)> = Vec::new();
-    for (i, field) in fields.iter().enumerate() {
-        let Some(field) = field else { continue };
-        let (head, _) = split_component(field.path);
-        let (found, rest, name) = if obj.get(head).is_some() {
-            if let Some(p) = field.positional {
-                return Some(KeyWalkRefusal::Ambiguous(head, p.array));
-            }
-            along_path_named(obj, field.path)
-        } else if let Some(p) = field.positional {
-            (p.dotted, p.rest, p.dotted_name)
-        } else {
-            (None, "", "")
-        };
-        if let Some(Bson::Array(a)) = found {
+static KEY_NULL: Bson = Bson::Null;
+static KEY_UNDEFINED: Bson = Bson::Undefined;
+
+fn component_count(path: &str) -> usize {
+    if path.is_empty() {
+        0
+    } else {
+        path.split('.').count()
+    }
+}
+
+struct KeySink<'a> {
+    sparse: bool,
+    out: BtreeKeys<'a>,
+}
+
+/// mongod's `BtreeKeyGenerator::_getKeysWithArray`. With no sink it only
+/// finds what the generator refuses.
+struct KeyWalk<'s, 'a> {
+    sink: Option<&'s mut KeySink<'a>>,
+}
+
+impl<'a> KeyWalk<'_, 'a> {
+    fn run(&mut self, doc: &'a Document, paths: &[&'a str]) -> Result<(), KeyWalkRefusal<'a>> {
+        let mut states: Vec<PathState<'a>> = paths
+            .iter()
+            .map(|p| {
+                PathState::Walking(KeyPath {
+                    path: p,
+                    depth: 0,
+                    positional: None,
+                })
+            })
+            .collect();
+        self.walk(Container::Doc(doc), &mut states, 0)
+    }
+
+    /// One level: every path still walking is followed through documents
+    /// until it ends or meets an array, which is then walked element by
+    /// element. `not_found` counts the paths that reached nothing.
+    fn walk(
+        &mut self,
+        obj: Container<'a>,
+        states: &mut [PathState<'a>],
+        mut not_found: usize,
+    ) -> Result<(), KeyWalkRefusal<'a>> {
+        // The one array the level's paths meet, its field name and itself.
+        let mut array: Option<(&'a Vec<Bson>, &'a Bson, &'a str)> = None;
+        // The paths through it: index, what is left, the array's component.
+        let mut through: Vec<(usize, &'a str, usize)> = Vec::new();
+        let mut may_expand = true;
+        for (i, state) in states.iter_mut().enumerate() {
+            let PathState::Walking(field) = *state else {
+                continue;
+            };
+            let (head, _) = split_component(field.path);
+            let (found, rest, name, nested) = if obj.get(head).is_some() {
+                if let Some(p) = field.positional {
+                    return Err(KeyWalkRefusal::Ambiguous(head, p.array));
+                }
+                let (found, rest, name) = along_path_named(obj, field.path);
+                (found, rest, name, false)
+            } else if let Some(p) = field.positional {
+                (p.dotted, p.rest, p.dotted_name, p.nested)
+            } else {
+                (None, "", "", false)
+            };
+            let Some(value) = found else {
+                *state = PathState::Found(&KEY_NULL);
+                not_found += 1;
+                continue;
+            };
+            let Bson::Array(a) = value else {
+                *state = PathState::Found(value);
+                continue;
+            };
             match array {
-                None => array = Some((a, name)),
-                Some((seen, first)) if !std::ptr::eq(seen, a) => {
-                    return Some(KeyWalkRefusal::Parallel { found: name, first });
+                None => array = Some((a, value, name)),
+                Some((seen, _, first)) if !std::ptr::eq(seen, a) => {
+                    return Err(KeyWalkRefusal::Parallel { found: name, first });
                 }
                 Some(_) => {}
             }
-            through.push((i, rest));
+            may_expand &= !nested;
+            let at = field.depth + component_count(field.path) - component_count(rest);
+            through.push((i, rest, at.saturating_sub(1)));
         }
-    }
-    let (array, _) = array?;
-    let mut next: Vec<Option<KeyPath<'a>>> = vec![None; fields.len()];
-    let mut live = false;
-    for (i, rest) in through {
-        if rest.is_empty() {
-            continue;
-        }
-        let (part, tail) = split_component(rest);
-        let positional = index_component(part).and_then(|n| array.get(n)).map(|elt| {
-            let (dotted, rest, dotted_name) = if tail.is_empty() {
-                (Some(elt), "", part)
-            } else {
-                match elt {
-                    Bson::Document(d) => along_path_named(Container::Doc(d), tail),
-                    Bson::Array(a) => along_path_named(Container::Arr(a), tail),
-                    _ => (None, "", ""),
+        let Some((array, whole, _)) = array else {
+            if let Some(sink) = self.sink.as_deref_mut() {
+                if !(sink.sparse && not_found == states.len()) {
+                    sink.out.keys.push(
+                        states
+                            .iter()
+                            .map(|s| match s {
+                                PathState::Found(v) => *v,
+                                PathState::Walking(_) => &KEY_NULL,
+                            })
+                            .collect(),
+                    );
                 }
-            };
-            Positional {
-                array,
-                dotted,
-                dotted_name,
-                rest,
             }
-        });
-        next[i] = Some(KeyPath {
-            path: rest,
-            positional,
-        });
-        live = true;
-    }
-    if !live {
-        return None;
-    }
-    array.iter().find_map(|elem| {
-        let obj = match elem {
-            Bson::Document(d) => Container::Doc(d),
-            _ => Container::Nothing,
+            return Ok(());
         };
-        refusal_walk(obj, &next)
-    })
+        let mut positionals: Vec<Option<Positional<'a>>> = Vec::with_capacity(through.len());
+        for &(i, rest, at) in &through {
+            let positional = index_component(split_component(rest).0)
+                .filter(|_| !rest.is_empty())
+                .and_then(|n| array.get(n))
+                .map(|elt| {
+                    let (dotted, left, dotted_name) = along_path_named(Container::Arr(array), rest);
+                    Positional {
+                        array,
+                        dotted,
+                        dotted_name,
+                        rest: left,
+                        nested: matches!(elt, Bson::Array(_))
+                            && dotted.is_some_and(|d| std::ptr::eq(d, elt)),
+                    }
+                });
+            // A nested array met by position is recorded when the path
+            // goes on into it, unless it is empty.
+            if positional.is_none() && (may_expand || (!rest.is_empty() && !array.is_empty())) {
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.out.multikey[i].insert(at);
+                }
+            }
+            positionals.push(positional);
+        }
+        let live = through.iter().any(|(_, rest, _)| !rest.is_empty());
+        if self.sink.is_none() && !live {
+            return Ok(());
+        }
+        let step = |element: Option<&'a Bson>, states: &[PathState<'a>]| {
+            let mut next = states.to_vec();
+            for (&(i, rest, at), positional) in through.iter().zip(&positionals) {
+                next[i] = if rest.is_empty() {
+                    PathState::Found(match element {
+                        None => &KEY_UNDEFINED,
+                        Some(e) if may_expand => e,
+                        Some(_) => whole,
+                    })
+                } else {
+                    PathState::Walking(KeyPath {
+                        path: rest,
+                        depth: at + 1,
+                        positional: *positional,
+                    })
+                };
+            }
+            next
+        };
+        if array.is_empty() {
+            let mut next = step(None, states);
+            return self.walk(Container::Nothing, &mut next, not_found);
+        }
+        for element in array {
+            let obj = match element {
+                Bson::Document(d) => Container::Doc(d),
+                _ => Container::Nothing,
+            };
+            let mut next = step(Some(element), states);
+            self.walk(obj, &mut next, not_found)?;
+        }
+        Ok(())
+    }
 }
 
 /// mongod's message for [`SortKeyRefusal::Ambiguous`].

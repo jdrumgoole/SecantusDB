@@ -18,7 +18,7 @@ use secantus_core::collation::Collation;
 use secantus_core::fallback::Fallback;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 thread_local! {
@@ -801,6 +801,41 @@ struct Leaf {
     clause: usize,
     /// Derived from inside an `$elemMatch`: bounds only, the clause stays.
     derived: bool,
+    /// The path of the innermost `$elemMatch` it was derived from.
+    elem_match: Option<String>,
+}
+
+/// Whether `leaf` may bound a field with these multikey paths beside the
+/// predicates already assigned (mongod's `canAssignPredToIndex`): two
+/// predicates through one array may be met by different elements of it, and
+/// an index key holds one element's values, so only predicates of the same
+/// `$elemMatch` on that array are compounded. `used` maps a multikey path
+/// prefix to the `$elemMatch` that joined the predicate holding it.
+fn may_compound(
+    leaf: &Leaf,
+    multikey_paths: &[String],
+    used: &mut BTreeMap<String, Option<(usize, String)>>,
+) -> bool {
+    let joined = leaf.elem_match.clone().map(|root| (leaf.clause, root));
+    let mut paths: Vec<&String> = multikey_paths.iter().collect();
+    paths.sort_by_key(|p| p.split('.').count());
+    for prefix in paths {
+        let outside = joined
+            .as_ref()
+            .is_some_and(|(_, root)| prefix.split('.').count() <= root.split('.').count());
+        match used.get(prefix) {
+            None if outside => {
+                used.insert(prefix.clone(), joined.clone());
+            }
+            None => {
+                used.insert(prefix.clone(), None);
+                break;
+            }
+            Some(seen) if seen.is_none() || *seen != joined => return false,
+            Some(_) => {}
+        }
+    }
+    true
 }
 
 /// The conjuncts of a canonical match expression.
@@ -898,6 +933,7 @@ fn derive_under(path: &str, inner: &Document, clause: usize, out: &mut Vec<Leaf>
             pred: p.clone(),
             clause,
             derived: true,
+            elem_match: Some(path.to_string()),
         });
     }
 }
@@ -926,6 +962,7 @@ fn leaves_of(parts: &[Document]) -> Vec<Leaf> {
             pred: pred.clone(),
             clause: i,
             derived: false,
+            elem_match: None,
         });
     }
     out
@@ -966,6 +1003,8 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
     let mut leads = false;
     let mut bounded_fields = 0;
     let wildcard_path = index.wildcard.as_ref().and_then(|w| w.path.clone());
+    // The arrays the fields already bounded read through.
+    let mut through: BTreeMap<String, Option<(usize, String)>> = BTreeMap::new();
     for (pos, (field, _)) in index.fields().into_iter().enumerate() {
         // A wildcard index's `$_path` is one string, the queried path (or
         // every path, for the entry of a compound index no path is named
@@ -1047,6 +1086,13 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
             // A multikey field takes the bounds of ONE predicate: two
             // predicates may be satisfied by different array elements.
             if multikey && !leaf.derived && list.is_some() {
+                continue;
+            }
+            // Nor do two fields under one array.
+            if multikey
+                && list.is_none()
+                && !may_compound(leaf, &index.multikey_paths[pos], &mut through)
+            {
                 continue;
             }
             let found = if index.is_hashed(pos) {
