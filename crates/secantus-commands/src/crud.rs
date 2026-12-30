@@ -37,7 +37,15 @@ pub(crate) fn validation_error_info(validator: &Document, doc: &Document) -> Doc
     if let Some(id) = doc.get("_id") {
         info.insert("failingDocumentId", id.clone());
     }
-    match crate::validation_errors::explain(validator, doc) {
+    let explained = match unexplained_clause(validator) {
+        Some(clause) => Err(format!(
+            "Cannot generate validation error details: no annotation found for expression {}",
+            crate::request_dump::value(&Bson::Document(clause))
+        )),
+        None => crate::validation_errors::explain(&as_explained(validator), doc)
+            .map(|details| as_specified(details, validator)),
+    };
+    match explained {
         Ok(details) => {
             info.insert("details", details);
         }
@@ -51,6 +59,118 @@ pub(crate) fn validation_error_info(validator: &Document, doc: &Document) -> Doc
         }
     }
     info
+}
+
+/// `validator` with each reference a field is given (`{owner: DBRef(...)}`)
+/// written as the equality it is, and a `$sampleRate`, which a validator only
+/// has at 0 or 1, as the constant it is.
+fn as_explained(validator: &Document) -> Document {
+    validator
+        .iter()
+        .map(|(key, value)| {
+            if key == "$sampleRate" && !validator.contains_key("$expr") {
+                return ("$expr".to_string(), sampled(value));
+            }
+            let value = match value {
+                Bson::Document(d) if !key.starts_with('$') && secantus_core::query::is_dbref(d) => {
+                    Bson::Document(doc! {"$eq": value.clone()})
+                }
+                Bson::Array(clauses) if matches!(key.as_str(), "$and" | "$or" | "$nor") => {
+                    Bson::Array(
+                        clauses
+                            .iter()
+                            .map(|clause| match clause {
+                                Bson::Document(d) => Bson::Document(as_explained(d)),
+                                other => other.clone(),
+                            })
+                            .collect(),
+                    )
+                }
+                other => other.clone(),
+            };
+            (key.clone(), value)
+        })
+        .collect()
+}
+
+/// The constant a `$sampleRate` of 0 or 1 is, as an expression that holds it.
+fn sampled(rate: &Bson) -> Bson {
+    Bson::Document(doc! {"$ne": [{"$literal": rate.clone()}, {"$literal": 0}]})
+}
+
+/// The rate of a `$sampleRate` that [`sampled`] wrote, from the `specifiedAs`
+/// of its `$expr`.
+fn rate_of(specified: &Bson) -> Option<Bson> {
+    let expr = specified.as_document()?.get("$expr")?;
+    let rate = expr.as_document()?.get_array("$ne").ok()?.first()?;
+    let rate = rate.as_document()?.get("$literal")?;
+    (*expr == sampled(rate)).then(|| rate.clone())
+}
+
+/// `details` with each `specifiedAs` that [`as_explained`] rewrote back as
+/// `validator` has it.
+fn as_specified(details: Document, validator: &Document) -> Document {
+    fn holds(validator: &Document, path: &str, reference: &Bson) -> bool {
+        validator.iter().any(|(key, value)| match value {
+            Bson::Array(clauses) if key.starts_with('$') => clauses
+                .iter()
+                .filter_map(Bson::as_document)
+                .any(|clause| holds(clause, path, reference)),
+            _ => key == path && value == reference,
+        })
+    }
+    fn restore(value: Bson, validator: &Document) -> Bson {
+        match value {
+            Bson::Document(d) => Bson::Document(as_specified(d, validator)),
+            Bson::Array(items) => {
+                Bson::Array(items.into_iter().map(|v| restore(v, validator)).collect())
+            }
+            other => other,
+        }
+    }
+    let rate = details.get("specifiedAs").and_then(rate_of);
+    details
+        .into_iter()
+        .map(|(key, value)| {
+            if let Some(rate) = &rate {
+                match key.as_str() {
+                    "operatorName" => return (key, "$sampleRate".into()),
+                    "specifiedAs" => return (key, doc! {"$sampleRate": rate.clone()}.into()),
+                    _ => {}
+                }
+            }
+            if key == "specifiedAs" {
+                let bare = value.as_document().and_then(|spec| {
+                    let (path, test) = spec.iter().next().filter(|_| spec.len() == 1)?;
+                    let reference = test.as_document()?.get("$eq")?;
+                    holds(validator, path, reference)
+                        .then(|| Bson::Document(doc! {path: reference.clone()}))
+                });
+                return (key, bare.unwrap_or(value));
+            }
+            let value = match key.as_str() {
+                "consideredValue" | "consideredValues" | "failingDocumentId" => value,
+                _ => restore(value, validator),
+            };
+            (key, value)
+        })
+        .collect()
+}
+
+/// The first test of a DBRef's field in `validator`, as mongod parses it: it
+/// refuses the document and cannot explain why (measured 8.2.11, 2026-12-30).
+fn unexplained_clause(validator: &Document) -> Option<Document> {
+    validator.iter().find_map(|(key, value)| match value {
+        _ if secantus_core::query::is_reference_field(key) => Some(secantus_core::on_path(
+            key,
+            doc! {"$eq": value.clone()}.into(),
+        )),
+        Bson::Array(clauses) if matches!(key.as_str(), "$and" | "$or" | "$nor") => clauses
+            .iter()
+            .filter_map(Bson::as_document)
+            .find_map(unexplained_clause),
+        _ => None,
+    })
 }
 
 /// The refusal of a document that fails `validator`: its message and its

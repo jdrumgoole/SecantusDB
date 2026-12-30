@@ -389,10 +389,7 @@ fn parse_problem(doc: &Document, ctx: &CommandContext) -> Result<Option<Document
     };
     // mongod's projection parser, in its order: names, collisions,
     // inclusion against exclusion, and every expression inside.
-    if let Err(f) = secantus_core::expr_parse::projection_spec(
-        spec,
-        secantus_core::expr_parse::ProjectionKind::Find,
-    ) {
+    if let Err(f) = projection_parse(spec) {
         return Ok(Some(crate::aggregate::parse_error(None, &f).into_reply()));
     }
     // A projection may not mix inclusion and exclusion (except `_id`). mongod
@@ -2564,6 +2561,9 @@ pub(crate) fn projection_name_error(spec: &Document) -> Option<CommandError> {
             ));
         }
         if let Bson::Document(d) = value {
+            if let Some(refused) = elem_match_error(d) {
+                return Some(refused);
+            }
             if let Some(op) = d.keys().next().filter(|k| k.starts_with('$')) {
                 let known = matches!(op.as_str(), "$slice" | "$elemMatch" | "$meta")
                     || secantus_core::expressions::KNOWN_EXPR_OPS.contains(&op.as_str());
@@ -2578,6 +2578,21 @@ pub(crate) fn projection_name_error(spec: &Document) -> Option<CommandError> {
         }
     }
     None
+}
+
+/// The projection of a `find` or a `findAndModify`, parsed. The filter in an
+/// `$elemMatch` may hold no `$jsonSchema` (measured 8.2.11, 2026-12-30).
+pub(crate) fn projection_parse(spec: &Document) -> Result<(), secantus_core::fallback::Fallback> {
+    use secantus_core::expr_parse::{projection_spec, ProjectionKind};
+    secantus_core::query::without_schemas(|| projection_spec(spec, ProjectionKind::Find))
+}
+
+/// The refusal of a projected field's `{$elemMatch: condition}`.
+fn elem_match_error(value: &Document) -> Option<CommandError> {
+    let cond = value.get_document("$elemMatch").ok()?;
+    let (code, message) = secantus_core::query::elem_match_projection_refusal(cond)?;
+    let name = crate::util::error_code_name(code);
+    Some(CommandError::new(code, name, message))
 }
 
 pub(crate) fn projection_mix_error(spec: &Document) -> Option<CommandError> {
