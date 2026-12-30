@@ -106,6 +106,9 @@ fn render_g(x: f64) -> String {
     if x == 0.0 {
         return "0".into();
     }
+    if x.is_infinite() {
+        return if x > 0.0 { "inf" } else { "-inf" }.into();
+    }
     let exp = x.abs().log10().floor() as i32;
     if !(-5..6).contains(&exp) {
         let s = format!("{x:.5e}");
@@ -132,7 +135,13 @@ fn resize_number(doc: &Document, field: &str) -> Result<Option<f64>, CommandErro
         Some(Bson::Int32(i)) => f64::from(*i),
         Some(Bson::Int64(i)) => *i as f64,
         Some(Bson::Double(d)) => *d,
-        Some(Bson::Decimal128(d)) => d.to_string().parse::<f64>().unwrap_or(0.0),
+        // A decimal past the doubles is the largest double above and the
+        // smallest positive one below (measured 8.2.12, 2026-12-30).
+        Some(Bson::Decimal128(d)) => match d.to_string().parse::<f64>().unwrap_or(0.0) {
+            f64::INFINITY => f64::MAX,
+            f64::NEG_INFINITY => f64::MIN_POSITIVE,
+            n => n,
+        },
         Some(other) => {
             return Err(CommandError::new(
                 14,

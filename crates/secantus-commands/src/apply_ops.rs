@@ -23,6 +23,8 @@
 //! `s<field>` sub-diffs, array diffs with `a` / `l`), applied here by
 //! [`apply_diff`].
 
+use std::collections::{HashMap, HashSet};
+
 use bson::{doc, Bson, Document};
 
 use crate::{CommandContext, CommandError, HandlerResult};
@@ -827,20 +829,20 @@ fn diff_as_update(diff: &Document, post: &Document) -> Document {
         let Bson::Document(fields) = body else {
             continue;
         };
-        match section.as_str() {
-            "d" => {
+        match section.chars().next() {
+            Some('d') => {
                 for k in fields.keys() {
                     unset.insert(k.clone(), "");
                 }
             }
-            "u" | "i" => {
+            Some('u' | 'i') => {
                 for (k, v) in fields {
                     set.insert(k.clone(), v.clone());
                 }
             }
-            s if s.len() > 1 && s.starts_with('s') => {
-                if let Some(v) = post.get(&s[1..]) {
-                    set.insert(&s[1..], v.clone());
+            Some('s') => {
+                if let Some(v) = post.get(&section[1..]) {
+                    set.insert(&section[1..], v.clone());
                 }
             }
             _ => {}
@@ -856,62 +858,193 @@ fn diff_as_update(diff: &Document, post: &Document) -> Document {
     update
 }
 
-/// Apply mongod's `$v: 2` document diff to `doc`.
-pub(crate) fn apply_diff(doc: Document, diff: &Document) -> Result<Document, CommandError> {
-    let mut deletes: Vec<&str> = Vec::new();
-    let mut updates: Vec<(&str, &Bson)> = Vec::new();
-    let mut inserts: Vec<(&str, &Bson)> = Vec::new();
-    let mut subdiffs: Vec<(&str, &Document)> = Vec::new();
-    for (section, body) in diff {
-        let first = section.chars().next().unwrap_or(' ');
-        match first {
-            'd' | 'u' | 'i' if section.len() == 1 => {
-                let Bson::Document(fields) = body else {
+/// A `$v: 2` document diff, read: the deletes, updates and inserts, in that
+/// order, then the sub-diffs. A section is named by its first character;
+/// after an `s` comes the field it is a diff of.
+struct DocumentDiff<'a> {
+    deletes: HashSet<&'a str>,
+    updates: Vec<(&'a str, &'a Bson)>,
+    inserts: Vec<(&'a str, &'a Bson)>,
+    /// The sections from the first sub-diff on.
+    rest: Vec<(&'a str, &'a Bson)>,
+}
+
+impl<'a> DocumentDiff<'a> {
+    /// Read `diff` as far as its first sub-diff. What follows that one is
+    /// checked only by [`Self::subdiffs`]: mongod reads the diff of a field
+    /// the document lacks no further than this (measured 8.2.12, 2026-12-30).
+    fn read(diff: &'a Document) -> Result<Self, CommandError> {
+        if diff.is_empty() {
+            return Err(error(4770500, "Expected diff to be non-empty"));
+        }
+        let mut out = DocumentDiff {
+            deletes: HashSet::new(),
+            updates: Vec::new(),
+            inserts: Vec::new(),
+            rest: Vec::new(),
+        };
+        let mut sections = diff.iter().peekable();
+        for kind in ['d', 'u', 'i'] {
+            let Some((_, body)) = sections.next_if(|(k, _)| k.starts_with(kind)) else {
+                continue;
+            };
+            let fields = section_fields(kind, body)?.iter();
+            match kind {
+                'd' => out.deletes = fields.map(|(k, _)| k.as_str()).collect(),
+                'u' => out.updates = fields.map(|(k, v)| (k.as_str(), v)).collect(),
+                _ => out.inserts = fields.map(|(k, v)| (k.as_str(), v)).collect(),
+            }
+        }
+        if let Some((name, body)) = sections.peek() {
+            match name.chars().next() {
+                Some('s') => section_fields('s', body)?,
+                Some(c) => {
                     return Err(error(
-                        4770507,
-                        format!("Expected sub-diff to be an object, got {}", type_name(body)),
-                    ));
-                };
-                for (k, v) in fields {
-                    match first {
-                        'd' => deletes.push(k),
-                        'u' => updates.push((k, v)),
-                        _ => inserts.push((k, v)),
-                    }
+                        4770503,
+                        format!("Unexpected section: {c} in document diff"),
+                    ))
                 }
-            }
-            's' if section.len() > 1 => {
-                let Bson::Document(sub) = body else {
+                None => {
                     return Err(error(
-                        4770507,
-                        format!("Expected sub-diff to be an object, got {}", type_name(body)),
-                    ));
-                };
-                subdiffs.push((&section[1..], sub));
-            }
-            c => {
+                        4770505,
+                        "Expected sections field names in diff to be non-empty ",
+                    ))
+                }
+            };
+        }
+        out.rest = sections.map(|(k, v)| (k.as_str(), v)).collect();
+        Ok(out)
+    }
+
+    /// Each sub-diff and its field.
+    fn subdiffs(&self) -> Result<Vec<(&'a str, SubDiff<'a>)>, CommandError> {
+        self.rest
+            .iter()
+            .map(|(name, body)| {
+                let field = name.strip_prefix('s').ok_or_else(|| {
+                    error(
+                        4770514,
+                        format!("Did not expect more sections in diff but found one: {name}"),
+                    )
+                })?;
+                Ok((field, SubDiff::read(section_fields('s', body)?)?))
+            })
+            .collect()
+    }
+}
+
+/// The document a section of a diff has to be.
+fn section_fields(kind: char, body: &Bson) -> Result<&Document, CommandError> {
+    body.as_document().ok_or_else(|| {
+        error(
+            4770507,
+            format!("Expected {kind} section to be type object"),
+        )
+    })
+}
+
+/// The diff of one field: of an array when it opens with `a: true`, else of
+/// a document.
+enum SubDiff<'a> {
+    Document(DocumentDiff<'a>),
+    /// The array's new length, if it is resized, and the entries.
+    Array(Option<usize>, Vec<(&'a str, &'a Bson)>),
+}
+
+impl<'a> SubDiff<'a> {
+    fn read(diff: &'a Document) -> Result<Self, CommandError> {
+        let mut entries = diff.iter().peekable();
+        let Some((_, header)) = entries.next_if(|(k, _)| k.as_str() == "a") else {
+            return Ok(SubDiff::Document(DocumentDiff::read(diff)?));
+        };
+        match header {
+            Bson::Boolean(true) => {}
+            Bson::Boolean(false) => {
                 return Err(error(
-                    4770503,
-                    format!("Unexpected section: {c} in document diff"),
+                    4770520,
+                    "Expected array header to be value true but got a: false",
+                ))
+            }
+            other => {
+                return Err(error(
+                    4770519,
+                    format!(
+                        "Expected array header to be bool but got a: {}",
+                        render(other)
+                    ),
                 ))
             }
         }
+        let length = match entries.next_if(|(k, _)| k.as_str() == "l") {
+            // A negative length is read as the unsigned number of its bits.
+            Some((_, Bson::Int32(len))) => Some(*len as u32 as usize),
+            Some(_) => return Err(error(4770507, "Expected l section to be type int")),
+            None => None,
+        };
+        let entries = entries.map(|(k, v)| (k.as_str(), v)).collect();
+        Ok(SubDiff::Array(length, entries))
     }
+
+    /// Apply to `value`. One of the other kind becomes null, the diff
+    /// checked but nothing of it applied: a later entry is about to write
+    /// the field (measured 8.2.12, 2026-12-30).
+    fn apply(&self, value: Bson) -> Result<Bson, CommandError> {
+        match (self, value) {
+            (SubDiff::Document(diff), Bson::Document(d)) => {
+                Ok(Bson::Document(apply_document_diff(d, diff)?))
+            }
+            (SubDiff::Array(length, entries), Bson::Array(items)) => {
+                Ok(Bson::Array(apply_array_diff(items, *length, entries)?))
+            }
+            _ => {
+                self.check()?;
+                Ok(Bson::Null)
+            }
+        }
+    }
+
+    /// Check all of the diff, without a value to apply it to.
+    fn check(&self) -> Result<(), CommandError> {
+        match self {
+            SubDiff::Document(diff) => {
+                for (_, sub) in diff.subdiffs()? {
+                    sub.check()?;
+                }
+            }
+            SubDiff::Array(_, entries) => {
+                for (k, v) in entries {
+                    if let (_, ArrayEntry::Diff(sub)) = array_entry(k, v)? {
+                        sub.check()?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Apply mongod's `$v: 2` document diff to `doc`.
+pub(crate) fn apply_diff(doc: Document, diff: &Document) -> Result<Document, CommandError> {
+    apply_document_diff(doc, &DocumentDiff::read(diff)?)
+}
+
+fn apply_document_diff(doc: Document, diff: &DocumentDiff<'_>) -> Result<Document, CommandError> {
+    let updates: HashMap<&str, &Bson> = diff.updates.iter().copied().collect();
+    let inserts: HashSet<&str> = diff.inserts.iter().map(|(k, _)| *k).collect();
+    let subdiffs: HashMap<&str, SubDiff<'_>> = diff.subdiffs()?.into_iter().collect();
     let mut out = Document::new();
     for (k, v) in doc {
-        if deletes.contains(&k.as_str()) || inserts.iter().any(|(f, _)| *f == k) {
+        if diff.deletes.contains(k.as_str()) || inserts.contains(k.as_str()) {
             continue;
         }
-        if let Some((_, nv)) = updates.iter().find(|(f, _)| *f == k) {
-            out.insert(k, (*nv).clone());
-        } else if let Some((_, sub)) = subdiffs.iter().find(|(f, _)| *f == k) {
-            let applied = apply_subdiff(v, sub)?;
-            out.insert(k, applied);
-        } else {
-            out.insert(k, v);
-        }
+        let v = match (updates.get(k.as_str()), subdiffs.get(k.as_str())) {
+            (Some(new), _) => (*new).clone(),
+            (None, Some(sub)) => sub.apply(v)?,
+            (None, None) => v,
+        };
+        out.insert(k, v);
     }
-    for (k, v) in updates.iter().chain(inserts.iter()) {
+    for (k, v) in diff.updates.iter().chain(&diff.inserts) {
         if !out.contains_key(*k) {
             out.insert(*k, (*v).clone());
         }
@@ -919,76 +1052,129 @@ pub(crate) fn apply_diff(doc: Document, diff: &Document) -> Result<Document, Com
     Ok(out)
 }
 
-/// A sub-diff of one field: an array diff (`a: true` first) or a document
-/// diff. In an array diff a new length `l` may only follow `a`, and every
-/// other entry is `u<index>` or `s<index>` (mongod 8.2.11's rules and codes).
-fn apply_subdiff(value: Bson, sub: &Document) -> Result<Bson, CommandError> {
-    let is_array_diff = sub
-        .iter()
-        .next()
-        .is_some_and(|(k, v)| k == "a" && crate::util::truthy(v));
-    if !is_array_diff {
-        return match value {
-            Bson::Document(d) => Ok(Bson::Document(apply_diff(d, sub)?)),
-            _ => Err(error(
-                4770508,
-                "Cannot apply a document diff to a non-object value",
-            )),
-        };
-    }
-    let Bson::Array(mut items) = value else {
+/// What an array diff does to one element.
+enum ArrayEntry<'a> {
+    Value(&'a Bson),
+    Diff(SubDiff<'a>),
+}
+
+/// Read an array diff's entry, `u<index>` or `s<index>` (mongod 8.2.11's
+/// rules and codes).
+fn array_entry<'a>(k: &str, v: &'a Bson) -> Result<(usize, ArrayEntry<'a>), CommandError> {
+    if k.len() < 2 {
         return Err(error(
-            4770508,
-            "Cannot apply an array diff to a non-array value",
+            4770521,
+            format!("expected field name to be at least two characters long, but found: {k}"),
         ));
-    };
-    let mut entries = sub.iter().skip(1).peekable();
-    let mut resized = None;
-    if let Some((_, len)) = entries.next_if(|(k, _)| k.as_str() == "l") {
-        let len = crate::util::as_i64(len).unwrap_or(0).max(0) as usize;
-        items.truncate(len);
-        resized = Some(len);
     }
-    for (k, v) in entries {
-        if k.chars().count() < 2 {
+    // The index is what follows the first BYTE. mongod's message for a
+    // key that starts with a longer character quotes the rest of it,
+    // which is not UTF-8; a reply here is, so that part reads U+FFFD.
+    let (kind, rest) = (k.as_bytes()[0], &k.as_bytes()[1..]);
+    let idx = array_index(rest).ok_or_else(|| {
+        error(
+            4770512,
+            format!("Expected integer but got {}", String::from_utf8_lossy(rest)),
+        )
+    })?;
+    if !matches!(kind, b'u' | b's') {
+        return Err(error(
+            4770502,
+            format!(
+                "Expected either 'u' (update) or 's' (sub diff) at index {idx} but got {k}: {}",
+                render(v)
+            ),
+        ));
+    }
+    let entry = match (kind, v) {
+        (b'u', _) => ArrayEntry::Value(v),
+        (_, Bson::Document(d)) => ArrayEntry::Diff(SubDiff::read(d)?),
+        _ => {
             return Err(error(
-                4770521,
-                format!("expected field name to be at least two characters long, but found: {k}"),
-            ));
-        }
-        let (kind, rest) = k.split_at(1);
-        let idx: usize = rest
-            .parse()
-            .map_err(|_| error(4770503, format!("Unexpected section: {k} in array diff")))?;
-        if !matches!(kind, "u" | "s") {
-            return Err(error(
-                4770502,
+                4770501,
                 format!(
-                    "Expected either 'u' (update) or 's' (sub diff) at index {idx} but got {k}: {}",
+                    "expected sub diff at index {idx} but got {k}: {}",
                     render(v)
                 ),
-            ));
+            ))
         }
-        if resized.is_some_and(|len| idx >= len) {
+    };
+    Ok((idx, entry))
+}
+
+/// Apply an array diff's entries, after its new length.
+fn apply_array_diff(
+    mut items: Vec<Bson>,
+    length: Option<usize>,
+    entries: &[(&str, &Bson)],
+) -> Result<Vec<Bson>, CommandError> {
+    if let Some(len) = length {
+        items.truncate(len);
+        pad_with_nulls(&mut items, len)?;
+    }
+    for (k, v) in entries {
+        let (idx, entry) = array_entry(k, v)?;
+        if length.is_some_and(|len| idx >= len) {
             return Err(error(
                 12495901,
                 "array diff update index exceeds resize value",
             ));
         }
-        while items.len() <= idx {
-            items.push(Bson::Null);
-        }
-        if kind == "u" {
-            items[idx] = v.clone();
-        } else {
-            let Bson::Document(d) = v else {
-                return Err(error(4770507, "Expected sub-diff to be an object"));
-            };
-            let current = std::mem::replace(&mut items[idx], Bson::Null);
-            items[idx] = apply_subdiff(current, d)?;
-        }
+        pad_with_nulls(&mut items, idx + 1)?;
+        items[idx] = match entry {
+            ArrayEntry::Value(new) => new.clone(),
+            ArrayEntry::Diff(sub) => sub.apply(std::mem::replace(&mut items[idx], Bson::Null))?,
+        };
     }
-    Ok(Bson::Array(items))
+    Ok(items)
+}
+
+/// The index in an array diff's key: decimal digits that make a 32-bit
+/// unsigned number (measured 8.2.12, 2026-12-30: 4294967295 is one,
+/// 4294967296 is not, and neither are `+1` and ` 1`).
+fn array_index(digits: &[u8]) -> Option<usize> {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n: u32 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some(n as usize)
+}
+
+/// Grow `items` to `len` with nulls, as an array diff that writes past the
+/// end does -- unless the nulls alone would make a document past 16 MB,
+/// which is refused before any is made: nine bytes of diff ask for up to
+/// 4,294,967,295 of them. mongod builds the array first, and fails on its
+/// size, or on its 125 MB buffer (measured 8.2.12, 2026-12-30).
+fn pad_with_nulls(items: &mut Vec<Bson>, len: usize) -> Result<(), CommandError> {
+    const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
+    const MAX_BUFFER: usize = 125 * 1024 * 1024;
+    if len <= items.len() {
+        return Ok(());
+    }
+    // A null is its type, its index in decimal and a NUL.
+    let (mut bytes, mut from, mut digits) = (0usize, 0usize, 1usize);
+    while from < len {
+        let to = len.min(10usize.pow(digits as u32));
+        bytes += (to - from.max(items.len()).min(to)) * (digits + 2);
+        (from, digits) = (to, digits + 1);
+    }
+    if bytes > MAX_BUFFER {
+        return Err(error(
+            13548,
+            format!(
+                "BufBuilder attempted to grow() to {} bytes, past the 125MB limit.",
+                MAX_BUFFER + 1
+            ),
+        ));
+    }
+    if bytes > MAX_DOCUMENT {
+        return Err(error(
+            10334,
+            format!("Resulting document after update is larger than {MAX_DOCUMENT}"),
+        ));
+    }
+    items.resize(len, Bson::Null);
+    Ok(())
 }
 
 /// `importCollectionOplogEntry`'s IDL parse, as mongod 8.2.11 reports it

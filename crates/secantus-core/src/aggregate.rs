@@ -398,10 +398,11 @@ pub fn apply_pipeline(
             let sbe_beside = (source == Some(crate::sorter::SortSource::Sbe) && sbe_row.is_none())
                 .then(|| group::fields_beside_root(&pipeline[i + 1..]))
                 .flatten();
+            let stored_row = fields_behind(before, scanned.as_ref());
             let kept_fields = |source: crate::sorter::SortSource| match source {
                 crate::sorter::SortSource::QueryLayer => None,
                 crate::sorter::SortSource::Sbe => sbe_row.as_ref(),
-                _ => scanned.as_ref(),
+                _ => stored_row.as_ref(),
             };
             // The `$sort` a `$setWindowFields` runs behind attaches each
             // document's sort key as metadata, which it counts and the window
@@ -3187,6 +3188,43 @@ fn record_backed(group: &Bson) -> std::collections::BTreeMap<String, docstore::B
         }
     }
     out
+}
+
+/// The top-level fields a `$sort` behind `before` keeps of its documents,
+/// given the ones the whole pipeline reads of what it was handed (`None`:
+/// all of them). That names the documents' fields only while the stages in
+/// front pass on the same documents: one that writes a field adds it, and
+/// behind one that makes documents of its own (a `$group`, a `$project`, a
+/// `$lookup`) every field is kept. A sort that spilled there lost the ones
+/// not read of the first documents, and returned the rest: `{}` behind a
+/// `$group`.
+fn fields_behind(
+    before: &[Bson],
+    scanned: Option<&std::collections::BTreeSet<String>>,
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut fields = scanned?.clone();
+    let top = |path: &str| path.split('.').next().unwrap_or(path).to_string();
+    for stage in before {
+        let spec = stage.as_document().and_then(|d| d.values().next());
+        match (stage_name_of(stage), spec) {
+            ("$match" | "$sort" | "$limit" | "$skip" | "$unset" | "$sample", _)
+            | (crate::sbe::ENGINE_STAGE, _) => {}
+            ("$_secantusSortKey", _) => {
+                fields.insert(windowfields::SORT_KEY_FIELD.to_string());
+            }
+            ("$addFields" | "$set", Some(Bson::Document(set))) => {
+                fields.extend(set.keys().map(|k| top(k)));
+            }
+            ("$unwind", Some(Bson::String(_))) => {}
+            ("$unwind", Some(Bson::Document(spec))) => {
+                if let Some(Bson::String(index)) = spec.get("includeArrayIndex") {
+                    fields.insert(top(index));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(fields)
 }
 
 /// Which of mongod's sorts a `$sort` after `before` is, for what each

@@ -47,7 +47,8 @@ use bson::spec::BinarySubtype;
 use bson::{doc, Binary, Bson, Document};
 use secantus_core::bsoncolumn::{ColumnBuilder, Element};
 
-use crate::bucket_memory::{key_hash, metadata_bytes, stripe_of, BucketMem, BucketView, MemState};
+use crate::bucket_memory::{metadata_bytes, stripe_of, BucketMem, BucketView, MemState};
+use crate::open_buckets::{ArchivedBuckets, Indexed, OpenBuckets};
 use crate::storage::Storage;
 use crate::ts_buckets::{fold, Layout, Schema};
 use crate::CommandError;
@@ -275,6 +276,8 @@ struct Bucket {
     not_closed: Option<bool>,
     /// The data columns, in the order the bucket document holds them.
     columns: Vec<(String, ColumnBuilder)>,
+    /// Each column's place in `columns`.
+    column_at: HashMap<String, usize>,
     /// The columns' bytes after the last commit (`_compressedSize`).
     column_bytes: i32,
     /// Measurements in the columns.
@@ -291,10 +294,34 @@ struct Bucket {
     /// This operation's measurements for the bucket: `(input index, doc)`.
     staged: Vec<(usize, Document)>,
     staged_estimate: i32,
-    new_field_names: Vec<String>,
+    new_field_names: HashSet<String>,
     opened_due_to_metadata: bool,
     /// The registry's era when the bucket was made (`BucketState` era).
     era: u64,
+}
+
+impl Indexed for Bucket {
+    fn id(&self) -> ObjectId {
+        self.id
+    }
+    fn series(&self) -> &[u8] {
+        &self.key
+    }
+    fn stripe(&self) -> usize {
+        self.mem.stripe
+    }
+    fn era(&self) -> u64 {
+        self.era
+    }
+    fn era_mut(&mut self) -> &mut u64 {
+        &mut self.era
+    }
+    fn idle_since(&self) -> Option<u64> {
+        self.idle_since
+    }
+    fn idle_since_mut(&mut self) -> &mut Option<u64> {
+        &mut self.idle_since
+    }
 }
 
 impl Bucket {
@@ -320,9 +347,8 @@ impl Bucket {
 /// One collection's buckets in memory.
 #[derive(Default)]
 struct Collection {
-    open: Vec<Bucket>,
-    /// Archived buckets, by series and window start (`stripe.archivedBuckets`).
-    archived: BTreeMap<(Vec<u8>, i64), ObjectId>,
+    open: OpenBuckets<Bucket>,
+    archived: ArchivedBuckets,
     frozen: HashSet<ObjectId>,
     stats: ExecutionStats,
 }
@@ -341,53 +367,88 @@ struct Inner {
     era: u64,
     /// `clearedSets`: the era of each clear still tracked.
     clear_ops: std::collections::BTreeSet<u64>,
-    /// Buckets of a cleared collection, still in their stripes until they
-    /// are next touched (`clearSetOfBuckets` is lazy).
-    cleared: Vec<ClearedBucket>,
+    /// Open buckets of a cleared collection, or cleared by a direct write,
+    /// still in their stripes until they are next touched
+    /// (`clearSetOfBuckets` is lazy). Their series is [`cleared_series`].
+    cleared: OpenBuckets<ClearedBucket>,
+    /// How many archived buckets of cleared collections each stripe holds.
+    cleared_archived: BTreeMap<usize, usize>,
 }
 
-/// A cleared collection's bucket the catalog still holds: an open one
-/// (with its memory and era) or an archived one.
+/// An open bucket that was cleared and that the catalog still holds, in
+/// memory and managed.
 struct ClearedBucket {
-    stripe: usize,
-    /// The collection and series the bucket belongs to (its
-    /// `openBucketsByKey` entry).
-    series: (Vec<u8>, Vec<u8>),
-    /// `None` for an archived bucket, which the registry does not manage.
-    open: Option<(BucketMem, u64, Option<u64>)>,
+    id: ObjectId,
+    uuid: Vec<u8>,
+    /// [`cleared_series`].
+    series: Vec<u8>,
+    mem: BucketMem,
+    era: u64,
+    idle_since: Option<u64>,
     /// Still counted in `numBuckets`: a bucket a direct write cleared,
     /// whose collection is still there (a drop's buckets left the count
     /// with their collection).
     active: bool,
 }
 
+/// The collection and series a cleared bucket belongs to (its
+/// `openBucketsByKey` entry), as one key: a UUID's length is fixed.
+fn cleared_series(uuid: &[u8], key: &[u8]) -> Vec<u8> {
+    [uuid, key].concat()
+}
+
+impl ClearedBucket {
+    fn new(uuid: &[u8], b: Bucket, active: bool) -> ClearedBucket {
+        ClearedBucket {
+            id: b.id,
+            uuid: uuid.to_vec(),
+            series: cleared_series(uuid, &b.key),
+            mem: b.mem,
+            era: b.era,
+            idle_since: b.idle_since,
+            active,
+        }
+    }
+}
+
+impl Indexed for ClearedBucket {
+    fn id(&self) -> ObjectId {
+        self.id
+    }
+    fn series(&self) -> &[u8] {
+        &self.series
+    }
+    fn stripe(&self) -> usize {
+        self.mem.stripe
+    }
+    fn era(&self) -> u64 {
+        self.era
+    }
+    fn era_mut(&mut self) -> &mut u64 {
+        &mut self.era
+    }
+    fn idle_since(&self) -> Option<u64> {
+        self.idle_since
+    }
+    fn idle_since_mut(&mut self) -> &mut Option<u64> {
+        &mut self.idle_since
+    }
+}
+
 impl Inner {
     /// `cleanClearRegistry`: a clear no bucket from an earlier era can
     /// still be subject to is forgotten.
     fn clean_clear_registry(&mut self) {
-        let oldest = self
-            .collections
-            .values()
-            .flat_map(|c| c.open.iter().map(|b| b.era))
-            .chain(
-                self.cleared
-                    .iter()
-                    .filter_map(|c| c.open.as_ref().map(|o| o.1)),
-            )
-            .min()
-            .unwrap_or(self.era);
-        self.clear_ops.retain(|&e| e > oldest);
+        let oldest = self.eras().first().copied().unwrap_or(self.era);
+        self.clear_ops = self.clear_ops.split_off(&(oldest + 1));
     }
 
-    /// A cleared bucket leaves the catalog.
-    fn remove_cleared(&mut self, i: usize) {
-        let c = self.cleared.swap_remove(i);
-        match &c.open {
-            Some((m, _, _)) => self.mem.bucket_closed(m),
-            None => self.mem.archived_removed(c.stripe),
-        }
+    /// A cleared open bucket leaves the catalog.
+    fn remove_cleared(&mut self, at: u64) {
+        let c = self.cleared.remove(at);
+        self.mem.bucket_closed(&c.mem);
         if c.active {
-            if let Some(coll) = self.collections.get_mut(&c.series.0) {
+            if let Some(coll) = self.collections.get_mut(&c.uuid) {
                 coll.stats.0[Stat::ActiveBuckets as usize] -= 1;
             }
             self.global.0[Stat::ActiveBuckets as usize] -= 1;
@@ -395,16 +456,27 @@ impl Inner {
         self.clean_clear_registry();
     }
 
+    /// A cleared collection's archived bucket leaves `stripe`, if it holds
+    /// one: whether it did.
+    fn remove_cleared_archived(&mut self, stripe: usize) -> bool {
+        let Some(n) = self.cleared_archived.get_mut(&stripe) else {
+            return false;
+        };
+        *n -= 1;
+        if *n == 0 {
+            self.cleared_archived.remove(&stripe);
+        }
+        self.mem.archived_removed(stripe);
+        self.clean_clear_registry();
+        true
+    }
+
     /// The eras that still hold a managed bucket (`bucketsPerEra`).
     fn eras(&self) -> std::collections::BTreeSet<u64> {
         self.collections
             .values()
-            .flat_map(|c| c.open.iter().map(|b| b.era))
-            .chain(
-                self.cleared
-                    .iter()
-                    .filter_map(|c| c.open.as_ref().map(|o| o.1)),
-            )
+            .flat_map(|c| c.open.eras().iter())
+            .chain(self.cleared.eras().iter())
             .collect()
     }
 
@@ -433,7 +505,7 @@ fn coll_of<'a>(
 }
 
 /// A bucket leaves the open set.
-fn close_open(coll: &mut Collection, mem: &mut MemState, at: usize) -> Bucket {
+fn close_open(coll: &mut Collection, mem: &mut MemState, at: u64) -> Bucket {
     let bucket = coll.open.remove(at);
     mem.bucket_closed(&bucket.mem);
     bucket
@@ -492,21 +564,14 @@ impl BucketCatalog {
             inner.era += 1;
             let era = inner.era;
             inner.clear_ops.insert(era);
-            for b in c.open {
-                inner.cleared.push(ClearedBucket {
-                    stripe: b.mem.stripe,
-                    series: (uuid.to_vec(), b.key.clone()),
-                    open: Some((b.mem, b.era, b.idle_since)),
-                    active: false,
-                });
+            for key in c.archived.series() {
+                *inner
+                    .cleared_archived
+                    .entry(stripe_of(uuid, key))
+                    .or_default() += 1;
             }
-            for (key, _) in c.archived.keys() {
-                inner.cleared.push(ClearedBucket {
-                    stripe: stripe_of(uuid, key),
-                    series: (uuid.to_vec(), key.clone()),
-                    open: None,
-                    active: false,
-                });
+            for b in c.open.into_buckets() {
+                inner.cleared.push(ClearedBucket::new(uuid, b, false));
             }
             inner.mem.stats_removed();
         }
@@ -534,24 +599,13 @@ impl BucketCatalog {
         // write finds it cleared.
         *era += 1;
         let mut gone = 0i64;
-        while let Some(at) = c.open.iter().position(|b| &b.id == id) {
+        if let Some(at) = c.open.position(id) {
             let b = c.open.remove(at);
-            cleared.push(ClearedBucket {
-                stripe: b.mem.stripe,
-                series: (uuid.to_vec(), b.key.clone()),
-                open: Some((b.mem, b.era, b.idle_since)),
-                active: true,
-            });
+            cleared.push(ClearedBucket::new(uuid, b, true));
         }
-        let archived: Vec<_> = c
-            .archived
-            .iter()
-            .filter(|(_, v)| *v == id)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in archived {
-            c.archived.remove(&k);
-            mem.archived_removed(stripe_of(uuid, &k.0));
+        for slot in c.archived.slots_of(id) {
+            c.archived.remove(uuid, &slot);
+            mem.archived_removed(stripe_of(uuid, &slot.0));
             gone += 1;
         }
         c.stats.0[Stat::ActiveBuckets as usize] -= gone;
@@ -573,30 +627,27 @@ impl BucketCatalog {
         // `numOpenBuckets` is the stripes' `openBucketsByKey` sizes: the
         // series that hold an open bucket, so a series' open bucket and
         // the one it is rolling over from count once.
-        let open_keys: HashSet<(&[u8], &[u8])> = inner
-            .collections
-            .iter()
-            .flat_map(|(uuid, c)| {
-                c.open
-                    .iter()
-                    .map(move |b| (uuid.as_slice(), b.key.as_slice()))
-            })
-            .chain(
+        let live = |c: &Vec<u8>| {
+            c.split_at_checked(16).is_some_and(|(uuid, series)| {
                 inner
-                    .cleared
-                    .iter()
-                    .filter(|c| c.open.is_some())
-                    .map(|c| (c.series.0.as_slice(), c.series.1.as_slice())),
-            )
-            .collect();
-        let open = open_keys.len() as i64;
-        // `bucketsManaged`: every open bucket is in the state registry.
-        let managed: i64 = inner
+                    .collections
+                    .get(uuid)
+                    .is_some_and(|c| c.open.has_series(series))
+            })
+        };
+        let open = (inner
             .collections
             .values()
-            .map(|c| c.open.len() as i64)
-            .sum::<i64>()
-            + inner.cleared.iter().filter(|c| c.open.is_some()).count() as i64;
+            .map(|c| c.open.series_len())
+            .sum::<usize>()
+            + inner.cleared.series().filter(|s| !live(s)).count()) as i64;
+        // `bucketsManaged`: every open bucket is in the state registry.
+        let managed = (inner
+            .collections
+            .values()
+            .map(|c| c.open.len())
+            .sum::<usize>()
+            + inner.cleared.len()) as i64;
         let number = |n: i64| {
             if n.unsigned_abs() < (1 << 30) {
                 Bson::Int32(n as i32)
@@ -609,18 +660,12 @@ impl BucketCatalog {
         out.insert("numOpenBuckets", number(open));
         // The stripes' idle lists (`markBucketIdle` after a commit,
         // `markBucketNotIdle` when a write considers the bucket).
-        let idle = inner
+        let idle = (inner
             .collections
             .values()
-            .flat_map(|c| c.open.iter().map(|b| b.idle_since.is_some()))
-            .chain(
-                inner
-                    .cleared
-                    .iter()
-                    .filter_map(|c| c.open.as_ref().map(|o| o.2.is_some())),
-            )
-            .filter(|&i| i)
-            .count() as i64;
+            .map(|c| c.open.idle_len())
+            .sum::<usize>()
+            + inner.cleared.idle_len()) as i64;
         out.insert("numIdleBuckets", number(idle));
         out.insert("numArchivedBuckets", number(active - open));
         out.insert("memoryUsage", number(inner.memory_usage()));
@@ -893,17 +938,28 @@ pub(crate) fn insert(
 /// series first appears, each in time order.
 fn by_series(batch: Vec<Measurement>, layout: &Layout) -> Vec<(Vec<u8>, Vec<Measurement>)> {
     let mut groups: Vec<(Vec<u8>, Vec<Measurement>)> = Vec::new();
+    let mut group_of: HashMap<Vec<u8>, usize> = HashMap::new();
     for m in batch {
         let key = series_key(layout.meta_of(&m.doc).as_ref());
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, g)) => g.push(m),
-            None => groups.push((key, vec![m])),
+        match group_of.get(&key) {
+            Some(&at) => groups[at].1.push(m),
+            None => {
+                group_of.insert(key.clone(), groups.len());
+                groups.push((key, vec![m]));
+            }
         }
     }
     for (_, g) in &mut groups {
         g.sort_by_key(|m| layout.time_of(&m.doc));
     }
     groups
+}
+
+/// The buckets one batch staged measurements in, each once, in that order.
+#[derive(Default)]
+struct Touched {
+    in_order: Vec<ObjectId>,
+    seen: HashSet<ObjectId>,
 }
 
 fn stage_and_commit(
@@ -916,7 +972,7 @@ fn stage_and_commit(
 ) -> Result<(), CommandError> {
     let mut batch = batch;
     loop {
-        let mut touched: Vec<ObjectId> = Vec::new();
+        let mut touched = Touched::default();
         for (key, group) in by_series(batch, target.layout) {
             stage_series(inner, uuid, target, env, &key, group, &mut touched)?;
         }
@@ -925,7 +981,7 @@ fn stage_and_commit(
         // exists: mongod retries the write on its WriteConflict, and no
         // insert fails for it.
         let mut retry = Vec::new();
-        for id in touched {
+        for id in touched.in_order {
             commit(inner, uuid, target, env, &id, outcomes, &mut retry)?;
         }
         if retry.is_empty() {
@@ -943,7 +999,7 @@ fn stage_series(
     env: &Env<'_>,
     key: &[u8],
     group: Vec<Measurement>,
-    touched: &mut Vec<ObjectId>,
+    touched: &mut Touched,
 ) -> Result<(), CommandError> {
     forget_changed(inner, uuid, target, key)?;
     let mut rest = group.into_iter().peekable();
@@ -973,8 +1029,8 @@ fn stage_series(
         }
         let bucket = &mut coll.open[at];
         bucket.opened_due_to_metadata = opened_due_to_metadata;
-        if staged_any && !touched.contains(&bucket.id) {
-            touched.push(bucket.id);
+        if staged_any && touched.seen.insert(bucket.id) {
+            touched.in_order.push(bucket.id);
         }
         bucket.refresh_mem(mem);
     }
@@ -1004,8 +1060,10 @@ fn forget_changed(
     };
     let ids: Vec<(ObjectId, u64)> = coll
         .open
-        .iter()
-        .filter(|b| b.key == key && b.committed > 0 && b.count == b.committed)
+        .of_series(key)
+        .into_iter()
+        .map(|at| &coll.open[at])
+        .filter(|b| b.committed > 0 && b.count == b.committed)
         .map(|b| (b.id, b.committed))
         .collect();
     for (id, committed) in ids {
@@ -1022,7 +1080,7 @@ fn forget_changed(
         if stored == Some(committed as i64) {
             continue;
         }
-        if let Some(at) = coll.open.iter().position(|b| b.id == id) {
+        if let Some(at) = coll.open.position(&id) {
             close_open(coll, mem, at);
         }
         coll.stats.0[Stat::ActiveBuckets as usize] -= 1;
@@ -1051,9 +1109,7 @@ fn try_stage(
         }
     }
     for f in new_fields {
-        if !bucket.new_field_names.contains(&f) {
-            bucket.new_field_names.push(f.clone());
-        }
+        bucket.new_field_names.insert(f.clone());
         bucket.uncommitted_field_names.insert(f);
     }
     bucket.count += 1;
@@ -1076,7 +1132,7 @@ fn eligible_bucket(
     env: &Env<'_>,
     key: &[u8],
     m: &Measurement,
-) -> Result<(usize, bool), CommandError> {
+) -> Result<(u64, bool), CommandError> {
     let t = env.layout.time_of(&m.doc);
     let mut allow_query = true;
     let mut opened_due_to_metadata = true;
@@ -1163,7 +1219,8 @@ fn roll_over(
     coll: &mut Collection,
     global: &mut ExecutionStats,
     mem: &mut MemState,
-    at: usize,
+    uuid: &[u8],
+    at: u64,
     reason: Reason,
 ) -> bool {
     let bucket = &coll.open[at];
@@ -1179,9 +1236,8 @@ fn roll_over(
     let bucket = close_open(coll, mem, at);
     if action(reason) == Action::Archive {
         let slot = (bucket.key.clone(), bucket.min_time);
-        if let std::collections::btree_map::Entry::Vacant(e) = coll.archived.entry(slot) {
+        if coll.archived.insert(uuid, slot, bucket.id) {
             // Archived buckets stay active (`removeBucketWithoutStats`).
-            e.insert(bucket.id);
             mem.archived_added(bucket.mem.stripe);
             return true;
         }
@@ -1203,15 +1259,11 @@ fn find_open_bucket(
     t: i64,
     allow_query: &mut bool,
     opened_due_to_metadata: &mut bool,
-) -> Option<usize> {
+) -> Option<u64> {
     // A bucket of this series a direct write cleared is found in
     // `openBucketsByKey` and leaves the catalog.
-    while let Some(i) = inner
-        .cleared
-        .iter()
-        .position(|c| c.open.is_some() && c.series.0 == uuid && c.series.1 == key)
-    {
-        inner.remove_cleared(i);
+    for at in inner.cleared.of_series(&cleared_series(uuid, key)) {
+        inner.remove_cleared(at);
     }
     let current_era = inner.era;
     let Inner {
@@ -1226,27 +1278,27 @@ fn find_open_bucket(
     let mut archived: Vec<ObjectId> = Vec::new();
     let ids: Vec<ObjectId> = coll
         .open
-        .iter()
-        .filter(|b| b.key == key)
-        .map(|b| b.id)
+        .of_series(key)
+        .into_iter()
+        .map(|at| coll.open[at].id)
         .collect();
     for id in ids {
         *opened_due_to_metadata = false;
-        let Some(at) = coll.open.iter().position(|b| b.id == id) else {
+        let Some(at) = coll.open.position(&id) else {
             continue;
         };
         // `getBucketState`: a bucket from an earlier era no clear covers
         // moves to the current one.
-        coll.open[at].era = current_era;
+        coll.open.set_era(at, current_era);
         let reason = coll.open[at].rollover;
         match action(reason) {
             Action::None => {
                 none_bucket = Some(id);
                 // `markBucketNotIdle`.
-                coll.open[at].idle_since = None;
+                coll.open.set_idle(at, None);
             }
             Action::HardClose => {
-                roll_over(coll, global, mem, at, reason);
+                roll_over(coll, global, mem, uuid, at, reason);
                 decide_query(reason, allow_query);
             }
             Action::Archive | Action::SoftClose => {
@@ -1258,24 +1310,21 @@ fn find_open_bucket(
                         soft_closed.push(id);
                     }
                 } else {
-                    roll_over(coll, global, mem, at, reason);
+                    roll_over(coll, global, mem, uuid, at, reason);
                     decide_query(reason, allow_query);
                 }
             }
         }
     }
     let count_of = |coll: &Collection, id: &ObjectId| {
-        coll.open
-            .iter()
-            .find(|b| &b.id == id)
-            .map_or(0, |b| b.count)
+        coll.open.position(id).map_or(0, |at| coll.open[at].count)
     };
     soft_closed.sort_by_key(|id| count_of(coll, id));
     archived.sort_by_key(|id| count_of(coll, id));
     let candidates = soft_closed.into_iter().chain(archived).chain(none_bucket);
     let active = global.get(Stat::ActiveBuckets);
     for id in candidates {
-        let Some(at) = coll.open.iter().position(|b| b.id == id) else {
+        let Some(at) = coll.open.position(&id) else {
             continue;
         };
         let mut stats = StatsRef {
@@ -1311,7 +1360,7 @@ fn allocate(
     key: &[u8],
     m: &Measurement,
     t: i64,
-) -> usize {
+) -> u64 {
     // `expireIdleBuckets`, before the bucket is made.
     expire_idle(inner, stripe_of(uuid, key), env.expiry);
     let era = inner.era;
@@ -1344,7 +1393,7 @@ fn allocate(
         Bson::DateTime(bson::DateTime::from_millis(rounded)),
     );
     bucket_mem.minmax.update(&control, None);
-    coll.open.push(Bucket {
+    let at = coll.open.push(Bucket {
         id: ObjectId::from_bytes(bytes),
         key: key.to_vec(),
         meta,
@@ -1359,6 +1408,7 @@ fn allocate(
         kept_open_for_large: false,
         sorted: true,
         columns: Vec::new(),
+        column_at: HashMap::new(),
         column_bytes: 0,
         measurements_in_columns: 0,
         last_time: None,
@@ -1370,13 +1420,12 @@ fn allocate(
         max: Document::new(),
         staged: Vec::new(),
         staged_estimate: 0,
-        new_field_names: Vec::new(),
+        new_field_names: HashSet::new(),
         opened_due_to_metadata: false,
         era,
         mem: bucket_mem,
         idle_since: None,
     });
-    let at = coll.open.len() - 1;
     open_counted(coll, mem, at);
     at
 }
@@ -1392,30 +1441,19 @@ fn expire_idle(inner: &mut Inner, stripe: usize, expiry: Expiry) {
         let oldest = inner
             .collections
             .iter()
-            .flat_map(|(u, c)| {
-                c.open
-                    .iter()
-                    .filter(|b| b.mem.stripe == stripe)
-                    .filter_map(move |b| b.idle_since.map(|since| (since, u.clone(), b.id)))
-            })
-            .min();
+            .filter_map(|(u, c)| c.open.oldest_idle(stripe).map(|(since, at)| (since, u, at)))
+            .min()
+            .map(|(since, u, at)| (since, u.clone(), at));
         // A cleared collection's idle bucket is reached in the same list,
         // and leaves the catalog instead of being archived.
-        let cleared = inner
-            .cleared
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.stripe == stripe)
-            .filter_map(|(i, c)| c.open.as_ref().and_then(|o| o.2).map(|since| (since, i)))
-            .min();
-        if let Some((since, i)) = cleared {
+        if let Some((since, at)) = inner.cleared.oldest_idle(stripe) {
             if oldest.as_ref().is_none_or(|o| since < o.0) {
-                inner.remove_cleared(i);
+                inner.remove_cleared(at);
                 expired += 1;
                 continue;
             }
         }
-        let Some((_, owner, id)) = oldest else {
+        let Some((_, owner, at)) = oldest else {
             break;
         };
         let Inner {
@@ -1427,15 +1465,11 @@ fn expire_idle(inner: &mut Inner, stripe: usize, expiry: Expiry) {
         let Some(coll) = collections.get_mut(&owner) else {
             break;
         };
-        let Some(at) = coll.open.iter().position(|b| b.id == id) else {
-            break;
-        };
         // `archiveBucket`: the bucket leaves the open set and stays active
         // as an archived one, or closes when its slot is taken.
         let bucket = close_open(coll, mem, at);
         let slot = (bucket.key.clone(), bucket.min_time);
-        if let std::collections::btree_map::Entry::Vacant(e) = coll.archived.entry(slot) {
-            e.insert(bucket.id);
+        if coll.archived.insert(&owner, slot, bucket.id) {
             mem.archived_added(bucket.mem.stripe);
         } else {
             coll.stats.0[Stat::ActiveBuckets as usize] -= 1;
@@ -1449,28 +1483,19 @@ fn expire_idle(inner: &mut Inner, stripe: usize, expiry: Expiry) {
         expired += 1;
     }
     while expired <= expiry.max_count && inner.memory_usage() > limit {
-        let first = inner
-            .collections
-            .iter()
-            .flat_map(|(u, c)| {
-                c.archived
-                    .keys()
-                    .filter(|(key, _)| stripe_of(u, key) == stripe)
-                    .map(move |(key, time)| (u.clone(), key_hash(u, key), *time, key.clone()))
-            })
-            .max();
         // A cleared collection's archived bucket closes first: its
         // collection's entries are gone.
-        if let Some(i) = inner
-            .cleared
-            .iter()
-            .position(|c| c.stripe == stripe && c.open.is_none())
-        {
-            inner.remove_cleared(i);
+        if inner.remove_cleared_archived(stripe) {
             expired += 1;
             continue;
         }
-        let Some((owner, _, time, key)) = first else {
+        let first = inner
+            .collections
+            .iter()
+            .filter_map(|(u, c)| c.archived.first_to_close(stripe).map(|f| (u, f)))
+            .max()
+            .map(|(u, (_, slot))| (u.clone(), slot));
+        let Some((owner, slot)) = first else {
             break;
         };
         let Inner {
@@ -1483,7 +1508,7 @@ fn expire_idle(inner: &mut Inner, stripe: usize, expiry: Expiry) {
             break;
         };
         // `closeArchivedBucket`.
-        if coll.archived.remove(&(key, time)).is_some() {
+        if coll.archived.remove(&owner, &slot) {
             mem.archived_removed(stripe);
         }
         let mut stats = StatsRef {
@@ -1497,7 +1522,7 @@ fn expire_idle(inner: &mut Inner, stripe: usize, expiry: Expiry) {
 }
 
 /// A bucket just pushed onto the open set joins the memory account.
-fn open_counted(coll: &mut Collection, mem: &mut MemState, at: usize) {
+fn open_counted(coll: &mut Collection, mem: &mut MemState, at: u64) {
     let bucket = &mut coll.open[at];
     bucket.refresh_mem(mem);
     mem.bucket_opened(&bucket.mem);
@@ -1517,16 +1542,15 @@ fn reopen(
     t: i64,
     allow_query: bool,
     opened_due_to_metadata: &mut bool,
-) -> Result<Option<usize>, CommandError> {
+) -> Result<Option<u64>, CommandError> {
     let buckets_ns = target.buckets_ns();
     let span = env.layout.span_ms;
     let archived = {
         let coll = coll_of(&mut inner.collections, &mut inner.mem, uuid);
         coll.archived
-            .range((key.to_vec(), i64::MIN)..=(key.to_vec(), t))
-            .next_back()
-            .filter(|((_, start), _)| t - start < span)
-            .map(|(_, id)| *id)
+            .last_before(key, t)
+            .filter(|(start, _)| t - start < span)
+            .map(|(_, id)| id)
     };
     let found = if let Some(id) = archived {
         let rows = target
@@ -1653,7 +1677,7 @@ fn reopen(
         ) else {
             return Ok(None);
         };
-        if coll.open.iter().any(|b| b.id == bucket.id) {
+        if coll.open.position(&bucket.id).is_some() {
             stats.inc(Stat::DuplicateReopened);
             return Ok(None);
         }
@@ -1674,14 +1698,15 @@ fn reopen(
         global,
     };
     let slot = (key.to_vec(), bucket.min_time);
-    if coll.archived.remove(&slot).is_some() {
+    if coll.archived.remove(uuid, &slot) {
         stats.add(Stat::ActiveBuckets, -1);
         mem.archived_removed(bucket.mem.stripe);
     }
     if let Some(at) = coll
         .open
-        .iter()
-        .position(|b| b.key == key && b.rollover == Reason::None)
+        .of_series(key)
+        .into_iter()
+        .find(|at| coll.open[*at].rollover == Reason::None)
     {
         stats.inc(Stat::ClosedDueToReopening);
         if coll.open[at].count == coll.open[at].committed {
@@ -1698,8 +1723,7 @@ fn reopen(
     };
     stats.inc(Stat::Reopened);
     stats.inc(Stat::ActiveBuckets);
-    coll.open.push(bucket);
-    let at = coll.open.len() - 1;
+    let at = coll.open.push(bucket);
     open_counted(coll, mem, at);
     Ok(Some(at))
 }
@@ -2006,7 +2030,7 @@ fn rehydrate_checked(
     };
     // `MeasurementMap::initBuilders`: each column's builder reopened from
     // its bytes, which is the same as appending every value again.
-    let mut columns = Vec::new();
+    let mut columns: Vec<(String, ColumnBuilder)> = Vec::new();
     let mut column_bytes = 0;
     let mut last_time = None;
     for (name, v) in data {
@@ -2081,6 +2105,11 @@ fn rehydrate_checked(
         rollover: Reason::None,
         kept_open_for_large: false,
         sorted: version != Some(i64::from(UNSORTED_VERSION)),
+        column_at: columns
+            .iter()
+            .enumerate()
+            .map(|(at, (name, _))| (name.clone(), at))
+            .collect(),
         columns,
         column_bytes,
         measurements_in_columns: count,
@@ -2092,7 +2121,7 @@ fn rehydrate_checked(
         max: max.clone(),
         staged: Vec::new(),
         staged_estimate: 0,
-        new_field_names: Vec::new(),
+        new_field_names: HashSet::new(),
         opened_due_to_metadata: false,
         era: 0,
         mem: bucket_mem,
@@ -2134,14 +2163,15 @@ fn insert_one(bucket: &mut Bucket, doc: &Document, layout: &Layout) -> Result<()
             ));
         }
         let element = Some(Element { ty, value: &value });
-        match bucket.columns.iter_mut().find(|(n, _)| n == name) {
-            Some((_, builder)) => builder.append(element),
+        match bucket.column_at.get(name) {
+            Some(&at) => bucket.columns[at].1.append(element),
             None => {
                 let mut builder = ColumnBuilder::new();
                 for _ in 0..before {
                     builder.skip();
                 }
                 builder.append(element);
+                bucket.column_at.insert(name.clone(), bucket.columns.len());
                 bucket.columns.push((name.clone(), builder));
             }
         }
@@ -2233,7 +2263,7 @@ fn commit(
         ..
     } = inner;
     let coll = coll_of(collections, mem, uuid);
-    let Some(at) = coll.open.iter().position(|b| &b.id == id) else {
+    let Some(at) = coll.open.position(id) else {
         return Ok(());
     };
     let bucket = &mut coll.open[at];
@@ -2344,13 +2374,13 @@ fn commit(
                 outcomes.insert(*index, Ok(()));
             }
             // `markBucketIdle`.
-            bucket.idle_since = (bucket.rollover == Reason::None
-                && bucket.count == bucket.committed)
+            let idle = (bucket.rollover == Reason::None && bucket.count == bucket.committed)
                 .then(|| mem.next_idle());
-            bucket.refresh_mem(mem);
             let reason = bucket.rollover;
+            coll.open.set_idle(at, idle);
+            coll.open[at].refresh_mem(mem);
             if action(reason) != Action::None {
-                roll_over(coll, global, mem, at, reason);
+                roll_over(coll, global, mem, uuid, at, reason);
             }
         }
         Err(e) => {
