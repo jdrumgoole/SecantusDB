@@ -402,7 +402,13 @@ fn display_type(t: &str) -> String {
     match t {
         "bpchar" => "bpchar".into(),
         "bpchar[]" => "bpchar[]".into(),
-        other => crate::format_type_be(other),
+        // The extension's, under its schema where the search path has it not.
+        // Any other keeps the name it is stored by: an index's key is stored
+        // as printed, and `stored_names` prints it for each reader.
+        other if crate::vector::is_vector_type(other.trim_end_matches("[]")) => {
+            crate::format_type_be(other)
+        }
+        other => crate::display_type(other),
     }
 }
 

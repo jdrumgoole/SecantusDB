@@ -40832,21 +40832,6 @@ impl PgHandler {
                         Ok(())
                     });
                 }
-                // A stored generated column is computed for every row
-                // already there, by a rewrite (`ATRewriteTable`).
-                if column.extra.get_str("generated").is_ok() {
-                    let mut with = def.clone();
-                    if with.column(&column.name).is_none() {
-                        with.columns.push(column.clone());
-                    }
-                    return self.rewrite_rows_heap(table, def, |d| {
-                        let mut one = [std::mem::take(d)];
-                        self.apply_generated(&with, &mut one)?;
-                        let [row] = one;
-                        *d = row;
-                        Ok(())
-                    });
-                }
                 // `ATExecAddColumn`: a column of a domain takes its DEFAULT,
                 // or NULL, coerced into the domain for every row already
                 // there, so a NOT NULL or CHECK the value fails refuses the
@@ -40879,11 +40864,15 @@ impl PgHandler {
                         Ok(())
                     });
                 }
-                // A generated column has its value in every row there is, a
-                // rewrite of the table.
+                // A stored generated column is computed for every row
+                // already there, by a rewrite (`ATRewriteTable`).
                 if column.extra.get_str("generated").is_ok() {
+                    let mut with = def.clone();
+                    if with.column(&column.name).is_none() {
+                        with.columns.push(column.clone());
+                    }
                     return self.rewrite_rows_heap(table, def, |d| {
-                        self.apply_generated(def, std::slice::from_mut(d))?;
+                        self.apply_generated(&with, std::slice::from_mut(d))?;
                         check(d.get(column.field()).unwrap_or(&Bson::Null))
                     });
                 }
