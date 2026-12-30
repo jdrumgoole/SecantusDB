@@ -14,7 +14,12 @@ from bson import json_util
 from tests.backlog.test_rm_found_2026_11_10_rm418 import _explained
 
 _DROPPED = {"serverInfo", "serverParameters", "command", "ok", "$clusterTime", "operationTime"}
-_TIMES = {"executionTimeMillis", "executionTimeMillisEstimate", "executionTimeMicros"}
+_TIMES = {
+    "executionTimeMillis",
+    "executionTimeMillisEstimate",
+    "executionTimeMicros",
+    "optimizationTimeMillis",
+}
 
 
 def _normal(value: Any) -> Any:

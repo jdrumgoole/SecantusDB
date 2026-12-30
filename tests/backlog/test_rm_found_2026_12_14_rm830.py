@@ -366,4 +366,6 @@ def _facet_listing(client: Any) -> str:
         {"aggregate": "d", "pipeline": [{"$facet": {"f": [FUSIONS["plain"][0]]}}], "cursor": {}},
         verbosity="executionStats",
     )
-    return re.sub(r"'executionTimeMillis(Estimate)?': \d+", "", str(reply["stages"]))
+    return re.sub(
+        r"'(executionTimeMillis(Estimate)?|optimizationTimeMillis)': \d+", "", str(reply["stages"])
+    )
