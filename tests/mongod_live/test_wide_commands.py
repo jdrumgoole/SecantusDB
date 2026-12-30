@@ -83,22 +83,29 @@ def test_a_wide_command_costs_in_step_with_its_width(
 ) -> None:
     small, large = 10_000, 40_000
 
-    def run(client: Any) -> tuple[Any, float]:
+    # Each size's best of three is its cost: another process on the machine
+    # can only add to a run, and one slow run at the large size read as
+    # growth (CI, 2026-12-30: 9.0 times where the server's CPU time grew 4.4).
+    def run(client: Any, runs: int) -> tuple[Any, float]:
         db = client.wide_commands
         if db.one.count_documents({}) == 0:
             db.one.insert_one({"_id": 1, "f0": 1, "f1": 2})
             db.o.insert_one({"_id": 1})
             db.many.create_index("a")
             db.many.insert_many([{"_id": i, "a": i, "b": i} for i in range(large)])
-        answers, took = [], []
-        for n in (small, small, large):
-            started = time.monotonic()
-            answers.append(_WIDE[shape](db, n))
-            took.append(time.monotonic() - started)
-        return answers, took[2] / (min(took[:2]) + 0.05)
+        answers, best = [], []
+        for n in (small, large):
+            took = []
+            for _ in range(runs):
+                started = time.monotonic()
+                answer = _WIDE[shape](db, n)
+                took.append(time.monotonic() - started)
+            answers.append(answer)
+            best.append(min(took))
+        return answers, best[1] / (best[0] + 0.05)
 
-    ours, growth = run(rust_mongo)
-    theirs, _ = run(mongod_rs)
+    ours, growth = run(rust_mongo, 3)
+    theirs, _ = run(mongod_rs, 1)
     same(ours, theirs)
     assert growth < 8, f"four times as wide took {growth:.1f} times as long"
 
