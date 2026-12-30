@@ -89,7 +89,7 @@ pub(crate) fn principal_argument(
                         }
                     }
                 }
-                Ok(())
+                crate::ddl_checks::check_principal_db(name.get_str("db").unwrap_or_default())
             }
             _ => Err(bad(format!("{kind} must be either a string or an object"))),
         }

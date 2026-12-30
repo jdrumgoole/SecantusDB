@@ -118,6 +118,12 @@ enum Outcome {
 
 /// `applyOps`.
 pub fn apply_ops(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    apply_list(doc, false, ctx)
+}
+
+/// The entries of an `applyOps` command, or of an `applyOps` entry in one
+/// (`nested`), whose namespaces are read only as each is applied.
+fn apply_list(doc: &Document, nested: bool, ctx: &mut CommandContext) -> HandlerResult {
     let entries = match doc.get("applyOps") {
         Some(Bson::Array(a)) => a,
         Some(other) => {
@@ -149,7 +155,7 @@ pub fn apply_ops(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 ),
             ));
         };
-        check_entry_shape(entry, i)?;
+        check_entry_shape(entry, i, nested)?;
         parsed.push(entry);
     }
     let bypass_validation = doc
@@ -237,7 +243,7 @@ fn check_command_options(doc: &Document) -> Result<(), CommandError> {
 }
 
 /// What mongod reads of each entry before it applies any.
-fn check_entry_shape(entry: &Document, i: usize) -> Result<(), CommandError> {
+fn check_entry_shape(entry: &Document, i: usize, nested: bool) -> Result<(), CommandError> {
     let op = match entry.get("op") {
         Some(Bson::String(s)) => s.as_str(),
         Some(other) => {
@@ -267,6 +273,12 @@ fn check_entry_shape(entry: &Document, i: usize) -> Result<(), CommandError> {
             ))
         }
     };
+    // A NUL in a name reached the storage engine, which panicked.
+    if !nested {
+        if let Some(e) = crate::nul_in_namespace("collection name", ns) {
+            return Err(error(20, e.errmsg));
+        }
+    }
     if op != "n" && !ns.contains('.') {
         return Err(error(73, format!("invalid ns: {ns}")));
     }
@@ -349,6 +361,9 @@ fn apply_entry(
         }
     };
     let ns = entry.get_str("ns").unwrap_or("");
+    if let Some(e) = crate::nul_in_namespace("collection name", ns) {
+        return Err(e);
+    }
     let (db, coll) = split_ns(ns);
     if op == "c" {
         return apply_command(db, o, ctx);
@@ -673,7 +688,7 @@ fn apply_command(
         ));
     }
     if name == "applyOps" {
-        let reply = apply_ops(o, ctx)?;
+        let reply = apply_list(o, true, ctx)?;
         if reply.get("ok").and_then(crate::util::as_i64) == Some(1) {
             return Ok(Outcome::Applied);
         }
@@ -703,6 +718,14 @@ fn apply_command(
             115,
             format!("applyOps of a '{name}' command is not supported"),
         ));
+    }
+    let named = [o.get_str(name), o.get_str("to")];
+    if let Some(e) = named
+        .into_iter()
+        .flatten()
+        .find_map(|n| crate::nul_in_namespace("collection name", n))
+    {
+        return Err(e);
     }
     let (command_db, command) = match name {
         "renameCollection" => ("admin", rename_moving_target_aside(o, ctx)?),

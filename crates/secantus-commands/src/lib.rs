@@ -909,7 +909,7 @@ fn lookup(name: &str) -> Option<Handler> {
         "setClusterParameter" => cluster_params::set_cluster_parameter,
         "invalidateUserCache" => misc_admin::invalidate_user_cache,
         "replSetGetRBID" => misc_admin::repl_set_get_rbid,
-        "replSetFreeze" => misc_admin::repl_set_freeze,
+        "replSetFreeze" => stepdown::replset_freeze,
         "replSetMaintenance" => misc_admin::repl_set_maintenance,
         "dropConnections" => misc_admin::drop_connections,
         "setUserWriteBlockMode" => misc_admin::set_user_write_block_mode,
@@ -2047,7 +2047,7 @@ fn dispatch_inner(
     if let Some(e) = login_refusal(name, ctx) {
         return e.into_reply();
     }
-    if let Ok(coll) = doc.get_str(name) {
+    if let (Ok(coll), true) = (doc.get_str(name), !names::names_a_principal(name)) {
         if let Some(e) = nul_in_namespace("collection name", coll) {
             return e.into_reply();
         }

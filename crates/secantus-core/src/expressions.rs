@@ -4161,17 +4161,22 @@ fn set_field_name_parse(d: &Document) -> Result<(), Fallback> {
     if invalid_utf8(field).is_some() {
         return Ok(());
     }
-    // A NUL in a name from a string is refused (measured 8.2.11, 2026-10-27).
-    // It was let through to the key, where a NUL and two hex digits read as
-    // the escape of a name that is not UTF-8 and wrote other bytes.
-    if matches!(field, Bson::String(s) if s.contains('\0')) {
-        return Err(Fallback::mongo(
+    // A NUL in a name is refused, from a string or a `$literal` (measured
+    // 8.2.12, 2026-12-29). It was let through to the key, where a NUL and two
+    // hex digits read as the escape of a name that is not UTF-8 and wrote
+    // other bytes.
+    let no_nul = |name: &str| {
+        if !name.contains('\0') {
+            return Ok(());
+        }
+        Err(Fallback::mongo(
             9534700,
             "$setField: 'field' cannot contain an embedded null byte",
         )
-        .bare());
-    }
+        .bare())
+    };
     let constant = match field {
+        Bson::String(s) if s.contains('\0') => return no_nul(s),
         // A field path or a system variable is refused, rendered as mongod
         // serializes it: `$a.b` is `$CURRENT.a.b`, `$$ROOT.a` is `$ROOT.a`.
         // A user variable is resolved first, as on mongod (an unbound one is
@@ -4191,8 +4196,15 @@ fn set_field_name_parse(d: &Document) -> Result<(), Fallback> {
             )
             .bare());
         }
-        Bson::Document(inner) if inner.len() == 1 && inner.contains_key("$literal") => {
-            inner.get("$literal").cloned().unwrap_or(Bson::Null)
+        Bson::Document(inner)
+            if inner.len() == 1
+                && (inner.contains_key("$literal") || inner.contains_key("$const")) =>
+        {
+            let value = inner.values().next().cloned().unwrap_or(Bson::Null);
+            if invalid_utf8(&value).is_some() {
+                return Ok(());
+            }
+            value
         }
         Bson::Document(_) | Bson::Array(_) => {
             return Err(Fallback::mongo(
@@ -4205,7 +4217,7 @@ fn set_field_name_parse(d: &Document) -> Result<(), Fallback> {
         other => other.clone(),
     };
     match constant {
-        Bson::String(_) => Ok(()),
+        Bson::String(name) => no_nul(&name),
         other => Err(Fallback::mongo(
             4161107,
             format!(
