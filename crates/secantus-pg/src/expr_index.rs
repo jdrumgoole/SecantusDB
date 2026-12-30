@@ -557,6 +557,32 @@ impl PgHandler {
         .collect()
     }
 
+    /// Whether a row of `def` holds another key for the expression index `ix`
+    /// than its expressions give it now: a function they call was replaced.
+    pub(crate) fn expr_fields_changed(&self, def: &TableDef, ix: &Document) -> PgWireResult<bool> {
+        let Some(index) = Self::plan_expr_index(def, ix)? else {
+            return Ok(false);
+        };
+        let indexes = [index];
+        let rows = self
+            .storage
+            .find_matching(self.db(), &def.name, &Document::new())
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        for raw in rows {
+            let old = decode_doc(&raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+            let mut new = old.clone();
+            Self::fill_expr_fields(&indexes, &mut new)?;
+            if indexes
+                .iter()
+                .flat_map(ExprIndex::stored_fields)
+                .any(|f| old.get(f) != new.get(f))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Recompute the expression index fields of `table`'s rows matching
     /// `filter` (all of them for an empty one), writing only the rows whose
     /// fields change. A duplicate is the storage index's 23505.

@@ -277,6 +277,13 @@ impl PgHandler {
         Ok(out)
     }
 
+    /// Is `table` a partition whose tree's root is one of `tables`?
+    pub(crate) fn partition_root_is_among(&self, table: &str, tables: &[String]) -> bool {
+        self.lookup(table)
+            .filter(|def| parent_of(def).is_some())
+            .is_some_and(|def| tables.contains(&self.partition_root(&def).name))
+    }
+
     /// The root of the partition tree `def` belongs to.
     pub(crate) fn partition_root(&self, def: &TableDef) -> TableDef {
         let mut cur = def.clone();

@@ -9,9 +9,8 @@ type.
 
 An index that has already lost entries is not repaired by upgrading. On the
 MongoDB server, `validate` reports the missing entries; drop the index and
-create it again. On the PostgreSQL server, drop and create the index
-(`REINDEX` does not repair it). A unique index may first need the duplicates it
-let in removed.
+create it again. On the PostgreSQL server, run `REINDEX`. A unique index may
+first need the duplicates it let in removed.
 
 #### Fixed
 
