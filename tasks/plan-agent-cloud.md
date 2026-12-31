@@ -340,6 +340,15 @@ the last column adds 0.5 ms to every answer of a keeper,
 Requests that write, for 1,000 commits: 1,000 to 1,060 on one connection and 230 to 260
 on 16 without keepers; 4 and 1 with them.
 
+**A lost host, measured** (2026-12-31, the same machine, load average 4 to 5): the
+gateway is killed with `kill -9`, another is started at once with an empty directory, and a
+client reads the last acknowledged write, a database of 2,000 to 20,000 rows of 200
+bytes, ten times each. With a directory as the store and nothing of the database's last
+writes uploaded: 0.30 s for MongoDB (0.23 to 0.37), 0.80 s for PostgreSQL (0.70 to 0.88). With 30 ms
+a write and 15 ms a read of the store and 0.5 ms a keeper's answer: 0.56 s (0.53 to 0.63) and
+1.12 s (0.97 to 1.25). Noticing that the host is gone, and starting the other, are not
+in it.
+
 ## Decisions for Joe
 
 - CLAUDE.md says one session works on one Rust server. This plan touches both
