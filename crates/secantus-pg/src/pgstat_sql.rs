@@ -253,13 +253,16 @@ impl PgHandler {
     /// The B-tree levels above the leaves of an index on `table`, from the
     /// heap's tuples, recounted when the heap grows a page.
     fn stat_btree_levels(&self, table: &str) -> i64 {
+        // By table, the blocks it had when its tuples were counted. A count
+        // reads every page with the heaps locked, and stands for a table a
+        // little larger or smaller, whose levels are the same.
         thread_local! {
-            static MEMO: std::cell::RefCell<HashMap<(String, u32), i64>> = std::cell::RefCell::new(HashMap::new());
+            static MEMO: std::cell::RefCell<HashMap<String, (u32, i64)>> = std::cell::RefCell::new(HashMap::new());
         }
         let blocks = self.heap_blocks(table).unwrap_or(0);
-        let key = (table.to_string(), blocks);
-        if let Some(l) = MEMO.with(|m| m.borrow().get(&key).copied()) {
-            return l;
+        let known = MEMO.with(|m| m.borrow().get(table).copied());
+        if let Some((_, levels)) = known.filter(|(b, _)| b.abs_diff(blocks) <= b / 64) {
+            return levels;
         }
         let levels = btree_levels(self.heap_tuple_count(table) as f64);
         MEMO.with(|m| {
@@ -267,7 +270,7 @@ impl PgHandler {
             if m.len() > 4096 {
                 m.clear();
             }
-            m.insert(key, levels);
+            m.insert(table.to_string(), (blocks, levels));
         });
         levels
     }

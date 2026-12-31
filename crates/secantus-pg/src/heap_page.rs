@@ -85,7 +85,7 @@ pub(crate) enum Htsv {
     InsertInProgress,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Page {
     /// `pd_upper - pd_lower`.
     pub free: u32,

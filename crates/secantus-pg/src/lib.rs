@@ -64459,20 +64459,21 @@ impl PgHandler {
         before: &[(Bson, Document)],
     ) -> PgWireResult<()> {
         let ids: Vec<Bson> = before.iter().map(|(id, _)| id.clone()).collect();
-        let rows: Vec<Document> = self
+        let by_id = |id: Bson| bson::to_vec(&bson::doc! {"": id}).unwrap_or_default();
+        let mut rows: HashMap<Vec<u8>, Document> = self
             .storage
             .find_matching(self.db(), table, &ids_filter(ids))
             .map_err(|e| Self::storage_err("could not read", e))?
             .iter()
             .filter_map(|raw| decode_doc(raw).ok())
+            .map(|r| (by_id(row_id(&r)), r))
             .collect();
         // In the order the update met them.
         let mut versions: Vec<(Option<Document>, Document)> = before
             .iter()
             .filter_map(|(id, old)| {
-                rows.iter()
-                    .find(|r| row_id(r) == *id)
-                    .map(|r| (Some(old.clone()), r.clone()))
+                let row = rows.remove(&by_id(id.clone()))?;
+                Some((Some(old.clone()), row))
             })
             .collect();
         self.stamp_updated(table, def, &mut versions)?;
