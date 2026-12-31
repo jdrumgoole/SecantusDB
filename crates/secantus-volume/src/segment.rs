@@ -259,6 +259,17 @@ pub(crate) fn header(bytes: &[u8]) -> Result<Header> {
     Ok(Header { time_ms, seq })
 }
 
+pub(crate) fn writer(bytes: &[u8]) -> Result<Writer> {
+    header(bytes)?;
+    let mut out = Writer::default();
+    out.copy_from_slice(
+        bytes
+            .get(24..HEADER)
+            .ok_or_else(|| Error::Corrupt("a segment header ends early".to_string()))?,
+    );
+    Ok(out)
+}
+
 /// A whole segment's header and operations, its checksum verified.
 pub(crate) fn decode(bytes: &[u8], seq: u64) -> Result<(Header, Vec<Op>)> {
     let what = format!("segment {seq}");

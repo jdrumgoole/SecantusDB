@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -40,6 +40,48 @@ pub trait ObjectStore: Send + Sync {
     fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>>;
     /// Remove `key`; removing one that is not there is not an error.
     fn delete(&self, key: &str) -> Result<()>;
+    /// Remove objects, many at a time, and return how many.
+    fn remove(&self, keys: &[String]) -> Result<u64> {
+        remove(&|key| self.delete(key), keys)
+    }
+    /// Remove everything under `prefix`.
+    fn clear(&self, prefix: &str) -> Result<()> {
+        loop {
+            let page = self.list(prefix, None, KEYS_AT_ONCE)?;
+            self.remove(&page)?;
+            if page.len() < KEYS_AT_ONCE {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Names asked for at once. A store of files looks at all of them each time.
+pub(crate) const KEYS_AT_ONCE: usize = 50_000;
+
+/// Objects removed at once.
+const REMOVED_AT_ONCE: usize = 32;
+
+/// A store far away answers each request only after a while, and a volume that
+/// saw many small commits has many objects.
+fn remove(delete: &(dyn Fn(&str) -> Result<()> + Sync), keys: &[String]) -> Result<u64> {
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<()> {
+        while let Some(key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
+            delete(key)?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|s| {
+        let at_once: Vec<_> = (0..keys.len().min(REMOVED_AT_ONCE))
+            .map(|_| s.spawn(work))
+            .collect();
+        at_once.into_iter().try_for_each(|t| {
+            t.join()
+                .unwrap_or_else(|_| Err(Error::Store("removing objects panicked".into())))
+        })
+    })?;
+    Ok(keys.len() as u64)
 }
 
 /// Objects as files under a directory.
@@ -262,6 +304,12 @@ impl ObjectStore for std::sync::Arc<dyn ObjectStore> {
     }
     fn delete(&self, key: &str) -> Result<()> {
         (**self).delete(key)
+    }
+    fn remove(&self, keys: &[String]) -> Result<u64> {
+        (**self).remove(keys)
+    }
+    fn clear(&self, prefix: &str) -> Result<()> {
+        (**self).clear(prefix)
     }
 }
 

@@ -21,6 +21,7 @@ mod codec;
 pub mod disk;
 mod error;
 mod index;
+mod joined;
 mod proxy;
 mod s3;
 mod segment;
@@ -29,6 +30,7 @@ mod volume;
 
 pub use clean::{clean, delete, Cleaned};
 pub use error::{Error, Result};
+pub use joined::{join, JoinedStore};
 pub use proxy::{serve, Serving, SocketStore};
 pub use s3::{S3Config, S3Store};
 pub use store::{Created, DelayedStore, FileStore, ObjectStore};

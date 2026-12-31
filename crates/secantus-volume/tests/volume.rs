@@ -575,6 +575,93 @@ fn a_close_waits_for_an_index_on_its_way() {
     assert!(out == model);
 }
 
+/// A branch keeps all of the index it starts from, also when the newest one
+/// needs that index for a part of what it says.
+#[test]
+fn a_branch_keeps_its_index_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(FileStore::new(dir.path().join("s")).unwrap());
+    let cache = |name: &str| options(&dir.path().join(name), None);
+    create(&*store, "v").unwrap();
+    let write = |name: &str, byte: u8| {
+        let v = Volume::open(store.clone(), "v", &cache("v")).unwrap();
+        let found = v.find(name);
+        let f = found.map_or_else(|| v.create_file(name), Ok).unwrap();
+        v.write_at(f, 0, &[byte; 100]).unwrap();
+        v.close().unwrap();
+    };
+    write("x", 1);
+    write("y", 1);
+    branch(&*store, "v", None, "b").unwrap();
+    // Its index has `x`, and leaves `y` to the one the branch starts from,
+    // which leaves `x` to the first.
+    write("x", 2);
+    clean(&*store, "v", u64::MAX).unwrap();
+    for (volume, x) in [("v", 2), ("b", 1)] {
+        let v = Volume::open(store.clone(), volume, &cache("other")).unwrap();
+        for (name, byte) in [("x", x), ("y", 1)] {
+            let mut out = [0; 100];
+            v.read_at(v.find(name).unwrap(), 0, &mut out).unwrap();
+            assert_eq!(out, [byte; 100], "{name} of {volume}");
+        }
+    }
+}
+
+/// A store that takes no index until it is told to.
+struct HeldIndex {
+    inner: FileStore,
+    held: AtomicBool,
+}
+impl ObjectStore for HeldIndex {
+    fn create(&self, key: &str, data: &[u8]) -> Result<Created> {
+        while key.contains("/idx/") && self.held.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.inner.create(key, data)
+    }
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.inner.put(key, data)
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.inner.get_range(key, offset, len)
+    }
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        self.inner.list(prefix, after, limit)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+/// Commits go on while an index is on its way, past the next one due too,
+/// and the volume is whole with either.
+#[test]
+fn no_sync_waits_for_an_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(HeldIndex {
+        inner: FileStore::new(dir.path().join("s")).unwrap(),
+        held: AtomicBool::new(true),
+    });
+    create(&*store, "v").unwrap();
+    let v = Volume::open(store.clone(), "v", &options(&dir.path().join("a"), None)).unwrap();
+    let f = v.create_file("x").unwrap();
+    for i in 0..1100u64 {
+        v.write_at(f, i, &[i as u8]).unwrap();
+        v.sync().unwrap();
+    }
+    assert_eq!(v.durable(), 1100);
+    store.held.store(false, Ordering::SeqCst);
+    v.close().unwrap();
+    assert_eq!(store.list("v/idx/", None, 10).unwrap().len(), 2);
+    let again = Volume::open(store.clone(), "v", &options(&dir.path().join("b"), None)).unwrap();
+    let mut out = vec![0; 1100];
+    again.read_at(f, 0, &mut out).unwrap();
+    assert!(out.iter().enumerate().all(|(i, b)| *b == i as u8));
+}
+
 /// An index already there is never replaced: whoever read its root is about
 /// to read its leaves.
 #[test]

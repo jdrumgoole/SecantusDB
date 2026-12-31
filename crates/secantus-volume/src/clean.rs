@@ -8,12 +8,11 @@
 //! segments and indexes that neither a moment worth keeping nor a branch needs.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 use crate::index::{decode_leaf, Loc, State};
 use crate::segment::{header, Op, Place, HEADER};
-use crate::store::ObjectStore;
+use crate::store::{ObjectStore, KEYS_AT_ONCE};
 use crate::volume::{
     branches, floor, floor_key, index_key, key_number, meta, meta_key, segment_key, Volume,
     SEGMENT_FULL,
@@ -23,24 +22,24 @@ use crate::volume::{
 const THIN: u64 = SEGMENT_FULL as u64 / 2;
 /// How many of them make it worth the work.
 const ENOUGH: usize = 32;
-/// Names asked for at once. A store of files looks at all of them each time.
-const KEYS_AT_ONCE: usize = 50_000;
-/// Objects removed at once.
-const REMOVED_AT_ONCE: usize = 32;
 
 /// What of a volume one moment needs: numbers of its own objects.
 #[derive(Default)]
 struct Needs {
     segments: BTreeSet<u64>,
     indexes: BTreeSet<u64>,
+    /// Those of the indexes whose own needs are here too.
+    walked: BTreeSet<u64>,
 }
 
 impl Needs {
     /// Everything the index at `seq` names, and that index.
     fn index(&mut self, store: &dyn ObjectStore, volume: &str, seq: u64) -> Result<()> {
-        if !self.indexes.insert(seq) {
+        // One may be needed for its leaves alone, before it is looked into.
+        if !self.walked.insert(seq) {
             return Ok(());
         }
+        self.indexes.insert(seq);
         let mut objects: HashMap<u64, Vec<u8>> = HashMap::new();
         let bytes = whole_index(store, volume, seq)?;
         let state = State::load(root(&bytes, volume, seq)?)?.0;
@@ -98,27 +97,6 @@ fn all(store: &dyn ObjectStore, prefix: &str) -> Result<Vec<String>> {
             return Ok(out);
         }
     }
-}
-
-/// Remove objects, many at a time: a store far away answers each only after a
-/// while, and a volume that saw many small commits has many.
-fn remove(store: &dyn ObjectStore, keys: &[String]) -> Result<()> {
-    let next = AtomicUsize::new(0);
-    let work = || -> Result<()> {
-        while let Some(key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
-            store.delete(key)?;
-        }
-        Ok(())
-    };
-    std::thread::scope(|s| {
-        let at_once: Vec<_> = (0..keys.len().min(REMOVED_AT_ONCE))
-            .map(|_| s.spawn(work))
-            .collect();
-        at_once.into_iter().try_for_each(|t| {
-            t.join()
-                .unwrap_or_else(|_| Err(Error::Store("removing objects panicked".into())))
-        })
-    })
 }
 
 /// What [`clean`] did.
@@ -191,9 +169,8 @@ pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<Cl
             gone.push(index_key(volume, n));
         }
     }
-    remove(store, &gone)?;
     Ok(Cleaned {
-        removed: gone.len() as u64,
+        removed: store.remove(&gone)?,
         more,
     })
 }
@@ -212,7 +189,7 @@ pub fn delete(store: &dyn ObjectStore, volume: &str) -> Result<()> {
         )));
     }
     for kind in ["seg", "idx"] {
-        remove(store, &all(store, &format!("{volume}/{kind}/"))?)?;
+        store.clear(&format!("{volume}/{kind}/"))?;
     }
     store.delete(&floor_key(volume))?;
     // The parent's note goes before the last trace of the volume does, so

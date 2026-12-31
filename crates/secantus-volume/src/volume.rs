@@ -725,11 +725,13 @@ impl Volume {
         self.shared.work.notify_all();
         self.shared.done.notify_all();
         let sender = self.sender.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(sender) = sender {
-            if sender.join().is_err() {
-                eprintln!("secantus-volume: the sending thread panicked");
-            }
-        }
+        joined(sender);
+    }
+}
+
+fn joined(thread: Option<JoinHandle<()>>) {
+    if thread.is_some_and(|t| t.join().is_err()) {
+        eprintln!("secantus-volume: a sending thread panicked");
     }
 }
 
@@ -855,7 +857,16 @@ impl Shared {
             Some(seq) => (self.load_root(volume, seq)?, seq),
             None => match meta(&*self.store, volume)?.parent {
                 Some((parent, at)) => {
-                    let (mut state, head, _) = self.load(&parent, at.min(upto), depth + 1)?;
+                    let from = at.min(upto);
+                    let (mut state, head, _) = self.load(&parent, from, depth + 1)?;
+                    if head != from {
+                        // Begun on less than it was, its own segments would
+                        // mean something else.
+                        return Err(Error::Corrupt(format!(
+                            "volume {volume} begins at segment {from} of {parent}, which ends \
+                             at {head}"
+                        )));
+                    }
                     state.volumes.push(volume.to_string());
                     (state, head)
                 }
@@ -1066,8 +1077,15 @@ impl Shared {
 
     /// The sending thread: finished segments go out one at a time, in order,
     /// so what is durable never has a gap. Syncs that arrive while one is on
-    /// its way share the next.
-    fn send_segments(&self) {
+    /// its way share the next. An index goes beside them: no commit waits for
+    /// what only saves reading.
+    fn send_segments(self: &Arc<Self>) {
+        let mut indexing = None;
+        self.send_until_stopped(&mut indexing);
+        joined(indexing);
+    }
+
+    fn send_until_stopped(self: &Arc<Self>, indexing: &mut Option<JoinHandle<()>>) {
         loop {
             let (seq, bytes) = {
                 let mut inner = self.lock();
@@ -1114,31 +1132,49 @@ impl Shared {
                     None
                 }
             };
-            inner.index_sending = index.is_some();
+            inner.index_sending |= index.is_some();
             drop(inner);
             self.done.notify_all();
             if let Some((seq, bytes)) = index {
-                // An index only saves reading; without one the next open
-                // reads more segments.
-                if let Err(e) = self.put_index(seq, &bytes) {
-                    eprintln!("secantus-volume: {}: saving an index: {e}", self.name);
+                // None is taken while one is on its way, so this one's thread
+                // has nothing left to do.
+                joined(indexing.take());
+                let shared = self.clone();
+                let bytes = Arc::new(bytes);
+                let held = bytes.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("volume-index".to_string())
+                    .spawn(move || shared.send_index(seq, &held));
+                match spawned {
+                    Ok(thread) => *indexing = Some(thread),
+                    Err(_) => self.send_index(seq, &bytes),
                 }
-                self.lock().index_sending = false;
-                self.done.notify_all();
             }
         }
     }
 
+    /// An index only saves reading; without one the next open reads more
+    /// segments.
+    fn send_index(&self, seq: u64, bytes: &[u8]) {
+        if let Err(e) = self.put_index(seq, bytes) {
+            eprintln!("secantus-volume: {}: saving an index: {e}", self.name);
+        }
+        self.lock().index_sending = false;
+        self.done.notify_all();
+    }
+
     fn send_one(&self, seq: u64, bytes: &[u8]) -> Result<()> {
-        match self.create_once(&segment_key(&self.name, seq), bytes)? {
+        match self.create_once(&segment_key(&self.name, seq), seq, bytes)? {
             None => Ok(()),
             Some(_) => Err(Error::Fenced { segment: seq }),
         }
     }
 
     /// Create an object, trying again for a while if the store fails. What
-    /// another writer made under that name is returned and left as it is.
-    fn create_once(&self, key: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// another writer made under that name is returned and left as it is. With
+    /// nothing in it, it is how a store says that it takes no more from this
+    /// writer.
+    fn create_once(&self, key: &str, seq: u64, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         let started = Instant::now();
         let mut pause = Duration::from_millis(20);
         loop {
@@ -1151,6 +1187,9 @@ impl Shared {
                         .store
                         .get(key)?
                         .ok_or_else(|| Error::Store(format!("{key} was there and is gone")))?;
+                    if held.is_empty() {
+                        return Err(Error::Fenced { segment: seq });
+                    }
                     return Ok((held != bytes).then_some(held));
                 }
                 Err(e) if started.elapsed() < RETRY_FOR => {
@@ -1190,7 +1229,7 @@ impl Shared {
     fn put_index(&self, seq: u64, bytes: &[u8]) -> Result<()> {
         let own = (self.lock().state.volumes.len() - 1) as u16;
         let key = index_key(&self.name, seq);
-        let saved = self.create_once(&key, bytes).and_then(|held| {
+        let saved = self.create_once(&key, seq, bytes).and_then(|held| {
             let bytes = held.as_deref().unwrap_or(bytes);
             let root = crate::codec::Reader::new(bytes, &key).u32()? as usize;
             let root = bytes
