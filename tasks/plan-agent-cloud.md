@@ -183,8 +183,114 @@ taken from a sequence inside a transaction does not wait on its own: the
 transaction's commit comes after it in the log, so an insert into a table with a
 `serial` key waits once. Concurrent commits share one segment. Object storage
 takes tens of milliseconds a put, so commits per second on one connection are
-bounded by it; the second durability mode (a quorum of log keepers that answer
-in about a millisecond and upload behind) comes after the first is measured.
+bounded by it. The second mode, below, is for that.
+
+## Log keepers
+
+With `--log-keeper HOST:PORT` given three times or more, a commit is durable
+once a majority of keepers have its segment on their disks (`fsync`). The
+gateway puts segments in the store behind that, several in one object. A worker
+knows nothing of it: the store its socket leads to does it
+(`crates/secantus-cloud/src/keepers/`). Without the option no request to the
+store differs from before, but for one listing at the start.
+
+**Terms.** `N` keepers, each with an identity drawn when its disk was first
+used; `M`, a majority of them. A *ballot* is `(round, random id)`, ordered; one
+gateway process has one, and every request carries it. A keeper keeps on disk
+the highest ballot it has seen (its *promise*) and refuses any lower. For one
+volume it keeps `(ballot, base, the segments base+1..end)`: everything up to
+`base` is in the store. This is Viewstamped Replication with the gateway as the
+only proposer (Neon's safekeepers and Raft choose the same way): the log of the
+highest `(ballot, end)` in any majority holds every segment that was acknowledged.
+
+| request | what a keeper does, after refusing a lower ballot |
+| --- | --- |
+| `promise` | takes the ballot, answers `(ballot, base, end)` of every volume it holds |
+| `fetch v` | its segments of `v` |
+| `start v, base, segments` | replaces what it has of `v`, in one record, whole or not at all. At its own ballot one that ends no later than what is there changes nothing |
+| `append v, base, n` | takes `n` if it has `v` at this ballot and ends at `n-1`, or if nothing it lacks is above `base`; else says so, and is sent a `start` |
+| `trim v, n` | `base` becomes `n` |
+| `forget v` | drops `v` if it holds no segment of it |
+
+**A commit.** The gateway sends segment `n` of `v` only when `n-1` is
+committed, so at most one segment of a volume is ever in doubt. `n` is committed,
+and answered, once `M` keepers have it at the gateway's ballot. A keeper that
+missed something gets it before anything it holds counts, since it ends at `n`
+only if it has all before it that the store has not.
+
+**A new gateway**, before it serves:
+
+1. reads the newest `log/<place>` of the store, which names the `N`;
+2. takes a round above every one the keepers have seen and gets `M` promises.
+   From here the gateway before it can commit nothing: any `M` has one that
+   refuses it;
+3. creates `log/<place+1>`, conditionally. If somebody has, it begins anew.
+
+It does nothing to the log or the store before step 3, so all that ever did
+something are one chain, each with a majority that refuses those before it.
+
+**Other keepers** (a disk was lost; five instead of three): with `M` of the
+old ones, after step 3, everything goes to the store; then it creates
+`log/<place+2>` naming the new ones, all of which must answer, and gets `M`
+promises of theirs. A majority of the old and one of the new need have no keeper
+in common; the chain is what lets only one gateway do this.
+
+What the promises listed are the only volumes that may have segments the store
+lacks. Each is *settled* before anybody reads it, by request or in the background:
+take the log with the highest `(ballot, end)` in a majority, `fetch` what
+is above the store's last segment, `start` it at `M`. Only then is it uploaded or
+served: what was seen on one keeper alone could otherwise be overtaken. A volume that is
+opened for the first time by this gateway is started at `M` too when it has
+nothing, so a segment nobody acknowledged, on a keeper that was away, cannot
+appear after somebody has read the database without it.
+
+**Upload.** Per volume, in order, one object at a time, committed segments only:
+after `--log-upload-seconds` (default 2), or 8 MB, or at once when somebody
+needs it. One segment is `seg/<n>` as before; several are
+`seg/<last>-<first>`, the segments whole and unchanged behind a table of their
+lengths, so every one of them is still a moment to branch at. The first name at or
+after `n` therefore holds `n`. Two gateways may upload the same segments, joined differently; what
+they hold is the same, because it was committed. Then `trim`; and `forget` once all
+`N` have trimmed, never sooner, so that "not held" and an old log cannot be found
+side by side.
+
+**What waits for the upload, and what does not.** An index is put in the store after the
+segments it covers, so what the store has of a volume can always be opened by
+itself. Going to sleep saves one, so a clean sleep leaves nothing behind; one that
+wrote nothing leaves the rest to the upload. A branch, at any moment, waits for nothing: the
+gateway reads the parent's segments from its memory until they are uploaded, and
+a replacement from the keepers. `clean` deletes only what an index in the store
+has made needless; an object goes when nothing in it is needed.
+
+**Going from a gateway without keepers to one with, and back.** One without is
+stopped by the store alone: it can create `seg/<n>` if nobody has. So the first
+segment of a volume written with keepers goes to the store directly, behind a mark
+`seg/z<place>-<n>-<writer>`: a gateway without keepers does not open a volume past
+one, and the segment stops whoever has it open. Every segment names its writer, so
+whoever sees segment `n` can tell whether it is the marked one or the other
+gateway was quicker, and all who look are told the same; only after such a segment
+do the keepers take any. `seg/z<place>d` says so for good, and a new volume gets it
+as it is made. A gateway does not read a volume marked by one after it. One that
+stops with everything uploaded adds `log/<place>-drained`. Without that after the
+newest `log/`, a gateway started without the option refuses; with it, marks up to
+that place mean nothing any more.
+
+**When something fails**
+
+| what | what happens |
+| --- | --- |
+| a worker | its segment in doubt is settled before the next worker opens the volume |
+| the gateway, or its host | 1-3, then each volume as it is asked for |
+| a gateway believed dead goes on | refused by one of any `M`: it answers nothing more and stops; what it still uploads was committed |
+| one keeper of three | nothing waits. Back, it answers `promise` with what it has and is started where it is behind |
+| a torn tail | the last file is cut at the first record that is not whole. Each record says how much of the file was synced before it; one damaged below that is not a torn tail, and the keeper refuses to start |
+| a keeper's disk is replaced | it has another identity and does not count. The next start of the gateway takes it in, as above |
+| no majority | a commit waits, and fails after 30 s as when the store takes no writes. Nothing is answered on fewer |
+| the store takes no writes | commits go on until 32 MB of one volume or 512 MB in all wait for it, and then wait and fail likewise |
+| every keeper is lost for good | what was not uploaded is lost, 2 s of writes when the store is well. A gateway does not start by itself then, since it cannot know; somebody who does puts an empty `log/<place>-drained` in the store |
+
+A keeper takes requests from one who proves, over a nonce, that he has the shared token,
+and proves the same; `--log-keeper-ca` adds TLS.
 
 ## Decisions for Joe
 
