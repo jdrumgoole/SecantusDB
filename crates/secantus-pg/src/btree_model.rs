@@ -135,6 +135,16 @@ pub(crate) struct LayoutPage {
     pub(crate) items: Vec<u32>,
 }
 
+/// How large a B-tree is: what a statement is priced by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Extent {
+    /// It has a root page.
+    pub rooted: bool,
+    pub pages: u32,
+    /// The root's level.
+    pub height: u32,
+}
+
 /// One index's pages, block 0 its metapage.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct BTree {
@@ -989,6 +999,14 @@ impl BTree {
     /// The pages it occupies, the metapage and deleted pages among them.
     pub(crate) fn pages(&self) -> u32 {
         self.pages.len().max(1) as u32
+    }
+
+    pub(crate) fn extent(&self) -> Extent {
+        Extent {
+            rooted: self.root.is_some(),
+            pages: self.pages(),
+            height: self.height(),
+        }
     }
 
     /// Its heap TIDs, what VACUUM records as `reltuples`.
@@ -2199,6 +2217,8 @@ impl BTree {
             "free": ints(&self.free),
             "pending": ints(&self.pending),
             "npages": self.pages.len() as i64,
+            // What a statement is priced by, without the pages.
+            "height": i64::from(self.height()),
         }
     }
 
@@ -2283,6 +2303,16 @@ impl BTree {
     pub(crate) fn rewrite_all(&mut self) {
         self.dirty = true;
         self.full = true;
+    }
+
+    /// The extent [`Self::tree_doc`] wrote, if it wrote one.
+    pub(crate) fn extent_from(tree: &bson::Document) -> Option<Extent> {
+        let n = |k: &str| tree.get(k).and_then(crate::bson_i64);
+        Some(Extent {
+            rooted: n("root").is_some(),
+            pages: u32::try_from(n("npages")?.max(1)).ok()?,
+            height: u32::try_from(n("height")?).ok()?,
+        })
     }
 
     /// The model [`Self::to_docs`] wrote, or `None` when a page is missing.

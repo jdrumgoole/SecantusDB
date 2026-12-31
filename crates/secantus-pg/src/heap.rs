@@ -1478,6 +1478,16 @@ impl PgHandler {
         })
     }
 
+    /// Whether [`Self::dead_index_tids`] would find none, told from the heap
+    /// alone.
+    pub(crate) fn heap_none_dead(&self, table: &str) -> PgWireResult<bool> {
+        if !self.has_heap(table) {
+            return Ok(true);
+        }
+        let (running, horizon) = visibility();
+        self.with_heap_read(table, |h| h.none_dead(horizon, &|x| running.contains(&x)))
+    }
+
     /// [`Self::dead_index_tids`] among `roots` only -- the heap TIDs one
     /// index key's entries hold -- settling only their pages: what a
     /// primary-key lookup's index scan learns of the versions it passes,
@@ -2115,8 +2125,8 @@ fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: boo
         }
     }
     // The indexes' pages, on a checkpoint of their own (RP-196).
-    crate::btree::flush_store(storage, force);
-    all_written
+    let indexes_written = crate::btree::flush_store(storage, force);
+    all_written && indexes_written
 }
 
 #[cfg(test)]

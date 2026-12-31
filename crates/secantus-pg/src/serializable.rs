@@ -576,9 +576,9 @@ impl PgHandler {
             let modelled = shapes
                 .iter()
                 .find(|s| s.key_fields() == fields)
-                .and_then(|s| self.with_btree(table, s, |t| (t.pages(), t.height())).ok());
+                .and_then(|s| self.btree_extent(table, s).ok());
             match modelled {
-                Some((pages, height)) => Some((f64::from(pages), height)),
+                Some(e) => Some((f64::from(e.pages), e.height)),
                 None => Some(costsize::btree_size(count()? as u64, width)),
             }
         })?;
@@ -769,9 +769,8 @@ impl PgHandler {
         pt: &crate::PlannerTable,
         shape: &crate::btree::IndexShape,
     ) -> Option<(f64, u32, f64)> {
-        let (pages, height) = self
-            .with_btree(table, shape, |t| t.root.map(|_| (t.pages(), t.height())))
-            .ok()??;
+        let e = self.btree_extent(table, shape).ok()?;
+        let (pages, height) = e.rooted.then_some((e.pages, e.height))?;
         let stats = self.relstats(&Self::index_relstats_key(table, &shape.name));
         let relpages = stats
             .as_ref()

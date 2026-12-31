@@ -506,9 +506,10 @@ struct Closed {
 }
 
 /// What this build notes in the store as it closes one cleanly, whose
-/// expression indexes' fields it kept on every row: the next open of this
-/// build, finding the note and nothing written since, need not read every
-/// row of those tables again (`Storage::set_close_note`).
+/// expression indexes' fields it kept on every row and whose sessions took
+/// their temporary objects with them: the next open of this build, finding
+/// the note and nothing written since, need not look for what
+/// [`bring_up_to_date`] puts right (`Storage::set_close_note`).
 const CLOSE_NOTE: &str = concat!("secantus-pg ", env!("CARGO_PKG_VERSION"));
 
 /// The blocking half of [`RunningPgServer::stop`]: wait for the connections,
@@ -559,7 +560,8 @@ impl Teardown {
             fail(format!("could not write the statistics: {e}"));
         }
         // What the next open may skip, should nothing else write the store.
-        if self.rows_current && heaps_written {
+        let temp_left = crate::TEMP_OBJECTS_LEFT.load(Ordering::Acquire);
+        if self.rows_current && heaps_written && !temp_left {
             storage.set_close_note(CLOSE_NOTE);
         }
         match Arc::try_unwrap(storage) {
@@ -852,59 +854,29 @@ pub fn bind_with(
     // the same address left its state behind).
     crate::ssi::forget(std::sync::Arc::as_ptr(&storage) as usize);
     crate::heap::forget_store(std::sync::Arc::as_ptr(&storage) as usize);
+    crate::btree::forget_store(std::sync::Arc::as_ptr(&storage) as usize);
+    crate::hash_index::forget_store(std::sync::Arc::as_ptr(&storage) as usize);
+    crate::am_ssi::forget_store(std::sync::Arc::as_ptr(&storage) as usize);
     // The cumulative statistics a clean shutdown kept (RP-070).
     crate::pgstat::restore_store(&storage).map_err(std::io::Error::other)?;
-    // Expression indexes keep a computed field on every row; rows another
-    // writer left are brought up to date before any client connects. After
-    // a clean stop of this build with nothing written since there are none,
-    // and the tables are not read.
+    // What only a crash or another writer leaves behind: rows whose
+    // expression indexes' fields are not current, temporary objects of
+    // sessions that never ended, a catalog collection not made yet. After a
+    // clean stop of this build with nothing written since there is none of
+    // it, and nothing is read to find that out.
     let refresh = storage.open_record().close_note.as_deref() != Some(CLOSE_NOTE);
-    let every = databases.all(&storage);
-    let mut rows_current = every.is_ok();
-    for info in every.unwrap_or_default() {
-        if refresh {
-            crate::heap_store::end_run(&storage, &info.name).map_err(std::io::Error::other)?;
-        }
-        if !info.allow_conn {
-            // Its rows are not read: only an earlier note vouches for them
-            // (template0 has no table of a user's).
-            rows_current &= !refresh || info.name == "template0";
-            continue;
-        }
-        let handler = PgHandler::new(storage.clone(), databases.clone());
-        if handler.select_database(&info.name).is_err() {
-            rows_current = false;
-        } else {
-            if refresh {
-                handler.install_user_types();
-                match handler.refresh_all_expression_indexes() {
-                    Ok(all) => rows_current &= all,
-                    Err(e) => {
-                        rows_current = false;
-                        eprintln!("secantusd-pg: could not rebuild the expression indexes: {e}");
-                    }
-                }
-            }
-            if let Err(e) = handler.drop_orphan_temp_functions() {
-                eprintln!("secantusd-pg: could not drop orphaned temp functions: {e}");
-            }
-            if let Err(e) = handler.drop_orphan_temp_types() {
-                eprintln!("secantusd-pg: could not drop orphaned temp types: {e}");
-            }
-            if let Err(e) = handler.ensure_catalog_collections() {
-                eprintln!("secantusd-pg: could not create the catalog collections: {e}");
-            }
-        }
-    }
+    let rows_current = !refresh || bring_up_to_date(&storage, &databases)?;
     // The built-in catalogs' rows are built once a process, by the first
     // statement that installs the planner's catalog -- half a second in a
     // debug build in which a cancel was not seen (RP-202). PostgreSQL has
     // its catalogs before a backend runs a query, so they are built here,
     // before any client connects.
-    {
+    static BUILT: AtomicBool = AtomicBool::new(false);
+    if refresh || !BUILT.load(Ordering::Acquire) {
         let handler = PgHandler::new(storage.clone(), databases.clone());
         if handler.select_database("postgres").is_ok() {
             handler.install_user_types();
+            BUILT.store(true, Ordering::Release);
         }
         if let Err(e) = handler.ensure_oid_counter() {
             eprintln!("secantusd-pg: could not create the oid counter: {e}");
@@ -964,6 +936,54 @@ pub fn bind_with(
         close_error: None,
         live,
     })
+}
+
+/// Put right what a crash or another writer left in `storage`, before any
+/// client connects. Answers whether every row is current, for the next
+/// clean stop to note ([`CLOSE_NOTE`]).
+fn bring_up_to_date(storage: &Arc<Storage>, databases: &Arc<DatabaseRegistry>) -> io::Result<bool> {
+    let every = databases.all(storage);
+    let mut current = every.is_ok();
+    for info in every.unwrap_or_default() {
+        crate::heap_store::end_run(storage, &info.name).map_err(io::Error::other)?;
+        if !info.allow_conn {
+            // Its rows are not read: only an earlier note vouches for them
+            // (template0 has no table of a user's).
+            current &= info.name == "template0";
+            continue;
+        }
+        let handler = PgHandler::new(storage.clone(), databases.clone());
+        if handler.select_database(&info.name).is_err() {
+            current = false;
+            continue;
+        }
+        handler.install_user_types();
+        // Expression indexes keep a computed field on every row.
+        match handler.refresh_all_expression_indexes() {
+            Ok(all) => current &= all,
+            Err(e) => {
+                current = false;
+                eprintln!("secantusd-pg: could not rebuild the expression indexes: {e}");
+            }
+        }
+        for (done, what) in [
+            (
+                handler.drop_orphan_temp_functions(),
+                "drop orphaned temp functions",
+            ),
+            (handler.drop_orphan_temp_types(), "drop orphaned temp types"),
+            (
+                handler.ensure_catalog_collections(),
+                "create the catalog collections",
+            ),
+        ] {
+            if let Err(e) = done {
+                current = false;
+                eprintln!("secantusd-pg: could not {what}: {e}");
+            }
+        }
+    }
+    Ok(current)
 }
 
 /// What the server accepts connections from.

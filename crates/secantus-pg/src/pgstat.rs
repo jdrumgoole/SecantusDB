@@ -44,10 +44,14 @@ const MAX_INTERVAL: Duration = Duration::from_millis(60_000);
 /// Where the shared counts are kept across a clean shutdown.
 const STATS_NAMESPACE: &str = "__secantus_pg__";
 const STATS_COLLECTION: &str = "pg_stat";
+const STATS_ID: &str = "stats";
 
-/// At startup: the counts a clean shutdown wrote, read and removed -- a
-/// crash after this leaves none, so its counts start from nothing, as
+/// At startup: the counts a clean shutdown wrote, read if nothing has
+/// written the store since. After a crash they start from nothing, as
 /// PostgreSQL's do (`pgstat_restore_stats` / `pgstat_discard_stats`).
+/// PostgreSQL removes its file once it has read it; here the store's own
+/// clean-close marker is what is gone, with less to write before the first
+/// client is let in.
 pub(crate) fn restore_store(
     storage: &std::sync::Arc<secantus_storage::Storage>,
 ) -> Result<(), String> {
@@ -74,20 +78,23 @@ pub(crate) fn restore_store(
     let docs = storage
         .find_matching(STATS_NAMESPACE, STATS_COLLECTION, &Document::new())
         .map_err(|e| e.to_string())?;
-    for bytes in docs {
-        let d: Document = crate::decode_doc(&bytes).map_err(|e| e.to_string())?;
-        with_shared(key, |s| restore(s, &d));
+    if storage.open_record().clean {
+        for bytes in docs {
+            let d: Document = crate::decode_doc(&bytes).map_err(|e| e.to_string())?;
+            with_shared(key, |s| restore(s, &d));
+        }
+    } else if !docs.is_empty() {
+        storage
+            .delete_matching(
+                STATS_NAMESPACE,
+                STATS_COLLECTION,
+                &Document::new(),
+                0,
+                &secantus_core::vars::Vars::new(),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
     }
-    storage
-        .delete_matching(
-            STATS_NAMESPACE,
-            STATS_COLLECTION,
-            &Document::new(),
-            0,
-            &secantus_core::vars::Vars::new(),
-            None,
-        )
-        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -96,8 +103,8 @@ pub(crate) fn restore_store(
 /// work, under database 0 for a shared catalog and database 1 for the rest
 /// of `template1`, and the VACUUM FREEZE and ANALYZE it ends with, timed at
 /// `created`. Read from PostgreSQL 15.20 by
-/// `tools/probes/pg15_initdb_stats_dump.py`, in the shape [`Stats::dump`]
-/// writes.
+/// `tools/probes/pg15_initdb_stats_dump.py`, in the shape earlier versions
+/// kept the counts in, which [`restore`] reads as well.
 fn initdb_stats(created: SystemTime) -> Document {
     let at = Bson::DateTime(bson::DateTime::from_system_time(created));
     let mut rels = Vec::new();
@@ -153,20 +160,16 @@ pub(crate) fn save_store(
             .create_collection(STATS_NAMESPACE, STATS_COLLECTION)
             .map_err(|e| e.to_string())?;
     }
-    storage
-        .delete_matching(
-            STATS_NAMESPACE,
-            STATS_COLLECTION,
-            &Document::new(),
-            0,
-            &secantus_core::vars::Vars::new(),
-            None,
-        )
-        .map_err(|e| e.to_string())?;
     let bytes = crate::encode_doc(&d).map_err(|e| e.to_string())?;
-    storage
-        .insert(STATS_NAMESPACE, STATS_COLLECTION, vec![bytes], true)
-        .map_err(|e| e.to_string())?;
+    let id = Bson::from(STATS_ID);
+    if !storage
+        .replace_by_id(STATS_NAMESPACE, STATS_COLLECTION, &id, &bytes)
+        .map_err(|e| e.to_string())?
+    {
+        storage
+            .insert(STATS_NAMESPACE, STATS_COLLECTION, vec![bytes], true)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1064,36 +1067,68 @@ impl Stats {
         with_shared(store, |s| {
             let mut rels = Vec::new();
             for ((db, rel), e) in &s.rels {
-                rels.push(Bson::Document(doc! {
-                    "db": db, "rel": rel,
-                    "c": [e.numscans, e.tuples_returned, e.tuples_fetched, e.tuples_inserted,
-                          e.tuples_updated, e.tuples_deleted, e.tuples_hot_updated, e.live_tuples,
-                          e.dead_tuples, e.changes_since_analyze, e.inserts_since_vacuum,
-                          e.blocks_fetched, e.blocks_hit, e.vacuum_count, e.autovac_vacuum_count,
-                          e.analyze_count, e.autovac_analyze_count],
-                    "t": [ts(e.vacuum_timestamp), ts(e.autovac_vacuum_timestamp),
-                          ts(e.analyze_timestamp), ts(e.autovac_analyze_timestamp)],
-                }));
+                rels.extend([*db, *rel]);
+                rels.extend([
+                    e.numscans,
+                    e.tuples_returned,
+                    e.tuples_fetched,
+                    e.tuples_inserted,
+                    e.tuples_updated,
+                    e.tuples_deleted,
+                    e.tuples_hot_updated,
+                    e.live_tuples,
+                    e.dead_tuples,
+                    e.changes_since_analyze,
+                    e.inserts_since_vacuum,
+                    e.blocks_fetched,
+                    e.blocks_hit,
+                    e.vacuum_count,
+                    e.autovac_vacuum_count,
+                    e.analyze_count,
+                    e.autovac_analyze_count,
+                ]);
+                rels.extend([
+                    millis(e.vacuum_timestamp),
+                    millis(e.autovac_vacuum_timestamp),
+                    millis(e.analyze_timestamp),
+                    millis(e.autovac_analyze_timestamp),
+                ]);
             }
             let mut funcs = Vec::new();
             for ((db, f), c) in &s.funcs {
-                funcs.push(Bson::Document(doc! {
-                    "db": db, "f": f, "c": [c.calls, c.total_time, c.self_time],
-                }));
+                funcs.extend([*db, *f, c.calls, c.total_time, c.self_time]);
             }
             let mut dbs = Vec::new();
             for (db, e) in &s.dbs {
-                dbs.push(Bson::Document(doc! {
-                    "db": db,
-                    "c": [e.xact_commit, e.xact_rollback, e.blocks_fetched, e.blocks_hit,
-                          e.tuples_returned, e.tuples_fetched, e.tuples_inserted, e.tuples_updated,
-                          e.tuples_deleted, e.deadlocks, e.sessions, e.sessions_abandoned,
-                          e.sessions_fatal, e.sessions_killed],
-                    "f": [e.session_time, e.active_time, e.idle_in_transaction_time],
-                    "t": ts(e.stat_reset_timestamp),
-                }));
+                dbs.extend([
+                    *db,
+                    e.xact_commit,
+                    e.xact_rollback,
+                    e.blocks_fetched,
+                    e.blocks_hit,
+                    e.tuples_returned,
+                    e.tuples_fetched,
+                    e.tuples_inserted,
+                    e.tuples_updated,
+                    e.tuples_deleted,
+                    e.deadlocks,
+                    e.sessions,
+                    e.sessions_abandoned,
+                    e.sessions_fatal,
+                    e.sessions_killed,
+                ]);
+                dbs.extend(
+                    [e.session_time, e.active_time, e.idle_in_transaction_time]
+                        .map(|f| f.to_bits() as i64),
+                );
+                dbs.push(millis(e.stat_reset_timestamp));
             }
-            doc! { "_id": "stats", "rels": rels, "funcs": funcs, "dbs": dbs }
+            doc! {
+                "_id": STATS_ID,
+                "rels": packed(&rels),
+                "funcs": packed(&funcs),
+                "dbs": packed(&dbs),
+            }
         })
     }
 
@@ -1182,14 +1217,110 @@ fn abort_level(b: &mut Backend, level: HashMap<i64, XactRel>) {
     }
 }
 
-fn ts(t: Option<SystemTime>) -> Bson {
-    match t {
-        Some(t) => Bson::DateTime(bson::DateTime::from_system_time(t)),
-        None => Bson::Null,
-    }
+/// A time in a packed row: NULL is none.
+const NO_TIME: i64 = i64::MIN;
+
+fn millis(t: Option<SystemTime>) -> i64 {
+    t.map_or(NO_TIME, |t| {
+        bson::DateTime::from_system_time(t).timestamp_millis()
+    })
 }
 
+/// Rows of numbers in one value: a server reads them before it lets its
+/// first client in, and a store has a couple of hundred.
+fn packed(numbers: &[i64]) -> Bson {
+    Bson::Binary(bson::Binary {
+        subtype: bson::spec::BinarySubtype::Generic,
+        bytes: numbers.iter().flat_map(|n| n.to_le_bytes()).collect(),
+    })
+}
+
+/// The rows of `N` numbers [`packed`] made a value of, if it is one.
+fn unpacked<const N: usize>(v: Option<&Bson>) -> impl Iterator<Item = [i64; N]> + '_ {
+    let bytes = match v {
+        Some(Bson::Binary(b)) => b.bytes.as_slice(),
+        _ => &[],
+    };
+    bytes.chunks_exact(8 * N).map(|row| {
+        let mut out = [0; N];
+        for (n, eight) in out.iter_mut().zip(row.chunks_exact(8)) {
+            *n = i64::from_le_bytes(eight.try_into().unwrap_or_default());
+        }
+        out
+    })
+}
+
+/// The counts `d` holds, as [`Stats::dump`] writes them or as earlier
+/// versions did (arrays of documents).
 fn restore(s: &mut Shared, d: &Document) {
+    let when = |ms: i64| (ms != NO_TIME).then(|| bson::DateTime::from_millis(ms).to_system_time());
+    for [db, rel, c @ .., vacuum, autovacuum, analyze, autoanalyze] in unpacked::<23>(d.get("rels"))
+    {
+        let c: [i64; 17] = c;
+        s.rels.insert(
+            (db, rel),
+            RelEntry {
+                numscans: c[0],
+                tuples_returned: c[1],
+                tuples_fetched: c[2],
+                tuples_inserted: c[3],
+                tuples_updated: c[4],
+                tuples_deleted: c[5],
+                tuples_hot_updated: c[6],
+                live_tuples: c[7],
+                dead_tuples: c[8],
+                changes_since_analyze: c[9],
+                inserts_since_vacuum: c[10],
+                blocks_fetched: c[11],
+                blocks_hit: c[12],
+                vacuum_count: c[13],
+                autovac_vacuum_count: c[14],
+                analyze_count: c[15],
+                autovac_analyze_count: c[16],
+                vacuum_timestamp: when(vacuum),
+                autovac_vacuum_timestamp: when(autovacuum),
+                analyze_timestamp: when(analyze),
+                autovac_analyze_timestamp: when(autoanalyze),
+            },
+        );
+    }
+    for [db, f, calls, total_time, self_time] in unpacked(d.get("funcs")) {
+        s.funcs.insert(
+            (db, f),
+            FuncCounts {
+                calls,
+                total_time,
+                self_time,
+            },
+        );
+    }
+    for [db, c @ .., session, active, idle, reset] in unpacked::<19>(d.get("dbs")) {
+        let c: [i64; 14] = c;
+        let time = |bits: i64| f64::from_bits(bits as u64);
+        s.dbs.insert(
+            db,
+            DbEntry {
+                xact_commit: c[0],
+                xact_rollback: c[1],
+                blocks_fetched: c[2],
+                blocks_hit: c[3],
+                tuples_returned: c[4],
+                tuples_fetched: c[5],
+                tuples_inserted: c[6],
+                tuples_updated: c[7],
+                tuples_deleted: c[8],
+                deadlocks: c[9],
+                sessions: c[10],
+                sessions_abandoned: c[11],
+                sessions_fatal: c[12],
+                sessions_killed: c[13],
+                session_time: time(session),
+                active_time: time(active),
+                idle_in_transaction_time: time(idle),
+                stat_reset_timestamp: when(reset),
+            },
+        );
+    }
     let ints = |v: Option<&Bson>| -> Vec<i64> {
         match v {
             Some(Bson::Array(a)) => a.iter().map(|x| crate::bson_i64(x).unwrap_or(0)).collect(),
@@ -1334,6 +1465,33 @@ mod tests {
         assert!(!s.rels.contains_key(&(5, 1259)));
         assert!(s.dbs[&1].xact_commit > 0);
         assert_eq!(s.dbs[&0].xact_commit, 0);
+    }
+
+    #[test]
+    fn what_a_shutdown_writes_is_what_the_next_start_reads() {
+        let (from, to) = (0xA0, 0xA1F);
+        with_shared(from, |s| {
+            restore(s, &initdb_stats(SystemTime::now()));
+            s.funcs.insert(
+                (5, 16_400),
+                FuncCounts {
+                    calls: 3,
+                    total_time: 1 << 40,
+                    self_time: -1,
+                },
+            );
+            let db = s.dbs.entry(5).or_default();
+            db.sessions_killed = 7;
+            db.active_time = 1.25;
+            db.stat_reset_timestamp = Some(SystemTime::UNIX_EPOCH);
+        });
+        let bytes = bson::to_vec(&Stats::dump(from)).unwrap();
+        with_shared(to, |s| restore(s, &bson::from_slice(&bytes).unwrap()));
+        let all = |store| with_shared(store, |s| (s.rels.clone(), s.funcs.clone(), s.dbs.clone()));
+        assert!(all(from).0.len() > 100);
+        assert_eq!(all(from), all(to));
+        Stats::forget_store(from);
+        Stats::forget_store(to);
     }
 
     fn stats(store: usize) -> Stats {

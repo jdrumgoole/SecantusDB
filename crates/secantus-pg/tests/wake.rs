@@ -113,9 +113,12 @@ fn committed_transactions_survive_a_kill() {
                 rows(c, "SELECT count(*) = count(DISTINCT ctid) FROM t").await,
                 ["t"]
             );
-            c.batch_execute("BEGIN; INSERT INTO t VALUES (-1, 'Lost')")
-                .await
-                .unwrap();
+            c.batch_execute(
+                "CREATE TEMP TABLE passing (i int); CREATE TYPE pg_temp.mood AS ENUM ('ok');
+                 BEGIN; INSERT INTO t VALUES (-1, 'Lost')",
+            )
+            .await
+            .unwrap();
             // SIGKILL: no destructor, no close, no flush.
             child.kill().unwrap();
             child.wait().unwrap();
@@ -132,6 +135,18 @@ fn committed_transactions_survive_a_kill() {
         );
     };
     with(&rt, &server.dsn(), after);
+    with(&rt, &server.dsn(), async |c| {
+        // Nor what the killed sessions had for themselves.
+        for (catalog, name) in [("class", "rel"), ("type", "typ")] {
+            let left = format!(
+                "SELECT count(*) FROM pg_{catalog} WHERE {name}name IN ('passing', 'mood')"
+            );
+            assert_eq!(rows(c, &left).await, ["0"]);
+        }
+        // A crash leaves no statistics.
+        let counted = "SELECT n_tup_ins FROM pg_stat_user_tables WHERE relname = 't'";
+        assert_eq!(rows(c, counted).await, ["0"]);
+    });
     server.close().unwrap();
     // Cleanly closed: the same answers from the rows as they were left.
     let server = builder(&store).start().unwrap();
@@ -179,17 +194,61 @@ fn a_clean_stop_leaves_every_row_its_place() {
                 for ask in [
                     "SELECT ctid, id FROM t ORDER BY ctid",
                     "SELECT ctid, id FROM u ORDER BY ctid",
-                    "SELECT pg_relation_size('t'), pg_relation_size('u')",
+                    "SELECT pg_relation_size('t'), pg_relation_size('u'), \
+                     pg_relation_size('t_pkey')",
                 ] {
                     seen.push((step, rows(c, ask).await));
                 }
             });
         }
         server.close().unwrap();
+        // So are its statistics, from the first row on.
+        let server = builder(&store).start().unwrap();
+        with(&rt, &server.dsn(), async |c| {
+            let counted = "SELECT n_tup_ins, n_tup_del FROM pg_stat_user_tables \
+                           WHERE relname = 't'";
+            assert_eq!(rows(c, counted).await, ["303|99"]);
+        });
+        server.close().unwrap();
         answers.push(seen);
     }
     for (kept, restarted) in answers[0].iter().zip(&answers[1]) {
         assert_eq!(kept, restarted);
+    }
+}
+
+/// The pages kept of an index are not taken for the index's when a DROP that
+/// was rolled back lost what had been done to them since.
+#[test]
+fn an_index_kept_through_a_rolled_back_drop_has_its_rows() {
+    let rt = Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let size = "SELECT pg_relation_size('t_pkey')";
+    let run = |sql: &str| {
+        let server = builder(dir.path()).start().unwrap();
+        let size = with(&rt, &server.dsn(), async |c| {
+            c.batch_execute(sql).await.unwrap();
+            rows(c, size).await
+        });
+        server.close().unwrap();
+        size
+    };
+    let small = run("CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1)");
+    assert_eq!(small, ["16384"]);
+    // Not asked of its size after the DROP, which would make the pages anew.
+    let server = builder(dir.path()).start().unwrap();
+    with(&rt, &server.dsn(), async |c| {
+        for sql in [
+            "INSERT INTO t SELECT generate_series(2, 5000)",
+            "BEGIN; DROP TABLE t; ROLLBACK",
+        ] {
+            c.batch_execute(sql).await.unwrap();
+        }
+    });
+    server.close().unwrap();
+    for _ in 0..2 {
+        let grown: i64 = run("SELECT")[0].parse().unwrap();
+        assert!(grown >= 5000 * 20, "{grown}");
     }
 }
 
