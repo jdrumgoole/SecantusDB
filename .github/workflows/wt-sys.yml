@@ -78,7 +78,7 @@ jobs:
       - name: Regenerate the WiredTiger copy and check the stamp
         shell: bash
         run: python scripts/wt_sys_refresh.py --check
-      - name: The patches that change WiredTiger's behaviour
+      - name: The patches of WiredTiger beyond its build
         # Each applies to the vendored source, twice without a change, and
         # refuses a source it does not know.
         shell: bash
@@ -86,7 +86,8 @@ jobs:
           python -m pip install pytest
           python -m pytest -o addopts= -q -p no:cacheprovider --noconftest \
             tests/test_wt_dsync_group_patch.py tests/test_wt_fsync_group_patch.py \
-            tests/test_wt_read_cache_wait_patch.py
+            tests/test_wt_read_cache_wait_patch.py tests/test_wt_config_scan_patch.py \
+            tests/test_wt_zstd_contexts_patch.py tests/test_wt_evict_stop_patch.py
       - name: Package and build from the tarball, outside the repo
         shell: bash
         run: |
