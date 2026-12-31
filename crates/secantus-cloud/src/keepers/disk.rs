@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -104,8 +104,65 @@ fn at(path: &Path, e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("{}: {e}", path.display()))
 }
 
+// Everything that changes the disk goes through these, so that a test can stop
+// a keeper between any two of them (`faults`).
+
+#[cfg(not(test))]
+macro_rules! about_to {
+    ($($what:tt)*) => {};
+}
+#[cfg(test)]
+macro_rules! about_to {
+    ($($what:tt)*) => {
+        faults::about_to(faults::Op::$($what)*)?
+    };
+}
+
+/// Whether a test says what a sync would have done, thousands of times.
+fn pretends() -> bool {
+    #[cfg(test)]
+    return faults::watches();
+    #[cfg(not(test))]
+    false
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    about_to!(SyncDir(dir.into()));
+    let dir = File::open(dir)?;
+    if pretends() {
+        return Ok(());
+    }
+    dir.sync_all()
+}
+
+fn sync_file(path: &Path, file: &File) -> io::Result<()> {
+    about_to!(Sync(path.into()));
+    let _ = path;
+    if pretends() {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
+fn write_at(path: &Path, file: &File, bytes: &[u8], from: u64) -> io::Result<()> {
+    about_to!(Write(path.into(), from, bytes.into()));
+    let _ = path;
+    file.write_all_at(bytes, from)
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    about_to!(Remove(path.into()));
+    fs::remove_file(path)
+}
+
+fn create(path: &Path) -> io::Result<File> {
+    about_to!(Create(path.into()));
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
 }
 
 /// One record found in a file.
@@ -190,14 +247,19 @@ impl Disk {
     pub fn open_with(dir: &Path, full: u64) -> io::Result<Disk> {
         let wal = dir.join("wal");
         // A directory that is new is a name in the one above it.
-        let new: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
+        // The one before may have ended when it had made one and not synced that.
+        let new = dir.ancestors().take_while(|d| !d.exists()).count();
         fs::create_dir_all(&wal).map_err(|e| at(&wal, e))?;
-        for above in new.iter().filter_map(|d| d.parent()) {
+        for (i, above) in dir.ancestors().skip(1).take(new + 1).enumerate() {
             let above = match above.as_os_str().is_empty() {
                 true => Path::new("."),
                 false => above,
             };
-            sync_dir(above).map_err(|e| at(above, e))?;
+            match sync_dir(above) {
+                // Then it is not one where a keeper makes directories.
+                Err(e) if i == new && e.kind() == io::ErrorKind::PermissionDenied => {}
+                done => done.map_err(|e| at(above, e))?,
+            }
         }
         let lock = File::create(dir.join("lock")).map_err(|e| at(dir, e))?;
         // SAFETY: the descriptor is open for the length of the call.
@@ -222,6 +284,10 @@ impl Disk {
                 read_id(dir)?.ok_or_else(|| at(dir, "what was written is not there"))?
             }
         };
+        // Whoever made one of these names may have ended before he synced it, and
+        // what is synced into a file without one is not there after a crash.
+        sync_dir(&wal)?;
+        sync_dir(dir)?;
         Disk::read(dir, &wal, id, numbers, lock, full)
     }
 
@@ -252,7 +318,7 @@ impl Disk {
             if vouched_for(&bytes, &id, 0) {
                 return Err(lost(last, "its beginning is damaged"));
             }
-            fs::remove_file(path(last))?;
+            remove(&path(last))?;
             sync_dir(wal)?;
             numbers.pop();
         }
@@ -296,6 +362,7 @@ impl Disk {
                     path(number).display(),
                     bytes.len() - from
                 );
+                about_to!(SetLen(path(number), from as u64));
                 disk.file.set_len(from as u64)?;
             }
             disk.len = from as u64;
@@ -305,10 +372,10 @@ impl Disk {
             // says that the next one succeeded. So they are written again.
             // Each file before the last was synced before the next was made.
             if number == last {
-                disk.file.write_all_at(&bytes[..from], 0)?;
+                write_at(&path(number), &disk.file, &bytes[..from], 0)?;
             }
         }
-        disk.file.sync_all()?;
+        sync_file(&path(last), &disk.file)?;
         disk.synced = disk.len;
         Ok(disk)
     }
@@ -632,7 +699,7 @@ impl Disk {
 
     /// Hand what is queued to the file system.
     pub fn write(&mut self) -> io::Result<()> {
-        self.file.write_all_at(&self.waiting, self.len)?;
+        write_at(&self.path(self.number), &self.file, &self.waiting, self.len)?;
         self.len += self.waiting.len() as u64;
         self.waiting.clear();
         // One long batch is no reason to keep the room for it.
@@ -657,7 +724,10 @@ impl Disk {
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        self.file.sync_data()?;
+        about_to!(Sync(self.path(self.number)));
+        if !pretends() {
+            self.file.sync_data()?;
+        }
         self.synced = self.len;
         self.must_sync = false;
         Ok(())
@@ -722,7 +792,9 @@ impl Disk {
             if self.synced < self.len {
                 self.sync()?;
             }
-            fs::remove_file(self.path(oldest))?;
+            remove(&self.path(oldest))?;
+            // Nor is it still there when one after it is gone.
+            sync_dir(&self.dir.join("wal"))?;
             self.files.remove(&oldest);
         }
         Ok(())
@@ -737,15 +809,9 @@ fn new_file(
     store: &StoreId,
 ) -> io::Result<File> {
     let path = wal.join(format!("{number:016x}"));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|e| at(&path, e))?;
-    file.write_all_at(&file_head(id, number, promised, store), 0)?;
-    file.sync_all()?;
+    let file = create(&path).map_err(|e| at(&path, e))?;
+    write_at(&path, &file, &file_head(id, number, promised, store), 0)?;
+    sync_file(&path, &file)?;
     sync_dir(wal)?;
     Ok(file)
 }
@@ -778,9 +844,13 @@ fn make(dir: &Path, wal: &Path, there: &[u64]) -> io::Result<()> {
     new_file(wal, &id, 1, &Ballot::default(), &NO_STORE)?;
     sync_dir(dir)?;
     let tmp = dir.join("keeper.new");
-    let mut file = File::create(&tmp)?;
-    writeln!(file, "{NAME}\n{}", hex(&id))?;
-    file.sync_all()?;
+    let file = create(&tmp)?;
+    write_at(&tmp, &file, format!("{NAME}\n{}\n", hex(&id)).as_bytes(), 0)?;
+    sync_file(&tmp, &file)?;
+    about_to!(Rename(tmp.clone(), dir.join("keeper")));
     fs::rename(&tmp, dir.join("keeper"))?;
     sync_dir(dir)
 }
+
+#[cfg(test)]
+mod faults;
