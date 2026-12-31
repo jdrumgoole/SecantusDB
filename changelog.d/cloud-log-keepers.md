@@ -1,0 +1,28 @@
+### Commits in a fraction of a millisecond over object storage: log keepers for `secantusd-cloud`
+
+A commit of a database served by `secantusd-cloud` was acknowledged once object
+storage had it, which takes tens of milliseconds and a request each time. With
+three log keepers, small servers that write what they are sent to their own
+disks, it is acknowledged as soon as two of them have it. The store gets it about
+two seconds later, many commits in one object.
+
+What is promised stays the same: killing a database's process, the server, one of
+the keepers or the server's whole host loses no acknowledged write, and a server
+that has been replaced cannot acknowledge one more. Without the option nothing
+changes.
+
+#### Added
+
+- `secantusd-cloud keeper`: a log keeper. `--log-keeper HOST:PORT`, given three
+  times or more, with `--log-keeper-token-file`, `--log-keeper-ca` and
+  `--log-upload-seconds`, has a server use them. `docs/cloud.md` says how to run
+  them; `tasks/plan-agent-cloud.md`, "Log keepers", has the protocol.
+- `GET /v1/stats` has a `log` section with it: keepers connected, databases and
+  bytes that wait for the store.
+
+#### Changed
+
+- `secantus-volume`: the index a volume saves now and then goes to the store
+  beside the commits. One commit in 512 waited for it.
+- A volume whose parent ends before the moment it branched at is refused by name
+  instead of opened on less than it began with.

@@ -77,7 +77,55 @@ writing to it: their clients get an error for what was not acknowledged, and
 the next connection opens each again from what the store holds.
 
 With object storage that means tens of milliseconds for each commit on one
-connection. Concurrent commits share a wait.
+connection. Concurrent commits share a wait. Log keepers, below, make it less.
+
+## Faster commits: log keepers
+
+A log keeper is a small server that writes every commit it is sent to its own disk.
+With three of them a commit is acknowledged once two have it, which takes a
+network round trip and a disk write instead of a request to object storage. The
+store gets the commits a little later, many in one object, so a busy database also
+makes far fewer requests there.
+
+Run each keeper on a host of its own, with the same secret:
+
+```sh
+openssl rand -hex 32 > keeper-token
+secantusd-cloud keeper --data-dir keeper --token-file keeper-token \
+    --listen 10.0.0.11:7070
+```
+
+and name all three to the server:
+
+```sh
+secantusd-cloud ... --log-keeper 10.0.0.11:7070 --log-keeper 10.0.0.12:7070 \
+    --log-keeper 10.0.0.13:7070 --log-keeper-token-file keeper-token
+```
+
+The keepers hold your databases' data. The token stops anybody else from asking
+for it, and on a network you do not trust alone, use TLS as well: give each keeper
+`--tls-cert-file` and `--tls-key-file`, and the server `--log-keeper-ca` with the
+authority that signed them. Databases' own processes never reach a keeper.
+
+| what is lost | what happens |
+| --- | --- |
+| one keeper | nothing waits. When it is back it is sent what it missed |
+| two of three | writes wait, and fail after 30 seconds; reads go on. Nothing is acknowledged on fewer than two |
+| the server, with its disk | start another with the same store and the same keepers: nothing acknowledged is missing |
+| the store, for a while | writes go on until 32 MB of one database, or 512 MB in all, wait for it |
+| a keeper's disk | start it with an empty directory, then restart the server, which takes it in |
+| all the keepers' disks | the commits the store did not have yet, about the last two seconds (`--log-upload-seconds`). The server does not start by itself after that |
+
+Never copy a keeper's directory or put one back from a backup: it would claim to
+hold what it does not. A keeper that finds its disk damaged says so and does not
+start; give it an empty directory.
+
+To stop using keepers, stop the server normally, so that everything is in the
+store, and start it without the option. After a crash it refuses to start without
+them, because they may hold the last writes.
+
+`GET /v1/stats` says under `log` how many keepers are connected and how much
+waits for the store.
 
 ## Neighbours
 

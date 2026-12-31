@@ -23,6 +23,7 @@ import pymongo
 import pytest
 
 TOKEN = "a-token"
+KEEPER_TOKEN = "a token of thirty-two characters or more"
 
 
 def program(variable: str) -> str:
@@ -118,6 +119,54 @@ class Gateway:
         raise AssertionError(f"{database['id']} has no process")
 
 
+class Keeper:
+    """A log keeper, which stays on the port it first got."""
+
+    def __init__(self, home: Path, *flags: str):
+        home.mkdir()
+        self.home, self.flags, self.port = home, flags, 0
+        (home / "token").write_text(KEEPER_TOKEN + "\n")
+        self.start()
+
+    def start(self) -> None:
+        command = [
+            *(program("SECANTUS_CLOUD_BIN"), "keeper"),
+            *("--data-dir", str(self.home / "data")),
+            *("--token-file", str(self.home / "token")),
+            *("--listen", f"127.0.0.1:{self.port}"),
+            *self.flags,
+        ]
+        with (self.home / "log").open("ab") as log:
+            self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log)
+        line = self.process.stdout.readline()
+        assert line, (self.home / "log").read_text()
+        self.port = int(json.loads(line)["keeper"].rsplit(":", 1)[1])
+
+    def stop(self, how=signal.SIGKILL) -> int:
+        self.process.send_signal(how)
+        status = self.process.wait(20)
+        self.process.stdout.close()
+        return status
+
+
+class Keepers:
+    """Three of them, and what a gateway is told to use them."""
+
+    def __init__(self, home: Path, *flags: str):
+        self.home = home
+        self.all = [Keeper(home / f"k{i}", *flags) for i in range(3)]
+
+    def flags(self, host="127.0.0.1", upload_after=2) -> list[str]:
+        out = []
+        for keeper in self.all:
+            out += ["--log-keeper", f"{host}:{keeper.port}"]
+        out += ["--log-keeper-token-file", str(self.home / "k0" / "token")]
+        return [*out, "--log-upload-seconds", str(upload_after)]
+
+    def stop(self) -> list[int]:
+        return [k.stop(signal.SIGTERM) for k in self.all if k.process.poll() is None]
+
+
 def with_port(database: dict, gateway: Gateway) -> str:
     """Its connection string, on the port this run of the gateway has."""
     before, _, after = database["connection_string"].rpartition(":")
@@ -149,6 +198,20 @@ def start(tmp_path_factory):
         if gateway.process.poll() is None and gateway.stop() != 0:
             failures.append(gateway.log.read_text())
     assert not failures, failures
+
+
+@pytest.fixture
+def keepers(tmp_path_factory):
+    """Start three log keepers. They stop after every gateway of the test."""
+    started = []
+
+    def begin(*flags) -> Keepers:
+        started.append(Keepers(tmp_path_factory.mktemp("k"), *flags))
+        return started[-1]
+
+    yield begin
+    statuses = [k.stop() for k in started]
+    assert not any(any(some) for some in statuses), statuses
 
 
 @pytest.fixture
