@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import random
+import subprocess
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -283,6 +284,61 @@ def test_the_index_is_there_after_a_restart(tmp_path: Path) -> None:
         assert _find(coll, "x", queryVector=query) == before
         coll.insert_one({"_id": 9, "v": query})
         assert _find(coll, "x", queryVector=query, limit=1)[0][0] == 9
+
+
+def test_what_checks_and_rebuilds_a_store_leaves_its_searches(tmp_path: Path) -> None:
+    """A search index's graph and a text index beside it, through `validate`,
+    `reIndex`, `compact` and `--repair`: each sound, and each found by."""
+    words = ["red", "green", "blue", "grey", "pink"]
+
+    def searches(coll: Any) -> None:
+        held = sorted(d["_id"] for d in coll.find({}, {"_id": 1}))
+        assert sorted(i for i, _ in _find(coll, "x", exact=True, limit=COUNT)) == held
+        assert sorted(i for i, _ in _find(coll, "x", numCandidates=1000, limit=COUNT)) == held
+        for word in words:
+            found = {d["_id"] for d in coll.find({"$text": {"$search": word}})}
+            assert found == {d["_id"] for d in coll.find({"t": word})}
+            assert found
+
+    def checked(coll: Any, repairs: bool) -> None:
+        searches(coll)
+        for how in [{}, {"full": True}, *([{"repair": True}] if repairs else [])]:
+            out = coll.database.command("validate", coll.name, **how)
+            assert out["valid"], out
+            assert (out["errors"], out["warnings"]) == ([], []), out
+            assert not out.get("repaired"), out
+            assert out["keysPerIndex"] == {
+                "_id_": coll.count_documents({}),
+                "t_text": coll.count_documents({}),
+            }
+            searches(coll)
+
+    store = tmp_path / "store"
+    with rust_mongo_server(store) as client:
+        coll = client["search"]["c"]
+        coll.create_index([("t", "text")])
+        coll.insert_many({"_id": i, "v": v, "t": words[i % 5]} for i, v in enumerate(VECTORS))
+        coll.create_search_index(_model())
+        for i in range(0, COUNT, 3):
+            coll.update_one({"_id": i}, {"$set": {"v": VECTORS[-i], "t": words[i % 4]}})
+        coll.delete_many({"_id": {"$mod": [7, 0]}})
+        checked(coll, False)
+        client["search"].command("compact", "c", force=True)
+        checked(coll, False)
+    for args in ([], ["--standalone"]):
+        subprocess.run(
+            [str(RS_BINARY), "--storage-path", str(store), "--repair"], check=True, timeout=120
+        )
+        with rust_mongo_server(store, *args) as client:
+            coll = client["search"]["c"]
+            checked(coll, bool(args))
+            coll.update_one({"_id": 1}, {"$set": {"v": VECTORS[2]}})
+            if args:
+                client["search"].command("reIndex", "c")
+                checked(coll, True)
+            coll.replace_one({"_id": 7}, {"v": VECTORS[7], "t": "red"}, upsert=True)
+            coll.delete_one({"_id": 8})
+            checked(coll, bool(args))
 
 
 @pytest.mark.parametrize(
