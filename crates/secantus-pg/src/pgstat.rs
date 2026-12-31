@@ -1243,8 +1243,8 @@ fn unpacked<const N: usize>(v: Option<&Bson>) -> impl Iterator<Item = [i64; N]> 
     };
     bytes.chunks_exact(8 * N).map(|row| {
         let mut out = [0; N];
-        for (n, eight) in out.iter_mut().zip(row.chunks_exact(8)) {
-            *n = i64::from_le_bytes(eight.try_into().unwrap_or_default());
+        for (n, eight) in out.iter_mut().zip(row.as_chunks().0) {
+            *n = i64::from_le_bytes(*eight);
         }
         out
     })
