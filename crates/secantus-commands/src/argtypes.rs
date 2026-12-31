@@ -325,12 +325,18 @@ pub fn array_filters_problem(filters: &[Document]) -> Option<CommandError> {
     let failed = |m: String| CommandError::new(9, "FailedToParse", m);
     let mut seen: Vec<String> = Vec::new();
     for f in filters {
-        if let Some((code @ 5_729_100, why)) = secantus_core::query::parse_refusal(f) {
+        // As mongod parses any filter that is no query of a collection
+        // (measured 8.2.11, 2026-12-30).
+        let parsed = secantus_core::query::without_schemas(|| {
+            secantus_core::query::inner_filter_parses(f, None)
+        });
+        let refused = match &parsed {
+            Err(fault) => fault.as_mongo().map(|(code, why)| (code, why.to_string())),
+            Ok(()) => crate::near::misplaced_near(f),
+        };
+        if let Some((code, why)) = refused {
             let name = crate::util::error_code_name(code);
             return Some(CommandError::new(code, name, format!("{PARSE}{why}")));
-        }
-        if let Some(op) = secantus_core::query::first_unknown_operator(f) {
-            return Some(bad_value(format!("{PARSE}unknown operator: {op}")));
         }
         let idents = secantus_core::update::extract_af_identifiers(f);
         let ident = match idents.as_slice() {
