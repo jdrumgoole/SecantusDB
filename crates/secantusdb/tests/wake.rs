@@ -83,6 +83,48 @@ fn journaled_writes_survive_a_kill() {
     assert_eq!(coll.count_documents(doc! {}).run().unwrap(), 402);
 }
 
+/// The spill engine is opened by the first group past its budget when it is
+/// not by the start, which removes what a killed server left of one.
+#[test]
+fn the_spill_engine_is_opened_by_the_first_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let spilldb = dir.path().join("_tmp").join("spilldb");
+    std::fs::create_dir_all(spilldb.join("left")).unwrap();
+    let server = Server::builder()
+        .storage_path(dir.path())
+        .spill_at_start(false)
+        .start()
+        .unwrap();
+    assert!(!spilldb.exists());
+    let c = client(&server.uri());
+    let coll = c.database("app").collection::<Document>("c");
+    let docs: Vec<Document> = (0..2000)
+        .map(|i| doc! {"_id": i, "n": (i * 7919) % 2000, "pad": "x".repeat(200)})
+        .collect();
+    coll.insert_many(docs).run().unwrap();
+    assert!(!spilldb.exists());
+    c.database("admin")
+        .run_command(doc! {"setParameter": 1, "internalDocumentSourceGroupMaxMemoryBytes": 100_000})
+        .run()
+        .unwrap();
+    let mut groups: Vec<i32> = coll
+        .aggregate([doc! {"$group": {"_id": "$n", "pads": {"$push": "$pad"}}}])
+        .run()
+        .unwrap()
+        .map(|d| d.unwrap().get_i32("_id").unwrap())
+        .collect();
+    groups.sort_unstable();
+    assert_eq!(groups, (0..2000).collect::<Vec<_>>());
+    assert!(spilldb.exists());
+    let status = c
+        .database("admin")
+        .run_command(doc! {"serverStatus": 1})
+        .run()
+        .unwrap();
+    assert!(status.contains_key("spillWiredTiger"));
+    server.close().unwrap();
+}
+
 /// `prepare` serves a store of its own; the ones opened after it have
 /// nothing of it, and it may be called again at any time.
 #[test]

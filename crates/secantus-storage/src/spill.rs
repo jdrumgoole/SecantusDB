@@ -15,9 +15,9 @@
 //! mongod 8.2.11, 2026-11-13).
 //!
 //! The MongoDB server opens it at startup, as mongod does ([`SpillEngine::open`],
-//! RM-305); otherwise it is opened at the first spill (or the first
-//! `serverStatus`, which reports it), so the PostgreSQL server, which shares
-//! this crate, never makes the directory. Its tables are zstd-compressed at
+//! RM-305), unless it is told not to; otherwise it is opened at the first
+//! spill (or the first `serverStatus`, which reports it), so the PostgreSQL
+//! server, which shares this crate, never makes the directory. Its tables are zstd-compressed at
 //! level -7, as mongod's
 //! (`spillWiredTigerBlockCompressor`, `spillWiredTigerZstdCompressionLevel`; RM-611).
 
