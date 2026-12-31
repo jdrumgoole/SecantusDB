@@ -2827,21 +2827,28 @@ fn streamed<T>(
         let (plan, upsert, profiled) = (write_read(&read.plan), read.upsert, read.profiled);
         let batched = matches!(read.plan, Node::Delete { batched: true, .. });
         let mut source = |want: usize, max_bytes: usize, pull: Pull| {
+            // The read may have failed already, on a document past the ones
+            // the write has yet to take: those are still to be written, and
+            // only what the yield itself finds ends the write before them.
+            if pull == Pull::Yield {
+                let yielded = stream.yield_for_write(storage);
+                let stopped = yielded.is_err();
+                if let Err(e) = yielded {
+                    failed = Some(e);
+                }
+                return Pulled {
+                    rows: Vec::new(),
+                    yields: Vec::new(),
+                    exhausted: false,
+                    stopped,
+                };
+            }
             if failed.is_some() {
                 return Pulled {
                     rows: Vec::new(),
                     yields: Vec::new(),
                     exhausted: true,
                     stopped: true,
-                };
-            }
-            if pull == Pull::Yield {
-                failed = stream.yield_for_write(storage).err();
-                return Pulled {
-                    rows: Vec::new(),
-                    yields: Vec::new(),
-                    exhausted: false,
-                    stopped: failed.is_some(),
                 };
             }
             // The trial ran before the write took its first document: one
