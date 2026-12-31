@@ -1823,7 +1823,9 @@ fn retryable_write(
     // one operation: the row commits at the timestamp of the write's entry,
     // as mongod writes it in the write's unit of work (RM-746).
     let _op = ctx.storage.as_ref().and_then(|s| s.op_scope());
-    let per_statement = matches!(name, "update" | "delete");
+    // An `insert` keeps it itself only as it writes a time-series
+    // collection's buckets.
+    let per_statement = matches!(name, "insert" | "update" | "delete");
     if per_statement {
         STATEMENT_ROW.with(|r| {
             *r.borrow_mut() = Some(StatementRow {
@@ -1880,6 +1882,9 @@ fn retryable_write(
                     .map_err(|_| CommandError::max_time_expired())?;
                 record_session_transaction(s.as_ref(), session, txn_number, ts, None)
             });
+            if kept.is_ok() {
+                crate::run_counts::wrote_transaction_row();
+            }
             if let Err(e) = kept {
                 reply = e.into_reply();
             }
@@ -2184,9 +2189,18 @@ fn retryable_history(
             _ => vec![entry],
         };
         for op in ops {
-            let Some(stmt_id) = op.get("stmtId").and_then(crate::util::as_i64) else {
+            // A time-series bucket's entry names every statement whose
+            // measurement it took in.
+            let mut named = match op.get("stmtId") {
+                Some(Bson::Array(ids)) => ids.iter().filter_map(crate::util::as_i64).collect(),
+                Some(id) => Vec::from_iter(crate::util::as_i64(id)),
+                None => Vec::new(),
+            };
+            let Some(stmt_id) = named.pop() else {
                 continue;
             };
+            let bucketed = |id: i64| (id as i32, StmtRecord::Insert { id: None });
+            records.extend(named.into_iter().map(bucketed));
             let record = match (op.get_str("op").unwrap_or(""), &image) {
                 (kind @ ("u" | "d"), Some(image)) if op.contains_key("needsRetryImage") => {
                     let remove = kind == "d";
@@ -2274,6 +2288,17 @@ pub(crate) fn in_retryable_statement() -> bool {
 /// `performDeletes` do per statement (`onWriteOpCompletedOnPrimary`;
 /// measured 2026-11-07, RM-357). Nothing outside such a write.
 pub(crate) fn keep_statement_row(storage: &dyn crate::Storage) {
+    keep_row(storage, true);
+}
+
+/// [`keep_statement_row`] for a bucket a retryable insert wrote. mongod
+/// writes the command's buckets, and the row, at once: they count as one
+/// write of the row.
+pub(crate) fn keep_bucket_row(storage: &dyn crate::Storage) {
+    keep_row(storage, false);
+}
+
+fn keep_row(storage: &dyn crate::Storage, each_counts: bool) {
     STATEMENT_ROW.with(|r| {
         let mut r = r.borrow_mut();
         let Some(row) = r.as_mut().filter(|row| row.error.is_none()) else {
@@ -2282,12 +2307,16 @@ pub(crate) fn keep_statement_row(storage: &dyn crate::Storage) {
         let Some(ts) = storage.take_last_retryable_ts() else {
             return;
         };
+        let counts = each_counts || row.kept.is_none();
         row.kept = Some(ts);
         let kept = crate::lock_manager::held_write_round("config", "transactions")
             .map_err(|_| CommandError::max_time_expired())
             .and_then(|()| {
                 record_session_transaction(storage, row.session.clone(), row.txn_number, ts, None)
             });
+        if counts && kept.is_ok() {
+            crate::run_counts::wrote_transaction_row();
+        }
         if let Err(e) = kept {
             row.error = Some(e);
         }
@@ -2483,6 +2512,17 @@ fn retry_insert(
     if !retried.is_empty() {
         remap_indices(&mut reply, "writeErrors", &fresh);
         add_count(&mut reply, "n", retried.len() as i32);
+    }
+    // mongod's reply to a time-series insert does not name the statements
+    // it had run before (measured 8.2.11, 2026-12-31).
+    let time_series = ctx.storage.as_ref().zip(doc.get_str("insert").ok());
+    if time_series.is_some_and(|(s, coll)| {
+        crate::ts_store::layout_of(s.as_ref(), &ctx.db_name, coll).is_some()
+    }) {
+        if let (Some(stats), false) = (&ctx.top_stats, retried.is_empty()) {
+            stats.status.retried_statements(retried.len() as i64);
+        }
+        return (reply, records);
     }
     (with_retried(reply, retried), records)
 }

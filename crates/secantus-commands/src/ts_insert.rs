@@ -122,11 +122,13 @@ pub(crate) struct Manner {
 }
 
 /// Insert `rows`, each with its index in the command. What was not written,
-/// and why; an error that fails the whole command is an `Err`.
+/// and why; an error that fails the whole command is an `Err`. `places`: the
+/// command's own place of each index, where those are not the same.
 pub(crate) fn insert(
     open: &OpenBuckets,
     target: &Target<'_>,
     rows: Vec<(usize, Document)>,
+    places: &[usize],
     manner: Manner,
     validator: Option<&Document>,
 ) -> Result<Vec<RowError>, CommandError> {
@@ -162,6 +164,7 @@ pub(crate) fn insert(
     let disk = Store {
         target,
         ns,
+        places,
         index: Default::default(),
     };
     let refused = open.buckets.insert(
@@ -208,8 +211,18 @@ impl Target<'_> {
 struct Store<'a> {
     target: &'a Target<'a>,
     ns: String,
+    /// The place in the command of each measurement handed to the insert.
+    places: &'a [usize],
     /// The index [`Disk::candidates`] reads by ([`Disk::has_query_index`]).
     index: std::cell::RefCell<Option<String>>,
+}
+
+impl Drop for Store<'_> {
+    /// However the insert ended, the thread's next write names no
+    /// measurement of it.
+    fn drop(&mut self) {
+        self.target.storage.set_bucket_positions(Vec::new());
+    }
 }
 
 impl Store<'_> {
@@ -362,15 +375,26 @@ impl Disk for Store<'_> {
         Ok(found)
     }
 
+    /// A retryable insert's entry for a bucket names the statements of the
+    /// measurements it adds.
+    fn adds(&self, mut rows: Vec<usize>) {
+        rows.sort_unstable();
+        let place = |row: usize| self.places.get(row).copied().unwrap_or(row);
+        let rows = rows.into_iter().map(place).collect();
+        self.target.storage.set_bucket_positions(rows);
+    }
+
     fn insert(&self, bucket: &Document) -> Result<Written, CommandError> {
         let bytes = bytes_of(bucket)?;
         let stamp = stamp_of(&bytes);
-        let (_, errors) = self
+        let inserted = self
             .target
             .storage
-            .insert(self.target.db, &self.ns, vec![bytes], true)
-            .map_err(crate::util::command_error)?;
+            .insert(self.target.db, &self.ns, vec![bytes], true);
+        self.target.storage.set_bucket_positions(Vec::new());
+        let (_, errors) = inserted.map_err(crate::util::command_error)?;
         let Some(error) = errors.first() else {
+            crate::session::keep_bucket_row(self.target.storage);
             return Ok(Written::Done(stamp));
         };
         let code = error.get_i32("code").unwrap_or(8);
@@ -400,14 +424,19 @@ impl Disk for Store<'_> {
         for (name, value) in held.bucket.iter().filter(|(name, _)| *name != "_id") {
             filter.insert(name.clone(), doc! { "$eq": value.clone() });
         }
-        let outcome = self
-            .target
-            .storage
-            .update_matching(self.target.db, &self.ns, &filter, bucket, false, false)
-            .map_err(crate::util::command_error)?;
-        if outcome.matched == 0 {
+        let outcome = self.target.storage.update_matching(
+            self.target.db,
+            &self.ns,
+            &filter,
+            bucket,
+            false,
+            false,
+        );
+        self.target.storage.set_bucket_positions(Vec::new());
+        if outcome.map_err(crate::util::command_error)?.matched == 0 {
             return Ok(Written::Gone);
         }
+        crate::session::keep_bucket_row(self.target.storage);
         Ok(Written::Done(stamp_of(&bytes_of(bucket)?)))
     }
 }

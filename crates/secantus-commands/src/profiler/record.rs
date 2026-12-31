@@ -73,6 +73,7 @@ pub(crate) struct Pending {
 pub(crate) fn begin(name: &str, doc: &Document, ctx: &CommandContext) -> Option<Pending> {
     // What this operation spills is its own (RM-211).
     secantus_core::memlimit::reset_report();
+    secantus_core::memlimit::take_statement_sort();
     PROFILED.with(|p| p.set(false));
     // How many documents a `findAndModify` changed: its line says too.
     if matches!(name, "findAndModify" | "findandmodify") {
@@ -1074,6 +1075,8 @@ struct Statement {
 #[derive(Default)]
 struct Ran {
     plan_summary: Option<String>,
+    /// It sorted in memory.
+    sorted: bool,
     planning_micros: Option<i64>,
     examined: Option<(i64, i64)>,
     keys_inserted: Option<i64>,
@@ -1202,6 +1205,9 @@ impl Statement {
         if let (Some((keys, docs)), false) = (self.ran.examined, failed) {
             out.insert("keysExamined", crate::opdebug::append_number(keys));
             out.insert("docsExamined", crate::opdebug::append_number(docs));
+        }
+        if self.ran.sorted && !failed {
+            out.insert("hasSortStage", true);
         }
         if self.ran.oplog_slot_micros > 0 {
             out.insert(
@@ -1480,7 +1486,14 @@ impl<'a> Statements<'a> {
             (n, t) => n.or(t),
         };
         let then = open.counts;
-        let exec = STATEMENT_EXEC.with(|s| s.borrow_mut().take());
+        let exec = STATEMENT_EXEC.with(|s| s.borrow_mut().take()).or_else(|| {
+            // A write to a collection that is not there reads nothing.
+            let there = self.storage?.collection_exists(&open.db, &open.coll);
+            (!there.unwrap_or(true)).then(|| StatementExec {
+                summary: Some("EOF".to_string()),
+                ..Default::default()
+            })
+        });
         let planning = match (crate::explain::planning_spent(), open.planning) {
             (Some(a), b) if Some(a) != b => Some((a - b.unwrap_or_default()).as_micros() as i64),
             _ => None,
@@ -1502,6 +1515,7 @@ impl<'a> Statements<'a> {
         Ran {
             hashes,
             plan_summary: exec.as_ref().and_then(|e| e.summary.clone()),
+            sorted: false,
             planning_micros: planning,
             examined: exec.as_ref().map(|e| (e.keys_examined, e.docs_examined)),
             keys_inserted: since(
@@ -1549,6 +1563,7 @@ impl<'a> Statements<'a> {
         // How the statement's read chose its plan is the statement's, never
         // its command's or the next statement's (RM-901).
         let planned = crate::opdebug::take_planned();
+        let sorted = secantus_core::memlimit::take_statement_sort();
         let Some(open) = self.open.take() else {
             // What a statement that never opened noted is not the next's.
             STATEMENT_EXEC.with(|s| *s.borrow_mut() = None);
@@ -1586,6 +1601,7 @@ impl<'a> Statements<'a> {
         }
         let mut ran = self.ran(&open, &outcome);
         ran.planned = planned;
+        ran.sorted = sorted;
         // A write statement's entry counts the global IS of its `Slow
         // query` line only when the line is written (measured 8.2.11,
         // RM-977).

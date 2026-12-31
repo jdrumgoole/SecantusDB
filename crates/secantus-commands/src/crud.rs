@@ -267,6 +267,7 @@ impl InsertChecks {
 }
 
 use crate::argtypes;
+use crate::run_counts;
 use crate::util::{as_i64, bool_field, coll_arg, command_error, doc_field, write_error};
 use crate::{CommandContext, CommandError, HandlerResult, StorageError, UpdateOutcome};
 
@@ -1696,8 +1697,16 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             }
         };
         let lax = crate::ts_buckets::lax(ctx);
-        let refused =
-            crate::ts_store::insert(storage, &db, &coll, measurements, manner, expiry, lax)?;
+        let refused = crate::ts_store::insert(
+            storage,
+            &db,
+            &coll,
+            measurements,
+            &survivor_to_orig,
+            manner,
+            expiry,
+            lax,
+        )?;
         if unstorable.is_some() {
             return Err(CommandError::new(
                 364,
@@ -2996,6 +3005,9 @@ pub(crate) fn update_in(
         // A time-series collection takes a multi update of its meta field
         // and no other; mongod says which rule a statement breaks before it
         // looks at the hint.
+        if ts_fields.is_some() && spec.get("multi").is_some_and(crate::util::truthy) {
+            run_counts::time_series(run_counts::TimeSeries::MetaUpdate);
+        }
         if let Some(problem) = ts_fields
             .as_ref()
             .and_then(|f| crate::timeseries::update_problem(spec, f))

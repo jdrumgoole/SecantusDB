@@ -591,10 +591,27 @@ pub fn note_sort_stage() {
     REPORT.with(|r| r.borrow_mut().has_sort_stage = true);
 }
 
+thread_local! {
+    /// Whether the statement running (of an `update`) sorted in memory.
+    static STATEMENT_SORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a sort ran since the last call: a statement of an `update`
+/// reports its own.
+pub fn take_statement_sort() -> bool {
+    STATEMENT_SORTED.with(|s| s.replace(false))
+}
+
+/// A plan that has no sort stage after all (its collection does not exist).
+pub fn forget_sort_stage() {
+    REPORT.with(|r| r.borrow_mut().has_sort_stage = false);
+}
+
 /// A sort that ran: `keys` documents, `bytes` counted, in memory or not.
 /// `metrics.query.sort` counts them when the operation ends
 /// ([`count_sorted`]).
 pub(crate) fn record_sort(keys: i64, bytes: i64) {
+    STATEMENT_SORTED.with(|s| s.set(true));
     REPORT.with(|r| {
         let mut r = r.borrow_mut();
         r.has_sort_stage = true;

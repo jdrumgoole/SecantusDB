@@ -1500,7 +1500,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 )
                             } else {
                                 crate::explain::order::sorts_in_memory(storage, &first_read)
-                            },
+                            } && storage
+                                .collection_exists(first_read.db, first_read.coll)
+                                .unwrap_or(true),
                             sbe_read,
                         )
                         .with_input(input),
@@ -5043,6 +5045,33 @@ pub(crate) fn uses_variable(stage: &Bson, let_spec: Option<&Document>) -> bool {
     }
 }
 
+/// How many leading stages of a `$lookup`'s sub-pipeline come to the same for
+/// each of its `outer` documents: those that read no `let` variable and make
+/// no random choice (measured 8.2.11, 2026-12-31).
+fn runs_once(sub: &[Bson], let_spec: Option<&Document>, outer: usize) -> usize {
+    fn names(stage: &Bson, wanted: &dyn Fn(&str) -> bool) -> bool {
+        match stage {
+            Bson::Document(d) => d.iter().any(|(k, v)| wanted(k) || names(v, wanted)),
+            Bson::Array(items) => items.iter().any(|v| names(v, wanted)),
+            _ => false,
+        }
+    }
+    let random = |k: &str| matches!(k, "$sample" | "$rand" | "$sampleRate");
+    let once = sub
+        .iter()
+        .take_while(|stage| !uses_variable(stage, let_spec) && !names(stage, &random))
+        .count();
+    // A stage that reads what an earlier one left beside its documents (a
+    // sort key, a text score) runs in one pipeline with it.
+    let beside = |k: &str| k == "$meta" || k.starts_with("$_internal");
+    let apart = outer > 1 && !sub[once..].iter().any(|stage| names(stage, &beside));
+    if once == sub.len() || apart {
+        once
+    } else {
+        0
+    }
+}
+
 /// `stage` with each `$$name` of `let_spec` replaced by its value in `vars`,
 /// as a `$literal`; a MISSING one, or one with a path, is left as written.
 pub(crate) fn bind_let_constants(stage: &Bson, let_spec: Option<&Document>, vars: &Vars) -> Bson {
@@ -5591,8 +5620,13 @@ fn apply_lookup(
         )?;
     }
     // Materialise the foreign collection once (the whole join's candidate pool).
-    let foreign: Vec<Document> =
+    let mut foreign: Vec<Document> =
         collection_documents(storage, db, from, &Document::new(), collation)?;
+
+    // The stages that come to the same for every outer document run once,
+    // and what they made is kept, as mongod's sub-pipeline cache does.
+    let once = sub_pipeline.map_or(0, |sub| runs_once(sub, let_spec, docs.len()));
+    let mut kept: Option<Vec<Document>> = None;
 
     let mut out = Vec::with_capacity(docs.len());
     for doc in docs {
@@ -5602,24 +5636,37 @@ fn apply_lookup(
             // both are present, else the whole collection), then run the inner
             // pipeline over them.
             let sub_vars = bind(&doc)?;
-            let candidates: Vec<Document> = match (local_field, foreign_field) {
-                (Some(lf), Some(ff)) => {
-                    lookup_joined(&foreign, &lookup_filter(&doc, lf, ff), collation)?
-                }
-                _ => foreign.clone(),
-            };
             let _sub = InSubPipeline::enter(SubPipeline::Lookup);
-            run_segmented(
-                candidates,
-                sub,
-                db,
-                Some(from),
-                &sub_vars,
-                storage,
-                collation,
-                &Document::new(),
-                None,
-            )?
+            let run = |input: Vec<Document>, stages: &[Bson]| {
+                run_segmented(
+                    input,
+                    stages,
+                    db,
+                    Some(from),
+                    &sub_vars,
+                    storage,
+                    collation,
+                    &Document::new(),
+                    None,
+                )
+            };
+            match (local_field, foreign_field) {
+                (Some(lf), Some(ff)) => {
+                    let filter = lookup_filter(&doc, lf, ff);
+                    run(lookup_joined(&foreign, &filter, collation)?, sub)?
+                }
+                _ if once == 0 => run(foreign.clone(), sub)?,
+                _ => {
+                    let made = match &kept {
+                        Some(made) => made,
+                        None => kept.insert(run(std::mem::take(&mut foreign), &sub[..once])?),
+                    };
+                    match &sub[once..] {
+                        [] => made.clone(),
+                        rest => run(made.clone(), rest)?,
+                    }
+                }
+            }
         } else {
             // Simple form: localField == foreignField (array-aware).
             let lf = local_field

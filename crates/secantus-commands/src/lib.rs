@@ -74,6 +74,7 @@ mod index_bytes;
 mod index_filters;
 pub mod names;
 mod operator_counters;
+mod run_counts;
 pub mod seed_model;
 mod snapshot;
 #[cfg(any(target_os = "linux", test))]
@@ -768,6 +769,12 @@ pub struct ConnStats {
     pub total_created: i64,
     /// Connections closed for being over the limit.
     pub rejected: i64,
+    /// Connections holding a `hello` until the topology changes.
+    pub awaiting_topology_changes: i64,
+    /// Connections whose last reply was one of a stream of `hello`s, and of
+    /// `isMaster`s.
+    pub exhaust_hello: i64,
+    pub exhaust_is_master: i64,
 }
 
 /// Test hook: whether a command name resolves to a handler at all. A name that
@@ -1122,6 +1129,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     // A store that syncs every commit acknowledges every write journaled,
     // so it waits as a journaled write does (RM-736).
     let every_commit_synced = ctx.storage.as_ref().is_some_and(|s| s.syncs_every_commit());
+    let wait_began = std::time::Instant::now();
     if wants_journal(
         name,
         doc,
@@ -1164,6 +1172,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
             }
         }
     }
+    let waited_for = wait_began.elapsed();
     // An interrupted operation -- killed, or out of `maxTimeMS` -- answers
     // as mongod does: 11601 for a kill, under the wrapper its command takes,
     // and a write's interrupted write-concern wait (RM-216, RM-313). After
@@ -1188,6 +1197,22 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     if let Some(stats) = &stats {
         let pending = ctx.pending_batch.as_ref().map_or(0, |b| b.batch.len());
         stats.status.record(doc, &reply, pending, started.elapsed());
+        let runs = &stats.status.runs;
+        if !crate::util::did_not_parse(&reply) {
+            runs.parsed(name, doc);
+            // A write concern that names no `w` takes the stored default's.
+            let stored = || match client_wc {
+                Some(wc) if !wc.contains_key("w") => rwconcern::default_write_concern(ctx),
+                _ => default_wc.clone(),
+            };
+            if !standalone && run_counts::waits_for_write_concern(name, doc, client_wc, stored) {
+                let unsatisfiable = client_wc.is_none()
+                    && unsatisfied_write_concern(default_wc.as_ref().and_then(|wc| wc.get("w")))
+                        .is_some();
+                runs.waited(waited_for, unsatisfiable);
+            }
+        }
+        count_api_version(runs, doc, &reply, ctx);
         // A transaction's statement is counted with its transaction.
         if !matches!(doc.get("autocommit"), Some(Bson::Boolean(false))) {
             rwconcern::count_read(doc, &reply, ctx, None);
@@ -1230,6 +1255,11 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
         }
         ctx.exec_stats = Some(examined);
     }
+    let sorted = secantus_core::memlimit::report().has_sort_stage
+        || ctx.exec_stats.as_ref().is_some_and(|e| e.has_sort_stage);
+    if let (true, Some(stats)) = (sorted && name != "explain", &stats) {
+        stats.status.runs.sorted_in_memory();
+    }
     // What it examined, and the collection scans it ran (RM-846).
     query_executor::record(
         name,
@@ -1270,6 +1300,31 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     }
     profiler::finish(name, doc, inner_n, &reply, ctx);
     reply
+}
+
+/// Count the API version a command asked for (`metrics.apiVersions`): on a
+/// connection that sent its metadata, and of a command there is.
+fn count_api_version(
+    runs: &run_counts::RunCounts,
+    doc: &Document,
+    reply: &Document,
+    ctx: &CommandContext,
+) {
+    // `CommandNotFound`, and the two refusals of an API version.
+    if matches!(reply.get_i32("code"), Ok(59 | 322 | 323)) {
+        return;
+    }
+    let Some(auth) = ctx.conn_auth.as_ref().and_then(|a| a.lock().ok()) else {
+        return;
+    };
+    if let Some(metadata) = &auth.client_metadata {
+        let name = metadata
+            .get_document("application")
+            .ok()
+            .and_then(|a| a.get_str("name").ok())
+            .unwrap_or_default();
+        runs.api_version(name, doc.contains_key("apiVersion"));
+    }
 }
 
 /// Count an authentication for `serverStatus.security` (measured 8.2.11): a
@@ -2503,6 +2558,7 @@ fn commit_transaction(doc: &Document, ctx: &mut CommandContext) -> HandlerResult
                                 ts,
                                 Some("committed"),
                             )?;
+                            run_counts::wrote_transaction_row();
                         }
                     }
                     Ok(reply)
