@@ -48,3 +48,34 @@ def test_every_match_before_the_failure_is_updated(
     ours, theirs = answers
     assert theirs[1] == _DOCS - 5, theirs
     same(ours, theirs)
+
+
+@pytest.mark.parametrize("kind", ["duplicate key", "validator", "operator"])
+def test_the_writes_own_error_comes_before_a_later_one_of_its_read(
+    rust_mongo: Any, mongod: Any, kind: str
+) -> None:
+    """The write fails on document 3 and the filter on document 40. mongod
+    8.2.11 answers the write's error, whose document its scan reached first
+    (2026-12-31); this server answered its read's, which was ahead."""
+    answers = []
+    for client in (rust_mongo, mongod):
+        client.drop_database("fails_first")
+        db = client.fails_first
+        db.c.insert_many(
+            [{"_id": i, "u": i, "v": "x" if i == 3 else i, "d": int(i != 40)} for i in range(60)]
+        )
+        update: dict = {"$inc": {"v": 1}}
+        if kind == "duplicate key":
+            db.c.create_index("u", unique=True)
+            update = {"$set": {"u": 0}}
+        elif kind == "validator":
+            db.command("collMod", "c", validator={"hit": {"$ne": 3}})
+            update = [{"$set": {"hit": "$_id"}}]
+        query = {"$expr": {"$gt": [{"$divide": [1, "$d"]}, 0]}}
+        with pytest.raises(pymongo.errors.WriteError) as refused:
+            db.c.update_many(query, update)
+        changed = [d["_id"] for d in db.c.find() if d.get("hit") is not None or d["v"] != d["u"]]
+        answers.append((refused.value.code, sorted(changed)))
+    ours, theirs = answers
+    assert theirs[0] in (11000, 121, 14), theirs
+    same(ours, theirs)

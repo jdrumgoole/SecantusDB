@@ -2923,7 +2923,13 @@ fn streamed<T>(
             tried,
         }),
     });
+    // The read is ahead of the write: it may have failed on a document past
+    // the one the write itself failed on, whose error came first. A write
+    // its read stopped says only that it is out of time.
+    let out_of_time = secantus_core::deadline::MaxTimeMsExpired::CODE;
+    let stopped_by_read = |e: &StorageError| matches!(e, StorageError::WriteError { code, .. } if *code == out_of_time);
     match (failed, out) {
+        (Some(_), Some(Err(e))) if !stopped_by_read(&e) => Err(e),
         (Some(e), _) => Err(e),
         (None, Some(out)) => out,
         (None, None) => unreachable!("the write ran"),
