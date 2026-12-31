@@ -31,9 +31,9 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::log::{decide, Does, Log, Says};
 use super::wire::{
-    damaged, hex, Ballot, Extent, KeeperId, Reader, Reply, Request, Segment, StoreId, Writer,
-    NO_STORE,
+    damaged, hex, Ballot, KeeperId, Reader, Reply, Request, Segment, StoreId, Writer, NO_STORE,
 };
 
 const FILE_MAGIC: &[u8; 8] = b"SVKEEP\x02\n";
@@ -67,17 +67,9 @@ struct Place {
 
 #[derive(Debug)]
 struct Held {
-    ballot: Ballot,
-    base: u64,
-    segments: VecDeque<Place>,
+    log: Log<Place>,
     /// The file with the last record about the volume.
     noted: u64,
-}
-
-impl Held {
-    fn end(&self) -> u64 {
-        self.base + self.segments.len() as u64
-    }
 }
 
 /// How much of a file is needed.
@@ -406,7 +398,7 @@ impl Disk {
     fn drop_volume(&mut self, volume: &str) {
         if let Some(held) = self.volumes.remove(volume) {
             self.noted(held.noted, -1);
-            for place in &held.segments {
+            for place in &held.log.segments {
                 self.used(place, -1);
             }
         }
@@ -425,42 +417,37 @@ impl Disk {
         for place in &segments {
             self.used(place, 1);
         }
-        self.volumes.insert(
-            volume,
-            Held {
-                ballot,
-                base,
-                segments,
-                noted,
-            },
-        );
+        let log = Log {
+            ballot,
+            base,
+            segments,
+        };
+        self.volumes.insert(volume, Held { log, noted });
     }
 
     fn appended(&mut self, volume: String, ballot: Ballot, seq: u64, place: Place) {
-        let held = self.volumes.get_mut(&volume);
-        match held.filter(|h| h.ballot == ballot && h.end() + 1 == seq) {
-            Some(held) => {
-                held.segments.push_back(place);
+        if let Some(held) = self.volumes.get_mut(&volume) {
+            if held.log.append(ballot, seq, place).is_ok() {
                 let before = std::mem::replace(&mut held.noted, place.file);
                 self.used(&place, 1);
                 self.noted(before, -1);
                 self.noted(place.file, 1);
+                return;
             }
-            // All before it is in the store.
-            None => self.started(volume, ballot, seq - 1, [place].into(), place.file),
         }
+        // All before it is in the store.
+        self.started(volume, ballot, seq - 1, [place].into(), place.file);
     }
 
     fn trimmed(&mut self, volume: String, ballot: Ballot, upto: u64, noted: u64) {
-        let Some(held) = self.volumes.get_mut(&volume).filter(|h| h.ballot == ballot) else {
+        let held = self.volumes.get_mut(&volume);
+        let gone = held.and_then(|h| {
+            let gone = h.log.trim(ballot, upto)?;
+            Some((gone, std::mem::replace(&mut h.noted, noted)))
+        });
+        let Some((gone, before)) = gone else {
             return self.started(volume, ballot, upto, VecDeque::new(), noted);
         };
-        let gone = upto
-            .saturating_sub(held.base)
-            .min(held.segments.len() as u64);
-        let gone: Vec<Place> = held.segments.drain(..gone as usize).collect();
-        held.base = held.base.max(upto);
-        let before = std::mem::replace(&mut held.noted, noted);
         for place in &gone {
             self.used(place, -1);
         }
@@ -509,158 +496,122 @@ impl Disk {
     /// Do what is asked. The reply may be given once [`Disk::commit`] has
     /// returned, and not before.
     pub fn handle(&mut self, request: &Request) -> io::Result<Reply> {
-        let ballot = match request {
-            Request::Look => {
-                return Ok(Reply::Seen {
-                    ballot: self.promised,
-                    store: self.store,
-                })
+        let held = request.volume().and_then(|v| self.volumes.get(v));
+        let held = held.map(|h| h.log.extent());
+        let (takes, does, says) = decide(self.promised, self.store, held, request);
+        if let (true, Some(ballot)) = (takes, request.ballot()) {
+            if let Request::Promise { store, .. } = request {
+                self.store = *store;
             }
-            Request::Promise { store, .. } if self.store != NO_STORE && self.store != *store => {
-                return Ok(Reply::Other { store: self.store })
-            }
-            Request::Promise { ballot, .. }
-            | Request::Fetch { ballot, .. }
-            | Request::Start { ballot, .. }
-            | Request::Append { ballot, .. }
-            | Request::Trim { ballot, .. }
-            | Request::Forget { ballot, .. } => *ballot,
-        };
-        if ballot < self.promised {
-            return Ok(Reply::Refused {
-                ballot: self.promised,
-            });
-        }
-        let store = match request {
-            Request::Promise { store, .. } => *store,
-            _ => self.store,
-        };
-        if ballot > self.promised || store != self.store {
+            self.promised = ballot;
+            let store = self.store;
             self.write_record(PROMISE, |w| {
                 w.ballot(&ballot).0.extend_from_slice(&store);
             });
-            self.promised = ballot;
-            self.store = store;
             self.must_sync = true;
         }
-        let holds = |disk: &Disk, volume: &str| match disk.volumes.get(volume) {
-            Some(held) if held.ballot == ballot => Reply::Holds {
-                volume: volume.to_owned(),
-                base: held.base,
-                end: held.end(),
+        match (does, request) {
+            (
+                Does::Start,
+                Request::Start {
+                    ballot,
+                    volume,
+                    base,
+                    segments,
+                },
+            ) => {
+                self.write_start(volume, *ballot, *base, segments);
+                self.must_sync = true;
+            }
+            (
+                Does::Append,
+                Request::Append {
+                    ballot,
+                    volume,
+                    seq,
+                    segment,
+                    ..
+                },
+            ) => {
+                let body = self.write_record(ENTRY, |w| {
+                    w.str(volume).ballot(ballot).u64(*seq).bytes(segment);
+                });
+                let place = Place {
+                    file: self.number,
+                    at: body + (4 + volume.len() + 24 + 8 + 4) as u64,
+                    len: segment.len() as u32,
+                    crc: crc32fast::hash(segment),
+                };
+                self.appended(volume.clone(), *ballot, *seq, place);
+                self.must_sync = true;
+            }
+            (
+                Does::Trim,
+                Request::Trim {
+                    ballot,
+                    volume,
+                    upto,
+                },
+            ) => {
+                self.write_record(TRIM, |w| {
+                    w.str(volume).ballot(ballot).u64(*upto);
+                });
+                self.trimmed(volume.clone(), *ballot, *upto, self.number);
+            }
+            (Does::Forget, Request::Forget { volume, .. }) => {
+                self.write_record(FORGET, |w| {
+                    w.str(volume);
+                });
+                self.drop_volume(volume);
+            }
+            _ => {}
+        }
+        if says == Says::Fetched {
+            // It is read from the file.
+            self.commit()?;
+        }
+        let volume = request.volume().unwrap_or_default().to_owned();
+        let held = self.volumes.get(&volume);
+        let own = held.filter(|h| Some(h.log.ballot) == request.ballot());
+        Ok(match says {
+            Says::Seen => Reply::Seen {
+                ballot: self.promised,
+                store: self.store,
             },
-            _ => Reply::Behind {
-                volume: volume.to_owned(),
+            Says::Other => Reply::Other { store: self.store },
+            Says::Refused => Reply::Refused {
+                ballot: self.promised,
             },
-        };
-        let own = |disk: &Disk, volume: &str| {
-            let held = disk.volumes.get(volume).filter(|h| h.ballot == ballot);
-            held.map(|h| (h.base, h.end()))
-        };
-        Ok(match request {
-            Request::Look => unreachable!("answered above"),
-            Request::Promise { .. } => Reply::Promised {
+            Says::Promised => Reply::Promised {
                 volumes: self
                     .volumes
                     .iter()
-                    .map(|(name, held)| {
-                        let extent = Extent {
-                            ballot: held.ballot,
-                            base: held.base,
-                            end: held.end(),
-                        };
-                        (name.clone(), extent)
-                    })
+                    .map(|(name, held)| (name.clone(), held.log.extent()))
                     .collect(),
             },
-            Request::Fetch { volume, .. } => {
-                self.commit()?;
-                Reply::Fetched {
-                    volume: volume.clone(),
-                    held: match self.volumes.get(volume) {
-                        None => None,
-                        Some(held) => Some((held.ballot, held.base, self.segments(held)?)),
-                    },
-                }
-            }
-            Request::Start {
+            Says::Fetched => Reply::Fetched {
                 volume,
-                base,
-                segments,
-                ..
-            } => {
-                let end = base + segments.len() as u64;
-                // One sent before what is held was, and overtaken by it.
-                if !own(self, volume).is_some_and(|(_, held)| end <= held) {
-                    self.write_start(volume, ballot, *base, segments);
-                    self.must_sync = true;
-                }
-                holds(self, volume)
-            }
-            Request::Append {
-                volume,
-                base,
-                seq,
-                segment,
-                ..
-            } => {
-                let follows = match self.volumes.get(volume) {
-                    None => *seq == base + 1,
-                    Some(held) if held.ballot != ballot => false,
-                    Some(held) => {
-                        *seq == held.end() + 1 || (*base >= held.end() && *seq == base + 1)
-                    }
-                };
-                if follows {
-                    let body = self.write_record(ENTRY, |w| {
-                        w.str(volume).ballot(&ballot).u64(*seq).bytes(segment);
-                    });
-                    let place = Place {
-                        file: self.number,
-                        at: body + (4 + volume.len() + 24 + 8 + 4) as u64,
-                        len: segment.len() as u32,
-                        crc: crc32fast::hash(segment),
-                    };
-                    self.appended(volume.clone(), ballot, *seq, place);
-                    self.must_sync = true;
-                } else if own(self, volume).is_none_or(|(_, end)| end < *seq) {
-                    return Ok(Reply::Behind {
-                        volume: volume.clone(),
-                    });
-                }
-                holds(self, volume)
-            }
-            Request::Trim { volume, upto, .. } => {
-                if own(self, volume).is_some_and(|(base, _)| base < *upto) {
-                    self.write_record(TRIM, |w| {
-                        w.str(volume).ballot(&ballot).u64(*upto);
-                    });
-                    self.trimmed(volume.clone(), ballot, *upto, self.number);
-                }
-                holds(self, volume)
-            }
-            Request::Forget { volume, .. } => match self.volumes.get(volume) {
-                Some(held) if held.ballot != ballot || !held.segments.is_empty() => {
-                    holds(self, volume)
-                }
-                held => {
-                    if held.is_some() {
-                        self.write_record(FORGET, |w| {
-                            w.str(volume);
-                        });
-                        self.drop_volume(volume);
-                    }
-                    Reply::Forgotten {
-                        volume: volume.clone(),
-                    }
-                }
+                held: held
+                    .map(|h| io::Result::Ok((h.log.ballot, h.log.base, self.segments(h)?)))
+                    .transpose()?,
             },
+            Says::Holds => match own {
+                Some(held) => Reply::Holds {
+                    volume,
+                    base: held.log.base,
+                    end: held.log.end(),
+                },
+                None => Reply::Behind { volume },
+            },
+            Says::Behind => Reply::Behind { volume },
+            Says::Forgotten => Reply::Forgotten { volume },
         })
     }
 
     fn segments(&self, held: &Held) -> io::Result<Vec<Segment>> {
         let mut open: Option<(u64, File)> = None;
-        held.segments
+        held.log
+            .segments
             .iter()
             .map(|place| {
                 if open.as_ref().is_none_or(|(n, _)| *n != place.file) {
@@ -740,12 +691,15 @@ impl Disk {
             let needed: Vec<String> = self
                 .volumes
                 .iter()
-                .filter(|(_, h)| h.noted == oldest || h.segments.iter().any(|p| p.file == oldest))
+                .filter(|(_, h)| {
+                    h.noted == oldest || h.log.segments.iter().any(|p| p.file == oldest)
+                })
                 .map(|(name, _)| name.clone())
                 .collect();
             for volume in needed {
                 if let Some(held) = self.volumes.get(&volume) {
-                    let (ballot, base, segments) = (held.ballot, held.base, self.segments(held)?);
+                    let (ballot, base) = (held.log.ballot, held.log.base);
+                    let segments = self.segments(held)?;
                     self.write_start(&volume, ballot, base, &segments);
                 }
             }

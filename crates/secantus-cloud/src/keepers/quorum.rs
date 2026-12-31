@@ -15,7 +15,7 @@ use super::wire::{Ballot, Extent, Reply, Request, Segment, StoreId, NO_STORE};
 const IDLE: u8 = 3;
 
 /// One keeper, as the gateway knows it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Link {
     /// Counts its connections: what an earlier one still says is not heard.
     epoch: u64,
@@ -42,6 +42,7 @@ struct At {
 }
 
 /// The end of one volume: what the store may not have.
+#[derive(Clone)]
 pub struct Tail {
     /// Everything up to here is in the store.
     base: u64,
@@ -142,6 +143,7 @@ pub enum Propose {
     Gap(u64),
 }
 
+#[derive(Clone)]
 pub struct Quorum {
     ballot: Ballot,
     store: StoreId,

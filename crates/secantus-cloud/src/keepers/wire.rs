@@ -7,7 +7,7 @@ use std::io;
 use std::sync::Arc;
 
 /// Who may write: the higher wins, and no two gateways have the same.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ballot {
     pub round: u64,
     pub id: [u8; 16],
@@ -36,7 +36,7 @@ pub type Segment = Arc<Vec<u8>>;
 
 /// What a keeper holds of one volume: the segments `base+1..=end`, as `ballot`
 /// had them. Everything up to `base` is in the store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Extent {
     pub ballot: Ballot,
     pub base: u64,
@@ -257,6 +257,31 @@ pub(super) fn whole(body: &[u8], crc: u32) -> io::Result<()> {
 }
 
 impl Request {
+    /// Whose request it is. Anybody may look.
+    pub fn ballot(&self) -> Option<Ballot> {
+        match self {
+            Request::Look => None,
+            Request::Promise { ballot, .. }
+            | Request::Fetch { ballot, .. }
+            | Request::Start { ballot, .. }
+            | Request::Append { ballot, .. }
+            | Request::Trim { ballot, .. }
+            | Request::Forget { ballot, .. } => Some(*ballot),
+        }
+    }
+
+    /// The one volume it is about, if it is.
+    pub fn volume(&self) -> Option<&str> {
+        match self {
+            Request::Look | Request::Promise { .. } => None,
+            Request::Fetch { volume, .. }
+            | Request::Start { volume, .. }
+            | Request::Append { volume, .. }
+            | Request::Trim { volume, .. }
+            | Request::Forget { volume, .. } => Some(volume),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer(vec![0; HEAD]);
         match self {

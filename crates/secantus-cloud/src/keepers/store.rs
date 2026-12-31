@@ -64,6 +64,7 @@ pub struct Settings {
 }
 
 /// What is known of a volume beside its tail.
+#[derive(Clone)]
 struct State {
     /// Whether nobody without keepers can write it any more, once that has been
     /// looked up.
@@ -92,6 +93,31 @@ impl Default for State {
     }
 }
 
+/// What is next for a segment somebody wants made.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// To find out where the volume ends, and whether a gateway without keepers
+    /// may have it open.
+    Learn,
+    /// To go to the store itself.
+    Adopt,
+    /// To wait: too much waits for the store.
+    Full,
+    /// To wait for those before it.
+    Wait,
+    /// It was sent. It is durable once `committed` reaches it. With it, whether
+    /// there may be something to upload.
+    Sent(bool),
+    /// There is one of its number.
+    Taken,
+    /// Those before it do not exist: the last that does.
+    Gap(u64),
+}
+
+/// What a gateway knows and decides, without a thread, a clock or the store in
+/// it: `Shared` does the waiting and the asking, and so does, one step at a
+/// time, the model of the protocol (`model`).
+#[derive(Clone)]
 struct Core {
     quorum: Quorum,
     links: Vec<Option<(KeeperId, Outbox)>>,
@@ -135,6 +161,144 @@ impl Core {
             self.state(volume).since = Instant::now();
         }
         new
+    }
+
+    fn fenced(&self, segment: u64) -> Result<()> {
+        match self.quorum.refused() {
+            None => Ok(()),
+            Some(_) => Err(Error::Fenced { segment }),
+        }
+    }
+
+    /// Go on settling a volume. Also says whether there is something new to
+    /// upload.
+    fn settle(&mut self, volume: &str, stored: Option<u64>) -> (Settle, bool) {
+        let next = self.quorum.settle(volume, stored);
+        (next, self.note_waiting(volume))
+    }
+
+    /// Whether it is known where the store's copy of a volume ends, and whether
+    /// a gateway without keepers may have it open.
+    fn knows(&self, volume: &str) -> bool {
+        let ends = self.quorum.tail(volume).is_some_and(|t| t.base().is_some());
+        ends && self.states.get(volume).is_some_and(|s| s.adopted.is_some())
+    }
+
+    /// Both have been looked up. Returns up to where the store is known to have
+    /// had the volume, if that is further.
+    fn learnt(&mut self, volume: &str, stored: u64, adopted: bool) -> Result<Option<u64>> {
+        if self.knows(volume) {
+            return Ok(None);
+        }
+        if !adopted && self.quorum.tail(volume).is_some_and(|t| !t.is_empty()) {
+            return Err(Error::Corrupt(format!(
+                "the log keepers hold segments of volume {volume}, and its marks are gone"
+            )));
+        }
+        if let Some(base) = self.quorum.learned(volume, stored) {
+            return Ok(Some(base));
+        }
+        self.state(volume).adopted = Some(adopted);
+        Ok(None)
+    }
+
+    /// Make a segment of a volume that is settled, or say what comes first.
+    fn make(&mut self, volume: &str, seq: u64, bytes: &[u8]) -> Result<Next> {
+        self.fenced(seq)?;
+        if self.ended {
+            return Err(Error::Store("the server is ending".into()));
+        }
+        let state = self.state(volume);
+        if let Some(why) = &state.broken {
+            return Err(Error::Corrupt(why.clone()));
+        }
+        match state.adopted {
+            None => return Ok(Next::Learn),
+            Some(true) => {}
+            Some(false) => return Ok(Next::Adopt),
+        }
+        let Some(tail) = self.quorum.tail(volume) else {
+            return Ok(Next::Learn);
+        };
+        if tail.last() < seq
+            && (tail.bytes() >= VOLUME_WAITING || self.quorum.bytes() >= ALL_WAITING)
+        {
+            return Ok(Next::Full);
+        }
+        Ok(match self.quorum.propose(volume, seq, bytes) {
+            Propose::Sent | Propose::Same => {
+                let new = self.note_waiting(volume);
+                let tail = self.quorum.tail(volume);
+                Next::Sent(new || tail.is_some_and(|t| t.bytes() >= OBJECT))
+            }
+            Propose::Taken => Next::Taken,
+            Propose::Wait => Next::Wait,
+            Propose::Gap(last) => Next::Gap(last),
+        })
+    }
+
+    /// Segment `seq` went to the store itself, and `done` is what came of it.
+    /// Returns whether it is there, and known to be.
+    fn adopted(&mut self, volume: &str, seq: u64, done: &Result<Created>) -> bool {
+        let next = self
+            .quorum
+            .tail(volume)
+            .is_some_and(|t| t.last() + 1 == seq);
+        if !next || !matches!(done, Ok(Created::Yes)) {
+            // Whatever the store was asked and did not answer may have been
+            // done.
+            self.quorum.doubt(volume);
+            self.state(volume).adopted = None;
+            return false;
+        }
+        self.quorum.uploaded(volume, seq);
+        self.quorum.remind(volume);
+        self.state(volume).adopted = Some(true);
+        true
+    }
+
+    /// A volume was made, with its mark on it, that begins after segment `base`.
+    fn made(&mut self, volume: &str, base: u64) {
+        self.quorum.made(volume, base);
+        self.state(volume).adopted = Some(true);
+    }
+
+    /// An object with the segments up to `last` was put in the store, or
+    /// something else is there (`false`), or that failed.
+    fn uploaded(&mut self, volume: &str, last: u64, key: &str, done: Result<bool>) {
+        self.uploads -= 1;
+        let state = self.state(volume);
+        state.uploading = false;
+        match done {
+            Ok(true) => {
+                state.again = None;
+                state.since = Instant::now();
+                self.quorum.uploaded(volume, last);
+                if self.quorum.tail(volume).is_none_or(|t| t.is_empty()) {
+                    self.busy.remove(volume);
+                }
+            }
+            Ok(false) => {
+                let why = format!("{key} is in the store already and is something else");
+                log::error!("volume {volume}: {why}; its last segments stay on the log keepers");
+                state.broken = Some(why);
+            }
+            Err(e) => {
+                let pause = state.again.map_or(AGAIN.0, |(_, p)| (p * 2).min(AGAIN.1));
+                state.again = Some((Instant::now() + pause, pause));
+                log::error!("volume {volume}: {key} is not in the store yet: {e}");
+            }
+        }
+    }
+
+    /// How many volumes the store may not have all of.
+    fn left(&self) -> usize {
+        self.busy.len() + self.settling.len() + self.quorum.found().len()
+    }
+
+    /// Whether the store has everything, as far as a majority knows.
+    fn is_empty(&self) -> bool {
+        self.left() == 0 && self.uploads == 0 && self.quorum.has_majority()
     }
 
     fn state(&mut self, volume: &str) -> &mut State {
@@ -284,13 +448,6 @@ impl Shared {
             .0)
     }
 
-    fn fenced(&self, core: &Core, segment: u64) -> Result<()> {
-        match core.quorum.refused() {
-            None => Ok(()),
-            Some(_) => Err(Error::Fenced { segment }),
-        }
-    }
-
     /// Bring a volume to where it may be read and written: whatever was in
     /// doubt about its end is decided.
     fn settle(&self, volume: &str) -> Result<()> {
@@ -300,14 +457,14 @@ impl Shared {
         let mut patience = Instant::now() + FETCH;
         let mut core = self.core();
         loop {
-            self.fenced(&core, 0)?;
+            core.fenced(0)?;
             if Instant::now() > patience {
                 core.quorum.pass_over(volume);
                 patience = Instant::now() + FETCH;
             }
-            let next = core.quorum.settle(volume, stored);
+            let (next, new) = core.settle(volume, stored);
             core.post();
-            if core.note_waiting(volume) {
+            if new {
                 self.work.notify_all();
             }
             match next {
@@ -346,35 +503,20 @@ impl Shared {
     /// Find out where the store's copy of a settled volume ends, and whether
     /// a gateway without keepers may have it open.
     fn learn(&self, volume: &str) -> Result<()> {
-        let known = |core: &Core| {
-            let ends = core.quorum.tail(volume).is_some_and(|t| t.base().is_some());
-            ends && core.states.get(volume).is_some_and(|s| s.adopted.is_some())
-        };
         let mut looked = 0;
         loop {
-            if known(&self.core()) {
+            if self.core().knows(volume) {
                 return Ok(());
             }
             let (stored, adopted) = self.look_up(volume)?;
-            let mut core = self.core();
-            if known(&core) {
+            let Some(base) = self.core().learnt(volume, stored, adopted)? else {
                 return Ok(());
+            };
+            // It may have been looked up before the last upload.
+            looked += 1;
+            if looked == 2 {
+                return Err(lost(volume, stored, base));
             }
-            if !adopted && core.quorum.tail(volume).is_some_and(|t| !t.is_empty()) {
-                return Err(Error::Corrupt(format!(
-                    "the log keepers hold segments of volume {volume}, and its marks are gone"
-                )));
-            }
-            if let Some(base) = core.quorum.learned(volume, stored) {
-                // It may have been looked up before the last upload.
-                looked += 1;
-                if looked == 2 {
-                    return Err(lost(volume, stored, base));
-                }
-                continue;
-            }
-            core.state(volume).adopted = Some(adopted);
-            return Ok(());
         }
     }
 
@@ -411,55 +553,37 @@ impl Shared {
             self.learn(volume)?;
             let mut core = self.core();
             loop {
-                self.fenced(&core, seq)?;
-                if core.ended {
-                    return Err(Error::Store("the server is ending".into()));
-                }
-                let state = core.state(volume);
-                if let Some(why) = &state.broken {
-                    return Err(Error::Corrupt(why.clone()));
-                }
-                match state.adopted {
-                    None => continue 'known,
-                    Some(true) => {}
-                    Some(false) => {
+                let next = core.make(volume, seq, bytes)?;
+                core.post();
+                match next {
+                    Next::Learn => continue 'known,
+                    Next::Adopt => {
                         drop(core);
                         return self.adopt(volume, seq, bytes, until);
                     }
-                }
-                let Some(tail) = core.quorum.tail(volume) else {
-                    continue 'known;
-                };
-                if tail.last() < seq
-                    && (tail.bytes() >= VOLUME_WAITING || core.quorum.bytes() >= ALL_WAITING)
-                {
-                    self.work.notify_all();
-                    core = self.wait(core, volume, until, "the store takes no segments")?;
-                    continue;
-                }
-                match core.quorum.propose(volume, seq, bytes) {
-                    Propose::Sent | Propose::Same => {
-                        core.post();
-                        let new = core.note_waiting(volume);
-                        let tail = core.quorum.tail(volume);
-                        if new || tail.is_some_and(|t| t.bytes() >= OBJECT) {
+                    Next::Full => {
+                        self.work.notify_all();
+                        core = self.wait(core, volume, until, "the store takes no segments")?;
+                    }
+                    Next::Sent(due) => {
+                        if due {
                             self.work.notify_all();
                         }
                         break 'known;
                     }
-                    Propose::Taken => return Ok(Created::Exists),
-                    Propose::Wait => {
+                    Next::Taken => return Ok(Created::Exists),
+                    Next::Wait => {
                         core = self.wait(core, volume, until, "no majority of the log keepers")?;
                         if core.quorum.tail(volume).is_none_or(|t| t.base().is_none()) {
                             continue 'known;
                         }
                     }
-                    Propose::Gap(_) if !looked => {
+                    Next::Gap(_) if !looked => {
                         looked = true;
                         core.quorum.doubt(volume);
                         continue 'known;
                     }
-                    Propose::Gap(last) => {
+                    Next::Gap(last) => {
                         return Err(Error::Corrupt(format!(
                             "segment {seq} of volume {volume}, which ends at {last}"
                         )))
@@ -472,7 +596,7 @@ impl Shared {
             if core.quorum.committed(volume).is_some_and(|c| c >= seq) {
                 return Ok(Created::Yes);
             }
-            self.fenced(&core, seq)?;
+            core.fenced(seq)?;
             core = self.wait(core, volume, until, "no majority of the log keepers has it")?;
         }
     }
@@ -495,25 +619,14 @@ impl Shared {
             Ok(Created::Yes)
         })();
         let mut core = self.core();
-        let next = core
-            .quorum
-            .tail(volume)
-            .is_some_and(|t| t.last() + 1 == seq);
-        if !next || !matches!(done, Ok(Created::Yes)) {
-            // Whatever the store was asked and did not answer may have been
-            // done.
-            core.quorum.doubt(volume);
-            core.state(volume).adopted = None;
-            self.fenced(&core, seq)?;
+        if !core.adopted(volume, seq, &done) {
+            core.fenced(seq)?;
             return done;
         }
-        core.quorum.uploaded(volume, seq);
-        core.quorum.remind(volume);
-        core.state(volume).adopted = Some(true);
         core.post();
         // Only a majority can say that no other gateway has taken over.
         while !core.quorum.trimmed(volume, seq) {
-            self.fenced(&core, seq)?;
+            core.fenced(seq)?;
             core = self.wait(core, volume, until, "no majority of the log keepers")?;
         }
         Ok(Created::Yes)
@@ -531,7 +644,7 @@ impl Shared {
             if core.quorum.committed(volume).is_some_and(|c| c >= seq) {
                 return Ok(Some(segment.clone()));
             }
-            self.fenced(&core, seq)?;
+            core.fenced(seq)?;
             core = self.wait(core, volume, until, "no majority of the log keepers has it")?;
         }
     }
@@ -559,7 +672,7 @@ impl Shared {
             if committed >= target {
                 return Ok(first..committed + 1);
             }
-            self.fenced(&core, last)?;
+            core.fenced(last)?;
             core = self.wait(core, volume, until, "no majority of the log keepers has it")?;
         }
     }
@@ -620,9 +733,7 @@ impl Shared {
             let at = text
                 .lines()
                 .find_map(|l| l.strip_prefix("at ")?.parse().ok());
-            let mut core = self.core();
-            core.quorum.made(volume, at.unwrap_or(0));
-            core.state(volume).adopted = Some(true);
+            self.core().made(volume, at.unwrap_or(0));
         }
         Ok(made)
     }
@@ -637,30 +748,8 @@ impl Shared {
             Ok(made == Created::Yes || store.get(&key)?.as_deref() == Some(&bytes[..]))
         });
         let mut core = self.core();
-        core.uploads -= 1;
-        let state = core.state(volume);
-        state.uploading = false;
-        match done {
-            Ok(true) => {
-                state.again = None;
-                state.since = Instant::now();
-                core.quorum.uploaded(volume, last);
-                core.post();
-                if core.quorum.tail(volume).is_none_or(|t| t.is_empty()) {
-                    core.busy.remove(volume);
-                }
-            }
-            Ok(false) => {
-                let why = format!("{key} is in the store already and is something else");
-                log::error!("volume {volume}: {why}; its last segments stay on the log keepers");
-                state.broken = Some(why);
-            }
-            Err(e) => {
-                let pause = state.again.map_or(AGAIN.0, |(_, p)| (p * 2).min(AGAIN.1));
-                state.again = Some((Instant::now() + pause, pause));
-                log::error!("volume {volume}: {key} is not in the store yet: {e}");
-            }
-        }
+        core.uploaded(volume, last, &key, done);
+        core.post();
         if let Some(tail) = core.quorum.tail(volume) {
             tail.changed.notify_all();
         }
@@ -988,13 +1077,13 @@ impl LogStore {
         core.closing = true;
         self.shared.work.notify_all();
         loop {
-            self.shared.fenced(&core, 0)?;
-            let left = core.busy.len() + core.settling.len() + core.quorum.found().len();
-            if left == 0 && core.uploads == 0 && core.quorum.has_majority() {
+            core.fenced(0)?;
+            if core.is_empty() {
                 core.closing = false;
                 return Ok(());
             }
             if Instant::now() > until {
+                let left = core.left();
                 return Err(Error::Store(format!(
                     "the log keepers still hold the last writes of {left} databases; the next \
                      gateway brings them to the store"
@@ -1014,7 +1103,7 @@ impl LogStore {
         let until = Instant::now() + within;
         let mut core = self.shared.core();
         loop {
-            self.shared.fenced(&core, 0)?;
+            core.fenced(0)?;
             if core.quorum.has_majority() {
                 return Ok(());
             }
@@ -1053,7 +1142,7 @@ fn entry_key(place: u64) -> String {
     format!("{LOG}{place:016x}")
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Entry {
     place: u64,
     drained: bool,
@@ -1120,7 +1209,7 @@ struct Named {
 }
 
 /// The keepers a log is on.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Members {
     ids: Vec<KeeperId>,
     /// Since which round. One of them may have been a keeper of this store
@@ -1298,6 +1387,88 @@ pub fn start(
     ))
 }
 
+/// How a gateway takes over.
+#[derive(Clone, Debug)]
+struct Course {
+    /// The round of its ballot.
+    round: u64,
+    /// The keepers the log is on, and those it is to be on.
+    known: Members,
+    next: Members,
+    changes: bool,
+    /// Its place in the log, and since which one only gateways with keepers
+    /// have written the store.
+    place: u64,
+    since: u64,
+}
+
+/// What to do, from what was found: every gateway there has been, the keepers
+/// of the last of them, what it or somebody else said as it `drained`, and who
+/// answers at each address, with the highest round he has seen.
+fn course(
+    before: &[Entry],
+    last: Option<&Members>,
+    said: Option<&[u8]>,
+    found: &[Option<(KeeperId, u64)>],
+) -> Result<Course> {
+    // Whoever took these keepers in may have been lost before any of them heard
+    // of its round, and what is of a round before that one does not count.
+    let seen = found.iter().flatten().map(|(_, round)| *round).max();
+    let round = seen.max(last.map(|last| last.from)).unwrap_or(0) + 1;
+    let all: Option<Vec<KeeperId>> = found.iter().map(|f| f.map(|(id, _)| id)).collect();
+    // Of one that ended with everything in the store, its keepers have nothing
+    // that matters: these may be any.
+    let undrained = before.last().is_some_and(|e| !e.drained);
+    let known = match (last.filter(|_| undrained), &all) {
+        (Some(known), _) => known.clone(),
+        // Everything is in the store as the log begins on them, and each has
+        // said that it has seen nothing of this round.
+        (None, Some(all)) => Members {
+            from: match (last, said) {
+                // Somebody said so who gave up what was lost.
+                (Some(last), Some(said)) if said != EVERYTHING => last.from,
+                _ => round,
+            },
+            ids: all.clone(),
+        },
+        (None, None) => {
+            return Err(Error::Store(
+                "each of the log keepers must answer when they are first used".into(),
+            ))
+        }
+    };
+    // One of them away is no change. Another in its place is, and so is one
+    // more or one fewer.
+    let there = found.iter().flatten().map(|(id, _)| id);
+    let changes = there.clone().any(|id| !known.ids.contains(id)) || found.len() != known.ids.len();
+    let next = match all {
+        _ if !changes => known.clone(),
+        // As above.
+        Some(ids) => Members { ids, from: round },
+        None => {
+            return Err(Error::Store(
+                "the log keepers are not those of before, and that is changed only while all \
+                 that are given answer"
+                    .into(),
+            ))
+        }
+    };
+    // Marks made since the last time a gateway without keepers could have
+    // been started are still good.
+    let place = before.last().map_or(0, |e| e.place) + 1;
+    let drained = before.iter().filter(|e| e.drained).map(|e| e.place).max();
+    let undrained = |e: &&Entry| drained.is_none_or(|d| e.place > d);
+    let since = before.iter().filter(undrained).map(|e| e.place).min();
+    Ok(Course {
+        round,
+        known,
+        next,
+        changes,
+        place,
+        since: since.unwrap_or(place),
+    })
+}
+
 /// `None` if another gateway came between.
 fn try_start(
     runtime: &tokio::runtime::Handle,
@@ -1307,12 +1478,11 @@ fn try_start(
     let io = |e: io::Error| Error::Io(e.to_string());
     let id = store_id(&**store)?;
     let before = entries(&**store)?;
-    // Of one that ended with everything in the store, its keepers have nothing
-    // that matters: these may be any.
+    // Of one that ended with everything in the store, any keepers will do.
     let undrained = before.last().filter(|e| !e.drained);
     let last = before.last().map(|e| members(&**store, e)).transpose()?;
-    let known = last.clone().filter(|_| undrained.is_some());
-    let ids = known.as_ref().map(|known| &known.ids[..]);
+    let ids = last.as_ref().filter(|_| undrained.is_some());
+    let ids = ids.map(|known| &known.ids[..]);
     let found = look(runtime, &settings.keepers, ids).map_err(|e| match (e, undrained) {
         (Error::Store(why), Some(last)) => Error::Store(format!(
             "{why}. If the disks of most of them are lost for good, so are the last writes \
@@ -1332,62 +1502,26 @@ fn try_start(
             )));
         }
     }
-    let seen = found.iter().flatten().map(|(_, b, _)| b.round).max();
-    // Whoever took these keepers in may have been lost before any of them heard
-    // of its round, and what is of a round before that one does not count.
-    let from = last.as_ref().map(|last| last.from);
+    let said = match before.last() {
+        Some(e) if e.drained => store.get(&format!("{}{DRAINED}", entry_key(e.place)))?,
+        _ => None,
+    };
+    let seen: Vec<_> = found
+        .iter()
+        .map(|f| f.map(|(id, ballot, _)| (id, ballot.round)))
+        .collect();
+    let Course {
+        round,
+        known,
+        next,
+        changes,
+        place,
+        since,
+    } = course(&before, last.as_ref(), said.as_deref(), &seen)?;
     let ballot = Ballot {
-        round: seen.max(from).unwrap_or(0) + 1,
+        round,
         id: rand::random(),
     };
-    let all: Option<Vec<KeeperId>> = found.iter().map(|f| f.map(|(id, ..)| id)).collect();
-    // Everything is in the store as the log begins on them, and each has said
-    // that it has seen nothing of this round.
-    let anew = |ids: Vec<KeeperId>| Members {
-        ids,
-        from: ballot.round,
-    };
-    let known = match (known, &all) {
-        (Some(known), _) => known,
-        (None, Some(all)) => {
-            let ended = before
-                .last()
-                .map(|e| format!("{}{DRAINED}", entry_key(e.place)));
-            let ended = ended.map(|key| store.get(&key)).transpose()?.flatten();
-            Members {
-                from: match (&last, ended) {
-                    // Somebody said so who gave up what was lost.
-                    (Some(last), Some(said)) if said != EVERYTHING => last.from,
-                    _ => ballot.round,
-                },
-                ids: all.clone(),
-            }
-        }
-        (None, None) => unreachable!("all have answered, or it is an error"),
-    };
-    let there: Vec<KeeperId> = found.iter().flatten().map(|(id, ..)| *id).collect();
-    // One of them away is no change. Another in its place is, and so is one
-    // more or one fewer.
-    let changes = there.iter().any(|id| !known.ids.contains(id)) || found.len() != known.ids.len();
-    let next = match all {
-        _ if !changes => known.clone(),
-        Some(all) => anew(all),
-        None => {
-            return Err(Error::Store(
-                "the log keepers are not those of before, and that is changed only while all \
-                 that are given answer"
-                    .into(),
-            ))
-        }
-    };
-
-    // Marks made since the last time a gateway without keepers could have
-    // been started are still good.
-    let place = before.last().map_or(0, |e| e.place) + 1;
-    let drained = before.iter().filter(|e| e.drained).map(|e| e.place).max();
-    let undrained = |e: &&Entry| drained.is_none_or(|d| e.place > d);
-    let since = before.iter().filter(undrained).map(|e| e.place).min();
-    let since = since.unwrap_or(place);
 
     // First with those the log is on: the majority that promises has nothing
     // more to do with whoever was before.

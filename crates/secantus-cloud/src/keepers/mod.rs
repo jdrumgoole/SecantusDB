@@ -2,8 +2,8 @@
 //! store gets it a little later (`tasks/plan-agent-cloud.md`, "Log keepers").
 //!
 //! - `wire`: what a gateway and a keeper say to each other.
-//! - `disk`: what one keeper holds and how it survives a crash. `server`
-//!   puts it on the network.
+//! - `log`: what a keeper decides. `disk`: what one holds and how it survives a
+//!   crash. `server` puts it on the network.
 //! - `quorum`: the gateway's side of the protocol, with no network, thread or
 //!   clock in it, so a test can choose what happens in which order. `link`
 //!   connects it to the keepers.
@@ -11,6 +11,7 @@
 
 pub mod disk;
 pub mod link;
+mod log;
 pub mod quorum;
 pub mod server;
 pub mod store;
