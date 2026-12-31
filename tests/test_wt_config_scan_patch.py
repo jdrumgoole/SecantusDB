@@ -279,10 +279,7 @@ def test_the_patched_code_answers_as_the_stock_code_does(source: Path, tmp_path:
         [REAL, "checkpoint=()", "checkpoint_backup_info=()", "live_restore="],
         [REAL, "", REAL],
         ["", "not ( balanced"],
-        *(
-            [_damaged(rng, _config(rng)) for _ in range(rng.randrange(1, 5))]
-            for _ in range(20_000)
-        ),
+        *([_damaged(rng, _config(rng)) for _ in range(rng.randrange(1, 5))] for _ in range(20_000)),
     ]
     given = "".join("\t".join(case) + "\n" for case in cases).encode()
     answers = [

@@ -63,6 +63,9 @@ set(_patches
     # each time a table is opened. One script, two files.
     "patch_wt_config_scan.py|${WT_SOURCE_DIR}/src/config/config.c"
     "patch_wt_config_scan.py|${WT_SOURCE_DIR}/src/config/config_collapse.c"
+    # Speed and memory: a zstd context is made when first wanted, not fifty
+    # of each kind as every connection opens.
+    "patch_wt_zstd_contexts.py|${WT_SOURCE_DIR}/ext/compressors/zstd/zstd_compress.c"
 )
 
 foreach(_entry IN LISTS _patches)
