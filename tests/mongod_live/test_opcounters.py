@@ -24,16 +24,25 @@ _JOBS = ("sessionsCollectionJobCount", "transactionReaperJobCount")
 
 
 def _moved(client: Any, act: Any) -> dict[str, int]:
-    """What `act` moved the counters by. The logical session cache's jobs run
-    every five minutes and their writes are counted too, so a measurement one
-    of them ran in is taken again."""
+    """What `act` moved the counters by, once two measurements in a row agree.
+
+    The logical session cache's jobs run every five minutes and their writes
+    are counted too, so a measurement one of them began in is taken again. One
+    already under way when the measurement began moves no job count: mongod
+    8.2.11 once counted an update and two deletes beside an `insert_one`
+    (2026-12-31). Every case counts the same each time it runs."""
+    last = None
     while True:
         before = client.admin.command("serverStatus")
         act(client["opcounters"]["c"])
         after = client.admin.command("serverStatus")
         cache = [s["logicalSessionRecordCache"] for s in (before, after)]
-        if all(cache[0][job] == cache[1][job] for job in _JOBS):
-            return {n: after["opcounters"][n] - before["opcounters"][n] for n in _WRITES}
+        if any(cache[0][job] != cache[1][job] for job in _JOBS):
+            continue
+        moved = {n: after["opcounters"][n] - before["opcounters"][n] for n in _WRITES}
+        if moved == last:
+            return moved
+        last = moved
 
 
 _CASES = {

@@ -39,7 +39,7 @@ use bson::oid::ObjectId;
 use bson::spec::BinarySubtype;
 use bson::{Binary, Bson, Document};
 use secantus_core::collation::Collation;
-use secantus_core::deadline;
+use secantus_core::deadline::{self, Pull};
 use secantus_core::diff::compute_update_description_for;
 use secantus_core::index_key::{self, KeyVersion};
 use secantus_core::order;
@@ -5316,9 +5316,9 @@ pub struct Pulled {
 
 /// A write's candidate source: up to `want` matches, and none past the
 /// one that brings them to `max_bytes`, read on from the last pull; the
-/// third argument asks the read to yield at each of its executor's work
-/// boundaries, as a batched delete's does (RM-501).
-pub type CandidateSource<'a> = dyn FnMut(usize, usize, bool) -> Pulled + 'a;
+/// third argument says where the read yields (RM-501), or asks for nothing
+/// but a yield.
+pub type CandidateSource<'a> = dyn FnMut(usize, usize, Pull) -> Pulled + 'a;
 
 thread_local! {
     /// The candidate source the next write on this thread draws from
@@ -5364,10 +5364,10 @@ impl TakenSource {
         CANDIDATE_SOURCE.with(|s| s.take()).map(TakenSource)
     }
 
-    fn pull(&mut self, want: usize, max_bytes: usize, boundaries: bool) -> Pulled {
+    fn pull(&mut self, want: usize, max_bytes: usize, pull: Pull) -> Pulled {
         // SAFETY: see `with_candidate_source`; a `TakenSource` lives only
         // inside the write that call runs, and is used by one thread.
-        unsafe { (*self.0.as_ptr())(want, max_bytes, boundaries) }
+        unsafe { (*self.0.as_ptr())(want, max_bytes, pull) }
     }
 
     /// Every row the source matches, in its order, each with the bytes it
@@ -5375,7 +5375,7 @@ impl TakenSource {
     fn drain(&mut self) -> Option<Vec<(RecordId, Vec<u8>)>> {
         let mut rows = Vec::new();
         loop {
-            let pulled = self.pull(0, usize::MAX, false);
+            let pulled = self.pull(0, usize::MAX, Pull::Rows);
             rows.extend(pulled.rows);
             if pulled.stopped {
                 return None;
@@ -25378,14 +25378,17 @@ impl Storage {
             // takes the SAME non-reentrant mutex — holding it across that
             // call self-deadlocks (found by the first test run).
             let lock = self.coll_lock(db, coll);
-            let source = TakenSource::take();
+            let mut source = TakenSource::take();
             let mut matched = 0usize;
             let mut modified = 0usize;
             // Write `rids` in bounded chunks. The chunk committed what it did
             // before a failure (see `update_chunk_txn`); the failure is then
             // the statement's.
             let began: RefCell<Option<Vec<u8>>> = RefCell::new(None);
-            let mut write = |rids: &[(RecordId, Vec<u8>)]| -> Result<()> {
+            let mut write = |rids: &[(RecordId, Vec<u8>)],
+                             source: Option<&mut TakenSource>|
+             -> Result<()> {
+                let mut source = source;
                 // The collection's `IX` is held while a pull's documents are
                 // written and let go while the next are read, where the scan
                 // tests documents and yields: as mongod's write stage gives
@@ -25425,8 +25428,21 @@ impl Storage {
                     modified += w;
                     // What follows a chunk, the last one's end of scan
                     // included, is a later `work()` call: the executor may
-                    // yield before it, and is interrupted there.
-                    deadline::yield_point().map_err(|_| StorageError::MaxTimeExpired)?;
+                    // yield before it, and is interrupted there. A plan's
+                    // read yields for itself: a collection or an index
+                    // dropped meanwhile ends it, even at its end.
+                    match source.as_deref_mut() {
+                        Some(source) => {
+                            if source.pull(0, 0, Pull::Yield).stopped {
+                                return Err(StorageError::MaxTimeExpired);
+                            }
+                        }
+                        None => {
+                            if deadline::yield_point().map_err(|_| StorageError::MaxTimeExpired)? {
+                                self.check_not_dropped(db, coll, &began.borrow())?;
+                            }
+                        }
+                    }
                 }
                 Ok(())
             };
@@ -25446,24 +25462,25 @@ impl Storage {
                 self.create_for_write(&session, db, coll)?;
             }
             *began.borrow_mut() = self.collection_uuid_now(db, coll)?;
-            match source {
+            match source.as_mut() {
                 // The plan's read, a pull at a time, each pull written before
                 // the next is read. A document the write moved ahead of an
                 // index scan is met again and written once, as mongod's
                 // update stage keeps the RecordIds it updated.
-                Some(mut source) => {
+                Some(source) => {
                     let mut written: HashSet<RecordId> = HashSet::new();
                     loop {
                         // An update's executor yields before each `work()` call
                         // that reads on, as a delete's does.
-                        let pulled = source.pull(WRITE_CHUNK_MAX_DOCS, usize::MAX, true);
+                        let pulled =
+                            source.pull(WRITE_CHUNK_MAX_DOCS, usize::MAX, Pull::RowsAtBoundaries);
                         let ended = pulled.exhausted || pulled.rows.is_empty();
                         let rows: Vec<(RecordId, Vec<u8>)> = pulled
                             .rows
                             .into_iter()
                             .filter(|(rid, _)| written.insert(rid.clone()))
                             .collect();
-                        write(&rows)?;
+                        write(&rows, Some(&mut *source))?;
                         if pulled.stopped {
                             scan_error = Some(StorageError::MaxTimeExpired);
                             break;
@@ -25508,12 +25525,18 @@ impl Storage {
                                 }
                             }
                         }
-                        write(&rids)?;
+                        write(&rids, None)?;
                         if scan_error.is_some() {
                             break;
                         }
                     }
                 }
+            }
+            // A scan that ended may have ended on a collection dropped while
+            // the statement had let its locks go (see
+            // `delete_matching_chunked`).
+            if scan_error.is_none() {
+                self.check_not_dropped(db, coll, &began.borrow())?;
             }
             (matched, modified, scan_error)
         };
@@ -26441,7 +26464,11 @@ impl Storage {
             // The plan's read, a staged batch at a time, each deleted before
             // the next is read.
             Some(mut source) => loop {
-                let pulled = source.pull(batch_docs, batch_bytes, batched);
+                let pull = match batched {
+                    true => Pull::RowsAtBoundaries,
+                    false => Pull::Rows,
+                };
+                let pulled = source.pull(batch_docs, batch_bytes, pull);
                 if pulled.stopped {
                     scan_error = Some(StorageError::MaxTimeExpired);
                     break;

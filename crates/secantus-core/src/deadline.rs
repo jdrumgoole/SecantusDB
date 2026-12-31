@@ -791,6 +791,21 @@ pub fn yield_point() -> Result<bool, MaxTimeMsExpired> {
     relock()
 }
 
+/// What a multi-document write asks of the read its candidates come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pull {
+    /// The next rows.
+    Rows,
+    /// The next rows, the read yielding where mongod's executor does between
+    /// the documents of a batched delete or a multi-document update.
+    RowsAtBoundaries,
+    /// No rows: the write is between two documents, and the read yields if
+    /// its period has passed. The read does it, not the write, because what
+    /// it finds after -- its collection or an index of its plan dropped --
+    /// ends it (RM-843).
+    Yield,
+}
+
 /// Whether the next [`yield_point`] would yield: the period has passed. The
 /// clock is not moved, so a caller with something to finish before it lets
 /// its locks go can do that first (RM-843).
