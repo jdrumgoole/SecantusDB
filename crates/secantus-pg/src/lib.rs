@@ -29885,11 +29885,7 @@ impl PgHandler {
                     secantus_pgcatalog::Column::new("backend_type", "text", false),
                 ],
             )),
-            // PostgreSQL 16's `pg_tables` view: every user table (and the
-            // catalog's own, so `where schemaname = 'pg_catalog'` finds
-            // `pg_class`). No index / rule / trigger / row-security support
-            // here, so those flags are false; `tablespace` is NULL as it is
-            // for a table in the default tablespace.
+            // The `pg_tables` view (`pg_tables_rows`).
             "pg_tables" => Some(TableDef::new(
                 "pg_tables",
                 vec![
@@ -32759,7 +32755,7 @@ impl PgHandler {
             "pg_matviews" => {
                 let f = |name: &str| def.field_of(name).expect("column");
                 let texts = self.view_defs();
-                let owner = self.session_user_name();
+                let indexes = self.index_relations();
                 self.matviews()
                     .ok()?
                     .into_iter()
@@ -32767,7 +32763,14 @@ impl PgHandler {
                         let mut d = Document::new();
                         d.insert(f("schemaname"), "public");
                         d.insert(f("matviewname"), name.as_str());
-                        d.insert(f("matviewowner"), owner.as_str());
+                        let owner = self
+                            .lookup(&name)
+                            .map_or_else(|| self.session_user_name(), |t| self.table_owner(&t));
+                        d.insert(f("matviewowner"), owner);
+                        d.insert(
+                            f("hasindexes"),
+                            indexes.iter().any(|ix| ix.table.name == name),
+                        );
                         let text = texts
                             .iter()
                             .find(|(_, n, _)| *n == name)
@@ -33740,58 +33743,7 @@ impl PgHandler {
                 rows.extend(aux.into_iter().map(background_row));
                 rows
             }
-            "pg_tables" => {
-                let field = |name: &str| def.field_of(name).expect("column");
-                let owner = self
-                    .session_user
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let mut rows: Vec<Document> = self
-                    .all_table_defs()
-                    .ok()?
-                    .into_iter()
-                    .map(|t| {
-                        let mut d = Document::new();
-                        d.insert(field("schemaname"), Self::schema_of(&t));
-                        d.insert(field("tablename"), t.name.as_str());
-                        d.insert(field("tableowner"), owner.as_str());
-                        d.insert(field("tablespace"), Bson::Null);
-                        d.insert(field("hasindexes"), t.columns.iter().any(|c| c.pk));
-                        d.insert(field("hasrules"), false);
-                        d.insert(field("hastriggers"), false);
-                        d.insert(field("rowsecurity"), false);
-                        d
-                    })
-                    .collect();
-                // The catalog relations this server answers for, as
-                // PostgreSQL lists its own: owned by the bootstrap
-                // superuser, indexed.
-                for name in [
-                    "pg_type",
-                    "pg_attribute",
-                    "pg_range",
-                    "pg_enum",
-                    "pg_extension",
-                    "pg_database",
-                    "pg_class",
-                    "pg_namespace",
-                    "pg_authid",
-                    "pg_constraint",
-                ] {
-                    let mut d = Document::new();
-                    d.insert(field("schemaname"), "pg_catalog");
-                    d.insert(field("tablename"), name);
-                    d.insert(field("tableowner"), "postgres");
-                    d.insert(field("tablespace"), Bson::Null);
-                    d.insert(field("hasindexes"), true);
-                    d.insert(field("hasrules"), false);
-                    d.insert(field("hastriggers"), false);
-                    d.insert(field("rowsecurity"), false);
-                    rows.push(d);
-                }
-                rows
-            }
+            "pg_tables" => self.pg_tables_rows(&def),
             "pg_prepared_xacts" => {
                 let field = |c: &str| def.field_of(c).expect("column");
                 self.storage
