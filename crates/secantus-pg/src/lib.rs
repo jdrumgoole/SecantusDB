@@ -21007,10 +21007,7 @@ impl PgHandler {
                     .iter()
                     .any(|c| def.column(c).is_some_and(Column::is_timestamp));
         let keys: Vec<Vec<Bson>> = if stored {
-            let raw = self
-                .storage
-                .find_matching(self.db(), table, &Document::new())
-                .map_err(|e| Self::storage_err("could not read", e))?;
+            let raw = self.rows_to_index(table)?;
             let mut keys = Vec::with_capacity(raw.len());
             for b in &raw {
                 let doc = bson::RawDocument::from_bytes(b)
@@ -21031,7 +21028,7 @@ impl PgHandler {
             }
             keys
         } else {
-            self.table_docs(table)?
+            self.docs_to_index(table)?
                 .iter()
                 .map(|d| {
                     fields
@@ -22306,6 +22303,7 @@ impl PgHandler {
             }
             return Err(e);
         }
+        self.fill_unseen_rows_of(def, &index)?;
         self.storage
             .create_index(self.db(), &def.name, name, &key_spec, &options)
             .map_err(|e| Self::storage_err("could not create the index", e))?;
@@ -22392,10 +22390,7 @@ impl PgHandler {
         if !index.get_bool("unique").unwrap_or(false) {
             return self.check_expr_keys(def, index);
         }
-        let rows = self
-            .storage
-            .find_matching(self.db(), &def.name, &Document::new())
-            .map_err(|e| Self::storage_err("could not read", e))?;
+        let rows = self.rows_to_index(&def.name)?;
         let mut seen: Vec<(Vec<Bson>, String)> = Vec::new();
         let mut duplicate: Option<String> = None;
         for raw in rows {
@@ -23437,7 +23432,7 @@ impl PgHandler {
             let mut ix = options.clone();
             ix.insert("name", name.as_str());
             ix.insert("key", key_spec.clone());
-            let rows = self.table_docs(&def.name)?;
+            let rows = self.docs_to_index(&def.name)?;
             if let Some((_, columns, value)) = self.computed_unique_clash(&def, &ix, &[], &rows)? {
                 // CONCURRENTLY committed the index before this scan (RP-1454).
                 if ci.concurrent {
@@ -34623,6 +34618,11 @@ impl PgHandler {
                         .find_matching(self.db(), table, &probe)
                         .map_err(|e| Self::storage_err("could not read", e))?;
                     let Some(bytes) = existing.first() else {
+                        // `ExecCheckTIDVisible`: the row that holds it was
+                        // committed since the transaction's snapshot.
+                        if self.committed_since_snapshot(table, &probe)? {
+                            return Err(Self::serialization_failure());
+                        }
                         // Nothing holds the ARBITER key, so the duplicate was on a
                         // different constraint: PostgreSQL raises it.
                         return Err(self.write_error(table, def, err, Some(&row)));
@@ -34718,6 +34718,24 @@ impl PgHandler {
             affected.push(after);
         }
         Ok((written, affected))
+    }
+
+    /// Does a row of `table` match `filter` that was committed since the
+    /// transaction's snapshot, which does not see it?
+    fn committed_since_snapshot(&self, table: &str, filter: &Document) -> PgWireResult<bool> {
+        let rows = self
+            .storage
+            .latest_rows(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        for raw in rows.iter().flat_map(|r| &r.unseen) {
+            let row = decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+            if secantus_core::query::matches(&row, filter, &secantus_core::vars::Vars::new(), None)
+                .unwrap_or(false)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The stored row an arbiter already holds the proposed row's key in,
@@ -35084,6 +35102,50 @@ impl PgHandler {
         Ok(())
     }
 
+    /// The key and options of the EXPRESSION index that enforces `uq`, when
+    /// no index over its columns can. A storage index reads `"dot.s"` as a
+    /// path and `"$x"` as nothing, so it would index every row as NULL and
+    /// enforce nothing; and it compares an unsized `bpchar` exactly, where
+    /// `bpcharcmp` ignores trailing blanks (RP-693). The index keys a hidden
+    /// field instead, holding the key as the constraint compares it.
+    fn unique_expression_index(
+        def: &TableDef,
+        uq: &secantus_pgcatalog::UniqueConstraint,
+    ) -> PgWireResult<Option<(Document, Document)>> {
+        if !uq.columns.iter().any(|c| unique_needs_expression(def, c)) {
+            return Ok(None);
+        }
+        // The key as `pg_get_indexdef` and a 23505 name it: quoted only
+        // where PostgreSQL's `quote_identifier` would.
+        let quoted: Vec<String> = uq
+            .columns
+            .iter()
+            .map(|c| secantus_pgplan::scalar::quote_identifier(c))
+            .collect();
+        let exprs: Vec<String> = uq.columns.iter().map(|c| column_key(def, c)).collect();
+        let (key, partial) = Self::expression_index_storage(
+            def,
+            &uq.name,
+            &exprs,
+            &[],
+            true,
+            uq.nulls_not_distinct,
+            false,
+        )?;
+        let mut options = bson::doc! {
+            "unique": true,
+            "sqlExpressions": exprs,
+            "sqlKeys": quoted,
+        };
+        if let Some(p) = partial {
+            options.insert("partialFilterExpression", p);
+        }
+        if uq.nulls_not_distinct {
+            options.insert("sqlNullsNotDistinct", true);
+        }
+        Ok(Some((key, options)))
+    }
+
     /// The storage index that enforces one UNIQUE constraint (or an added
     /// PRIMARY KEY's uniqueness).
     fn create_unique_index(
@@ -35109,42 +35171,7 @@ impl PgHandler {
             if fields.len() != uq.columns.len() {
                 return Ok(());
             }
-            if uq.columns.iter().any(|c| unique_needs_expression(def, c)) {
-                // A storage index reads `"dot.s"` as a path and `"$x"` as
-                // nothing, so it would index every row as NULL and enforce
-                // nothing; and it compares an unsized `bpchar` exactly, where
-                // `bpcharcmp` ignores trailing blanks (RP-693). Such a
-                // constraint is an EXPRESSION index instead: a hidden field
-                // holding the key as the constraint compares it, which
-                // storage can index.
-                // The key as `pg_get_indexdef` and a 23505 name it: quoted
-                // only where PostgreSQL's `quote_identifier` would.
-                let quoted: Vec<String> = uq
-                    .columns
-                    .iter()
-                    .map(|c| secantus_pgplan::scalar::quote_identifier(c))
-                    .collect();
-                let exprs: Vec<String> = uq.columns.iter().map(|c| column_key(def, c)).collect();
-                let (key, partial) = Self::expression_index_storage(
-                    def,
-                    &uq.name,
-                    &exprs,
-                    &[],
-                    true,
-                    uq.nulls_not_distinct,
-                    false,
-                )?;
-                let mut options = bson::doc! {
-                    "unique": true,
-                    "sqlExpressions": exprs,
-                    "sqlKeys": quoted,
-                };
-                if let Some(p) = partial {
-                    options.insert("partialFilterExpression", p);
-                }
-                if uq.nulls_not_distinct {
-                    options.insert("sqlNullsNotDistinct", true);
-                }
+            if let Some((key, options)) = Self::unique_expression_index(def, uq)? {
                 storage
                     .create_index(db, &def.name, &uq.name, &key, &options)
                     .map_err(|e| Self::storage_err("could not create the unique index", e))?;
@@ -40332,9 +40359,9 @@ impl PgHandler {
     /// rows in the tree's root, shaped as rows of the partition (they are
     /// stored under the root's fields, not in the partition's own table).
     fn alter_check_rows(&self, table: &str, before: &TableDef) -> PgWireResult<Vec<Document>> {
-        match self.partition_rows(before)? {
+        match self.partition_rows_to_check(before)? {
             Some((root, rows)) => Self::reshape_rows(&root, before, &rows),
-            None => self.table_docs(table),
+            None => self.docs_to_index(table),
         }
     }
 
@@ -40427,6 +40454,10 @@ impl PgHandler {
                     &uq.columns,
                     uq.nulls_not_distinct,
                 )?;
+                if let Some((key, options)) = Self::unique_expression_index(def, uq)? {
+                    let ix = Self::expression_index_doc(&uq.name, &key, &options);
+                    self.fill_unseen_rows_of(def, &ix)?;
+                }
                 Self::create_unique_index(&self.storage, self.db(), def, uq)?;
                 // A constraint over a `"dot.s"` / `"$x"` column is an
                 // expression index: the existing rows take its field now, or
@@ -40573,6 +40604,19 @@ impl PgHandler {
                     });
                 }
                 let value = typed_default(column)?.unwrap_or(Bson::Null);
+                if value == Bson::Null {
+                    // A row committed since the snapshot is left without the
+                    // field, which reads as NULL.
+                    if let Err(e) = check(&value) {
+                        if !self.docs_to_index(table)?.is_empty() {
+                            return Err(e);
+                        }
+                    }
+                    return self.rewrite_docs(table, self.table_docs(table)?, |d| {
+                        d.insert(column.field(), Bson::Null);
+                        Ok(())
+                    });
+                }
                 self.rewrite_rows(table, |d| {
                     check(&value)?;
                     d.insert(column.field(), value.clone());
@@ -40827,6 +40871,37 @@ impl PgHandler {
             .to_string()
     }
 
+    /// The rows of `table`, for a statement that writes every one of them
+    /// again. A transaction cannot write a row committed since its snapshot,
+    /// and one left as it was would keep the shape the statement does away
+    /// with: a row without its key, or with a dropped column's value. So it
+    /// is 40001, as a row updated or deleted since the snapshot is.
+    /// PostgreSQL writes the table to a new file, which takes those rows too.
+    pub(crate) fn docs_to_rewrite(&self, table: &str) -> PgWireResult<Vec<Document>> {
+        self.refuse_unseen_rows(table, |_| Ok(true))?;
+        self.table_docs(table)
+    }
+
+    /// 40001 when a row of `table` that `writes` accepts was committed since
+    /// the transaction's snapshot.
+    pub(crate) fn refuse_unseen_rows(
+        &self,
+        table: &str,
+        writes: impl Fn(&Document) -> PgWireResult<bool>,
+    ) -> PgWireResult<()> {
+        let rows = self
+            .storage
+            .latest_rows(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        for raw in rows.iter().flat_map(|r| &r.unseen) {
+            let row = decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+            if writes(&row)? {
+                return Err(Self::serialization_failure());
+            }
+        }
+        Ok(())
+    }
+
     /// Read every row of a table, transform it, and write the table back.
     ///
     /// A whole-table rewrite, which is what makes an ALTER O(table) here where
@@ -40836,9 +40911,18 @@ impl PgHandler {
     fn rewrite_rows(
         &self,
         table: &str,
+        f: impl FnMut(&mut Document) -> PgWireResult<()>,
+    ) -> PgWireResult<()> {
+        self.rewrite_docs(table, self.docs_to_rewrite(table)?, f)
+    }
+
+    /// [`Self::rewrite_rows`] over `docs`, the table's rows.
+    fn rewrite_docs(
+        &self,
+        table: &str,
+        docs: Vec<Document>,
         mut f: impl FnMut(&mut Document) -> PgWireResult<()>,
     ) -> PgWireResult<()> {
-        let docs = self.table_docs(table)?;
         if docs.is_empty() {
             return Ok(());
         }
@@ -40891,7 +40975,7 @@ impl PgHandler {
                 self.new_heap_relfilenodes(&p.name)?;
             }
         }
-        let mut docs = self.table_docs(table)?;
+        let mut docs = self.docs_to_rewrite(table)?;
         if docs.is_empty() {
             return Ok(());
         }
@@ -41075,7 +41159,7 @@ impl PgHandler {
         columns: &[String],
         deferrable: bool,
     ) -> PgWireResult<()> {
-        let docs = self.table_docs(table)?;
+        let docs = self.docs_to_index(table)?;
         // Each key column's field BEFORE it became the key -- in table-column
         // order, which a composite key's subdocument follows. A column this
         // same statement added is at its ordinary (non-key) field.
@@ -41107,6 +41191,9 @@ impl PgHandler {
         if deferrable {
             return Ok(());
         }
+        // One deleted since the snapshot is not in `docs`, and removing it
+        // below is the write conflict it should be.
+        self.refuse_unseen_rows(table, |_| Ok(true))?;
         // A key of one column is `_id` itself, but for a timestamp's, a
         // member with its microseconds (`Column::set_key_field`).
         let composite = old.len() > 1
@@ -41337,7 +41424,7 @@ impl PgHandler {
                 )
             })
             .collect();
-        let docs = self.table_docs(table)?;
+        let docs = self.docs_to_rewrite(table)?;
         let mut out = Vec::with_capacity(docs.len());
         for mut d in docs {
             // A composite key's columns come back as `_id.<column>` fields
@@ -63379,6 +63466,7 @@ impl PgHandler {
                         heap::without_dead_tuples(|| self.delete_partition_rows(&def))?;
                         continue;
                     }
+                    self.refuse_unseen_rows(table, |_| Ok(true))?;
                     heap::without_dead_tuples(|| {
                         self.storage.delete_matching(
                             self.db(),

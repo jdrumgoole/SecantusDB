@@ -22794,3 +22794,270 @@ def test_reindex_under_an_older_snapshot_keeps_rows_committed_since(home: Path) 
         assert b.execute("select id from z where n = 100").fetchall() == [(100,)]
         assert b.execute("select n from z where id = 100").fetchall() == [(100,)]
         assert b.execute("select id from z where n = 4").fetchall() == []
+
+
+_OLDER_SNAPSHOT_INDEXES = {
+    "plain": ("create index i on z (n)", "n = {}"),
+    "unique": ("create unique index i on z (n)", "n = {}"),
+    "expression": ("create index i on z ((n + 1))", "n + 1 = {} + 1"),
+    "unique expression": ("create unique index i on z ((n + 1))", "n + 1 = {} + 1"),
+    "partial": ("create index i on z (n) where n > 1", "n = {} and n > 1"),
+    "unique constraint": ("alter table z add constraint i unique (n)", "n = {}"),
+}
+
+
+@pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
+@pytest.mark.parametrize("kind", _OLDER_SNAPSHOT_INDEXES)
+def test_an_index_built_under_an_older_snapshot_holds_rows_committed_since(
+    home: Path, kind: str, isolation: str
+) -> None:
+    """PostgreSQL builds an index over every row of the table, not the ones
+    the block's snapshot sees; the block goes on reading its snapshot."""
+    ddl, where = _OLDER_SNAPSHOT_INDEXES[kind]
+
+    def ids(conn: psycopg.Connection, n: int) -> list[int]:
+        found = conn.execute(f"select id from z where {where.format(n)} order by id")
+        return [r[0] for r in found.fetchall()]
+
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table z (id int primary key, n int)")
+        a.execute("insert into z values (1, 10), (2, 20), (3, 30), (4, 40)")
+        a.execute(f"begin isolation level {isolation}")
+        a.execute("update z set n = 11 where id = 1")
+        b.execute("insert into z values (5, 50)")
+        b.execute("update z set n = 21 where id = 2")
+        b.execute("delete from z where id = 3")
+        a.execute(ddl)
+        a.execute("set enable_seqscan = off")
+        assert [ids(a, n) for n in (11, 20, 21, 30, 50)] == [[1], [2], [], [3], []]
+        a.execute("commit")
+        for conn in (a, b):
+            conn.execute("set enable_seqscan = off")
+            assert [ids(conn, n) for n in (10, 11, 20, 21, 30, 40, 50)] == [
+                [], [1], [], [2], [], [4], [5],
+            ]  # fmt: skip
+        if "unique" in kind:
+            for taken in (11, 21, 50):
+                with pytest.raises(psycopg.errors.UniqueViolation):
+                    b.execute("insert into z values (9, %s)", (taken,))
+        b.execute("insert into z values (6, 20)")
+        b.execute("update z set n = 51 where id = 5")
+        assert [ids(b, n) for n in (20, 50, 51)] == [[6], [], [5]]
+    with _Server(home) as server, server.connect() as a:
+        a.execute("set enable_seqscan = off")
+        assert [ids(a, n) for n in (11, 20, 21, 51)] == [[1], [6], [2], [5]]
+
+
+@pytest.mark.parametrize("kind", ["unique", "unique expression", "unique constraint"])
+def test_a_unique_index_is_refused_for_duplicates_committed_since_the_snapshot(
+    home: Path, kind: str
+) -> None:
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table z (id int primary key, n int)")
+        a.execute("insert into z values (1, 10)")
+        a.execute("begin isolation level repeatable read")
+        a.execute("select count(*) from z")
+        b.execute("insert into z values (2, 10)")
+        with pytest.raises(psycopg.errors.UniqueViolation) as e:
+            a.execute(_OLDER_SNAPSHOT_INDEXES[kind][0])
+        assert e.value.diag.message_primary == 'could not create unique index "i"'
+        key = "((n + 1))=(11)" if "expression" in kind else "(n)=(10)"
+        assert e.value.diag.message_detail == f"Key {key} is duplicated."
+        a.execute("rollback")
+
+
+def test_on_conflict_with_a_row_committed_since_the_snapshot_is_40001(home: Path) -> None:
+    """The block built the index itself, so it does not read through it, but
+    the row that holds the key is still one its snapshot does not see."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table z (id int primary key, n int)")
+        a.execute("begin isolation level repeatable read")
+        a.execute("select count(*) from z")
+        b.execute("insert into z values (1, 10)")
+        a.execute("create unique index i on z (n)")
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            a.execute("insert into z values (2, 10) on conflict (n) do nothing")
+        a.execute("rollback")
+
+
+def test_two_older_snapshots_indexing_one_table_do_not_wait_for_each_other(home: Path) -> None:
+    """The first holds the rows whose keys it wrote. PostgreSQL lets both
+    build; here the second is refused, and must not wait for ever."""
+    with (
+        _Server(home) as server,
+        server.connect() as a,
+        server.connect() as b,
+        server.connect() as c,
+    ):
+        a.autocommit = b.autocommit = c.autocommit = True
+        a.execute("create table z (id int primary key, n int)")
+        a.execute("insert into z values (1, 10)")
+        for conn in (a, b):
+            conn.execute("begin isolation level repeatable read")
+            conn.execute("select count(*) from z")
+        c.execute("insert into z values (2, 20)")
+        a.execute("create index i on z ((n + 1))")
+        b.execute("set statement_timeout = '20s'")
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            b.execute("create index j on z ((n + 2))")
+        b.execute("rollback")
+        a.execute("commit")
+        c.execute("set enable_seqscan = off")
+        assert c.execute("select id from z where n + 1 = 21").fetchall() == [(2,)]
+
+
+_OLDER_SNAPSHOT_REWRITES = {
+    "add primary key": "alter table z add primary key (id)",
+    "add two-column primary key": "alter table z add primary key (id, n)",
+    "drop primary key": "alter table k drop constraint k_pkey",
+    "add column with a default": "alter table z add column c int default 7",
+    "add serial column": "alter table z add column c serial",
+    "add generated column": "alter table z add column c int generated always as (n * 2) stored",
+    "change type": "alter table z alter column n type text",
+    "drop column": "alter table z drop column n",
+    "rename column": "alter table z rename column n to m",
+    "truncate": "truncate z",
+    "truncate partition": "truncate p1",
+    "detach partition": "alter table p detach partition p1",
+}
+
+
+@pytest.mark.parametrize("ddl", _OLDER_SNAPSHOT_REWRITES.values(), ids=_OLDER_SNAPSHOT_REWRITES)
+def test_a_rewrite_under_an_older_snapshot_never_leaves_a_row_behind(home: Path, ddl: str) -> None:
+    """A row committed since the block's snapshot used to keep its old shape:
+    no key value after ADD PRIMARY KEY, still there after TRUNCATE. The block
+    cannot write such a row, so it is 40001 and works when run again.
+    PostgreSQL succeeds the first time, by writing a new file."""
+    table = "k" if " k " in ddl else "p" if "p1" in ddl else "z"
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table z (id int, n int)")
+        a.execute("create table k (id int primary key, n int)")
+        a.execute("create table p (id int, n int) partition by range (id)")
+        a.execute("create table p1 partition of p for values from (0) to (100)")
+        for before in ("", f"insert into {table} values (1, 10)"):
+            if before:
+                a.execute(before)
+            a.execute("begin isolation level repeatable read")
+            a.execute(f"select count(*) from {table}")
+            b.execute(f"insert into {table} values (2, 20)")
+            with pytest.raises(psycopg.errors.SerializationFailure):
+                a.execute(ddl)
+            a.execute("rollback")
+            assert b.execute(f"select * from {table} where id = 2").fetchall() == [(2, 20)]
+            b.execute(f"delete from {table} where id = 2")
+        b.execute(f"insert into {table} values (2, 20)")
+        a.execute("begin isolation level repeatable read")
+        a.execute(ddl)
+        a.execute("commit")
+        left = [] if "p1" in ddl or "truncate" in ddl else [(1,), (2,)]
+        assert b.execute(f"select id from {table} order by id").fetchall() == left
+
+
+def test_truncate_of_a_partition_ignores_newer_rows_of_its_siblings(home: Path) -> None:
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table p (id int, n int) partition by range (id)")
+        a.execute("create table p1 partition of p for values from (0) to (100)")
+        a.execute("create table p2 partition of p for values from (100) to (200)")
+        a.execute("insert into p values (1, 1), (101, 1)")
+        a.execute("begin isolation level repeatable read")
+        a.execute("select count(*) from p")
+        b.execute("insert into p values (102, 2)")
+        a.execute("truncate p1")
+        a.execute("commit")
+        assert b.execute("select id from p order by id").fetchall() == [(101,), (102,)]
+
+
+@pytest.mark.parametrize(
+    ("ddl", "row", "error", "message"),
+    [
+        (
+            "alter table z add primary key (id)",
+            "(1, 20)",
+            psycopg.errors.UniqueViolation,
+            'could not create unique index "z_pkey"',
+        ),
+        (
+            "alter table z add primary key (id)",
+            "(null, 20)",
+            psycopg.errors.NotNullViolation,
+            'column "id" of relation "z" contains null values',
+        ),
+        (
+            "alter table z alter n set not null",
+            "(2, null)",
+            psycopg.errors.NotNullViolation,
+            'column "n" of relation "z" contains null values',
+        ),
+        (
+            "alter table z add constraint c check (n < 50)",
+            "(2, 99)",
+            psycopg.errors.CheckViolation,
+            'check constraint "c" of relation "z" is violated by some row',
+        ),
+        (
+            "alter table z add constraint f foreign key (n) references r (id)",
+            "(2, 99)",
+            psycopg.errors.ForeignKeyViolation,
+            'insert or update on table "z" violates foreign key constraint "f"',
+        ),
+        (
+            "alter table z add column c int not null",
+            "(2, 20)",
+            psycopg.errors.NotNullViolation,
+            'column "c" of relation "z" contains null values',
+        ),
+    ],
+)
+def test_a_new_constraint_is_checked_on_rows_committed_since_the_snapshot(
+    home: Path, ddl: str, row: str, error: type[Exception], message: str
+) -> None:
+    """The errors and messages are PostgreSQL 16's."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table r (id int primary key)")
+        a.execute("insert into r values (10), (20)")
+        a.execute("create table z (id int, n int)")
+        if "column c" not in ddl:
+            a.execute("insert into z values (1, 10)")
+        a.execute("begin isolation level repeatable read")
+        a.execute("select count(*) from z")
+        b.execute(f"insert into z values {row}")
+        with pytest.raises(error) as e:
+            a.execute(ddl)
+        assert e.value.diag.message_primary == message
+        a.execute("rollback")
+
+
+def test_a_new_constraint_ignores_rows_fixed_since_the_snapshot(home: Path) -> None:
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table z (id int, n int)")
+        a.execute("insert into z values (1, null), (2, null), (3, 30)")
+        a.execute("begin isolation level repeatable read")
+        a.execute("select count(*) from z")
+        b.execute("update z set n = 10 where id = 1")
+        b.execute("delete from z where id = 2")
+        a.execute("alter table z alter n set not null")
+        a.execute("commit")
+        with pytest.raises(psycopg.errors.NotNullViolation):
+            b.execute("insert into z values (4, null)")
+
+
+def test_add_column_without_a_default_takes_rows_committed_since_the_snapshot(home: Path) -> None:
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table z (id int)")
+        a.execute("insert into z values (1)")
+        a.execute("begin isolation level repeatable read")
+        a.execute("select count(*) from z")
+        b.execute("insert into z values (2)")
+        a.execute("alter table z add column c int")
+        a.execute("commit")
+        assert b.execute("select id, c from z order by id").fetchall() == [(1, None), (2, None)]
+        b.execute("update z set c = 5 where id = 2")
+        assert b.execute("select id from z where c = 5").fetchall() == [(2,)]

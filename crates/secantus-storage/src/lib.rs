@@ -76,6 +76,7 @@ pub mod first_rows;
 mod index_build;
 mod ixkeys;
 mod key_upgrade;
+pub mod latest_rows;
 mod lockfile;
 mod partial_cover;
 pub use lockfile::LockFileRecord;
@@ -449,6 +450,9 @@ pub struct UserTransactionHandle {
     /// of its planner writes: no other transaction, and no other state of
     /// this one's, ever has the same (see `Storage::txn_planner_stamp`).
     planner_stamp: u64,
+    /// The `(db, collection, index)`es it built over rows its snapshot does
+    /// not see, which it does not read through ([`latest_rows`]).
+    indexes_past_snapshot: BTreeSet<(String, String, String)>,
     /// Collections created inside the transaction are held here, not
     /// written to the registry, until it commits (`set_defer_collection_creates`):
     /// `(db, collection) -> options blob`. Only the transaction itself reads
@@ -14314,6 +14318,7 @@ impl Storage {
             planner_colls: BTreeSet::new(),
             planner_reset: false,
             planner_stamp: PLANNER_STAMPS.fetch_add(1, Ordering::Relaxed) + 1,
+            indexes_past_snapshot: BTreeSet::new(),
             defer_creates: false,
             deferred_creates: BTreeMap::new(),
             deferred_placements: BTreeMap::new(),
@@ -18913,6 +18918,9 @@ impl Storage {
         let Some(plan) = self.plan_index(session, db, coll, name, key_spec, options)? else {
             return Ok(false);
         };
+        if self.latest_rows_on(session, db, coll)?.is_some() {
+            latest_rows::note_index_past_snapshot(db, coll, name);
+        }
         let ident = make_index_table(
             self,
             session,
@@ -18999,7 +19007,7 @@ impl Storage {
             None
         };
         self.plan_index_entries(
-            session,
+            &|| self.rows_to_index(session, db, coll),
             db,
             coll,
             name,
@@ -19121,7 +19129,7 @@ impl Storage {
     #[allow(clippy::too_many_arguments)]
     fn plan_index_entries(
         &self,
-        session: &Session,
+        scan: &dyn Fn() -> Result<Vec<ScannedDoc>>,
         db: &str,
         coll: &str,
         name: &str,
@@ -19145,7 +19153,7 @@ impl Storage {
             let shape =
                 KeyShape::new(key_spec, None, build_order).version(ixkeys::key_version(options));
             let mut flat_paths: Vec<Vec<String>> = vec![Vec::new(); key_spec.len()];
-            let rows = self.scan_docs(session, db, coll)?;
+            let rows = scan()?;
             for (scanned, (rid, blob)) in rows.into_iter().enumerate() {
                 // The scan itself polls, but building the entries is per-document
                 // work of its own (decode + sort-key encode), so a large
@@ -19197,7 +19205,7 @@ impl Storage {
                 KeyShape::new(key_spec, None, build_order).version(ixkeys::key_version(options));
             let mut multikey = false;
             let mut sphere_paths: Vec<Vec<String>> = vec![Vec::new(); key_spec.len()];
-            let rows = self.scan_docs(session, db, coll)?;
+            let rows = scan()?;
             for (scanned, (rid, blob)) in rows.into_iter().enumerate() {
                 // The scan itself polls, but building the entries is per-document
                 // work of its own (decode + sort-key encode), so a large
@@ -19262,8 +19270,7 @@ impl Storage {
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
             let shape = KeyShape::new(key_spec, key_coll.clone(), build_order)
                 .version(ixkeys::key_version(options));
-            for (scanned, (rid, blob)) in self.scan_docs(session, db, coll)?.into_iter().enumerate()
-            {
+            for (scanned, (rid, blob)) in scan()?.into_iter().enumerate() {
                 // The scan itself polls, but building the entries is per-document
                 // work of its own (decode + sort-key encode), so a large
                 // collection can outlive its budget here even after the read
@@ -20237,9 +20244,10 @@ impl Storage {
         coll: &str,
     ) -> Result<Vec<(String, Document, Document)>> {
         let mut indexes = self.iter_indexes(session, db, coll)?;
-        indexes.retain(|(_, _, opts)| {
+        indexes.retain(|(name, _, opts)| {
             !opts.get_bool("hidden").unwrap_or(false)
                 && index_ready(opts)
+                && latest_rows::index_within_snapshot(db, coll, name)
                 && index_serves_this_thread(opts)
         });
         Ok(indexes)
@@ -20269,6 +20277,7 @@ impl Storage {
         let order = order::bindata_order();
         descs.retain(|d| {
             !d.hidden
+                && latest_rows::index_within_snapshot(db, coll, &d.name)
                 && query_reads_keys_of(d.collation.as_ref(), d.collation_keyed)
                 // Whether a query implies a partial filter is decided by plain
                 // value order, which is not a collation's.
@@ -24364,7 +24373,7 @@ impl Storage {
         id_idx.insert("name", ID_INDEX_NAME.to_string());
         let mut out = vec![(id_idx, vec![Vec::new()])];
         for (name, key_spec, opts) in self.iter_indexes(&session, db, coll)? {
-            if !index_ready(&opts) {
+            if !index_ready(&opts) || !latest_rows::index_within_snapshot(db, coll, &name) {
                 continue;
             }
             let paths = if opts.get_bool("multikey").unwrap_or(false) {

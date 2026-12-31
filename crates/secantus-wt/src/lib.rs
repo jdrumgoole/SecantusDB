@@ -578,13 +578,26 @@ impl Connection {
     /// Open a new session (thread-affine — open one per thread). Inside a
     /// [`TransactionScope`] it never waits for room in the cache.
     pub fn open_session(&self) -> Result<Session> {
+        self.open_session_with(false)
+    }
+
+    /// [`Self::open_session`] at `read-uncommitted`: outside a transaction,
+    /// its cursors read the newest version of every key, whichever
+    /// transaction wrote it, one still running included. For reading alone,
+    /// while the caller keeps other writers off what it reads.
+    pub fn open_uncommitted_session(&self) -> Result<Session> {
+        self.open_session_with(true)
+    }
+
+    fn open_session_with(&self, uncommitted: bool) -> Result<Session> {
         let open = unsafe { (*self.ptr).open_session }.unwrap();
         let mut sptr: *mut sys::WT_SESSION = ptr::null_mut();
         let ignores_cache = in_transaction_scope();
-        let config = if ignores_cache {
-            c"ignore_cache_size=true".as_ptr()
-        } else {
-            ptr::null()
+        let config = match (ignores_cache, uncommitted) {
+            (true, true) => c"ignore_cache_size=true,isolation=read-uncommitted".as_ptr(),
+            (true, false) => c"ignore_cache_size=true".as_ptr(),
+            (false, true) => c"isolation=read-uncommitted".as_ptr(),
+            (false, false) => ptr::null(),
         };
         check(unsafe { open(self.ptr, ptr::null_mut(), config, &mut sptr) })?;
         Ok(Session {

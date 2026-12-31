@@ -308,6 +308,11 @@ impl Storage {
     pub fn correct_index(&self, db: &str, coll: &str, name: &str) -> Result<u64> {
         /// The most entries one transaction outside a user's writes.
         const CHUNK: usize = 1000;
+        // One this transaction built over rows its snapshot does not see has
+        // entries no document of the snapshot gives it, and is as built.
+        if !latest_rows::index_within_snapshot(db, coll, name) {
+            return Ok(0);
+        }
         let _planner = PlannerScope::new();
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let ns_lock = self.coll_lock(db, coll);
@@ -382,7 +387,7 @@ impl Storage {
             let order = index_bindata_order(&options);
             let mut stored = options.clone();
             self.plan_index_entries(
-                session,
+                &|| self.scan_docs(session, db, coll),
                 db,
                 coll,
                 name,
