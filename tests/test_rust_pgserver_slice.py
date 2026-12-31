@@ -23870,3 +23870,56 @@ def test_a_statement_that_waited_while_very_many_rows_changed(home: Path) -> Non
         assert _while_held(a, b, holds, "update rc_w set n = n + 10 where n < 100") == 2
         rows = b.execute("select id, n from rc_w where id < 11 or n > 10 order by id").fetchall()
         assert rows == [(1, 15), (2, 12), (3, 5)]
+
+
+def test_pg_tables_and_pg_matviews_are_views_over_pg_class(home: Path) -> None:
+    """`pg_tables` named the session's user as every table's owner, listed
+    materialized views, said no table had a rule, trigger or row security, and
+    knew ten system tables; `pg_matviews.hasindexes` was always false.
+    PostgreSQL 15.20's answers.
+    """
+    with _Server(home) as server, server.connect(autocommit=True) as conn:
+        for sql in (
+            "create role app",
+            "create schema s",
+            "create table a (i int primary key)",
+            "create table fk (i int references a)",
+            "create table a2 (i int)",
+            "create index on a2 (i)",
+            "create table p (i int) partition by range (i)",
+            "create table s.b (i int)",
+            "alter table s.b owner to app",
+            "alter table a2 enable row level security",
+            "create rule r as on insert to s.b do nothing",
+            "create view v as select 1 as x",
+            "create materialized view m as select i from a",
+            "create index on m (i)",
+            "create materialized view s.m2 as select 2 as y",
+        ):
+            conn.execute(sql)
+        mine = conn.info.user
+        flags = "hasindexes, hasrules, hastriggers, rowsecurity"
+        rows = conn.execute(
+            f"select schemaname, tablename, tableowner, tablespace, {flags} from pg_tables"
+            " where schemaname in ('public', 's') order by 1, 2"
+        ).fetchall()
+        assert rows == [
+            ("public", "a", mine, None, True, False, True, False),
+            ("public", "a2", mine, None, True, False, False, True),
+            ("public", "fk", mine, None, False, False, True, False),
+            ("public", "p", mine, None, False, False, False, False),
+            ("s", "b", "app", None, False, True, False, False),
+        ]
+        rows = conn.execute(
+            "select schemaname, matviewname, matviewowner, hasindexes from pg_matviews order by 2"
+        ).fetchall()
+        assert rows == [("public", "m", mine, True), ("s", "m2", mine, False)]
+        rows = conn.execute("select relname, relhasrules from pg_class where relkind = 'm'")
+        assert sorted(rows) == [("m", True), ("m2", True)]
+        rows = conn.execute(
+            "select schemaname, count(*) from pg_tables"
+            " where schemaname in ('pg_catalog', 'information_schema') group by 1 order by 1"
+        ).fetchall()
+        assert rows == [("information_schema", 4), ("pg_catalog", 64)]
+        shared = "select tablespace from pg_tables where tablename = 'pg_authid'"
+        assert conn.execute(shared).fetchone() == ("pg_global",)
