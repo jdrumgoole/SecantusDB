@@ -25422,6 +25422,10 @@ impl Storage {
                     idx += consumed;
                     matched += m;
                     modified += w;
+                    // What follows a chunk, the last one's end of scan
+                    // included, is a later `work()` call: the executor may
+                    // yield before it, and is interrupted there.
+                    deadline::yield_point().map_err(|_| StorageError::MaxTimeExpired)?;
                 }
                 Ok(())
             };
@@ -25602,6 +25606,12 @@ impl Storage {
         for (recordid, scanned) in rids {
             let recordid = recordid.clone();
             if modified >= WRITE_CHUNK_MAX_DOCS || chunk_bytes >= WRITE_CHUNK_MAX_BYTES {
+                break;
+            }
+            // mongod's executor yields before the `work()` call that follows
+            // once its period has passed: a write that waited, for the cache
+            // or a lock, is followed by a yield, not by the rest of the chunk.
+            if modified > 0 && deadline::yield_due() {
                 break;
             }
             consumed += 1;

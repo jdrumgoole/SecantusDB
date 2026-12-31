@@ -5200,7 +5200,15 @@ fn apply_storage_stage(
                     storage,
                     collation,
                     bypass_validation,
-                );
+                )
+                .map_err(|mut e| {
+                    // Interrupted in a write, it is the aggregate that was:
+                    // the statement's own wrapper is not reported.
+                    if e.code == secantus_core::deadline::MaxTimeMsExpired::CODE {
+                        e.errmsg = secantus_core::deadline::MaxTimeMsExpired::MESSAGE.to_string();
+                    }
+                    e
+                });
             }
             apply_out(spec, docs, db, storage, bypass_validation).map_err(|mut e| {
                 if matches!(
@@ -7755,11 +7763,20 @@ fn apply_out(
     // document or index build it refuses (a duplicate `_id`, a unique index
     // the output breaks) leaves the target as it was. It used to be dropped
     // first, and a failed `$out` destroyed what it was meant to replace.
+    // mongod's stage checks for interrupt between its steps, so one whose
+    // time ran out in a write (it waited for the cache, say) leaves the
+    // target as it was.
+    let interrupted = || {
+        use secantus_core::deadline::MaxTimeMsExpired as E;
+        secantus_core::deadline::poll_now()
+            .map_err(|_| CommandError::new(E::CODE, E::CODE_NAME, E::MESSAGE))
+    };
     let tmp = format!("tmp.agg_out.{}", bson::oid::ObjectId::new().to_hex());
     let build = (|| {
         storage
             .create_collection_with_options(&out_db, &tmp, &options)
             .map_err(command_error)?;
+        interrupted()?;
         let time_series = options.contains_key("timeseries");
         if time_series {
             crate::ts_store::create_buckets(storage, &out_db, &tmp)?;
@@ -7790,7 +7807,7 @@ fn apply_out(
                 .finish_time_series_create(&out_db, &tmp)
                 .map_err(command_error)?;
         }
-        Ok(())
+        interrupted()
     })();
     let time_series = options.contains_key("timeseries");
     if let Err(e) = build {
