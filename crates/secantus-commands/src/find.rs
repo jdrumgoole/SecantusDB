@@ -764,6 +764,9 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if let (None, Some(Bson::Document(sort))) = (&natural_hint, doc.get("sort")) {
         argtypes::require_sort_spec(sort)?;
     }
+    if !crate::explain::order::is_uncounted() {
+        crate::operator_counters::filter(&doc_field(doc, "filter"));
+    }
     // A view: translate the find into the equivalent aggregate over the base
     // collection (the find options become pipeline stages after the view's own
     // pipeline) and delegate — the aggregate handler resolves the view. `find` and

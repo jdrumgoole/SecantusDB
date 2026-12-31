@@ -325,6 +325,7 @@ impl Disk for Store<'_> {
                 storage, db, coll, ..
             } = self.target;
             crate::explain::order::note_index_use(*storage, db, coll, vec![index]);
+            crate::operator_counters::bucket_search(meta.is_some());
         }
         let time = &self.target.layout.time;
         let meta = match meta {

@@ -67,11 +67,13 @@ mod doc_size;
 mod explain;
 mod generic;
 mod hybrid;
+mod index_build_counts;
 mod index_build_locker;
 mod index_builds;
 mod index_bytes;
 mod index_filters;
 pub mod names;
+mod operator_counters;
 pub mod seed_model;
 mod snapshot;
 #[cfg(any(target_os = "linux", test))]

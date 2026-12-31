@@ -6119,6 +6119,39 @@ pub(crate) fn parse_ahead(
     }
 }
 
+/// `metrics.operatorCounters` counts what an explained command mentions, as
+/// when it runs.
+fn count_operators(storage: &dyn crate::Storage, db: &str, inner: &Document, shape: &Shape) {
+    use crate::operator_counters as counters;
+    let statement = |list: &str| inner.get_array(list).ok()?.first()?.as_document();
+    let plain = |s: &Document| !s.contains_key("hint") && !s.contains_key("collation");
+    if let Some(s) = statement("updates") {
+        return counters::write(&shape.filter, s.get("u"), plain(s));
+    }
+    if let Some(s) = statement("deletes") {
+        return counters::write(&shape.filter, None, plain(s));
+    }
+    if matches!(shape.kind, Kind::Update { .. } | Kind::Delete { .. }) {
+        return counters::write(&shape.filter, inner.get("update"), plain(inner));
+    }
+    let find = matches!(shape.kind, Kind::Find);
+    if find {
+        counters::filter(&shape.filter);
+    }
+    if crate::views::is_view(storage, db, &shape.coll) {
+        let mut own = shape::find_as_pipeline(shape);
+        own.extend(view_tail(&shape.kind));
+        let own: Vec<Bson> = own.into_iter().map(Bson::Document).collect();
+        counters::aggregation(Some(storage), db, Some(&shape.coll), &own);
+    } else if find && crate::ts_store::layout_of(storage, db, &shape.coll).is_some() {
+        let own: Vec<Bson> = shape::find_as_pipeline(shape)
+            .into_iter()
+            .map(Bson::Document)
+            .collect();
+        counters::aggregation(Some(storage), db, Some(&shape.coll), &own);
+    }
+}
+
 fn explains_an_explain(doc: &Document) -> bool {
     doc.get_document("explain")
         .ok()
@@ -6349,6 +6382,7 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             return Err(refused);
         }
     }
+    count_operators(storage, &db, &inner, &shape);
     let request = if crate::views::is_view(storage, &db, &shape.coll) {
         // A view's read is an aggregation whose leading `$match` holds the
         // filter, where a near operator cannot sort: refused as the
@@ -6538,6 +6572,13 @@ fn aggregate(
             }
         }
     }
+    let written: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
+    crate::operator_counters::aggregation(
+        ctx.storage().ok(),
+        &ctx.db_name,
+        target_coll.as_deref(),
+        &written,
+    );
     let db = ctx.db_name.clone();
     if inline {
         echo = inner.clone();
