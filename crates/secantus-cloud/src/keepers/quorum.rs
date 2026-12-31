@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar};
 
-use super::wire::{Ballot, Extent, Reply, Request, Segment};
+use super::wire::{Ballot, Extent, Reply, Request, Segment, StoreId, NO_STORE};
 
 /// How often a volume must be found with nothing waiting before the keepers
 /// are told to forget it.
@@ -22,6 +22,9 @@ struct Link {
     up: bool,
     /// It has promised on this connection.
     ready: bool,
+    /// It was asked for segments and took long. Until it says something
+    /// another that has the same is asked first.
+    slow: bool,
 }
 
 /// What one keeper has of one volume.
@@ -61,6 +64,11 @@ impl Tail {
     /// The number of the first segment that waits, or would.
     pub fn first(&self) -> u64 {
         self.base + 1
+    }
+
+    /// Up to where the store is known to have the volume, at least.
+    pub fn stored(&self) -> u64 {
+        self.base
     }
 
     /// Where the store's copy ends, once that has been looked up.
@@ -136,6 +144,12 @@ pub enum Propose {
 
 pub struct Quorum {
     ballot: Ballot,
+    store: StoreId,
+    /// What a keeper holds of a round before this is from before the log was
+    /// last on these keepers. The store had everything then.
+    from: u64,
+    /// How many keepers hold the log.
+    keepers: usize,
     need: usize,
     links: Vec<Link>,
     tails: HashMap<String, Tail>,
@@ -155,6 +169,9 @@ impl Quorum {
     pub fn new(ballot: Ballot, links: usize, keepers: usize) -> Quorum {
         Quorum {
             ballot,
+            store: NO_STORE,
+            from: 0,
+            keepers,
             need: keepers / 2 + 1,
             links: (0..links).map(|_| Link::default()).collect(),
             tails: HashMap::new(),
@@ -164,6 +181,15 @@ impl Quorum {
             out: Vec::new(),
             refused: None,
             bytes: 0,
+        }
+    }
+
+    /// The log is that of `store`, and on these keepers since round `from`.
+    pub fn of(self, store: StoreId, from: u64) -> Quorum {
+        Quorum {
+            store,
+            from,
+            ..self
         }
     }
 
@@ -256,8 +282,9 @@ impl Quorum {
         link.epoch += 1;
         link.up = true;
         link.ready = false;
-        let ballot = self.ballot;
-        self.out.push((keeper, Request::Promise { ballot }));
+        link.slow = false;
+        let (ballot, store) = (self.ballot, self.store);
+        self.out.push((keeper, Request::Promise { ballot, store }));
         self.links[keeper].epoch
     }
 
@@ -276,12 +303,17 @@ impl Quorum {
         if self.links[keeper].epoch != epoch || !self.links[keeper].up {
             return;
         }
+        self.links[keeper].slow = false;
         match reply {
-            Reply::Seen { .. } => {}
-            Reply::Refused { ballot } => {
+            // One that nobody writes to learns from this that another has
+            // taken over: until it does it answers from what was.
+            Reply::Seen { ballot, .. } if ballot <= self.ballot => {}
+            Reply::Seen { ballot, .. } | Reply::Refused { ballot } => {
                 self.refused = self.refused.max(Some(ballot));
                 self.all_changed();
             }
+            // It does not count.
+            Reply::Other { .. } => {}
             Reply::Promised { volumes } => self.promised(keeper, volumes),
             Reply::Fetched { volume, held } => {
                 if self.fetching.remove(&volume).is_some() {
@@ -345,6 +377,16 @@ impl Quorum {
                         held: Some((e.base, e.end)),
                         ..At::default()
                     };
+                    // It was away as the store took what it still has.
+                    if e.base < tail.base {
+                        let (volume, upto) = (volume.clone(), tail.base);
+                        let trim = Request::Trim {
+                            ballot,
+                            volume,
+                            upto,
+                        };
+                        self.out.push((keeper, trim));
+                    }
                 }
                 // It forgot, as it was told to.
                 None if at.absent => at.sent = Some(tail.base),
@@ -446,12 +488,22 @@ impl Quorum {
         // The highest log among a majority's. Of two that are the same, the one
         // that goes back further.
         let held = self.found.get(volume).into_iter().flatten();
+        let held = held.filter(|(_, e)| e.ballot.round >= self.from);
+        // Up to where a keeper gave up what it had, because the store has it.
+        let base = held.clone().map(|(_, e)| e.base).max().unwrap_or(0);
         let best = held
             .filter(|(keeper, _)| self.links[*keeper].ready)
-            .max_by_key(|(_, e)| (e.ballot, e.end, std::cmp::Reverse(e.base)))
+            .max_by_key(|(keeper, e)| {
+                let quick = !self.links[*keeper].slow;
+                (e.ballot, e.end, std::cmp::Reverse(e.base), quick)
+            })
             .copied();
         let Some((keeper, best)) = best.filter(|(_, e)| e.end > e.base) else {
-            self.begin(volume, stored.unwrap_or(0), stored.is_some(), [].into());
+            if let Some(stored) = stored.filter(|stored| *stored < base) {
+                return Settle::Lost { stored, base };
+            }
+            let known = stored.is_some();
+            self.begin(volume, stored.unwrap_or(base), known, [].into());
             return Settle::Wait;
         };
         let Some(stored) = stored else {
@@ -487,6 +539,14 @@ impl Quorum {
         Settle::Wait
     }
 
+    /// Whoever was asked for a volume's segments takes long: ask another, if
+    /// another has them.
+    pub fn pass_over(&mut self, volume: &str) {
+        if let Some(keeper) = self.fetching.remove(volume) {
+            self.links[keeper].slow = true;
+        }
+    }
+
     /// A volume that has only just been made, and begins after segment `base`:
     /// no keeper has heard of it.
     pub fn made(&mut self, volume: &str, base: u64) {
@@ -509,13 +569,18 @@ impl Quorum {
         self.tails.insert(volume.to_owned(), tail);
     }
 
-    /// The store's copy of a settled volume ends at `stored`.
-    pub fn learned(&mut self, volume: &str, stored: u64) {
-        if let Some(tail) = self.tails.get_mut(volume).filter(|t| !t.known) {
-            tail.known = true;
-            tail.base = stored;
-            tail.changed.notify_all();
+    /// The store's copy of a settled volume ends at `stored`. Returns up to
+    /// where it is known to have been, if that is further: then this was looked
+    /// up before that, or the store has lost something.
+    pub fn learned(&mut self, volume: &str, stored: u64) -> Option<u64> {
+        let tail = self.tails.get_mut(volume).filter(|t| !t.known)?;
+        if stored < tail.base {
+            return Some(tail.base);
         }
+        tail.known = true;
+        tail.base = stored;
+        tail.changed.notify_all();
+        None
     }
 
     /// Where the store's copy ends is no longer known.
@@ -617,8 +682,12 @@ impl Quorum {
 
     /// Called every second or so: tell the keepers to forget volumes of which
     /// nothing has waited for a while. All of them must have nothing first,
-    /// or one that was away would later be the only one to have something.
+    /// or one that was away would later be the only one to have something. One
+    /// there is no link to, as while the keepers change, may have something.
     pub fn forget_idle(&mut self) {
+        if self.links.len() < self.keepers {
+            return;
+        }
         let ballot = self.ballot;
         for (volume, tail) in &mut self.tails {
             if !tail.segments.is_empty() || !tail.settled {

@@ -6,6 +6,7 @@
 //! databases/<id>   the record, as JSON
 //! <volume>/...     the volume
 //! log/<place>      a gateway with log keepers served this store (`keepers`)
+//! log/store        which store this is, to its log keepers
 //! ```
 
 use std::path::Path;
@@ -99,9 +100,9 @@ impl Volumes {
         })
     }
 
-    /// The same store as this gateway is to write it, which has claimed it:
-    /// with log keepers, or without. A gateway with them may have left writes
-    /// there that one without would not see.
+    /// The same store as this gateway is to write it: with log keepers, or
+    /// without. A gateway with them may have left writes there that one without
+    /// would not see.
     pub async fn ready(mut self, log: Option<log_store::Settings>) -> Result<Volumes> {
         let store = self.store.clone();
         let runtime = tokio::runtime::Handle::current();

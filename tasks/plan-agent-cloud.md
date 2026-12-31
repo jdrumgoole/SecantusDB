@@ -217,7 +217,9 @@ store differs from before, but for one listing at the start.
 **Terms.** `N` keepers, each with an identity drawn when its disk was first
 used; `M`, a majority of them. A *ballot* is `(round, random id)`, ordered; one
 gateway process has one, and every request carries it. A keeper keeps on disk
-the highest ballot it has seen (its *promise*) and refuses any lower. For one
+the highest ballot it has seen (its *promise*) and refuses any lower. It has the
+log of one *store*, known by an id that is drawn into `log/store` before any
+keeper hears of it; the first promise says which. For one
 volume it keeps `(ballot, base, the segments base+1..end)`: everything up to
 `base` is in the store. This is Viewstamped Replication with the gateway as the
 only proposer (Neon's safekeepers and Raft choose the same way): the log of the
@@ -225,7 +227,8 @@ highest `(ballot, end)` in any majority holds every segment that was acknowledge
 
 | request | what a keeper does, after refusing a lower ballot |
 | --- | --- |
-| `promise` | takes the ballot, answers `(ballot, base, end)` of every volume it holds |
+| `look` | answers the highest ballot it has seen, and whose log it has. Whoever has a lower one learns from this that it was replaced |
+| `promise` | takes the ballot, answers `(ballot, base, end)` of every volume it holds. From a gateway of another store it takes nothing, and says whose log it has |
 | `fetch v` | its segments of `v` |
 | `start v, base, segments` | replaces what it has of `v`, in one record, whole or not at all. At its own ballot one that ends no later than what is there changes nothing |
 | `append v, base, n` | takes `n` if it has `v` at this ballot and ends at `n-1`, or if nothing it lacks is above `base`; else says so, and is sent a `start` |
@@ -241,7 +244,8 @@ only if it has all before it that the store has not.
 **A new gateway**, before it serves:
 
 1. reads the newest `log/<place>` of the store, which names the `N`;
-2. takes a round above every one the keepers have seen and gets `M` promises.
+2. takes a round above every one the keepers have seen, and above the `from`
+   that object names, and gets `M` promises.
    From here the gateway before it can commit nothing: any `M` has one that
    refuses it;
 3. creates `log/<place+1>`, conditionally. If somebody has, it begins anew.
@@ -252,7 +256,10 @@ something are one chain, each with a majority that refuses those before it.
 **Other keepers** (a disk was lost; five instead of three): with `M` of the
 old ones, after step 3, everything goes to the store; then it creates
 `log/<place+2>` naming the new ones, all of which must answer, and gets `M`
-promises of theirs. A majority of the old and one of the new need have no keeper
+promises of theirs. That object also says *from* which round the log is on them,
+the round of this gateway: a keeper may have been one of this store's before, been
+left out while it was away, and still have a segment nobody acknowledged. What a
+keeper holds of a round before `from` does not count. A majority of the old and one of the new need have no keeper
 in common; the chain is what lets only one gateway do this.
 
 What the promises listed are the only volumes that may have segments the store
@@ -272,7 +279,9 @@ lengths, so every one of them is still a moment to branch at. The first name at 
 after `n` therefore holds `n`. Two gateways may upload the same segments, joined differently; what
 they hold is the same, because it was committed. Then `trim`; and `forget` once all
 `N` have trimmed, never sooner, so that "not held" and an old log cannot be found
-side by side.
+side by side. While the keepers change the gateway has a link to some of the old
+ones only, and nothing is forgotten. A keeper that was away as the others trimmed
+is told when it is back.
 
 **What waits for the upload, and what does not.** An index is put in the store after the
 segments it covers, so what the store has of a volume can always be opened by
@@ -291,7 +300,7 @@ whoever sees segment `n` can tell whether it is the marked one or the other
 gateway was quicker, and all who look are told the same; only after such a segment
 do the keepers take any. `seg/z<place>d` says so for good, and a new volume gets it
 as it is made. A gateway does not read a volume marked by one after it. One that
-stops with everything uploaded adds `log/<place>-drained`. Without that after the
+stops with everything uploaded adds `log/<place>-drained`, which says so. Without that after the
 newest `log/`, a gateway started without the option refuses; with it, marks up to
 that place mean nothing any more.
 
@@ -303,7 +312,10 @@ that place mean nothing any more.
 | the gateway, or its host | 1-3, then each volume as it is asked for |
 | a gateway believed dead goes on | refused by one of any `M`: it answers nothing more and stops; what it still uploads was committed |
 | one keeper of three | nothing waits. Back, it answers `promise` with what it has and is started where it is behind |
-| a torn tail | the last file is cut at the first record that is not whole. Each record says how much of the file was synced before it; one damaged below that is not a torn tail, and the keeper refuses to start |
+| a torn tail | the last file is cut at the first record that is not whole. A record begins with, and is checksummed with, the keeper's identity, which nobody who chooses what is in a segment knows. Each says how much of the file was synced before it; one damaged below that is not a torn tail, and the keeper refuses to start |
+| a keeper's sync fails | it stops. When it starts again it writes the last file's bytes anew before it syncs: the system may hold bytes that never got to the disk and say that they did |
+| a keeper hangs with what a volume needs | another that has the same is asked after 2 s |
+| connections that prove nothing | 64 at most; one more ends the oldest |
 | a keeper's disk is replaced | it has another identity and does not count. The next start of the gateway takes it in, as above |
 | no majority | a commit waits, and fails after 30 s as when the store takes no writes. Nothing is answered on fewer |
 | the store takes no writes | commits go on until 32 MB of one volume or 512 MB in all wait for it, and then wait and fail likewise |

@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio_rustls::rustls;
 use tokio_rustls::TlsConnector;
 
-use super::wire::{damaged, head, whole, Ballot, KeeperId, Reply, Request, HEAD};
+use super::wire::{damaged, head, whole, Ballot, KeeperId, Reply, Request, StoreId, HEAD};
 
 const MAGIC: &[u8; 8] = b"SVLOGK\x01\n";
 /// The shortest token taken: whoever sees a handshake can try others against
@@ -38,8 +38,9 @@ pub(super) const GREETING: Duration = Duration::from_secs(5);
 const SILENT: Duration = Duration::from_secs(20);
 /// Between tries to connect, at first and at most.
 const AGAIN: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
-/// What may wait to be sent to one keeper. It gets the rest when it has caught
-/// up.
+/// What may wait to be sent to one keeper beyond what waits for the store: that
+/// is in memory whether it waits here or not. Past this the keeper starts
+/// again, on what waits by then.
 const QUEUE: usize = 128 << 20;
 
 pub(super) trait Pipe: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -213,14 +214,14 @@ impl Address {
             .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
     }
 
-    /// Who is there, and the highest ballot it has seen.
-    pub async fn look(&self) -> io::Result<(KeeperId, Ballot)> {
+    /// Who is there, the highest ballot it has seen, and whose log it has.
+    pub async fn look(&self) -> io::Result<(KeeperId, Ballot, StoreId)> {
         let (id, mut stream) = self.connect().await?;
         stream.write_all(&Request::Look.encode()).await?;
         stream.flush().await?;
         let answer = tokio::time::timeout(GREETING, receive(&mut stream)).await;
         match Reply::decode(&answer.map_err(|_| io::ErrorKind::TimedOut)??)? {
-            Reply::Seen { ballot } => Ok((id, ballot)),
+            Reply::Seen { ballot, store } => Ok((id, ballot, store)),
             _ => Err(damaged("another question's answer")),
         }
     }
@@ -235,9 +236,11 @@ pub struct Outbox {
 }
 
 impl Outbox {
-    pub fn send(&self, request: Request) {
+    /// `waits`: how many bytes wait for the store, of all volumes.
+    pub fn send(&self, request: Request, waits: usize) {
         let size = request.size();
-        if self.bytes.fetch_add(size, Ordering::Relaxed) + size > QUEUE {
+        let queued = self.bytes.fetch_add(size, Ordering::Relaxed) + size;
+        if size > 0 && queued > QUEUE + waits {
             self.full.notify_one();
             return;
         }
@@ -379,7 +382,7 @@ async fn converse(
             }
             before = now;
             // One nothing is asked of may have gone without a word.
-            out.send(Request::Look);
+            out.send(Request::Look, 0);
         }
     };
     let ended = tokio::select! {

@@ -1,25 +1,30 @@
 //! A keeper on the network: `secantusd-cloud keeper`.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 
 use super::disk::Disk;
 use super::link::{greeted, receive, Pipe, Token, GREETING};
 use super::wire::{hex, KeeperId, Reply, Request};
 use crate::config::TlsFiles;
 use crate::gateway::next_connection;
+use crate::locked;
 use crate::net::Tls;
 
 /// Requests that may wait for the disk, and how much of them goes to it at once.
 const WAITING: usize = 1024;
 const AT_ONCE: usize = 16 << 20;
-/// Connections at once that have not proved anything yet.
+/// Connections at once that have not proved anything yet. One more ends the
+/// oldest: a gateway proves itself in a round trip or two, and whoever says
+/// nothing must not keep it out.
 const STRANGERS: usize = 64;
 
 #[derive(Debug)]
@@ -60,20 +65,30 @@ impl Keeper {
             })?;
         log::info!("log keeper {} at {address}", hex(&id));
         tokio::spawn(async move {
-            let strangers = Arc::new(Semaphore::new(STRANGERS));
+            let strangers: Arc<Mutex<BTreeMap<u64, AbortHandle>>> = Arc::default();
+            let mut n = 0;
             loop {
+                n += 1;
                 let stream = next_connection(&listener).await;
-                let Ok(place) = strangers.clone().acquire_owned().await else {
-                    return;
-                };
                 let (tls, token, ask) = (tls.clone(), config.token.clone(), ask.clone());
-                tokio::spawn(async move {
+                // It leaves them once this lets go.
+                let mut all = locked(&strangers);
+                if all.len() >= STRANGERS {
+                    if let Some((_, oldest)) = all.pop_first() {
+                        oldest.abort();
+                    }
+                }
+                let others = strangers.clone();
+                let task = tokio::spawn(async move {
                     let peer = stream.peer_addr();
                     let known = tokio::time::timeout(GREETING, known(stream, tls, &token, &id));
                     let known = known
                         .await
                         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-                    drop(place);
+                    if locked(&others).remove(&n).is_none() {
+                        // It was the oldest, and is being ended.
+                        return;
+                    }
                     let ended = match known {
                         Ok(stream) => serve(stream, ask).await,
                         Err(e) => Err(e),
@@ -82,6 +97,7 @@ impl Keeper {
                         log::info!("a gateway at {peer:?}: {e}");
                     }
                 });
+                all.insert(n, task.abort_handle());
             }
         });
         Ok(Keeper {

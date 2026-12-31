@@ -16,7 +16,7 @@ use volume::{join, Created, Error, JoinedStore, ObjectStore, Result};
 
 use super::link::{keep, Address, Heard, Outbox};
 use super::quorum::{Propose, Quorum, Settle};
-use super::wire::{hex, Ballot, KeeperId, Reply, Segment};
+use super::wire::{hex, Ballot, KeeperId, Reply, Segment, StoreId, NO_STORE};
 use crate::locked;
 
 /// The fewest keepers of which one can be lost.
@@ -29,11 +29,18 @@ const OBJECT: usize = 8 << 20;
 /// What may wait for the store of one volume, and of all.
 const VOLUME_WAITING: usize = 32 << 20;
 const ALL_WAITING: usize = 512 << 20;
+/// The longest segment taken. A volume makes none half as long; one longer than
+/// a keeper takes in one message, from a database's process that is no longer
+/// what it was, would end the connections that every database shares.
+const LONGEST_SEGMENT: usize = 64 << 20;
 const UPLOADS_AT_ONCE: usize = 64;
 /// Volumes settled at once that nobody has asked for yet.
 const SETTLED_AT_ONCE: usize = 8;
 /// Volumes remembered that have nothing waiting.
 const REMEMBERED: usize = 50_000;
+/// How long one keeper may take to hand over a volume's segments before another
+/// is asked.
+const FETCH: Duration = Duration::from_secs(2);
 /// Between looks at what no event tells of.
 const LOOK: Duration = Duration::from_secs(1);
 /// Between tries at an object the store did not take, at first and at most.
@@ -110,11 +117,24 @@ impl Core {
     /// Send what the protocol wants sent. Called before the lock is let go, so
     /// that each keeper gets everything in the order it was decided.
     fn post(&mut self) {
+        let waits = self.quorum.bytes();
         for (keeper, request) in self.quorum.take_out() {
             if let Some((_, out)) = &self.links[keeper] {
-                out.send(request);
+                out.send(request, waits);
             }
         }
+    }
+
+    /// Whether a volume has segments the store lacks, which are then to be
+    /// uploaded once they are durable. Asked as soon as they are known here:
+    /// whoever settles the volume may give up before that is done.
+    fn note_waiting(&mut self, volume: &str) -> bool {
+        let waits = self.quorum.tail(volume).is_some_and(|t| !t.is_empty());
+        let new = waits && self.busy.insert(volume.to_owned());
+        if new {
+            self.state(volume).since = Instant::now();
+        }
+        new
     }
 
     fn state(&mut self, volume: &str) -> &mut State {
@@ -177,6 +197,13 @@ fn name(key: &str) -> Name<'_> {
     }
 }
 
+fn lost(volume: &str, stored: u64, base: u64) -> Error {
+    Error::Corrupt(format!(
+        "volume {volume} ends at segment {stored} in the store, and the log keepers were told \
+         that it had {base}"
+    ))
+}
+
 fn late(what: &str) -> Error {
     Error::Store(format!("{what}, for {} s", WAIT.as_secs()))
 }
@@ -204,6 +231,12 @@ impl Heard for Shared {
     }
 
     fn reply(&self, keeper: usize, epoch: u64, reply: Reply) {
+        if let Reply::Other { store } = &reply {
+            log::error!(
+                "a log keeper has the log of another store, {}, and does not count",
+                hex(store)
+            );
+        }
         let general = !matches!(reply, Reply::Holds { .. } | Reply::Behind { .. });
         let mut core = locked(&self.core);
         core.quorum.reply(keeper, epoch, reply);
@@ -264,20 +297,21 @@ impl Shared {
         let until = Instant::now() + WAIT;
         let mut stored = None;
         let mut looked = 0;
+        let mut patience = Instant::now() + FETCH;
         let mut core = self.core();
         loop {
             self.fenced(&core, 0)?;
+            if Instant::now() > patience {
+                core.quorum.pass_over(volume);
+                patience = Instant::now() + FETCH;
+            }
             let next = core.quorum.settle(volume, stored);
             core.post();
+            if core.note_waiting(volume) {
+                self.work.notify_all();
+            }
             match next {
-                Settle::Ready => {
-                    let waits = core.quorum.tail(volume).is_some_and(|t| !t.is_empty());
-                    if waits && core.busy.insert(volume.to_owned()) {
-                        core.state(volume).since = Instant::now();
-                        self.work.notify_all();
-                    }
-                    return Ok(());
-                }
+                Settle::Ready => return Ok(()),
                 Settle::Wait => {
                     core = self.wait(core, volume, until, "no majority of the log keepers")?;
                 }
@@ -290,12 +324,7 @@ impl Shared {
                     core = self.core();
                 }
                 Settle::Stored => return Err(late("where the store's copy ends is not known")),
-                Settle::Lost { stored, base } => {
-                    return Err(Error::Corrupt(format!(
-                        "volume {volume} ends at segment {stored} in the store, and the log \
-                         keepers were told that it had {base}"
-                    )))
-                }
+                Settle::Lost { stored, base } => return Err(lost(volume, stored, base)),
             }
         }
     }
@@ -321,12 +350,40 @@ impl Shared {
             let ends = core.quorum.tail(volume).is_some_and(|t| t.base().is_some());
             ends && core.states.get(volume).is_some_and(|s| s.adopted.is_some())
         };
-        if known(&self.core()) {
+        let mut looked = 0;
+        loop {
+            if known(&self.core()) {
+                return Ok(());
+            }
+            let (stored, adopted) = self.look_up(volume)?;
+            let mut core = self.core();
+            if known(&core) {
+                return Ok(());
+            }
+            if !adopted && core.quorum.tail(volume).is_some_and(|t| !t.is_empty()) {
+                return Err(Error::Corrupt(format!(
+                    "the log keepers hold segments of volume {volume}, and its marks are gone"
+                )));
+            }
+            if let Some(base) = core.quorum.learned(volume, stored) {
+                // It may have been looked up before the last upload.
+                looked += 1;
+                if looked == 2 {
+                    return Err(lost(volume, stored, base));
+                }
+                continue;
+            }
+            core.state(volume).adopted = Some(adopted);
             return Ok(());
         }
-        let (stored, adopted) = loop {
+    }
+
+    /// Where the store's copy of a volume ends, and whether it is out of reach
+    /// of a gateway without keepers.
+    fn look_up(&self, volume: &str) -> Result<(u64, bool)> {
+        loop {
             if self.store.is_marked(volume, self.since, None)? == Some(true) {
-                break (volume::head(&*self.store, volume)?, true);
+                return Ok((volume::head(&*self.store, volume)?, true));
             }
             let stored = volume::head(&*self.store, volume)?;
             if let Some(adopted) = self.store.is_marked(volume, self.since, Some(stored))? {
@@ -334,23 +391,19 @@ impl Shared {
                     // The proof is a segment, which may be given up one day.
                     self.store.mark_done(volume, self.place)?;
                 }
-                break (stored, adopted);
+                return Ok((stored, adopted));
             }
-        };
-        let mut core = self.core();
-        if !known(&core) {
-            if !adopted && core.quorum.tail(volume).is_some_and(|t| !t.is_empty()) {
-                return Err(Error::Corrupt(format!(
-                    "the log keepers hold segments of volume {volume}, and its marks are gone"
-                )));
-            }
-            core.quorum.learned(volume, stored);
-            core.state(volume).adopted = Some(adopted);
         }
-        Ok(())
     }
 
     fn create_segment(&self, volume: &str, seq: u64, bytes: &[u8]) -> Result<Created> {
+        if bytes.len() > LONGEST_SEGMENT {
+            return Err(Error::Store(format!(
+                "segment {seq} of volume {volume} has {} bytes, and the log keepers take \
+                 {LONGEST_SEGMENT}",
+                bytes.len()
+            )));
+        }
         let until = Instant::now() + WAIT;
         let mut looked = false;
         'known: loop {
@@ -387,14 +440,9 @@ impl Shared {
                 match core.quorum.propose(volume, seq, bytes) {
                     Propose::Sent | Propose::Same => {
                         core.post();
-                        if core.busy.insert(volume.to_owned()) {
-                            core.state(volume).since = Instant::now();
-                            self.work.notify_all();
-                        } else if core
-                            .quorum
-                            .tail(volume)
-                            .is_some_and(|t| t.bytes() >= OBJECT)
-                        {
+                        let new = core.note_waiting(volume);
+                        let tail = core.quorum.tail(volume);
+                        if new || tail.is_some_and(|t| t.bytes() >= OBJECT) {
                             self.work.notify_all();
                         }
                         break 'known;
@@ -494,6 +542,8 @@ impl Shared {
     ///
     /// Whoever opens a volume asks this first, so it is where one is settled,
     /// even one of which no keeper has said anything.
+    ///
+    /// The range begins after the last segment the store is known to have.
     fn waiting(&self, volume: &str) -> Result<std::ops::Range<u64>> {
         self.settle(volume)?;
         let until = Instant::now() + WAIT;
@@ -836,6 +886,16 @@ impl ObjectStore for LogStore {
         // These first: what leaves here meanwhile is in the store by then.
         let waiting = self.shared.waiting(volume)?;
         let mut out = self.shared.store.list(prefix, after, limit)?;
+        let had = waiting.start.saturating_sub(1);
+        if let (Some(after), true) = (after, out.len() < limit) {
+            // That is all there is: it must go as far as the store once did.
+            let last = out.last().map_or(after, String::as_str);
+            if let Name::Segment(_, last) = name(last) {
+                if last < had {
+                    return Err(lost(volume, last, had));
+                }
+            }
+        }
         let waiting = waiting.map(|n| segment_key(volume, n));
         out.extend(waiting.filter(|key| after.is_none_or(|a| key.as_str() > a)));
         out.sort_unstable();
@@ -918,7 +978,7 @@ impl LogStore {
         // If another has begun meanwhile, this says nothing: only the last
         // one's counts.
         let key = format!("{}{DRAINED}", entry_key(self.shared.place));
-        self.shared.store.create(&key, b"")?;
+        self.shared.store.create(&key, EVERYTHING)?;
         Ok(())
     }
 
@@ -983,6 +1043,11 @@ impl Drop for LogStore {
 /// `log/<place>-drained`: it brought everything to the store as it ended.
 const LOG: &str = "log/";
 const DRAINED: &str = "-drained";
+/// What a gateway puts there. An empty one is somebody's who knows that the
+/// keepers are lost: what the others still have is better than nothing.
+const EVERYTHING: &[u8] = b"everything is in the store\n";
+/// Which store this is, to its keepers: drawn before any hears of it.
+const STORE: &str = "log/store";
 
 fn entry_key(place: u64) -> String {
     format!("{LOG}{place:016x}")
@@ -998,6 +1063,9 @@ struct Entry {
 fn entries(store: &dyn ObjectStore) -> Result<Vec<Entry>> {
     let mut out: Vec<Entry> = Vec::new();
     for key in store.list(LOG, None, 100_000)? {
+        if key == STORE {
+            continue;
+        }
         let place = key.strip_suffix(DRAINED).unwrap_or(&key);
         let drained = place.len() < key.len();
         let place = u64::from_str_radix(&place[LOG.len()..], 16)
@@ -1026,29 +1094,66 @@ pub fn without_keepers(store: &dyn ObjectStore) -> Result<u64> {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Members {
-    keepers: Vec<String>,
+fn store_id(store: &dyn ObjectStore) -> Result<StoreId> {
+    let there = match store.get(STORE)? {
+        Some(there) => there,
+        None => {
+            let drawn = hex(&rand::random::<StoreId>()).into_bytes();
+            match store.create(STORE, &drawn)? {
+                Created::Yes => drawn,
+                Created::Exists => store.get(STORE)?.unwrap_or_default(),
+            }
+        }
+    };
+    let id = std::str::from_utf8(&there).ok();
+    id.and_then(|id| u128::from_str_radix(id, 16).ok())
+        .map(u128::to_be_bytes)
+        .filter(|id| *id != NO_STORE)
+        .ok_or_else(|| Error::Corrupt(format!("{STORE} does not say which store this is")))
 }
 
-fn members(store: &dyn ObjectStore, entry: &Entry) -> Result<Vec<KeeperId>> {
+/// What a `log/<place>` says.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Named {
+    keepers: Vec<String>,
+    from: u64,
+}
+
+/// The keepers a log is on.
+#[derive(Clone)]
+struct Members {
+    ids: Vec<KeeperId>,
+    /// Since which round. One of them may have been a keeper of this store
+    /// before that, and away as the others gave up what it still has.
+    from: u64,
+}
+
+fn members(store: &dyn ObjectStore, entry: &Entry) -> Result<Members> {
     let key = entry_key(entry.place);
     let damaged = || Error::Corrupt(format!("{key} does not name the log keepers"));
     let bytes = store.get(&key)?.ok_or_else(damaged)?;
-    let named: Members = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
+    let named: Named = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
     let id = |text: &String| u128::from_str_radix(text, 16).map(u128::to_be_bytes);
     let ids: std::result::Result<_, _> = named.keepers.iter().map(id).collect();
-    ids.map_err(|_| damaged())
+    Ok(Members {
+        ids: ids.map_err(|_| damaged())?,
+        from: named.from,
+    })
 }
 
 /// Take a place in the log, unless somebody has it.
-fn take(store: &dyn ObjectStore, place: u64, keepers: &[KeeperId]) -> Result<bool> {
-    let keepers = keepers.iter().map(|id| hex(id)).collect();
-    let named = serde_json::to_vec(&Members { keepers }).map_err(|e| Error::Io(e.to_string()))?;
+fn take(store: &dyn ObjectStore, place: u64, members: &Members) -> Result<bool> {
+    let named = Named {
+        keepers: members.ids.iter().map(|id| hex(id)).collect(),
+        from: members.from,
+    };
+    let named = serde_json::to_vec(&named).map_err(|e| Error::Io(e.to_string()))?;
     // One whose making was not answered may be there: then it is somebody's,
     // if only this one's, and the next is tried.
     Ok(store.create(&entry_key(place), &named)? == Created::Yes)
 }
+
+type Seen = (KeeperId, Ballot, StoreId);
 
 /// Who answers at each address. Returns once all do, or a majority of `known`
 /// do and the others have had a while.
@@ -1056,9 +1161,9 @@ fn look(
     runtime: &tokio::runtime::Handle,
     keepers: &[Address],
     known: Option<&[KeeperId]>,
-) -> Result<Vec<Option<(KeeperId, Ballot)>>> {
+) -> Result<Vec<Option<Seen>>> {
     let started = Instant::now();
-    let mut found: Vec<Option<(KeeperId, Ballot)>> = vec![None; keepers.len()];
+    let mut found: Vec<Option<Seen>> = vec![None; keepers.len()];
     loop {
         let mut why = Vec::new();
         let asked: Vec<_> = keepers
@@ -1075,7 +1180,7 @@ fn look(
                 Err(e) => why.push(format!("{}: {e}", keepers[i].at)),
             }
         }
-        let ids: Vec<KeeperId> = found.iter().flatten().map(|(id, _)| *id).collect();
+        let ids: Vec<KeeperId> = found.iter().flatten().map(|(id, ..)| *id).collect();
         if (1..ids.len()).any(|i| ids[..i].contains(&ids[i])) {
             return Err(Error::Store("two --log-keeper lead to the same one".into()));
         }
@@ -1110,8 +1215,9 @@ fn look(
 /// What a gateway is on its way to: its keepers, and its place in the log.
 struct Plan<'a> {
     keepers: &'a [Address],
-    members: Vec<KeeperId>,
+    members: Members,
     ballot: Ballot,
+    id: StoreId,
     place: u64,
     since: u64,
 }
@@ -1133,7 +1239,8 @@ fn begin(
     let slots = plan.keepers.len();
     let shared = Arc::new(Shared {
         core: Mutex::new(Core {
-            quorum: Quorum::new(plan.ballot, slots, plan.members.len()),
+            quorum: Quorum::new(plan.ballot, slots, plan.members.ids.len())
+                .of(plan.id, plan.members.from),
             links: (0..slots).map(|_| None).collect(),
             states: HashMap::new(),
             busy: HashSet::new(),
@@ -1149,7 +1256,7 @@ fn begin(
         work: Condvar::new(),
         // It reads no volume that a gateway after this one has begun to write.
         store: Arc::new(JoinedStore::new(store.clone(), plan.place)),
-        members: plan.members,
+        members: plan.members.ids,
         place: plan.place,
         since: plan.since,
         upload_after,
@@ -1198,39 +1305,73 @@ fn try_start(
     settings: &Settings,
 ) -> Result<Option<LogStore>> {
     let io = |e: io::Error| Error::Io(e.to_string());
+    let id = store_id(&**store)?;
     let before = entries(&**store)?;
     // Of one that ended with everything in the store, its keepers have nothing
     // that matters: these may be any.
     let undrained = before.last().filter(|e| !e.drained);
-    let known = undrained.map(|e| members(&**store, e)).transpose()?;
-    let found =
-        look(runtime, &settings.keepers, known.as_deref()).map_err(|e| match (e, undrained) {
-            (Error::Store(why), Some(last)) => Error::Store(format!(
-                "{why}. If the disks of most of them are lost for good, so are the last writes \
+    let last = before.last().map(|e| members(&**store, e)).transpose()?;
+    let known = last.clone().filter(|_| undrained.is_some());
+    let ids = known.as_ref().map(|known| &known.ids[..]);
+    let found = look(runtime, &settings.keepers, ids).map_err(|e| match (e, undrained) {
+        (Error::Store(why), Some(last)) => Error::Store(format!(
+            "{why}. If the disks of most of them are lost for good, so are the last writes \
                  they held; to go on without those, put an empty object named {}{DRAINED} in \
                  the store",
-                entry_key(last.place)
-            )),
-            (e, _) => e,
-        })?;
-    let seen = found.iter().flatten().map(|(_, b)| b.round).max();
+            entry_key(last.place)
+        )),
+        (e, _) => e,
+    })?;
+    // Before anything is asked of them: whose they are is serving.
+    for (keeper, seen) in settings.keepers.iter().zip(&found) {
+        if seen.is_some_and(|(.., of)| of != NO_STORE && of != id) {
+            return Err(Error::Store(format!(
+                "the log keeper {} has the log of another store. A keeper serves one; start \
+                 one for this store in an empty directory",
+                keeper.at
+            )));
+        }
+    }
+    let seen = found.iter().flatten().map(|(_, b, _)| b.round).max();
+    // Whoever took these keepers in may have been lost before any of them heard
+    // of its round, and what is of a round before that one does not count.
+    let from = last.as_ref().map(|last| last.from);
     let ballot = Ballot {
-        round: seen.unwrap_or(0) + 1,
+        round: seen.max(from).unwrap_or(0) + 1,
         id: rand::random(),
     };
-    let all: Option<Vec<KeeperId>> = found.iter().map(|f| f.map(|(id, _)| id)).collect();
+    let all: Option<Vec<KeeperId>> = found.iter().map(|f| f.map(|(id, ..)| id)).collect();
+    // Everything is in the store as the log begins on them, and each has said
+    // that it has seen nothing of this round.
+    let anew = |ids: Vec<KeeperId>| Members {
+        ids,
+        from: ballot.round,
+    };
     let known = match (known, &all) {
         (Some(known), _) => known,
-        (None, Some(all)) => all.clone(),
+        (None, Some(all)) => {
+            let ended = before
+                .last()
+                .map(|e| format!("{}{DRAINED}", entry_key(e.place)));
+            let ended = ended.map(|key| store.get(&key)).transpose()?.flatten();
+            Members {
+                from: match (&last, ended) {
+                    // Somebody said so who gave up what was lost.
+                    (Some(last), Some(said)) if said != EVERYTHING => last.from,
+                    _ => ballot.round,
+                },
+                ids: all.clone(),
+            }
+        }
         (None, None) => unreachable!("all have answered, or it is an error"),
     };
-    let there: Vec<KeeperId> = found.iter().flatten().map(|(id, _)| *id).collect();
+    let there: Vec<KeeperId> = found.iter().flatten().map(|(id, ..)| *id).collect();
     // One of them away is no change. Another in its place is, and so is one
     // more or one fewer.
-    let changes = there.iter().any(|id| !known.contains(id)) || found.len() != known.len();
+    let changes = there.iter().any(|id| !known.ids.contains(id)) || found.len() != known.ids.len();
     let next = match all {
         _ if !changes => known.clone(),
-        Some(all) => all,
+        Some(all) => anew(all),
         None => {
             return Err(Error::Store(
                 "the log keepers are not those of before, and that is changed only while all \
@@ -1254,6 +1395,7 @@ fn try_start(
         keepers: &settings.keepers,
         members: known.clone(),
         ballot,
+        id,
         place,
         since,
     };
@@ -1274,6 +1416,7 @@ fn try_start(
             keepers: &settings.keepers,
             members: next,
             ballot,
+            id,
             place: place + 1,
             since,
         };

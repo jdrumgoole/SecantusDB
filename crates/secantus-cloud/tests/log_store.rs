@@ -24,7 +24,17 @@ use secantus_cloud::keepers::store::{start, without_keepers, LogStore, Settings}
 struct Store {
     files: FileStore,
     refuses: AtomicBool,
+    /// Every read waits for as long as this is set.
+    slow: AtomicBool,
     segments: AtomicU64,
+}
+
+impl Store {
+    fn wait(&self) {
+        while self.slow.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 impl ObjectStore for Store {
@@ -47,6 +57,9 @@ impl ObjectStore for Store {
         self.files.get_range(key, offset, len)
     }
     fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        if !prefix.starts_with("log/") {
+            self.wait();
+        }
         self.files.list(prefix, after, limit)
     }
     fn delete(&self, key: &str) -> Result<()> {
@@ -83,6 +96,7 @@ impl Host {
             store: Arc::new(Store {
                 files: FileStore::new(dir.path().join("store")).unwrap(),
                 refuses: AtomicBool::new(false),
+                slow: AtomicBool::new(false),
                 segments: AtomicU64::new(0),
             }),
             dir,
@@ -550,4 +564,386 @@ fn a_keeper_with_a_new_disk_stands_in_for_another() {
     let gateway = host.gateway(NEVER);
     let v = host.open(gateway, "v").unwrap();
     assert_eq!(read(&v, "f"), b"onetwothree");
+}
+
+/// Between a gateway and a keeper: it can hold back what the gateway says, as
+/// a network does that is about to break, or a host that has stopped.
+struct Relay {
+    at: SocketAddr,
+    held: Arc<AtomicBool>,
+}
+
+impl Relay {
+    fn to(keeper: SocketAddr) -> Relay {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = Relay {
+            at: listener.local_addr().unwrap(),
+            held: Arc::default(),
+        };
+        let held = relay.held.clone();
+        let copy = |mut from: std::net::TcpStream, mut to: std::net::TcpStream, held| {
+            let held: Option<Arc<AtomicBool>> = held;
+            std::thread::spawn(move || {
+                let mut bytes = vec![0; 64 << 10];
+                while let Ok(n @ 1..) = from.read(&mut bytes) {
+                    while held.as_ref().is_some_and(|h| h.load(Ordering::SeqCst)) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if to.write_all(&bytes[..n]).is_err() {
+                        break;
+                    }
+                }
+                // Whoever was at the other end has gone, and so does this one.
+                let _ = to.shutdown(std::net::Shutdown::Both);
+                let _ = from.shutdown(std::net::Shutdown::Both);
+            });
+        };
+        std::thread::spawn(move || {
+            for near in listener.incoming() {
+                let near = near.unwrap();
+                let Ok(far) = std::net::TcpStream::connect(keeper) else {
+                    continue;
+                };
+                near.set_nodelay(true).unwrap();
+                far.set_nodelay(true).unwrap();
+                let (n, f) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+                copy(n, f, Some(held.clone()));
+                copy(far, near, None);
+            }
+        });
+        relay
+    }
+}
+
+/// The store's own copy of a volume, as a gateway without keepers reads it.
+fn plainly(host: &mut Host, volume: &str) -> Result<Volume> {
+    let upto = without_keepers(&*host.store)?;
+    let plain = Arc::new(JoinedStore::new(host.store.clone(), upto));
+    host.open(plain, volume)
+}
+
+/// A gateway that took over began to settle a volume, and lost its majority
+/// for a while before that was done. What the keepers hold of the volume must
+/// not be forgotten: a gateway that ends says that the store has everything.
+#[test]
+fn a_volume_whose_settling_was_cut_short() {
+    let mut host = Host::new();
+    let gateway = host.gateway(NEVER);
+    create(&*gateway, "v").unwrap();
+    let v = host.open(gateway.clone(), "v").unwrap();
+    write(&v, "f", 0, b"one").unwrap();
+    // Only the first has the second write as the next gateway starts, so it
+    // is asked for it.
+    host.stop_keeper(1);
+    write(&v, "f", 3, b"two").unwrap();
+    drop((v, gateway));
+    host.stop_keeper(2);
+    host.keeper(1);
+    let relay = Relay::to(host.keepers[1].0);
+    let mut settings = host.settings(NEVER);
+    settings.keepers[1].at = relay.at.to_string();
+    let next = start(host.runtime.handle(), host.store.clone(), &settings).unwrap();
+    // It has promised, and hears no more for now.
+    relay.held.store(true, Ordering::SeqCst);
+    // Longer than settling waits.
+    std::thread::sleep(Duration::from_millis(7000));
+    relay.held.store(false, Ordering::SeqCst);
+    next.finish().unwrap();
+    drop(next);
+    assert_eq!(read(&plainly(&mut host, "v").unwrap(), "f"), b"onetwo");
+}
+
+/// The store was away for so long that much waits. A keeper that missed it all
+/// comes back and is brought up to date, however much that is, so that another
+/// can be lost; and so can the gateway.
+#[test]
+fn a_keeper_that_missed_much() {
+    let mut host = Host::new();
+    let gateway = host.gateway(SOON);
+    host.store.refuses.store(true, Ordering::SeqCst);
+    host.stop_keeper(0);
+    let key = |v: &str, n: u64| format!("{v}/seg/{n:016x}");
+    let volumes: Vec<String> = (0..7).map(|v| format!("v{v}")).collect();
+    for v in &volumes {
+        create(&*gateway, v).unwrap();
+        for n in 1..=3 {
+            let made = gateway.create(&key(v, n), &segment(n, 9 << 20)).unwrap();
+            assert_eq!(made, Created::Yes);
+        }
+    }
+    host.keeper(0);
+    std::thread::sleep(Duration::from_secs(8));
+    host.stop_keeper(1);
+    for v in &volumes {
+        let made = gateway.create(&key(v, 4), &segment(4, 100));
+        assert_eq!(made.unwrap(), Created::Yes, "{v}");
+    }
+    drop(gateway);
+    let next = host.gateway(SOON);
+    host.store.refuses.store(false, Ordering::SeqCst);
+    next.finish().unwrap();
+    let upto = without_keepers(&*host.store).unwrap();
+    let plain = JoinedStore::new(host.store.clone(), upto);
+    for v in &volumes {
+        for n in 1..=4 {
+            let len = if n < 4 { 9 << 20 } else { 100 };
+            assert!(plain.get(&key(v, n)).unwrap() == Some(segment(n, len)));
+        }
+    }
+}
+
+/// A write that one keeper alone took, and nobody was told had succeeded, does
+/// not appear once the database has been read without it: not when that keeper
+/// was replaced meanwhile and is taken in again either.
+#[test]
+fn a_segment_of_a_keeper_that_was_replaced_and_is_back() {
+    let mut host = Host::new();
+    let with = |host: &Host, some: [usize; 3]| {
+        let mut settings = host.settings(NEVER);
+        let all = settings.keepers;
+        settings.keepers = some.map(|k| all[k].clone()).into();
+        Arc::new(start(host.runtime.handle(), host.store.clone(), &settings).unwrap())
+    };
+    let gateway = host.gateway(NEVER);
+    create(&*gateway, "v").unwrap();
+    let v = host.open(gateway.clone(), "v").unwrap();
+    write(&v, "f", 0, b"one").unwrap();
+    host.stop_keeper(1);
+    host.stop_keeper(2);
+    std::thread::scope(|s| {
+        let writing = s.spawn(|| write(&v, "f", 3, b"two"));
+        std::thread::sleep(Duration::from_millis(500));
+        gateway.finish().unwrap_err();
+        assert!(writing.join().unwrap().is_err());
+    });
+    drop((v, gateway));
+    host.stop_keeper(0);
+    host.keeper(1);
+    host.keeper(2);
+    // Another in place of the first.
+    host.keepers.push(("127.0.0.1:0".parse().unwrap(), None));
+    host.keeper(3);
+    let next = with(&host, [1, 2, 3]);
+    let v = host.open(next.clone(), "v").unwrap();
+    assert_eq!(read(&v, "f"), b"one");
+    v.close().unwrap();
+    // Nobody waits for it: the keepers are told to forget it.
+    std::thread::sleep(Duration::from_secs(5));
+    drop(next);
+    host.keeper(0);
+    let again = with(&host, [0, 1, 2]);
+    // Every keeper has said by now what it has.
+    std::thread::sleep(Duration::from_millis(1500));
+    let v = host.open(again.clone(), "v").unwrap();
+    assert_eq!(read(&v, "f"), b"one");
+    drop((v, again));
+    // And the one after that is told the same.
+    let last = with(&host, [0, 1, 2]);
+    assert_eq!(read(&host.open(last, "v").unwrap(), "f"), b"one");
+}
+
+/// The store no longer has what it took and the keepers have given up: an old
+/// copy was put back, say. That is said, and nothing is built on it.
+#[test]
+fn a_store_that_lost_what_it_took() {
+    let mut host = Host::new();
+    let gateway = host.gateway(SOON);
+    create(&*gateway, "v").unwrap();
+    let v = host.open(gateway.clone(), "v").unwrap();
+    write(&v, "f", 0, b"one").unwrap();
+    write(&v, "f", 3, b"two").unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while gateway.stats().bytes_waiting > 0 {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The keepers have been told, too.
+    std::thread::sleep(Duration::from_millis(300));
+    drop((v, gateway));
+    for key in host.store.list("v/seg/", None, 10).unwrap() {
+        if !key.contains("/seg/z") {
+            host.store.delete(&key).unwrap();
+        }
+    }
+    let next = host.gateway(SOON);
+    let there = host.open(next, "v").map(|v| v.list(""));
+    let why = there.unwrap_err().to_string();
+    assert!(why.contains("the log keepers were told"), "{why}");
+}
+
+/// A gateway of another store is given the same keepers by mistake. It must
+/// not serve on them, and must not cost the first its last writes.
+#[test]
+fn keepers_of_another_store() {
+    let mut host = Host::new();
+    let gateway = host.gateway(NEVER);
+    create(&*gateway, "v").unwrap();
+    let v = host.open(gateway.clone(), "v").unwrap();
+    write(&v, "f", 0, b"one").unwrap();
+    let elsewhere = Arc::new(FileStore::new(host.dir.path().join("elsewhere")).unwrap());
+    let other = start(host.runtime.handle(), elsewhere, &host.settings(NEVER));
+    if let Ok(other) = &other {
+        other.finish().unwrap();
+    }
+    let why = other.err().map(|e| e.to_string());
+    // The first has noticed nothing.
+    if why.is_some() {
+        write(&v, "f", 0, b"one").unwrap();
+    }
+    let next = host.gateway(NEVER);
+    let w = host.open(next, "v").map(|w| read(&w, "f"));
+    assert_eq!(w.unwrap(), b"one");
+    let why = why.expect("it served on the keepers of another store");
+    assert!(why.contains("another store"), "{why}");
+}
+
+/// Whoever connects to a keeper and says nothing keeps no gateway out.
+#[test]
+fn many_who_say_nothing_to_a_keeper() {
+    let host = Host::new();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for (at, _) in &host.keepers[..2] {
+            s.spawn(|| {
+                let mut silent = std::collections::VecDeque::new();
+                while !stop.load(Ordering::SeqCst) {
+                    if silent.len() > 300 {
+                        silent.pop_front();
+                    }
+                    silent.push_back(std::net::TcpStream::connect(*at).unwrap());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        let settings = host.settings(SOON);
+        let started = Instant::now();
+        let gateway = start(host.runtime.handle(), host.store.clone(), &settings);
+        let took = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        gateway.map(drop).unwrap();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    });
+}
+
+/// A keeper stops without a word just as a gateway takes over, before it has
+/// handed over what it said it has. Another has the same.
+#[test]
+fn a_keeper_that_falls_silent_as_a_gateway_takes_over() {
+    let mut host = Host::new();
+    let gateway = host.gateway(NEVER);
+    create(&*gateway, "v").unwrap();
+    let v = host.open(gateway.clone(), "v").unwrap();
+    write(&v, "f", 0, b"one").unwrap();
+    // Every keeper has it.
+    std::thread::sleep(Duration::from_millis(300));
+    drop((v, gateway));
+    let relays: Vec<Relay> = host.keepers.iter().map(|(at, _)| Relay::to(*at)).collect();
+    for silent in 0..3 {
+        let mut settings = host.settings(NEVER);
+        // The last to say what it has is the one asked for it.
+        for (k, relay) in relays.iter().enumerate() {
+            relay.held.store(k == silent, Ordering::SeqCst);
+            settings.keepers[k].at = relay.at.to_string();
+        }
+        host.store.slow.store(true, Ordering::SeqCst);
+        let next = start(host.runtime.handle(), host.store.clone(), &settings).unwrap();
+        relays[silent].held.store(false, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(10);
+        while next.stats().connected < 3 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        relays[silent].held.store(true, Ordering::SeqCst);
+        host.store.slow.store(false, Ordering::SeqCst);
+        let v = host.open(Arc::new(next), "v").unwrap();
+        assert_eq!(read(&v, "f"), b"one", "without {silent}");
+    }
+}
+
+/// A database's process that is no longer what it was asks for a segment no
+/// volume makes: that is its own trouble and nobody else's.
+#[test]
+fn a_segment_longer_than_any() {
+    let host = Host::new();
+    let gateway = host.gateway(SOON);
+    create(&*gateway, "v").unwrap();
+    create(&*gateway, "w").unwrap();
+    let key = |v: &str| format!("{v}/seg/{:016x}", 1);
+    std::thread::scope(|s| {
+        let long = s.spawn(|| gateway.create(&key("v"), &segment(1, 200 << 20)));
+        std::thread::sleep(Duration::from_secs(1));
+        let made = gateway.create(&key("w"), &segment(1, 100));
+        assert_eq!(made.unwrap(), Created::Yes);
+        assert!(long.join().unwrap().is_err());
+    });
+}
+
+/// A gateway changes the keepers and is lost once the store names the new ones
+/// and before any of those has heard of it. They have seen nothing, and what
+/// the next gateway writes to them counts all the same.
+#[test]
+fn a_change_of_keepers_nobody_told_the_new_ones_of() {
+    let mut host = Host::new();
+    for k in 3..6 {
+        host.keepers.push(("127.0.0.1:0".parse().unwrap(), None));
+        host.keeper(k);
+    }
+    let some = |host: &Host, some: &[usize], relays: &[Relay]| {
+        let mut settings = host.settings(NEVER);
+        let relayed = settings.keepers.iter_mut().rev().zip(relays);
+        relayed.for_each(|(address, relay)| address.at = relay.at.to_string());
+        settings.keepers = some.iter().map(|k| settings.keepers[*k].clone()).collect();
+        settings
+    };
+    let go = |host: &Host, settings: &Settings| {
+        start(host.runtime.handle(), host.store.clone(), settings)
+    };
+    // Several have been here, and the round is no longer the first.
+    for _ in 0..3 {
+        go(&host, &some(&host, &[0, 1, 2], &[])).unwrap();
+    }
+    let gateway = Arc::new(go(&host, &some(&host, &[0, 1, 2], &[])).unwrap());
+    create(&*gateway, "v").unwrap();
+    let v = host.open(gateway.clone(), "v").unwrap();
+    write(&v, "f", 0, b"one").unwrap();
+    drop((v, gateway));
+
+    let relays: Vec<Relay> = (3..6).rev().map(|k| Relay::to(host.keepers[k].0)).collect();
+    let next = [1, 2, 3, 4, 5];
+    let settings = some(&host, &next, &relays);
+    let named = |host: &Host| {
+        let keys = host.store.list("log/", None, 100).unwrap();
+        let places = keys.iter().filter_map(|k| k.strip_prefix("log/"));
+        places.filter_map(|p| u64::from_str_radix(p, 16).ok()).max()
+    };
+    let wait_for = |host: &Host, place: u64| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while named(host) < Some(place) {
+            assert!(Instant::now() < until, "{:?}, not {place}", named(host));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let place = named(&host).unwrap();
+    // It cannot end with the old ones yet.
+    host.store.refuses.store(true, Ordering::SeqCst);
+    let (runtime, store) = (host.runtime.handle().clone(), host.store.clone());
+    let changing = std::thread::spawn(move || start(&runtime, store, &settings).err());
+    wait_for(&host, place + 1);
+    relays
+        .iter()
+        .for_each(|r| r.held.store(true, Ordering::SeqCst));
+    host.store.refuses.store(false, Ordering::SeqCst);
+    wait_for(&host, place + 2);
+    host.stop_keeper(1);
+    host.stop_keeper(2);
+
+    let gateway = Arc::new(go(&host, &some(&host, &next, &[])).unwrap());
+    let v = host.open(gateway.clone(), "v").unwrap();
+    write(&v, "f", 3, b"two").unwrap();
+    drop((v, gateway));
+    let last = Arc::new(go(&host, &some(&host, &next, &[])).unwrap());
+    assert_eq!(read(&host.open(last, "v").unwrap(), "f"), b"onetwo");
+    assert!(changing.join().unwrap().is_some());
 }
