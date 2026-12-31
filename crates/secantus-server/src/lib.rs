@@ -131,6 +131,10 @@ pub struct ServerConfig {
     /// connections may be open at once. `None`, a negative number and one
     /// past what the open-file limit allows all mean that allowance.
     pub max_conns: Option<i32>,
+    /// Open the spill engine as the server starts, as mongod does. Without
+    /// it the first spill does (or the first `serverStatus`), and the startup
+    /// log has no line of its opening.
+    pub spill_at_start: bool,
 }
 
 impl Default for ServerConfig {
@@ -149,6 +153,7 @@ impl Default for ServerConfig {
             #[cfg(unix)]
             unix_listener: None,
             max_conns: None,
+            spill_at_start: true,
         }
     }
 }
@@ -525,7 +530,10 @@ pub fn bind(
     // a WiredTiger of its own, which shares nothing with the store's: it
     // opens on a thread of its own, and the start waits for it where it
     // first needs what the opening did.
-    let spill = SpillOpen::start(&storage)?;
+    let spill = config
+        .spill_at_start
+        .then(|| SpillOpen::start(&storage))
+        .transpose()?;
     // mongod then loads its durable catalog: one record per collection.
     let mut catalog_entries = 0i64;
     for db in storage
@@ -722,7 +730,10 @@ pub fn bind(
             logs.log(entry);
         }
     }
-    let (spill_opening, spill_took) = spill.finish()?;
+    let (spill_opening, spill_took) = match spill {
+        Some(opening) => opening.finish()?,
+        None => (None, Duration::ZERO),
+    };
     times.create_storage_engine += spill_took;
     if let Some(spill) = &spill_opening {
         for entry in secantus_commands::diagnostics::spill_opening_lines(spill) {
@@ -777,10 +788,11 @@ pub fn bind(
         ));
     }
     logs.log(secantus_commands::diagnostics::fcv_startup_line(fcv));
-    // mongod empties `<dbpath>/_tmp` (keeping the spill engine's `spilldb`)
-    // after loading its catalog and before dropping the spill idents.
+    // mongod empties `<dbpath>/_tmp` (keeping the spill engine's `spilldb`,
+    // which is open) after loading its catalog and before dropping the spill
+    // idents.
     if let Some(dbpath) = storage.data_path().filter(|p| !p.is_empty()) {
-        clear_temp_directory(std::path::Path::new(&dbpath))
+        clear_temp_directory(std::path::Path::new(&dbpath), config.spill_at_start)
             .map_err(|e| io::Error::other(format!("clearing the temp directory: {e}")))?;
         logs.log(secantus_commands::diagnostics::clearing_temp_directory_line());
     }
@@ -3186,9 +3198,10 @@ mod read_poll_tests {
 
 /// Empty `<dbpath>/_tmp` as mongod 8.2 does at startup
 /// (`clearTempFilesExceptForResumableBuilds`, log line 5071100): everything
-/// in it goes except the spill engine's `spilldb`, which is open by then.
-/// This server keeps no resumable index builds, so nothing else is kept.
-fn clear_temp_directory(dbpath: &std::path::Path) -> io::Result<()> {
+/// in it goes except the spill engine's `spilldb` if it is open by then
+/// (`keep_spilldb`). This server keeps no resumable index builds, so nothing
+/// else is kept.
+fn clear_temp_directory(dbpath: &std::path::Path, keep_spilldb: bool) -> io::Result<()> {
     let tmp = dbpath.join("_tmp");
     let entries = match std::fs::read_dir(&tmp) {
         Ok(entries) => entries,
@@ -3197,7 +3210,7 @@ fn clear_temp_directory(dbpath: &std::path::Path) -> io::Result<()> {
     };
     for entry in entries {
         let entry = entry?;
-        if entry.file_name() == "spilldb" {
+        if keep_spilldb && entry.file_name() == "spilldb" {
             continue;
         }
         let path = entry.path();
@@ -3221,14 +3234,19 @@ mod clear_temp_directory_tests {
         std::fs::create_dir_all(tmp.join("spilldb")).unwrap();
         std::fs::create_dir_all(tmp.join("leftover-sorter")).unwrap();
         std::fs::write(tmp.join("extsort-index.1"), b"x").unwrap();
-        clear_temp_directory(&dir).unwrap();
-        let left: Vec<_> = std::fs::read_dir(&tmp)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(left, vec![std::ffi::OsString::from("spilldb")]);
+        let left = || -> Vec<_> {
+            std::fs::read_dir(&tmp)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect()
+        };
+        clear_temp_directory(&dir, true).unwrap();
+        assert_eq!(left(), vec![std::ffi::OsString::from("spilldb")]);
+        // One that is not open is a killed server's.
+        clear_temp_directory(&dir, false).unwrap();
+        assert!(left().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
         // A store with no `_tmp` is left as it is.
-        clear_temp_directory(&dir).unwrap();
+        clear_temp_directory(&dir, true).unwrap();
     }
 }

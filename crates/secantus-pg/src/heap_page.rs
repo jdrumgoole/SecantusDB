@@ -655,6 +655,13 @@ impl Heap {
         false
     }
 
+    /// No tuple here is dead to all, and none is left to settle
+    /// ([`Self::unsettled`]) before that can be said.
+    pub(crate) fn none_dead(&self, horizon: u64, running: &dyn Fn(u64) -> bool) -> bool {
+        (0..self.nblocks()).all(|b| self.unsettled(b, horizon, running).is_empty())
+            && self.vacuumable_tids(horizon, running).is_empty()
+    }
+
     /// The marked tuples on `block` whose deleter ended before `horizon`
     /// but is not yet settled: `(offset, _id)`, for the caller to look up.
     pub(crate) fn unsettled(

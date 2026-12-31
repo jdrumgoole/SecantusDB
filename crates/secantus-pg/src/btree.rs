@@ -9,13 +9,13 @@
 //! CREATE INDEX, a VACUUM that ran its index pass, and ANALYZE record in
 //! the index's `pg_class` row.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bson::{Bson, Document};
 use pgwire::error::PgWireResult;
 
-use crate::btree_model::{BTree, Shape};
+use crate::btree_model::{BTree, Extent, Shape};
 use crate::PgHandler;
 
 /// The B-tree operator families that are "equal image"
@@ -241,7 +241,7 @@ impl IndexShape {
             crate::filter_fields(p, &mut out)?;
         }
         if let Some(e) = &self.computed {
-            let mut keys = std::collections::HashSet::new();
+            let mut keys = HashSet::new();
             if !secantus_pgplan::joins::expr_reads(e, &mut keys) {
                 return None;
             }
@@ -323,11 +323,46 @@ pub(crate) fn take_rewrote() -> bool {
     REWROTE.with(|r| r.replace(false))
 }
 
-type Models = HashMap<(usize, String, i64), BTree>;
+/// An index: its store, database and oid.
+type Key = (usize, String, i64);
+
+type Models = HashMap<Key, BTree>;
 
 fn models() -> &'static Mutex<Models> {
     static MODELS: OnceLock<Mutex<Models>> = OnceLock::new();
     MODELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The indexes whose model a DROP ended since the last checkpoint: what is
+/// saved of one still says it is the index's, and lacks what the model had
+/// changed. A DROP rolled back asks for it again.
+fn forgotten() -> std::sync::MutexGuard<'static, HashSet<Key>> {
+    static FORGOTTEN: OnceLock<Mutex<HashSet<Key>>> = OnceLock::new();
+    FORGOTTEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Of each index with no model yet, whose saved pages are its own: its saved
+/// extent, once a statement has asked, and the lookups
+/// ([`PgHandler::btree_key_scanned`]) that did without its pages.
+fn extents() -> std::sync::MutexGuard<'static, HashMap<Key, (Extent, u32)>> {
+    static EXTENTS: OnceLock<Mutex<HashMap<Key, (Extent, u32)>>> = OnceLock::new();
+    EXTENTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// A store is opened: one closed before at the same address left its models.
+pub(crate) fn forget_store(store: usize) {
+    models()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(s, _, _), _| *s != store);
+    forgotten().retain(|(s, _, _)| *s != store);
+    extents().retain(|(s, _, _), _| *s != store);
 }
 
 /// By store, database and -- for a block that changed the catalog, whose
@@ -659,8 +694,10 @@ impl PgHandler {
                 return Ok(f(t));
             }
         }
+        let kept = !forgotten().contains(&key);
         let model = match self.saved_btree(shape.oid) {
-            Some(saved) => self.reconcile_btree(table, shape, saved)?,
+            Some((saved, true)) if kept => saved,
+            Some((saved, _)) => self.reconcile_btree(table, shape, saved)?,
             None => BTree::build(shape, self.btree_entries(table, shape)?),
         };
         let mut m = models().lock().unwrap_or_else(|e| e.into_inner());
@@ -668,8 +705,55 @@ impl PgHandler {
         Ok(f(t))
     }
 
-    /// The model the last checkpoint saved of index `oid`.
-    fn saved_btree(&self, oid: i64) -> Option<BTree> {
+    /// [`Self::with_btree`] for its extent alone. An index whose saved pages
+    /// are its own ([`crate::heap_store::RUN`]) has it beside them, and the
+    /// pages, as many as the table's rows make them, are not read.
+    pub(crate) fn btree_extent(&self, table: &str, shape: &IndexShape) -> PgWireResult<Extent> {
+        let key = (self.store_id(), self.db().to_string(), shape.oid);
+        let loaded = models()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(BTree::extent);
+        if let Some(extent) = loaded {
+            return Ok(extent);
+        }
+        if !forgotten().contains(&key) {
+            let known = extents().get(&key).map(|(extent, _)| *extent);
+            if let Some(extent) = known {
+                return Ok(extent);
+            }
+            if let Some(extent) = self.saved_extent(shape.oid) {
+                extents().insert(key, (extent, 0));
+                return Ok(extent);
+            }
+        }
+        self.with_btree(table, shape, |t| t.extent())
+    }
+
+    /// The extent saved of index `oid`, if it is the index's.
+    fn saved_extent(&self, oid: i64) -> Option<Extent> {
+        let tree = bson::doc! { "_id": oid.to_string() };
+        let found = self
+            .storage
+            .find_matching(self.db(), COLLECTION, &tree)
+            .ok()?;
+        let tree = crate::decode_doc(found.first()?).ok()?;
+        self.of_this_run(&tree)
+            .then(|| BTree::extent_from(&tree))
+            .flatten()
+    }
+
+    /// Whether the index `tree` was saved of has changed since only as its
+    /// models say ([`crate::heap_store::RUN`]).
+    fn of_this_run(&self, tree: &Document) -> bool {
+        let of = tree.get_i64("run").ok();
+        of.is_some() && crate::heap_store::run(&self.storage, self.db()).is_ok_and(|run| run == of)
+    }
+
+    /// The model the last checkpoint saved of index `oid`, and whether the
+    /// index is still that.
+    fn saved_btree(&self, oid: i64) -> Option<(BTree, bool)> {
         let docs: Vec<Document> = self
             .storage
             .find_matching(self.db(), COLLECTION, &bson::doc! { "index": oid })
@@ -677,10 +761,10 @@ impl PgHandler {
             .iter()
             .filter_map(|b| crate::decode_doc(b).ok())
             .collect();
-        if docs.is_empty() {
-            return None;
-        }
-        BTree::from_docs(&docs)
+        let current = docs
+            .iter()
+            .any(|d| !d.contains_key("block") && self.of_this_run(d));
+        Some((BTree::from_docs(&docs)?, current))
     }
 
     /// A saved model made true to the rows: a row placed after the save
@@ -763,6 +847,23 @@ impl PgHandler {
     ) -> PgWireResult<()> {
         if REWRITING.with(|r| r.get()) {
             return Ok(());
+        }
+        let key = (self.store_id(), self.db().to_string(), shape.oid);
+        let loaded = models()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key);
+        // The first lookups do not read the index's pages to learn that none
+        // of its entries is dead. Later ones do, once: from then on the
+        // entries of one key are fewer than the heap's pages.
+        if !loaded {
+            let few = extents().get_mut(&key).is_some_and(|(_, lookups)| {
+                *lookups += 1;
+                *lookups <= 32
+            });
+            if few && self.heap_none_dead(table)? {
+                return Ok(());
+            }
         }
         let ranges = crate::serializable::index_scan_ranges(shape, filter);
         let tids = self.with_btree(table, shape, |t| {
@@ -940,6 +1041,14 @@ impl PgHandler {
             .collect()
     }
 
+    fn set_model(&self, oid: i64, model: BTree) {
+        let key = (self.store_id(), self.db().to_string(), oid);
+        models()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, model);
+    }
+
     /// Build `table`'s B-trees afresh from its rows -- those `only` names,
     /// or every one -- and record each as `index_update_stats` does: its
     /// pages and the heap tuples it indexed.
@@ -952,10 +1061,7 @@ impl PgHandler {
             let tuples = entries.len() as f64;
             let built = BTree::build(&*shape, entries);
             let pages = built.pages();
-            models()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((self.store_id(), self.db().to_string(), shape.oid), built);
+            self.set_model(shape.oid, built);
             self.record_index_size(table, &shape.name, pages, tuples)?;
         }
         Ok(())
@@ -1056,10 +1162,7 @@ impl PgHandler {
         self.am_built(table, None);
         for shape in self.btree_shapes(table) {
             let built = BTree::build(&*shape, self.btree_entries(table, &shape)?);
-            models()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((self.store_id(), self.db().to_string(), shape.oid), built);
+            self.set_model(shape.oid, built);
         }
         Ok(())
     }
@@ -1091,7 +1194,7 @@ impl PgHandler {
         for shape in self.btree_shapes(table) {
             let rows = self.map_rows(table, |_, _, d| shape.key_of(d).map(|_| ()))?;
             let rows = rows.len();
-            let pages = self.with_btree(table, &shape, |t| t.pages())?;
+            let pages = self.btree_extent(table, &shape)?.pages;
             self.record_index_size(table, &shape.name, pages, rows as f64)?;
         }
         // A hash index's pages as its metapage has them (RP-954).
@@ -1106,7 +1209,10 @@ impl PgHandler {
         let oids: Vec<i64> = self.btree_shapes(table).iter().map(|s| s.oid).collect();
         let mut m = models().lock().unwrap_or_else(|e| e.into_inner());
         for oid in oids {
-            m.remove(&(self.store_id(), self.db().to_string(), oid));
+            let key = (self.store_id(), self.db().to_string(), oid);
+            m.remove(&key);
+            extents().remove(&key);
+            forgotten().insert(key);
         }
     }
 
@@ -1144,7 +1250,7 @@ impl PgHandler {
     /// scans it -- and records it -- only when it has enough deleted pages
     /// to recycle.
     pub(crate) fn btree_cleanup(&self, table: &str) -> PgWireResult<Vec<(String, u32, u64)>> {
-        self.am_bulk_delete(table, &std::collections::HashSet::new());
+        self.am_bulk_delete(table, &HashSet::new());
         let mut out = Vec::new();
         for shape in self.btree_shapes(table) {
             let key = (self.store_id(), self.db().to_string(), shape.oid);
@@ -1253,11 +1359,31 @@ fn due(store: usize, force: bool) -> bool {
 
 /// Write `storage`'s changed models, outside any user transaction, when
 /// `due` says so (every one at a clean shutdown). A write that fails is
-/// reported and the model left marked, for the next checkpoint.
-pub(crate) fn flush_store(storage: &Arc<secantus_storage::Storage>, force: bool) {
+/// reported and the model left marked, for the next checkpoint; false then.
+pub(crate) fn flush_store(storage: &Arc<secantus_storage::Storage>, force: bool) -> bool {
     let store = Arc::as_ptr(storage) as usize;
     if !due(store, force) {
-        return;
+        return true;
+    }
+    let mut all_written = true;
+    let ended: Vec<Key> = forgotten()
+        .iter()
+        .filter(|(s, _, _)| *s == store)
+        .cloned()
+        .collect();
+    for key in ended {
+        match unmark(storage, &key.1, key.2) {
+            Ok(()) => {
+                forgotten().remove(&key);
+            }
+            Err(e) => {
+                all_written = false;
+                eprintln!(
+                    "secantusd-pg: could not mark the pages of index {} in {}: {e}",
+                    key.2, key.1
+                );
+            }
+        }
     }
     let changed: Vec<Changes> = {
         let mut all = models().lock().unwrap_or_else(|e| e.into_inner());
@@ -1269,18 +1395,27 @@ pub(crate) fn flush_store(storage: &Arc<secantus_storage::Storage>, force: bool)
             })
             .collect()
     };
-    for ((s, db, oid), docs, ids) in changed {
+    for ((s, db, oid), mut docs, ids) in changed {
         // The checkpointer's write, which no snapshot reads: not a commit
         // a REPEATABLE READ transaction must see (`without_commit_count`).
         let _all = secantus_core::process_memory::unrefused();
         let written = secantus_storage::without_commit_count(|| {
             storage.outside_user_transaction(|| -> Result<(), String> {
+                let err = |e: secantus_storage::StorageError| e.to_string();
+                // The run is named beside the heaps.
+                let heaps = crate::heap_store::COLLECTION;
+                if !storage.collection_exists(&db, heaps).map_err(err)? {
+                    storage.create_collection(&db, heaps).map_err(err)?;
+                }
+                let run = crate::heap_store::begin_run(storage, &db).map_err(err)?;
+                for tree in docs.iter_mut().filter(|d| !d.contains_key("block")) {
+                    tree.insert("run", run);
+                }
                 let encoded = docs
                     .iter()
                     .map(crate::encode_doc)
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
-                let err = |e: secantus_storage::StorageError| e.to_string();
                 if !storage.collection_exists(&db, COLLECTION).map_err(err)? {
                     storage.create_collection(&db, COLLECTION).map_err(err)?;
                 }
@@ -1306,6 +1441,7 @@ pub(crate) fn flush_store(storage: &Arc<secantus_storage::Storage>, force: bool)
             })
         });
         if let Err(e) = written {
+            all_written = false;
             eprintln!("secantusd-pg: could not write the pages of index {oid} in {db}: {e}");
             if let Some(t) = models()
                 .lock()
@@ -1316,6 +1452,38 @@ pub(crate) fn flush_store(storage: &Arc<secantus_storage::Storage>, force: bool)
             }
         }
     }
+    all_written
+}
+
+/// What is saved of index `oid` is not the index's any more.
+fn unmark(
+    storage: &Arc<secantus_storage::Storage>,
+    db: &str,
+    oid: i64,
+) -> secantus_storage::Result<()> {
+    let _all = secantus_core::process_memory::unrefused();
+    secantus_storage::without_commit_count(|| {
+        storage.outside_user_transaction(|| {
+            if !storage.collection_exists(db, COLLECTION)? {
+                return Ok(());
+            }
+            storage
+                .update_matching(
+                    db,
+                    COLLECTION,
+                    &bson::doc! { "_id": oid.to_string() },
+                    &bson::doc! { "$unset": { "run": "" } },
+                    false,
+                    false,
+                    &[],
+                    &secantus_core::vars::Vars::new(),
+                    None,
+                    None,
+                    false,
+                )
+                .map(|_| ())
+        })
+    })
 }
 
 /// Forget a dropped database's models.
@@ -1325,4 +1493,6 @@ pub(crate) fn forget_database(storage: &Arc<secantus_storage::Storage>, db: &str
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(s, d, _), _| !(*s == store && d == db));
+    forgotten().retain(|(s, d, _)| !(*s == store && d == db));
+    extents().retain(|(s, d, _), _| !(*s == store && d == db));
 }

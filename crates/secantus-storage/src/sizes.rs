@@ -54,7 +54,7 @@
 //! next open trusts.)
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bson::Bson;
@@ -76,6 +76,9 @@ pub(crate) const PRIVATE_CFG: &str = "key_format=u,value_format=u";
 
 /// The marker row's key in [`PRIVATE_TABLE`]: no ident URI has this form.
 const MARKER_KEY: &[u8] = b"secantus:cleanClose";
+
+/// The version of this crate a clean close was made by, in its marker.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The `_id` of this server's last record in `local.startup_log`
 /// ([`crate::adopt::note_startup`]), which a clean close leaves.
@@ -266,6 +269,8 @@ pub(crate) struct SizeStorer {
     kept: OnceLock<(Arc<Kept>, Option<&'static str>)>,
     /// The note that close left, likewise ([`crate::Storage::set_close_note`]).
     note: Mutex<Option<String>>,
+    /// That close was made by this version of this crate, likewise.
+    same_version: AtomicBool,
 }
 
 impl SizeStorer {
@@ -465,6 +470,7 @@ impl SizeStorer {
         let private = session.open_cursor(PRIVATE_TABLE, None)?;
         private.set_key_u(MARKER_KEY);
         let mut note = None;
+        let mut same_version = false;
         let trusted = match private.search() {
             Ok(()) => {
                 let marker = crate::decode_doc(&private.get_value_u()?)?;
@@ -474,6 +480,7 @@ impl SizeStorer {
                     .unwrap_or_default();
                 if left == fingerprint {
                     note = marker.get_str("note").ok().map(str::to_string);
+                    same_version = marker.get_str("version") == Ok(VERSION);
                 }
                 left == fingerprint
             }
@@ -555,6 +562,7 @@ impl SizeStorer {
         self.replace_all(sizes);
         *self.oplog.lock().unwrap_or_else(|e| e.into_inner()) = Some(oplog_sizes);
         *self.note.lock().unwrap_or_else(|e| e.into_inner()) = note;
+        self.same_version.store(same_version, Ordering::Release);
         Ok(true)
     }
 
@@ -599,6 +607,12 @@ impl SizeStorer {
         self.replace_all(sizes);
         self.recounts.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether the clean close [`Self::load`] trusted was made by this
+    /// version of this crate.
+    pub(crate) fn closed_by_this_version(&self) -> bool {
+        self.same_version.load(Ordering::Acquire)
     }
 
     /// The note of the clean close [`Self::load`] trusted, once.
@@ -736,6 +750,7 @@ impl SizeStorer {
             if unkeyed.is_empty() {
                 let mut marker = bson::doc! {
                     "clean": true,
+                    "version": VERSION,
                     "oplog": fingerprint.iter().map(|n| Bson::Int64(*n)).collect::<Vec<_>>(),
                 };
                 if let Some(note) = note {

@@ -127,6 +127,26 @@ Its background threads sleep until their next run instead of looking at a flag
 (`changelog.d/idle-server-sleeps.md`), and mongod's once-a-second diagnostic
 sample is off in the cloud's workers.
 
+Its memory is what it has written, 12 MB for PostgreSQL and 8 MB for MongoDB with
+a small database that was read (2026-12-31, the control group's own count; 54 and
+56 before), 16 and 11 once it was written. Nearly all of it is one heap: the
+pages of the prepared worker it changed, and what WiredTiger keeps for each open
+table and session.
+Three things keep it there. A worker takes no 2 MB pages
+(`PR_SET_THP_DISABLE`): the allocator asks for them, and WiredTiger's log
+buffers alone were 32 MB of every database for the few hundred bytes a commit
+writes in each. A large zeroed block C asks for is given back to the kernel
+rather than written (`allocator.rs`). And MongoDB's spill engine, a second
+WiredTiger, is opened by the first operation that spills (`spill_at_start`).
+
+**What a wake need not do again, it does not.** A clean close leaves a marker
+which the next open trusts only if nothing has written the store since. With it
+PostgreSQL's worker takes its index pages and statistics as they were saved,
+and does not look for what a killed session left; the storage does not compare
+its catalogue with its registry. After a crash, or a close by another version,
+everything is checked and rebuilt as before. A thing that is the same for every
+database (the built-in catalogues) is made once, in the worker that is copied.
+
 ## One gateway to a store
 
 The store holds the authoritative copy of every database's record, so a gateway
