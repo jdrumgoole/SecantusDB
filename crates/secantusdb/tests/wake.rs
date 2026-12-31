@@ -104,7 +104,11 @@ fn the_spill_engine_is_opened_by_the_first_spill() {
     coll.insert_many(docs).run().unwrap();
     assert!(!spilldb.exists());
     c.database("admin")
-        .run_command(doc! {"setParameter": 1, "internalDocumentSourceGroupMaxMemoryBytes": 100_000})
+        .run_command(doc! {
+            "setParameter": 1,
+            "internalDocumentSourceGroupMaxMemoryBytes": 100_000,
+            "internalQuerySlotBasedExecutionHashAggApproxMemoryUseInBytesBeforeSpill": 100_000,
+        })
         .run()
         .unwrap();
     let mut groups: Vec<i32> = coll
