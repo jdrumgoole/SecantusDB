@@ -343,10 +343,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             )
             .into_reply());
         }
-        if let Err(f) = secantus_core::expr_parse::projection_spec(
-            spec,
-            secantus_core::expr_parse::ProjectionKind::Find,
-        ) {
+        if let Err(f) = crate::find::projection_parse(spec) {
             return Ok(crate::aggregate::parse_error(None, &f).into_reply());
         }
         if let Some(problem) = crate::find::projection_name_error(spec)
@@ -812,10 +809,27 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         if !query.is_empty() {
             write_filter.insert("$and", vec![Bson::Document(query.clone())]);
         }
+        // Under a collation that `_id` equality also matches every `_id` the
+        // collation holds equal (`"k"` and `"K"`), so the write names the
+        // record of the document picked, or it would change another one.
+        let mut picked = None;
+        if collation.is_some() {
+            let records = storage
+                .record_ids_of(&ctx.db_name, &coll, &[&matched_bytes])
+                .map_err(command_error)?;
+            if let Some(records) = records {
+                let Some(record) = records.into_iter().next().flatten() else {
+                    // Removed since it was picked.
+                    repick_count += 1;
+                    continue;
+                };
+                picked = Some(record);
+            }
+        }
 
         // remove=true: delete the matched doc, return its (pre-image) value.
         if is_remove {
-            let (deleted, row) = crate::explain::order::with_matched(storage, matched_row, || {
+            let (deleted, row) = write_picked(storage, picked, matched_row, || {
                 storage.delete_matching_with_let(
                     &ctx.db_name,
                     &coll,
@@ -891,43 +905,42 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         let capped = is_capped(storage, &ctx.db_name, &coll);
         let want_post = return_new || capped;
         // update: apply it to the matched doc (pipeline-form or operator/replacement).
-        let (update_result, row) =
-            crate::explain::order::with_matched(storage, matched_row, || {
-                if let Some(stages) = pipeline {
-                    storage.update_matching_pipeline(
-                        &ctx.db_name,
-                        &coll,
-                        &write_filter,
-                        stages,
-                        false,
-                        false,
-                        &let_vars,
-                        collation.as_ref(),
-                        validator.as_ref(),
-                        validator_moderate,
-                        want_post,
-                    )
-                } else {
-                    let upd = update
-                        .and_then(Bson::as_document)
-                        .cloned()
-                        .unwrap_or_default();
-                    storage.update_matching_array_filters(
-                        &ctx.db_name,
-                        &coll,
-                        &write_filter,
-                        &upd,
-                        false,
-                        false,
-                        &array_filters,
-                        &let_vars,
-                        collation.as_ref(),
-                        validator.as_ref(),
-                        validator_moderate,
-                        want_post,
-                    )
-                }
-            });
+        let (update_result, row) = write_picked(storage, picked, matched_row, || {
+            if let Some(stages) = pipeline {
+                storage.update_matching_pipeline(
+                    &ctx.db_name,
+                    &coll,
+                    &write_filter,
+                    stages,
+                    false,
+                    false,
+                    &let_vars,
+                    collation.as_ref(),
+                    validator.as_ref(),
+                    validator_moderate,
+                    want_post,
+                )
+            } else {
+                let upd = update
+                    .and_then(Bson::as_document)
+                    .cloned()
+                    .unwrap_or_default();
+                storage.update_matching_array_filters(
+                    &ctx.db_name,
+                    &coll,
+                    &write_filter,
+                    &upd,
+                    false,
+                    false,
+                    &array_filters,
+                    &let_vars,
+                    collation.as_ref(),
+                    validator.as_ref(),
+                    validator_moderate,
+                    want_post,
+                )
+            }
+        });
         let outcome = match update_result {
             Ok(o) => o,
             Err(e) => return Ok(storage_err_reply(e, validator.as_ref())),
@@ -976,6 +989,34 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
 }
 
 // --- helpers -------------------------------------------------------------
+
+/// Run `f`, the write of the document this command picked, over the record
+/// `picked` alone when it is given, and over the store's own candidates for
+/// the write's filter otherwise. `rows` as
+/// [`crate::explain::order::with_matched`] takes them.
+fn write_picked<T>(
+    storage: &dyn crate::storage::Storage,
+    picked: Option<crate::storage::RecordId>,
+    rows: Vec<(crate::storage::RecordId, Vec<u8>)>,
+    f: impl FnOnce() -> T,
+) -> (T, Option<Vec<u8>>) {
+    crate::explain::order::with_matched(storage, rows, || {
+        let Some(record) = picked else {
+            return f();
+        };
+        let mut f = Some(f);
+        let mut out = None;
+        storage.with_candidate_order(vec![record], &mut || {
+            if let Some(run) = f.take() {
+                out = Some(run());
+            }
+        });
+        match out {
+            Some(done) => done,
+            None => (f.take().expect("the write ran or it did not"))(),
+        }
+    })
+}
 
 /// Whether the document `blob` matches `query`, as the write's plan tests it.
 fn still_matches(

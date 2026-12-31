@@ -1,8 +1,8 @@
 [package]
 name = "secantus-compressors"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 edition = "2021"
-description = "The snappy, zstd and zlib libraries mongod 8.2 links, built from mongo's own copies, for WiredTiger's builtin compressors. Internal to SecantusDB: no semver promise."
+description = "snappy 1.1.10, zstd 1.5.5 and zlib 1.3.2, built from their releases, for WiredTiger's builtin compressors. Internal to SecantusDB: no semver promise."
 license = "BSD-3-Clause AND Zlib"
 repository = "https://github.com/jdrumgoole/SecantusDB"
 links = "secantus_compressors"

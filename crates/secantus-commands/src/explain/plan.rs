@@ -1000,9 +1000,18 @@ fn leaves_of(parts: &[Document]) -> Vec<Leaf> {
     out
 }
 
+/// Whether `pred`, a predicate of its own, is a negation. mongod bounds no
+/// field of a geo index by one, nor tests an entry (measured 8.2.11).
+fn is_negation(pred: &Document) -> bool {
+    pred.keys().next().is_some_and(|k| k == "$not")
+}
+
 /// Whether an entry of a `2d` index decides `pred` on a field other than the
 /// geo one.
 fn decided_on_flat_entry(pred: &Document) -> bool {
+    if is_negation(pred) {
+        return false;
+    }
     let ctx = Ctx {
         multikey: false,
         sparse: false,
@@ -1138,7 +1147,11 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
         if index.geo.as_ref().is_some_and(|g| !g.is_sphere()) {
             for leaf in leaves.iter().filter(|l| l.path == field && !l.derived) {
                 if decided_on_flat_entry(&leaf.pred) {
-                    on_key.insert(leaf.clause);
+                    // An entry of a multikey index filters nothing, as
+                    // below.
+                    if !index.is_multikey() {
+                        on_key.insert(leaf.clause);
+                    }
                     tagged.insert(leaf.clause);
                 }
             }
@@ -1161,6 +1174,9 @@ fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Qu
         let mut list: Option<Vec<Interval>> = None;
         for leaf in leaves.iter().filter(|l| l.path == field) {
             if on_path && !wildcard_fits(&leaf.pred) {
+                continue;
+            }
+            if index.geo.is_some() && is_negation(&leaf.pred) {
                 continue;
             }
             // A multikey field takes the bounds of ONE predicate: two
@@ -1610,8 +1626,8 @@ fn geo_leaves<'l>(index: &IndexInfo, leaves: &'l [Leaf]) -> impl Iterator<Item =
 
 /// The intervals of a geo field's bounds, as mongod prints them: cells as
 /// integers, a `2d` index's geohashes as `BinData(128, ...)`.
-fn geo_intervals(bounds: secantus_core::geoorder::FieldBounds) -> Option<Vec<Interval>> {
-    use secantus_core::geoorder::FieldBounds;
+fn geo_intervals(bounds: secantus_core::geoindex::FieldBounds) -> Option<Vec<Interval>> {
+    use secantus_core::geoindex::FieldBounds;
     match bounds {
         FieldBounds::Cells(list) => Some(
             list.into_iter()
@@ -1745,6 +1761,7 @@ fn wildcard_entry(index: &Arc<IndexInfo>, path: Option<&str>) -> Arc<IndexInfo> 
         sparse: false,
         partial: index.partial.clone(),
         multikey_paths,
+        several_points: false,
         version: index.version,
         collation: index.collation.clone(),
         plain: false,
@@ -1855,16 +1872,32 @@ fn residual(u: &IndexUse, parts: &[Document]) -> Option<Document> {
         for (_, c) in &mut rest {
             sort_by_tags(c);
         }
-        // `sortUsingTags`: a predicate tagged with the index (one that set
-        // bounds but the bounds do not decide, an inexact `$exists`) sorts
-        // ahead of the untagged ones, which follow by path (RM-439).
-        rest.sort_by(|(i, a), (j, b)| {
-            (!u.tagged.contains(i))
-                .cmp(&!u.tagged.contains(j))
-                .then_with(|| secantus_core::residual_cmp(a, b))
-        });
+        sort_tagged(&mut rest, &u.index, &u.tagged);
     }
     assemble(rest.into_iter().map(|(_, c)| c).collect())
+}
+
+/// Orders the clauses a FETCH over `index` rechecks: those it was assigned
+/// (`tagged`) come first, in the order of its fields, and the others by path
+/// (measured 8.2.11, 2026-12-30: `{b: 1, a: 1}` rechecks `b` before `a`).
+fn sort_tagged(rest: &mut [(usize, Document)], index: &IndexInfo, tagged: &BTreeSet<usize>) {
+    let fields = index.fields();
+    let place = |i: &usize, c: &Document| {
+        let place = tagged.contains(i).then(|| {
+            let path = c.keys().next().map_or("", String::as_str);
+            let under = |f: &str| f.strip_prefix(path).is_some_and(|r| r.starts_with('.'));
+            fields
+                .iter()
+                .position(|(f, _)| *f == path)
+                .or_else(|| fields.iter().position(|(f, _)| under(f)))
+        });
+        (place.is_none(), place.flatten())
+    };
+    rest.sort_by(|(i, a), (j, b)| {
+        place(i, a)
+            .cmp(&place(j, b))
+            .then_with(|| secantus_core::residual_cmp(a, b))
+    });
 }
 
 /// `sortUsingTags` over clauses no index is assigned: what is rechecked
@@ -2306,7 +2339,7 @@ fn model_indexes(usable: &[Arc<IndexInfo>]) -> Vec<super::enumerator::EIndex> {
             key: ix.fields().iter().map(|(f, _)| f.to_string()).collect(),
             wildcard: ix.wildcard.is_some(),
             multikey: ix.is_multikey(),
-            multikey_paths: if ix.is_multikey() {
+            multikey_paths: if ix.is_multikey() && !ix.several_points {
                 ix.multikey_paths
                     .iter()
                     .map(|p| p.iter().map(|s| s.matches('.').count()).collect())
@@ -3636,7 +3669,7 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
     let found = crate::near::find_near(&parts[at]).ok()??;
     let leaves = leaves_of(parts);
     #[allow(clippy::type_complexity)]
-    let mut candidates: Vec<(&Arc<IndexInfo>, bool, BTreeSet<usize>, Vec<Vec<Interval>>)> = catalog
+    let mut candidates: Vec<NearUse> = catalog
         .iter()
         .filter(|ix| match &q.hint {
             Hint::Index(name) => &ix.name == name,
@@ -3657,6 +3690,7 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
             // can decide: the near stage reads them as its bounds.
             let collated = collation_differs(ix, q.collation);
             let mut absorbed: BTreeSet<usize> = BTreeSet::new();
+            let mut tagged: BTreeSet<usize> = BTreeSet::new();
             let mut bounds: Vec<Vec<Interval>> = Vec::new();
             for (pos, (field, _)) in ix.fields().into_iter().enumerate() {
                 if pos == geo.geo_at {
@@ -3684,21 +3718,30 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
                     if multikey && list.is_some() {
                         continue;
                     }
+                    // Nor does a negation bound one (hinted, with a field
+                    // ahead of the geo one, mongod scans the whole index:
+                    // `near_refusal`, RM-785).
+                    if is_negation(&leaf.pred) {
+                        continue;
+                    }
                     if let Some((part, tight)) = leaf_bounds(&leaf.pred, ctx) {
                         list = Some(match list {
                             Some(have) => intersect(&have, &part),
                             None => part,
                         });
-                        // A negation does not bound a field ahead of the geo
-                        // one: hinted, mongod scans the whole index
-                        // (`near_refusal`; measured 8.2.11, RM-785).
-                        let negated = leaf.pred.keys().next().is_some_and(|k| k == "$not");
-                        bounded |= !(negated && pos < geo.geo_at);
+                        bounded = true;
+                        tagged.insert(leaf.clause);
                         // A `2d` ring's IXSCAN rechecks an inexact one on
                         // its keys; a `2dsphere` search has no such filter,
                         // so mongod leaves it to the FETCH above the stage
-                        // (measured 8.2.11, RM-1092).
-                        if tight == Tight::Exact || (tight == Tight::IndexFilter && !sphere) {
+                        // (measured 8.2.11, RM-1092). Nor has a `2d` index
+                        // some document has several entries in.
+                        let decided = if sphere {
+                            tight == Tight::Exact
+                        } else {
+                            tight != Tight::FetchFilter && !ix.is_multikey()
+                        };
+                        if decided {
                             absorbed.insert(leaf.clause);
                         }
                     }
@@ -3708,17 +3751,19 @@ fn geo_near_access(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) ->
                 }
                 bounds.push(list.unwrap_or_else(|| vec![Interval::all()]));
             }
-            Some((ix, sphere, absorbed, bounds))
+            Some((ix, sphere, absorbed, tagged, bounds))
         })
         .collect();
-    candidates.sort_by_key(|(_, sphere, _, _)| *sphere);
-    let (index, sphere, absorbed, bounds) = candidates.into_iter().next()?;
-    let rest: Vec<Document> = parts
+    candidates.sort_by_key(|(_, sphere, ..)| *sphere);
+    let (index, sphere, absorbed, tagged, bounds) = candidates.into_iter().next()?;
+    let mut rest: Vec<(usize, Document)> = parts
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != at && !absorbed.contains(i))
-        .map(|(_, c)| c.clone())
+        .map(|(i, c)| (i, c.clone()))
         .collect();
+    sort_tagged(&mut rest, index, &tagged);
+    let rest: Vec<Document> = rest.into_iter().map(|(_, c)| c).collect();
     let fetch_filter = if rest.is_empty() {
         None
     } else {
@@ -3786,6 +3831,7 @@ fn text_access(parts: &[Document], q: &Query) -> Option<Result<Access, &'static 
                     })),
                     whole_text: None,
                     text_multikey: found.multikey,
+                    several_points: false,
                     clustered: None,
                 }),
                 bounds: Vec::new(),
@@ -3879,6 +3925,16 @@ pub(crate) fn text_refusal(q: &Query, plan: &Node) -> Option<&'static str> {
         }
     }))
 }
+
+/// An index a `$near` can read: whether it is a `2dsphere` one, the clauses
+/// its scans decide, those it was assigned, and the bounds of its fields.
+type NearUse<'a> = (
+    &'a Arc<IndexInfo>,
+    bool,
+    BTreeSet<usize>,
+    BTreeSet<usize>,
+    Vec<Vec<Interval>>,
+);
 
 /// Why mongod's planner finds no GEO_NEAR plan for a `$near`, which it
 /// words two ways (measured 8.2.11, 2026-11-24).

@@ -227,7 +227,7 @@ const SETTABLE: &[(&str, ParamKind)] = &[
     // Read by every write of a bucket by hand (`ts_buckets::write_validator`).
     (crate::ts_buckets::LAX_VALIDATOR, ParamKind::Bool),
     // The time-series bucket catalog's idle bucket expiry reads this on every
-    // insert (`bucket_catalog::Expiry`): a percentage of memory up to 100,
+    // insert (`ts_insert::Expiry`): a percentage of memory up to 100,
     // bytes above, a long mongod coerces from a number or a bool.
     (
         "timeseriesIdleBucketExpiryMemoryUsageThreshold",

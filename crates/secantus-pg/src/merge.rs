@@ -13,7 +13,18 @@ use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use secantus_pgplan::merge::{Merge, MergeAction};
 use secantus_pgplan::scalar::quote_identifier as q;
 
+use secantus_pgplan::Statement;
+
 use crate::{PgHandler, PlHost};
+
+type MergeRows = Vec<Vec<Bson>>;
+
+fn merge_error(e: crate::plpgsql_fn::PlError) -> PgWireError {
+    let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
+    info.detail = e.detail.map(String::from);
+    crate::set_pl_fields(&mut info, e.fields);
+    PgWireError::UserError(Box::new(info))
+}
 
 thread_local! {
     /// The MERGE target whose statement triggers the row actions must not
@@ -71,24 +82,57 @@ impl PgHandler {
         PgWireError::UserError(Box::new(info))
     }
 
+    /// The rows of one of a MERGE's reads, and of each column whether it is
+    /// an instant: the type its values are then written with, `""` for the
+    /// others, which take the target column's as a literal does. Without it
+    /// a `timestamptz` is read again as the session zone's wall clock.
+    fn merge_read(&self, sql: &str, params: &[Bson]) -> PgWireResult<(Vec<String>, MergeRows)> {
+        let tz = self.session_timezone();
+        let run = |stmt: &Statement| self.subquery_rows(stmt);
+        let stmt = self
+            .with_executor_hooks(|| {
+                secantus_pgplan::planning_to_execute(|| {
+                    secantus_pgplan::plan_with_session_types_and_subqueries(
+                        sql,
+                        &|n| self.lookup(n),
+                        params,
+                        &[],
+                        &tz,
+                        Some(&run),
+                    )
+                })
+            })
+            .map_err(|e| Self::err(&e))?;
+        let (schema, rows) = self.rows_with_schema(&stmt)?;
+        let types = schema
+            .iter()
+            .map(|f| {
+                secantus_pgplan::pgtypes::type_name_of_oid(i64::from(f.datatype().oid()))
+                    .filter(|t| t.starts_with("timestamptz"))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let rows = rows
+            .into_iter()
+            .map(|r| r.into_iter().map(|v| v.unwrap_or(Bson::Null)).collect())
+            .collect();
+        Ok((types, rows))
+    }
+
     fn merge_rows(&self, m: Merge) -> PgWireResult<Vec<Response>> {
         let def = self.lookup(&m.target).ok_or_else(|| {
             Self::user_error("42P01", format!("relation \"{}\" does not exist", m.target))
         })?;
-        let matched = self.run_sql_rows(&m.matched_sql, &m.params)?;
-        let not_matched = self.run_sql_rows(&m.not_matched_sql, &m.params)?;
+        let (matched_types, matched) = self.merge_read(&m.matched_sql, &m.params)?;
+        let (not_matched_types, not_matched) = self.merge_read(&m.not_matched_sql, &m.params)?;
+        let key_types = &matched_types[..m.key.len().min(matched_types.len())];
         let host = PlHost { h: self };
-        let run = |sql: &str, params: &[Bson]| -> PgWireResult<u64> {
+        let run = |sql: &str, params: &[Bson], types: &[String]| -> PgWireResult<u64> {
             // Every row a MERGE writes is of its one command (RP-1419).
             crate::command_counter::held(|| {
-                crate::plpgsql_fn::Host::execute(&host, sql, params, &[])
+                crate::plpgsql_fn::Host::execute(&host, sql, params, types)
             })
-            .map_err(|e| {
-                let mut info = ErrorInfo::new("ERROR".into(), e.sqlstate, e.message);
-                info.detail = e.detail.map(String::from);
-                crate::set_pl_fields(&mut info, e.fields);
-                PgWireError::UserError(Box::new(info))
-            })
+            .map_err(merge_error)
         };
         // Where each clause's computed values start in its query's row.
         let key_len = m.key.len();
@@ -160,14 +204,18 @@ impl PgHandler {
                             .is_some_and(|c| !matches!(m.clauses[c].1, MergeAction::Nothing))
                     })
                     .count();
-                let targets = self.run_sql_rows(
+                let targets = crate::plpgsql_fn::Host::query(
+                    &host,
                     &format!(
                         "SELECT count(*) FROM {} WHERE {}",
                         m.target_sql,
                         key_match(1)
                     ),
                     &key,
-                )?;
+                    key_types,
+                )
+                .map_err(merge_error)?
+                .rows;
                 let n = match targets.first().and_then(|r| r.first()) {
                     Some(Bson::Int64(n)) => *n as usize,
                     Some(Bson::Int32(n)) => *n as usize,
@@ -198,12 +246,18 @@ impl PgHandler {
                         key_match(cols.len() + 1)
                     );
                     let params: Vec<Bson> = values.iter().chain(&key).cloned().collect();
-                    let n = run(&sql, &params)?;
+                    let types: Vec<String> = matched_types
+                        [update_at[clause]..update_at[clause] + cols.len()]
+                        .iter()
+                        .chain(key_types)
+                        .cloned()
+                        .collect();
+                    let n = run(&sql, &params, &types)?;
                     affected += if m.key_is_pk { n.min(1) } else { n };
                 }
                 MergeAction::Delete => {
                     let sql = format!("DELETE FROM {} WHERE {}", m.target_sql, key_match(1));
-                    let n = run(&sql, &key)?;
+                    let n = run(&sql, &key, key_types)?;
                     affected += if m.key_is_pk { n.min(1) } else { n };
                 }
                 _ => {}
@@ -224,6 +278,7 @@ impl PgHandler {
             // A DEFAULT is an omitted column, which takes its default.
             let mut cols = Vec::new();
             let mut params = Vec::new();
+            let mut types = Vec::new();
             let mut next = insert_at[clause];
             for (n, is_default) in defaults.iter().enumerate() {
                 if *is_default {
@@ -231,6 +286,7 @@ impl PgHandler {
                 }
                 cols.push(q(&names[n]));
                 params.push(row.get(next).cloned().unwrap_or(Bson::Null));
+                types.push(not_matched_types.get(next).cloned().unwrap_or_default());
                 next += 1;
             }
             let sql = if cols.is_empty() {
@@ -244,7 +300,7 @@ impl PgHandler {
                     slots.join(", ")
                 )
             };
-            affected += run(&sql, &params)?;
+            affected += run(&sql, &params, &types)?;
         }
         Ok(vec![Response::Execution(
             Tag::new("MERGE").with_rows(affected as usize),

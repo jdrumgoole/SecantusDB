@@ -275,8 +275,8 @@ def _build_wheel(
     for name, src in (
         ("LICENSE", "LICENSE"),
         ("LICENSE-ICU", "vendor/icu4c-57.1/LICENSE"),
-        ("LICENSE-snappy", "vendor/snappy/dist/COPYING"),
-        ("LICENSE-zstd", "vendor/zstandard/zstd/LICENSE"),
+        ("LICENSE-snappy", "vendor/snappy/COPYING"),
+        ("LICENSE-zstd", "vendor/zstandard/LICENSE"),
     ):
         files.append((f"{dist_info}/licenses/{name}", (repo / src).read_bytes(), False))
     files.append(

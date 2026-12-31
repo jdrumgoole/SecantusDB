@@ -547,9 +547,11 @@ pub(crate) fn reorder(mut doc: Document, order: &[&str]) -> Document {
 /// for the cache is `cacheMicros` and for a data handle `handleLock`, as
 /// mongod 8.2.11 printed them under eviction and DDL churn (2026-10-27);
 /// no probe made mongod wait on the schema lock, and `schemaLock` follows
-/// `handleLock`'s spelling. mongod's own waits (`cacheInterruptibleMicros`,
-/// which this engine's statistics do not split from the rest of the cache
-/// wait) is not counted here. `storageExecutionMicros` is the time the
+/// `handleLock`'s spelling. `cacheInterruptibleMicros` and
+/// `cacheMandatoryMicros` are WiredTiger's own counters of the waits an
+/// application may break off and of the others, printed as they stand: they do
+/// not add up to `cacheMicros` (8.2.11 under a 256 MB cache, 2026-12-30:
+/// `{cacheMicros: 1, cacheInterruptibleMicros: 156}`). `storageExecutionMicros` is the time the
 /// operation spent acquiring its `execution` tickets, printed whenever it
 /// took one (measured 8.2.11: a `find` always has it, `ping` never; RM-355).
 pub(crate) fn storage_section(
@@ -572,6 +574,16 @@ pub(crate) fn storage_section(
     put(&mut data, "txnNumUpdates", c.txn_updates);
     let mut waiting = Document::new();
     put(&mut waiting, "cacheMicros", c.cache_wait_micros);
+    put(
+        &mut waiting,
+        "cacheInterruptibleMicros",
+        c.cache_interruptible_micros,
+    );
+    put(
+        &mut waiting,
+        "cacheMandatoryMicros",
+        c.cache_mandatory_micros,
+    );
     put(&mut waiting, "schemaLock", c.schema_lock_wait_micros);
     put(&mut waiting, "handleLock", c.handle_lock_wait_micros);
     if let Some(execution) = execution.filter(|e| e.admissions() > 0) {
@@ -850,6 +862,27 @@ mod tests {
                     "timeWritingMicros": 2812_i64,
                 },
                 "timeWaitingMicros": { "cacheMicros": 2551_i64 },
+            })
+        );
+    }
+
+    #[test]
+    fn a_cache_wait_is_printed_with_its_two_kinds_as_the_engine_counted_them() {
+        let c = OperationCounts {
+            cache_wait_micros: 1,
+            cache_interruptible_micros: 156,
+            cache_mandatory_micros: 7,
+            ..Default::default()
+        };
+        // mongod 8.2.11's names and order under a 256 MB cache.
+        assert_eq!(
+            storage_section(Some(&c), None),
+            Some(doc! {
+                "timeWaitingMicros": {
+                    "cacheMicros": 1_i64,
+                    "cacheInterruptibleMicros": 156_i64,
+                    "cacheMandatoryMicros": 7_i64,
+                },
             })
         );
     }

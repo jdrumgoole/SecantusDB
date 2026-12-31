@@ -306,7 +306,13 @@ impl Found {
             .map(|row| {
                 let values = secantus_core::bsondoc::from_bytes(&row.1)
                     .map(|doc| {
-                        secantus_core::geoorder::elements_along_path(&doc, &self.field, false)
+                        let found = secantus_core::geoindex::values_on_path(
+                            &doc,
+                            &self.field,
+                            false,
+                            false,
+                        );
+                        found.0.into_iter().cloned().collect::<Vec<Bson>>()
                     })
                     .unwrap_or_default();
                 // The nearest value along the path measures the document.
@@ -338,7 +344,7 @@ pub(crate) fn centre_hashes(
         if kind != "2d" {
             continue;
         }
-        let Ok(index) = secantus_core::geoshape::flat_index(spec) else {
+        let Ok(index) = secantus_core::geoindex::Grid::from_options(spec) else {
             continue;
         };
         if let Some(why) = secantus_core::geoshape::flat_centre_problem(&index, centre) {

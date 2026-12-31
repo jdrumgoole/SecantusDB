@@ -8,6 +8,8 @@
 //! filters) is decided elsewhere (`index_key_values_c`); this module only
 //! turns them into entries.
 
+use std::collections::HashMap;
+
 use bson::{Bson, Document};
 use secantus_core::collation::Collation;
 use secantus_core::engine_text::EngineText;
@@ -23,6 +25,48 @@ use crate::{Result, StorageError};
 pub(crate) struct EntryKey {
     pub key: Vec<u8>,
     pub note: Vec<u8>,
+}
+
+/// How a document's entries in one index change with an update.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct EntryChanges<'a> {
+    /// Entries whose key the document had not.
+    pub added: Vec<&'a EntryKey>,
+    /// Entries whose key stays and whose type note changes: a value that
+    /// changed its type and not its place in the order (`1.0` to `1`).
+    pub retyped: Vec<&'a EntryKey>,
+    /// Entries whose key the document has no longer.
+    pub removed: Vec<&'a EntryKey>,
+}
+
+/// What changes between a document's `old` entries in an index and its `new`
+/// ones. The key alone says whether an entry stays: the table holds one entry
+/// a key, so an entry removed because its note changed takes the new one with
+/// it. Of several with one key (`[1, 1.0]`) the first is the entry, as an
+/// insert writes them.
+pub(crate) fn entry_changes<'a>(old: &'a [EntryKey], new: &'a [EntryKey]) -> EntryChanges<'a> {
+    fn by_key(entries: &[EntryKey]) -> HashMap<&[u8], &EntryKey> {
+        let mut out = HashMap::with_capacity(entries.len());
+        for e in entries {
+            out.entry(e.key.as_slice()).or_insert(e);
+        }
+        out
+    }
+    let (had, has) = (by_key(old), by_key(new));
+    let mut out = EntryChanges::default();
+    for (key, entry) in &has {
+        match had.get(key) {
+            None => out.added.push(entry),
+            Some(before) if before.note != entry.note => out.retyped.push(entry),
+            Some(_) => {}
+        }
+    }
+    out.removed.extend(
+        had.iter()
+            .filter(|(k, _)| !has.contains_key(*k))
+            .map(|(_, e)| *e),
+    );
+    out
 }
 
 /// An `_id_` entry: the index key of `_id` alone as the key, and as the value
@@ -415,5 +459,33 @@ mod tests {
         let (values, back) = shape.decode(&e.key, &e.note).unwrap();
         assert_eq!(values, vec![Bson::Int32(1)]);
         assert_eq!(back, rid);
+    }
+
+    #[test]
+    fn a_key_stays_when_its_type_note_alone_changes() {
+        let shape = KeyShape::new(&doc! {"a": 1}, None, BinDataOrder::Mongod);
+        let entry = |v: Bson| shape.entry(&[v], &RecordId::Long(1)).unwrap();
+        let (int, double, two) = (
+            entry(Bson::Int32(1)),
+            entry(Bson::Double(1.0)),
+            entry(Bson::Int32(2)),
+        );
+        assert_eq!(int.key, double.key);
+        assert_ne!(int.note, double.note);
+
+        let (old, new) = ([double.clone()], [int.clone()]);
+        let changes = entry_changes(&old, &new);
+        assert_eq!(changes.retyped, [&int]);
+        assert!(changes.added.is_empty() && changes.removed.is_empty());
+
+        // `[1, 1.0]` to `[1.0, 2]`: one entry held the two, by its first.
+        let (old, new) = ([int, double.clone()], [double.clone(), two.clone()]);
+        let changes = entry_changes(&old, &new);
+        assert_eq!(changes.retyped, [&double]);
+        assert_eq!(changes.added, [&two]);
+        assert!(changes.removed.is_empty());
+
+        assert_eq!(entry_changes(&new, &new), EntryChanges::default());
+        assert_eq!(entry_changes(&new, &[]).removed.len(), 2);
     }
 }

@@ -1,0 +1,47 @@
+Without a CRC instruction snappy hashes another way and finds other matches; the table gives the instruction's hash, so every target writes the same bytes.
+
+--- a/snappy.cc
++++ b/snappy.cc
+@@ -150,6 +150,32 @@
+ alignas(64) const std::array<int16_t, 256> kLengthMinusOffset =
+     MakeTable(make_index_sequence<256>{});
+ 
++#if !SNAPPY_HAVE_NEON_CRC32 && !SNAPPY_HAVE_X86_CRC32
++// CRC-32C of a word, as the CPU instructions compute it, so that TableEntry finds the same
++// matches and the compressed bytes are the same on every target.
++struct Crc32cTables {
++  uint32_t t[4][256];
++  constexpr Crc32cTables() : t() {
++    for (uint32_t i = 0; i < 256; ++i) {
++      uint32_t c = i;
++      for (int k = 0; k < 8; ++k) c = (c >> 1) ^ ((c & 1) ? 0x82f63b78u : 0u);
++      t[0][i] = c;
++    }
++    for (uint32_t i = 0; i < 256; ++i) {
++      for (int k = 1; k < 4; ++k) {
++        t[k][i] = (t[k - 1][i] >> 8) ^ t[0][t[k - 1][i] & 0xff];
++      }
++    }
++  }
++};
++constexpr Crc32cTables kCrc32c;
++
++inline uint32_t Crc32cWord(uint32_t x) {
++  return kCrc32c.t[3][x & 0xff] ^ kCrc32c.t[2][(x >> 8) & 0xff] ^
++         kCrc32c.t[1][(x >> 16) & 0xff] ^ kCrc32c.t[0][x >> 24];
++}
++#endif
++
+ // Given a table of uint16_t whose size is mask / 2 + 1, return a pointer to the
+ // relevant entry, if any, for the given bytes.  Any hash function will do,
+ // but a good hash function reduces the number of collisions and thus yields
+@@ -173,8 +199,7 @@
+ #elif SNAPPY_HAVE_X86_CRC32
+   const uint32_t hash = _mm_crc32_u32(bytes, mask);
+ #else
+-  constexpr uint32_t kMagic = 0x1e35a7bd;
+-  const uint32_t hash = (kMagic * bytes) >> (31 - kMaxHashTableBits);
++  const uint32_t hash = Crc32cWord(bytes ^ mask);
+ #endif
+   return reinterpret_cast<uint16_t*>(reinterpret_cast<uintptr_t>(table) +
+                                      (hash & mask));

@@ -176,17 +176,16 @@ issue on the MongoDB server.
 
 Exit: 0 open of the 130.
 
-### Phase 5 -- fidelity (22 items)
+### Phase 5 -- fidelity (22 items; RM-094 and RM-364 done 2026-12-30)
 
 Mongod's mechanism, one project each, worked by the two `fix_many` lanes.
 
 | group | items | what is left |
 | --- | --- | --- |
 | Failing gap tests | RM-305, RM-827, RM-170 | first. RM-170 waits on the counters below (Joe, 2026-12-09) |
-| SBE plans | RM-071, RM-543, RM-827 | one project: transcribe the remaining stage builders. Shape by shape found the next shape each time |
-| Admission and interrupt counts | RM-355, RM-1101, RM-1104, RM-363, RM-688, RM-216 | list what is still declined, port by source file, then RM-170 |
-| Planner and router | RM-094, RM-899, RM-056 | hinted collated reads; `AND_SORTED` under `internalQueryForceIntersectionPlans`; the trial's cost |
-| Engine | RM-364 | was blocked on WiredTiger 11; the vendored one is 12.0 now, so do it |
+| SBE plans | RM-071, RM-543, RM-827 | by probing a running mongod, shape by shape; never from its source (Joe, 2026-12-29). What probing cannot settle is recorded as a scope decision |
+| Admission and interrupt counts | RM-355, RM-1101, RM-1104, RM-363, RM-688, RM-216 | list what is still declined, settle what probing a running mongod can (never its source: Joe, 2026-12-29), then RM-170 |
+| Planner and router | RM-899, RM-056 | `AND_SORTED` under `internalQueryForceIntersectionPlans`; the trial's cost |
 | mongod's own answer varies | RM-556, RM-721, RM-532, RM-1082, RM-087 | D3: compare the stable part, record the rest as a scope decision |
 | Outside binaries | RM-008, RM-358 | D4: get mongocryptd and mongot once, measure, close |
 

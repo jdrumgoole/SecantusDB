@@ -757,79 +757,9 @@ pub fn flat_key_problem(v: Option<&Bson>, lo: f64, hi: f64) -> Option<(i32, Stri
     }
 }
 
-/// What a `2d` index reads its points with: mongod's `GeoHashConverter`
-/// parameters, `bits` of precision over the square `[min, max]`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FlatIndex {
-    pub bits: u32,
-    pub min: f64,
-    pub max: f64,
-}
-
-/// A number option as mongod's `FieldParser::extractNumber` reads it into an
-/// `int`: a double (or a decimal, through one) truncated and saturated, NaN
-/// as 0.
-fn option_int(v: &Bson) -> Option<i32> {
-    match v {
-        Bson::Int32(n) => Some(*n),
-        Bson::Int64(n) => Some((*n).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32),
-        other => num(other).map(|d| d as i32),
-    }
-}
-
-/// The `2d` index a spec builds, or mongod's refusal of its options:
-/// `GeoHashConverter::createFromDoc` and the converter's own check of the
-/// error it computes (`hash.cpp`, r8.2). `bits` defaults to 26 and the range
-/// to `[-180, 180]`; a value of the wrong type was refused when the spec was
-/// parsed, so it is read as absent here. Measured on 8.2.11 (2026-10-15):
-/// each message, `bits` truncated (2.5 is 2, NaN is 0, 2^40 is 2147483647),
-/// and a range so wide its cell size overflows refused by 4799400.
-pub fn flat_index(spec: &Document) -> Result<FlatIndex, (i32, String)> {
-    let bits = spec.get("bits").and_then(option_int).unwrap_or(26);
-    let min = spec.get("min").and_then(num).unwrap_or(-180.0);
-    let max = spec.get("max").and_then(num).unwrap_or(180.0);
-    if !(1..=32).contains(&bits) {
-        return Err((
-            72,
-            format!("bits for hash must be > 0 and <= 32, but {bits} bits were specified"),
-        ));
-    }
-    let range = format!("[{}, {}]", format_g(min), format_g(max));
-    // NaN compares false either way: written as mongod writes it.
-    let ordered = min < max;
-    if !ordered || min.is_infinite() || max.is_infinite() {
-        return Err((
-            72,
-            format!(
-                "region for hash must be valid and have positive area, but {range} was specified"
-            ),
-        ));
-    }
-    let scaling = 4.0 * 1024.0 * 1024.0 * 1024.0 / (max - min);
-    let positive = scaling > 0.0;
-    if !positive || scaling.is_infinite() {
-        return Err((72, format!("range {range} is too small.")));
-    }
-    // The distance between the corners of two neighbouring cells, as the
-    // converter unhashes them, plus a hundredth of a cell.
-    let cell = (1u64 << (32 - bits)) as f64;
-    let (a, b) = (0.0 / scaling + min, cell / scaling + min);
-    let d = b - a;
-    let error = (d * d + d * d).sqrt() + 0.001 / scaling;
-    let enough = max - min >= error / 2.0;
-    if !enough {
-        return Err((4799400, "Invalid GeoHashConverter parameters".to_string()));
-    }
-    Ok(FlatIndex {
-        bits: bits as u32,
-        min,
-        max,
-    })
-}
-
 /// mongod's refusal of a `$near` or `$geoNear` centre a `2d` index cannot
 /// hash: one outside its range (16433, measured 8.2.11).
-pub fn flat_centre_problem(index: &FlatIndex, centre: P) -> Option<String> {
+pub fn flat_centre_problem(index: &crate::geoindex::Grid, centre: P) -> Option<String> {
     let (x, y) = centre;
     if (index.min..=index.max).contains(&x) && (index.min..=index.max).contains(&y) {
         return None;
@@ -1064,12 +994,12 @@ impl Near {
     /// geometries it holds. `None` when it holds none this query measures.
     pub fn distance(&self, v: &Bson) -> Option<f64> {
         if self.spherical {
-            return crate::geoorder::near::sphere_distance(self.centre, v);
+            return crate::geoindex::shapes::nearest_metres(v, self.centre);
         }
         stored(v)
             .iter()
             .filter_map(|g| match g {
-                Geom::Point(p) => Some(crate::geoorder::near::flat_distance(*p, self.centre)),
+                Geom::Point(p) => Some(crate::geoindex::shapes::flat_distance(*p, self.centre)),
                 _ => None,
             })
             .min_by(f64::total_cmp)
@@ -2059,16 +1989,10 @@ mod tests {
     }
 
     #[test]
-    fn a_2d_index_is_read_as_mongods_converter_reads_it() {
-        let got = |spec: Document| flat_index(&spec);
-        assert_eq!(
-            got(doc! {}),
-            Ok(FlatIndex {
-                bits: 26,
-                min: -180.0,
-                max: 180.0
-            })
-        );
+    fn the_options_of_a_2d_index_and_a_centre_outside_it() {
+        use crate::geoindex::Grid;
+        let got = |spec: Document| Grid::from_options(&spec);
+        assert_eq!(got(doc! {}), Ok(Grid::new(26, -180.0, 180.0)));
         assert_eq!(got(doc! { "bits": 2.5 }).map(|f| f.bits), Ok(2));
         assert_eq!(
             got(doc! { "bits": f64::INFINITY }).unwrap_err().1,

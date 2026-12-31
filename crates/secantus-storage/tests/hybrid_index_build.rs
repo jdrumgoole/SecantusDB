@@ -51,12 +51,12 @@ fn assert_consistent(st: &Storage) {
     }
 }
 
-fn set_a(st: &Storage, id: i64, a: i64) {
+fn set_a(st: &Storage, id: i64, a: impl Into<Bson>) {
     st.update_matching(
         "app",
         "c",
         &doc! {"_id": id},
-        &doc! {"$set": {"a": a}},
+        &doc! {"$set": {"a": a.into()}},
         false,
         false,
         &[],
@@ -457,4 +457,62 @@ fn a_build_over_documents_refuses_an_old_text_index() {
     assert_eq!(names, vec!["_id_".to_string()]);
     drop(st);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Writes during a build that change a value's type and not its place in the
+/// order (`1.0` to `1`) keep the document in the index: its key stays, and
+/// what is recorded for the build must not take the entry out.
+#[test]
+fn a_type_change_during_a_build_keeps_the_entry() {
+    let changes = [
+        (Bson::Double(1.0), Bson::Int32(1)),
+        (Bson::Int32(1), Bson::Int64(1)),
+        (Bson::Double(0.0), Bson::Double(-0.0)),
+        // Two values with one key, and then one of them: a wildcard index
+        // makes an entry of each.
+        (
+            Bson::Array(vec![Bson::Int32(1), Bson::Double(1.0)]),
+            Bson::Array(vec![Bson::Double(1.0)]),
+        ),
+    ];
+    for written_before_the_scan in [true, false] {
+        let home = temp_home();
+        let st = Storage::open(home.to_str().unwrap()).unwrap();
+        let docs = changes
+            .iter()
+            .enumerate()
+            .map(|(i, (before, _))| enc(&doc! {"_id": i as i64, "a": before.clone()}))
+            .collect();
+        let (_, errors) = st.insert("app", "c", docs, true).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let uuid = [10u8; 16];
+        st.begin_index_build(
+            "app",
+            "c",
+            uuid,
+            &[
+                spec("a_1", doc! {"a": 1}, doc! {}),
+                spec("wild", doc! {"$**": 1}, doc! {}),
+            ],
+            "localhost:27017",
+        )
+        .unwrap();
+        if !written_before_the_scan {
+            st.run_index_build(&uuid, 1 << 20).unwrap();
+        }
+        for (i, (_, after)) in changes.iter().enumerate() {
+            set_a(&st, i as i64, after.clone());
+        }
+        if written_before_the_scan {
+            st.run_index_build(&uuid, 1 << 20).unwrap();
+        }
+        st.commit_index_build(&uuid).unwrap();
+        assert_eq!(
+            st.index_entries("app", "c", "a_1").unwrap().len(),
+            changes.len()
+        );
+        assert_consistent(&st);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

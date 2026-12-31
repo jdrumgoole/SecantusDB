@@ -1,11 +1,6 @@
-# zstd 1.5.5, as mongod builds it
+# zstd 1.5.5
 
-Copied unmodified from mongo **r8.2.11**'s `src/third_party/zstandard`
-(commit `3173cdbda3516e78038bceee2fc818a533f36be5`), trimmed to `zstd/lib`
-(the library mongo's `BUILD.bazel` compiles) and the licence. mongod's
-WiredTiger compresses time-series bucket collections with zstd; SecantusDB
-builds WiredTiger's own zstd extension against this copy
-(`tasks/mongod-storage-model-plan.md`, Joe's decision of 2026-11-19).
-
-Never edit these files. To refresh, copy the directory whole from a newer
-mongo tree and update this note.
+`zstd/` of the crate `zstd-sys` 2.0.9 (`zstd-1.5.5.crate`, sha256
+`9e16efa8a874a0481a574084d34cc26fdb3b99627480f785888deb6386506656`), unmodified, without
+`lib/legacy`. The build sets `ZSTD_LEGACY_SUPPORT=0`, so nothing names the missing directory.
+zstd is under BSD (`LICENSE`) or GPLv2 (`COPYING`); it is used here under BSD.

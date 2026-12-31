@@ -223,7 +223,7 @@ pub(crate) fn plan(
                     if !rt.indirection.is_empty() {
                         return Err(Error::Unsupported("a subscripted SET in MERGE".into()));
                     }
-                    if def.column(&rt.name).is_none() {
+                    let Some(column) = def.column(&rt.name) else {
                         set_error_location(rt.location);
                         return Err(Error::Sqlstate(
                             "42703",
@@ -233,14 +233,14 @@ pub(crate) fn plan(
                                 schemas::relname_of(&target)
                             ),
                         ));
-                    }
-                    let val = rt
+                    };
+                    let mut val = rt
                         .val
                         .as_deref()
                         .cloned()
                         .ok_or_else(|| Error::Parse("SET with no value".into()))?;
                     if matches!(val.node.as_ref(), Some(N::SetToDefault(_))) {
-                        return Err(Error::Unsupported("SET ... = DEFAULT in MERGE".into()));
+                        val = crate::assignable_default_node(column, "MERGE")?;
                     }
                     set_values.push(val);
                     columns.push(rt.name.clone());

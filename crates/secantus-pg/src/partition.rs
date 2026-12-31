@@ -277,6 +277,13 @@ impl PgHandler {
         Ok(out)
     }
 
+    /// Is `table` a partition whose tree's root is one of `tables`?
+    pub(crate) fn partition_root_is_among(&self, table: &str, tables: &[String]) -> bool {
+        self.lookup(table)
+            .filter(|def| parent_of(def).is_some())
+            .is_some_and(|def| tables.contains(&self.partition_root(&def).name))
+    }
+
     /// The root of the partition tree `def` belongs to.
     pub(crate) fn partition_root(&self, def: &TableDef) -> TableDef {
         let mut cur = def.clone();
@@ -327,6 +334,36 @@ impl PgHandler {
         } else {
             conds.join(" AND ")
         })
+    }
+
+    /// [`Self::partition_path_condition`] among `tables`, an earlier state of
+    /// the catalog, with the root of `part`'s tree there.
+    pub(crate) fn root_and_condition_among(
+        part: &TableDef,
+        tables: &std::collections::HashMap<String, TableDef>,
+    ) -> (TableDef, Option<String>) {
+        let mut conds = Vec::new();
+        let mut cur = part;
+        for _ in 0..64 {
+            let Some(parent) = parent_of(cur).and_then(|p| tables.get(p)) else {
+                break;
+            };
+            let siblings: Vec<Document> = tables
+                .values()
+                .filter(|s| s.name != cur.name && parent_of(s) == Some(&parent.name))
+                .map(bound_of)
+                .collect();
+            conds.push(partitions::bound_condition(
+                &key_of(parent),
+                &bound_of(cur),
+                &siblings,
+            ));
+            cur = parent;
+        }
+        (
+            cur.clone(),
+            (!conds.is_empty()).then(|| conds.join(" AND ")),
+        )
     }
 
     /// Every partition as the planner reads it: a view over its parent.
@@ -1282,13 +1319,30 @@ impl PgHandler {
         &self,
         def: &TableDef,
     ) -> PgWireResult<Option<(TableDef, Vec<Document>)>> {
+        self.partition_rows_of(def, |root| self.table_docs(root))
+    }
+
+    /// [`Self::partition_rows`] with the rows committed since the
+    /// transaction's snapshot: the ones a new constraint is checked on.
+    pub(crate) fn partition_rows_to_check(
+        &self,
+        def: &TableDef,
+    ) -> PgWireResult<Option<(TableDef, Vec<Document>)>> {
+        self.partition_rows_of(def, |root| self.docs_to_index(root))
+    }
+
+    fn partition_rows_of(
+        &self,
+        def: &TableDef,
+        docs: impl Fn(&str) -> PgWireResult<Vec<Document>>,
+    ) -> PgWireResult<Option<(TableDef, Vec<Document>)>> {
         if parent_of(def).is_none() {
             return Ok(None);
         }
         let root = self.partition_root(def);
         let cond = self.partition_path_condition(def)?;
         let mut rows = Vec::new();
-        for row in self.table_docs(&root.name)? {
+        for row in docs(&root.name)? {
             if self.row_satisfies(&root, &cond, &row)? {
                 rows.push(row);
             }
@@ -1313,6 +1367,9 @@ impl PgHandler {
     pub(crate) fn delete_partition_rows(&self, part: &TableDef) -> PgWireResult<()> {
         let root = self.partition_root(part);
         let cond = self.partition_path_condition(part)?;
+        if self.behind_partition(&root, &cond)? {
+            return self.keep_rows_outside(&root, &cond);
+        }
         // A step of the DROP or TRUNCATE, not a command of its own.
         crate::command_counter::held(|| {
             self.internal_sql(&format!(
@@ -1320,6 +1377,39 @@ impl PgHandler {
                 secantus_pgplan::schemas::key_sql(&root.name)
             ))
         })
+    }
+
+    /// Does the running transaction's snapshot see other rows of the
+    /// partition of `root` that `cond` accepts than it holds now?
+    fn behind_partition(&self, root: &TableDef, cond: &str) -> PgWireResult<bool> {
+        let rows = self
+            .storage
+            .latest_rows(self.db(), &root.name)
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        for raw in rows.iter().flat_map(|r| r.unseen.iter().chain(&r.deleted)) {
+            let row =
+                crate::decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+            if self.row_satisfies(root, cond, &row)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Take the rows `cond` accepts out of the tree stored in `root` when
+    /// the transaction cannot delete some of them: the others are written to
+    /// a new file (`clear_table`).
+    fn keep_rows_outside(&self, root: &TableDef, cond: &str) -> PgWireResult<()> {
+        let mut rows = Vec::new();
+        for row in self.docs_to_index(&root.name)? {
+            if !self.row_satisfies(root, cond, &row)? {
+                rows.push(
+                    crate::encode_doc(&row)
+                        .map_err(|e| Self::storage_err("could not encode a row", e))?,
+                );
+            }
+        }
+        self.replace_table_rows(&root.name, rows)
     }
 
     /// `docs` (stored under `from`'s fields) as rows of `to`: the values
@@ -1430,7 +1520,7 @@ impl PgHandler {
         self.prepare_partition(name, parent, &mut bound)?;
         let siblings: Vec<Document> = self.partitions_of(parent)?.iter().map(bound_of).collect();
         let cond = partitions::bound_condition(&key_of(&parent_def), &bound, &siblings);
-        let docs = self.table_docs(name)?;
+        let docs = self.docs_to_index(name)?;
         for row in &docs {
             if !self.row_satisfies(&def, &cond, row)? {
                 return Err(user_err(
@@ -1446,16 +1536,7 @@ impl PgHandler {
         def.extra.insert("partition_of", parent);
         def.extra.insert("partition_bound", bound);
         self.rewrite_catalog(name, &def)?;
-        self.storage
-            .delete_matching(
-                self.db(),
-                name,
-                &Document::new(),
-                0,
-                &secantus_core::vars::Vars::new(),
-                None,
-            )
-            .map_err(|e| Self::storage_err("could not attach the partition", e))?;
+        self.clear_table(name, "could not attach the partition")?;
         self.insert_shaped(&root.name, rows)?;
         self.publish_user_types();
         Ok(())
@@ -1476,7 +1557,7 @@ impl PgHandler {
         let root = self.partition_root(&def);
         let cond = self.partition_path_condition(&def)?;
         let mut docs = Vec::new();
-        for row in self.table_docs(&root.name)? {
+        for row in self.docs_to_index(&root.name)? {
             if self.row_satisfies(&root, &cond, &row)? {
                 docs.push(row);
             }
@@ -1485,10 +1566,14 @@ impl PgHandler {
         def.extra.remove("partition_bound");
         let rows = Self::reshape_rows(&root, &def, &docs)?;
         self.rewrite_catalog(name, &def)?;
-        self.internal_sql(&format!(
-            "DELETE FROM {} WHERE {cond}",
-            secantus_pgplan::schemas::key_sql(&root.name)
-        ))?;
+        if self.behind_partition(&root, &cond)? {
+            self.keep_rows_outside(&root, &cond)?;
+        } else {
+            self.internal_sql(&format!(
+                "DELETE FROM {} WHERE {cond}",
+                secantus_pgplan::schemas::key_sql(&root.name)
+            ))?;
+        }
         // The planner must see the table as a table again before its rows
         // are written back to it.
         self.publish_user_types();

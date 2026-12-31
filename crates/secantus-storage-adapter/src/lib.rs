@@ -46,9 +46,8 @@ pub struct StorageAdapter {
     /// since when (`None`: since this process began). In memory, as mongod
     /// keeps its own, so a restart starts every count again.
     index_use: Mutex<HashMap<(String, String, String), IndexUse>>,
-    /// The server's time-series bucket catalog, in memory as `mongod`
-    /// keeps it: a restart starts it empty.
-    bucket_catalog: secantus_commands::BucketCatalog,
+    /// The time-series buckets held in memory: a restart starts it empty.
+    open_buckets: secantus_commands::OpenBuckets,
     /// The spill engine, opened by the first stage that spills (RM-325).
     spill: Arc<secantus_storage::spill::SpillEngine>,
 }
@@ -224,7 +223,7 @@ impl StorageAdapter {
         StorageAdapter {
             inner,
             index_use: Mutex::new(HashMap::new()),
-            bucket_catalog: secantus_commands::BucketCatalog::new(),
+            open_buckets: secantus_commands::OpenBuckets::new(),
             spill,
         }
     }
@@ -302,8 +301,8 @@ impl CmdStorage for StorageAdapter {
         }))
     }
 
-    fn bucket_catalog(&self) -> Option<&secantus_commands::BucketCatalog> {
-        Some(&self.bucket_catalog)
+    fn open_buckets(&self) -> Option<&secantus_commands::OpenBuckets> {
+        Some(&self.open_buckets)
     }
 
     fn storage_cache_bytes(&self) -> u64 {
@@ -1218,6 +1217,8 @@ impl CmdStorage for StorageAdapter {
             read_micros: e.read_micros,
             write_micros: e.write_micros,
             cache_wait_micros: e.cache_wait_micros,
+            cache_interruptible_micros: e.cache_interruptible_micros,
+            cache_mandatory_micros: e.cache_mandatory_micros,
             schema_lock_wait_micros: e.schema_lock_wait_micros,
             handle_lock_wait_micros: e.handle_lock_wait_micros,
             txn_bytes_dirty: e.txn_bytes_dirty,
@@ -1234,6 +1235,8 @@ impl CmdStorage for StorageAdapter {
             read_micros: c.engine.read_micros,
             write_micros: c.engine.write_micros,
             cache_wait_micros: c.engine.cache_wait_micros,
+            cache_interruptible_micros: c.engine.cache_interruptible_micros,
+            cache_mandatory_micros: c.engine.cache_mandatory_micros,
             schema_lock_wait_micros: c.engine.schema_lock_wait_micros,
             handle_lock_wait_micros: c.engine.handle_lock_wait_micros,
             txn_bytes_dirty: c.engine.txn_bytes_dirty,

@@ -58,7 +58,7 @@ binary built from neither tree; the provenance check will refuse it.
 
 ## WiredTiger
 
-- **ICU 57.1 is vendored** at `vendor/icu4c-57.1` (committed, not a submodule): mongo r8.2.11's own `src/third_party/icu4c-57.1`, sources and trimmed data, as Joe decided 2026-11-09. `crates/secantus-icu` compiles it with `cc` from the source lists in its `source/BUILD.bazel`, so every crate that links `secantus-core` (both servers, the PyO3 bindings) builds ~800 C/C++ files once per target dir, about a minute at 3 jobs. Never edit the copy; refresh it whole from mongo's tree. `scripts/crates_package_check.py` copies it into the packaged crate. The build passes `inherit_rustflags(false)`, as the lz4 build does, so the PGO flags never reach Apple clang.
+- **ICU 57.1 is vendored** at `vendor/icu4c-57.1` (committed, not a submodule): the parts of ICU's release that collation needs, with Debian's security patches and three small ones of ours; its README names every source, and `trim_icu_data.py` makes the data. `crates/secantus-icu` compiles it with `cc` (88 files, some seconds). The release is fixed: sort keys are stored in indexes. snappy, zstd and zlib are vendored the same way. `scripts/crates_package_check.py` copies it into the packaged crate. The build passes `inherit_rustflags(false)`, as the lz4 build does, so the PGO flags never reach Apple clang.
 - **Building on Linux** (the Ubuntu 24.04 / WSL2 box, 2026-12-02):
   - WiredTiger's CMake needs **`liblz4-dev`**; without it `./inv sync` fails
     with `Failed to find lz4 library`. CI's Linux jobs install it with

@@ -388,10 +388,7 @@ fn parse_problem(doc: &Document, ctx: &CommandContext) -> Result<Option<Document
     };
     // mongod's projection parser, in its order: names, collisions,
     // inclusion against exclusion, and every expression inside.
-    if let Err(f) = secantus_core::expr_parse::projection_spec(
-        spec,
-        secantus_core::expr_parse::ProjectionKind::Find,
-    ) {
+    if let Err(f) = projection_parse(spec) {
         return Ok(Some(crate::aggregate::parse_error(None, &f).into_reply()));
     }
     // A projection may not mix inclusion and exclusion (except `_id`). mongod
@@ -2735,6 +2732,13 @@ pub(crate) fn projection_name_error(spec: &Document) -> Option<CommandError> {
         }
     }
     None
+}
+
+/// The projection of a `find` or a `findAndModify`, parsed. The filter in an
+/// `$elemMatch` may hold no `$jsonSchema` (measured 8.2.11, 2026-12-30).
+pub(crate) fn projection_parse(spec: &Document) -> Result<(), secantus_core::fallback::Fallback> {
+    use secantus_core::expr_parse::{projection_spec, ProjectionKind};
+    secantus_core::query::without_schemas(|| projection_spec(spec, ProjectionKind::Find))
 }
 
 /// The refusal of a projected field's `{$elemMatch: condition}`.

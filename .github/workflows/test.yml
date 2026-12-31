@@ -1316,7 +1316,7 @@ jobs:
         # ENOTSUP, 129 under MSVC, where Windows sent Linux's 95 until it ran
         # here. test_rm_windows_zlib.py (RM-10013) makes zlib tables and hands
         # them to mongod and back: zlib was missing from WiredTiger on Windows
-        # until mongod's own copy (vendor/zlib) went into every build.
+        # until the vendored copy (vendor/zlib) went into every build.
         # test_wire_compression_vs_mongod.py holds hello's compression
         # negotiation and a round trip under snappy, zstd and zlib to the
         # mongod beside it (Phase 4; pymongo's snappy and zstd extras do the
@@ -2207,6 +2207,9 @@ jobs:
           # An expression over an aggregate computes in the aggregate's
           # type, with PostgreSQL 15.20's answers recorded. Binary only.
           files="$files tests/test_rust_pg_aggregate_expressions.py"
+          # Timestamps, defaults and intervals stored by every write, with
+          # PostgreSQL 15's answers recorded. Binary only.
+          files="$files tests/test_rust_pg_stored_timestamps.py"
           else
           files=""
           # The DIFFERENTIAL suite, whole: 836 cases against the PostgreSQL 14

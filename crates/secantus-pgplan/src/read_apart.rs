@@ -196,6 +196,89 @@ pub fn reads_several(sql: &str) -> bool {
     has_subquery(sql) || joins(sql)
 }
 
+/// Which relations a statement's text may name.
+///
+/// A plain `SELECT` from one relation, with no subquery and no join, names
+/// that relation and no other: a column, a string or a function spelled as
+/// some view is no read of it. Any other statement is taken to name every
+/// relation whose name stands in its text as a word.
+pub struct Named<'a> {
+    text: String,
+    sql: &'a str,
+    /// The parse, made at the first word found: `Some` for a statement whose
+    /// one relation is known, as `(schema, name)`.
+    only: std::cell::OnceCell<Option<(String, String)>>,
+}
+
+impl<'a> Named<'a> {
+    pub fn new(sql: &'a str) -> Self {
+        Named {
+            text: sql.to_lowercase(),
+            sql,
+            only: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// May the statement read the relation the catalog knows as `key`
+    /// (`name`, or `schema.name`)? The key is not split by the schemas this
+    /// thread knows: one it has not heard of yet would hide the relation.
+    pub fn has(&self, key: &str) -> bool {
+        let last = key.rsplit('.').next().unwrap_or(key);
+        if !self.has_word(&last.to_lowercase()) {
+            return false;
+        }
+        match self.only.get_or_init(|| only_relation(self.sql)) {
+            Some((schema, name)) if schema.is_empty() || schema.starts_with("pg_temp") => {
+                key == name || key.strip_suffix(name).is_some_and(|k| k.ends_with('.'))
+            }
+            Some((schema, name)) => {
+                key == format!("{schema}.{name}") || (schema == "public" && key == name)
+            }
+            None => true,
+        }
+    }
+
+    fn has_word(&self, name: &str) -> bool {
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        // An escaped identifier (`U&"\0061"`) and a doubled quote do not
+        // spell the name out.
+        if self.text.contains("u&\"") || name.contains('"') {
+            return true;
+        }
+        let (first, last) = (name.chars().next(), name.chars().next_back());
+        self.text.match_indices(name).any(|(at, _)| {
+            let before = self.text[..at].chars().next_back();
+            let after = self.text[at + name.len()..].chars().next();
+            !(before.is_some_and(word) && first.is_some_and(word))
+                && !(after.is_some_and(word) && last.is_some_and(word))
+        })
+    }
+}
+
+/// The relation `sql` reads, when it is a plain `SELECT` from exactly one.
+fn only_relation(sql: &str) -> Option<(String, String)> {
+    if reads_several(sql) {
+        return None;
+    }
+    let parsed = parse_tree(sql).ok()?;
+    let [raw] = parsed.stmts.as_slice() else {
+        return None;
+    };
+    let N::SelectStmt(sel) = raw.stmt.as_ref()?.node.as_ref()? else {
+        return None;
+    };
+    if sel.with_clause.is_some() || sel.larg.is_some() || sel.rarg.is_some() {
+        return None;
+    }
+    let [from] = sel.from_clause.as_slice() else {
+        return None;
+    };
+    match from.node.as_ref()? {
+        N::RangeVar(r) => Some((r.schemaname.clone(), r.relname.clone())),
+        _ => None,
+    }
+}
+
 fn joins(sql: &str) -> bool {
     const ENDS: [&[u8]; 9] = [
         b"where",
@@ -316,6 +399,32 @@ mod read_apart_tests {
             relations("select * from s.t"),
             Some(vec!["s.t".to_string()])
         );
+    }
+
+    #[test]
+    fn a_relation_is_named_as_one() {
+        let named = |sql: &str, key: &str| super::Named::new(sql).has(key);
+        assert!(named("select * from fr", "fr"));
+        assert!(named("select * from public.fr where a > 1", "fr"));
+        assert!(named("select * from \"Fr\"", "Fr"));
+        assert!(named("select * from s.fr", "s.fr"));
+        assert!(named("select * from fr", "s.fr"));
+        assert!(named("select * from public.fr", "public.fr"));
+        assert!(named("select a from t union all select a from fr", "fr"));
+        assert!(named("select a from t, fr", "fr"));
+        assert!(named("insert into fr values (1)", "fr"));
+        assert!(named("select * from U&\"\\0066r\"", "fr"));
+        // Not a read of it: part of a word, a column, a string, an alias, a
+        // comment, another schema's, another case's.
+        assert!(!named("select * from big", "fr"));
+        assert!(!named("select fresh from big", "fr"));
+        assert!(!named("select fr from big", "fr"));
+        assert!(!named("select * from big where lang = 'fr'", "fr"));
+        assert!(!named("select * from big fr", "fr"));
+        assert!(!named("select * from big -- fr", "fr"));
+        assert!(!named("select * from other.fr", "s.fr"));
+        assert!(!named("select * from fr", "Fr"));
+        assert!(!named("update big set fresh = 1", "fr"));
     }
 
     #[test]

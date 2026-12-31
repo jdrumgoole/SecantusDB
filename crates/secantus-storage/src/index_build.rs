@@ -730,12 +730,14 @@ impl Storage {
                 };
                 let (old_keys, new_keys) = (keys(old)?, keys(new)?);
                 if let (Some(o), Some(n)) = (&old_keys, &new_keys) {
-                    let o: HashSet<&EntryKey> = o.iter().collect();
-                    let n: HashSet<&EntryKey> = n.iter().collect();
-                    for k in o.difference(&n).filter(|k| !is_metadata_entry(k)) {
+                    let changes = ixkeys::entry_changes(o, n);
+                    // A retyped entry is removed and inserted again, in that
+                    // order: an insert leaves an entry already there as it is.
+                    let gone = changes.removed.iter().chain(&changes.retyped);
+                    for k in gone.filter(|k| !is_metadata_entry(k)) {
                         put(&b.uuid, i, SideOp::Remove(k))?;
                     }
-                    for k in n.difference(&o) {
+                    for k in changes.added.iter().chain(&changes.retyped) {
                         put(&b.uuid, i, SideOp::Insert(k))?;
                     }
                 } else {

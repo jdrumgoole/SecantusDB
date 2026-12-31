@@ -18759,7 +18759,11 @@ fn plan_on_conflict(
                     .val
                     .as_ref()
                     .ok_or_else(|| Error::Parse("SET without a value".into()))?;
-                let mut val = (**val).clone();
+                let mut val = if matches!(val.node.as_ref(), Some(N::SetToDefault(_))) {
+                    assignable_default_node(column, "ON CONFLICT")?
+                } else {
+                    (**val).clone()
+                };
                 rename_excluded_refs(&mut val)?;
                 // Always planned as a row expression: even a constant may sit
                 // beside an `excluded.` reference, and the row it reads is
@@ -38314,6 +38318,7 @@ fn column_default_node(column: &Column) -> Result<pg_query::protobuf::Node> {
     } else {
         return Ok(param_less_const(
             column.default.clone().unwrap_or(Bson::Null),
+            &column.pg_type,
         ));
     };
     let N::SelectStmt(sel) = parse_one(&format!("SELECT {text}"))? else {
@@ -38328,8 +38333,30 @@ fn column_default_node(column: &Column) -> Result<pg_query::protobuf::Node> {
         .ok_or_else(|| Error::Internal("a column default did not parse".into()))
 }
 
-/// A literal value as an expression node, for a stored literal default.
-fn param_less_const(value: Bson) -> pg_query::protobuf::Node {
+/// [`column_default_node`] for a statement that evaluates it beside other
+/// rows' values (`ON CONFLICT DO UPDATE`, `MERGE`): refused where the moment
+/// it runs shows, a sequence's or a volatile function's, and for a generated
+/// column, whose DEFAULT is its expression.
+pub(crate) fn assignable_default_node(
+    column: &Column,
+    statement: &str,
+) -> Result<pg_query::protobuf::Node> {
+    if column.sequence.is_some()
+        || column.extra.get_str("generated").is_ok()
+        || column
+            .default_expr()
+            .is_some_and(correlated::default_sql_is_volatile)
+    {
+        return Err(Error::Unsupported(format!(
+            "SET ... = DEFAULT in {statement} for this column's default"
+        )));
+    }
+    column_default_node(column)
+}
+
+/// A literal value of type `ty` as an expression node, for a stored literal
+/// default: a string its input function reads back, whatever the type.
+fn param_less_const(value: Bson, ty: &str) -> pg_query::protobuf::Node {
     use pg_query::protobuf::a_const::Val;
     let val = match &value {
         Bson::Null => None,
@@ -38337,7 +38364,7 @@ fn param_less_const(value: Bson) -> pg_query::protobuf::Node {
         Bson::Boolean(b) => Some(Val::Boolval(pg_query::protobuf::Boolean { boolval: *b })),
         Bson::String(s) => Some(Val::Sval(pg_query::protobuf::String { sval: s.clone() })),
         other => Some(Val::Sval(pg_query::protobuf::String {
-            sval: numeric::numeric_text(other).unwrap_or_else(|| other.to_string()),
+            sval: typeout::iso_output_text(other, ty),
         })),
     };
     pg_query::protobuf::Node {
@@ -46853,10 +46880,31 @@ pub(crate) fn parse_interval_range(text: &str, range: i32) -> Result<Interval> {
     let mut iv = Interval::default();
     let mut pending: Option<f64> = None;
     let mut saw_any = false;
+    // `DecodeInterval`'s `fmask`: a field given twice is refused.
+    let mut seen = 0u32;
+    let mut take = |fields: u32| -> Result<()> {
+        if seen & fields != 0 {
+            return Err(bad_interval(text));
+        }
+        seen |= fields;
+        Ok(())
+    };
 
-    for token in tokens.iter().map(String::as_str) {
+    // The fields are read from the last to the first, and a time replaces
+    // the clock the fields after it left (`2:03 1.5 days` has no half day).
+    let mut clock: Option<i64> = None;
+    let is_hours = |word: &str| interval_unit_mask(word) == interval_unit_mask("hour");
+
+    for (at, token) in tokens.iter().map(String::as_str).enumerate() {
         // A `HH:MM:SS` chunk, possibly signed.
         if token.contains(':') {
+            // SQL's `days time`: `DecodeInterval` reads a bare number before
+            // a time as days (`1 2:00:00` is a day and two hours).
+            if let Some(n) = pending.take() {
+                take(interval_unit_mask("day"))?;
+                apply_interval_unit(&mut iv, n, "day", text)?;
+            }
+            take(INTERVAL_TIME_MASK)?;
             let (sign, body) = match token.strip_prefix('-') {
                 Some(b) => (-1i64, b),
                 None => (1i64, token.strip_prefix('+').unwrap_or(token)),
@@ -46880,6 +46928,7 @@ pub(crate) fn parse_interval_range(text: &str, range: i32) -> Result<Interval> {
             };
             iv.micros +=
                 sign * (h * 3_600_000_000 + m * 60_000_000 + (secs * 1_000_000.0).round() as i64);
+            clock.get_or_insert(iv.micros);
             saw_any = true;
             continue;
         }
@@ -46894,6 +46943,7 @@ pub(crate) fn parse_interval_range(text: &str, range: i32) -> Result<Interval> {
                     text.trim()
                 )));
             }
+            take(interval_unit_mask("month"))?;
             iv.months += y * 12 + m;
             saw_any = true;
             continue;
@@ -46907,20 +46957,31 @@ pub(crate) fn parse_interval_range(text: &str, range: i32) -> Result<Interval> {
             Some(0) => {
                 // A bare unit, applying to the number before it.
                 let n = pending.take().ok_or_else(|| bad_interval(text))?;
+                take(interval_fields(token, n))?;
                 apply_interval_unit(&mut iv, n, token, text)?;
                 saw_any = true;
             }
             Some(i) => {
                 let n: f64 = token[..i].parse().map_err(|_| bad_interval(text))?;
-                if pending.is_some() {
-                    return Err(bad_interval(text));
+                if let Some(days) = pending.take() {
+                    // A bare number before hours is days, as before a time.
+                    if !is_hours(&token[i..]) {
+                        return Err(bad_interval(text));
+                    }
+                    take(interval_unit_mask("day"))?;
+                    apply_interval_unit(&mut iv, days, "day", text)?;
                 }
+                take(interval_fields(&token[i..], n))?;
                 apply_interval_unit(&mut iv, n, &token[i..], text)?;
                 saw_any = true;
             }
             None => {
-                if pending.is_some() {
-                    return Err(bad_interval(text));
+                if let Some(days) = pending.take() {
+                    if !tokens.get(at + 1).is_some_and(|w| is_hours(w)) {
+                        return Err(bad_interval(text));
+                    }
+                    take(interval_unit_mask("day"))?;
+                    apply_interval_unit(&mut iv, days, "day", text)?;
                 }
                 pending = Some(token.parse().map_err(|_| bad_interval(text))?);
             }
@@ -46940,6 +47001,10 @@ pub(crate) fn parse_interval_range(text: &str, range: i32) -> Result<Interval> {
             r if r == HOUR | MINUTE || r == DAY | HOUR | MINUTE => "minute",
             _ => "",
         };
+        take(interval_fields(
+            if unit.is_empty() { "second" } else { unit },
+            n,
+        ))?;
         if unit.is_empty() {
             iv.micros += (n * 1_000_000.0).round() as i64;
         } else {
@@ -46949,6 +47014,9 @@ pub(crate) fn parse_interval_range(text: &str, range: i32) -> Result<Interval> {
     }
     if !saw_any {
         return Err(bad_interval(text));
+    }
+    if let Some(micros) = clock {
+        iv.micros = micros;
     }
     if ago {
         iv.months = -iv.months;
@@ -47007,24 +47075,59 @@ fn is_interval_unit(u: &str) -> bool {
     )
 }
 
-/// Add `n` of a named unit. A FRACTIONAL month or year spills into days and
-/// time the way PostgreSQL does (`1.5 days` is `1 day 12:00:00`), using 30-day
-/// months, because a fraction of a month has no calendar meaning.
-fn apply_interval_unit(iv: &mut Interval, n: f64, unit: &str, text: &str) -> Result<()> {
+/// A unit as [`is_interval_unit`] spells it, or in lower case when it is none.
+fn interval_unit_name(unit: &str) -> String {
     // Strip a plural `s` only when what remains is still a unit. Stripping it
     // unconditionally destroyed `s` (seconds) itself, and turned `ms`
     // (milliseconds) into `m` (minutes) -- a factor of 60,000.
     let lower = unit.to_ascii_lowercase();
-    let u = if is_interval_unit(&lower) {
-        lower
+    if is_interval_unit(&lower) {
+        return lower;
+    }
+    let singular = lower.trim_end_matches('s').to_string();
+    if is_interval_unit(&singular) {
+        singular
     } else {
-        let singular = lower.trim_end_matches('s').to_string();
-        if is_interval_unit(&singular) {
-            singular
-        } else {
-            lower
-        }
-    };
+        lower
+    }
+}
+
+/// The fields a `HH:MM:SS` gives ([`interval_unit_mask`]).
+const INTERVAL_TIME_MASK: u32 = 0b1_1111_0000;
+
+/// The field a unit gives, as a bit of `DecodeInterval`'s `fmask`; 0 for a
+/// word that is no unit, which the caller refuses.
+fn interval_unit_mask(unit: &str) -> u32 {
+    match interval_unit_name(unit).as_str() {
+        "y" | "yr" | "year" => 1,
+        "mon" | "month" => 1 << 1,
+        "w" | "week" => 1 << 2,
+        "d" | "day" => 1 << 3,
+        "h" | "hr" | "hour" => 1 << 4,
+        "m" | "min" | "minute" => 1 << 5,
+        "s" | "sec" | "second" => 1 << 6,
+        "ms" | "msec" | "millisecond" => 1 << 7,
+        "us" | "usec" | "microsecond" => 1 << 8,
+        _ => 0,
+    }
+}
+
+/// The fields `n` of a unit gives: a second with a fraction gives the
+/// milliseconds and microseconds too.
+fn interval_fields(unit: &str, n: f64) -> u32 {
+    let mask = interval_unit_mask(unit);
+    if mask == interval_unit_mask("second") && n.fract() != 0.0 {
+        mask | interval_unit_mask("ms") | interval_unit_mask("us")
+    } else {
+        mask
+    }
+}
+
+/// Add `n` of a named unit. A FRACTIONAL month or year spills into days and
+/// time the way PostgreSQL does (`1.5 days` is `1 day 12:00:00`), using 30-day
+/// months, because a fraction of a month has no calendar meaning.
+fn apply_interval_unit(iv: &mut Interval, n: f64, unit: &str, text: &str) -> Result<()> {
+    let u = interval_unit_name(unit);
     let months_per = match u.as_str() {
         "y" | "yr" | "year" => Some(12.0),
         "mon" | "month" => Some(1.0),
@@ -54025,7 +54128,18 @@ pub fn set_stored_value(set: &mut Document, unset: &mut Vec<String>, field: Stri
 pub fn on_conflict_row(existing: &Document, proposed: &Document) -> Document {
     let mut row = existing.clone();
     for (k, v) in proposed {
-        row.insert(format!("{EXCLUDED_PREFIX}{k}"), v.clone());
+        // A timestamp's microseconds are the companion of `excluded.ts`,
+        // named as its companion is.
+        // A key member's is a member of the key (`_id.__us_<name>`).
+        let (key, member) = match k.strip_prefix("_id.") {
+            Some(member) => ("_id.", member),
+            None => ("", k.as_str()),
+        };
+        let name = match member.strip_prefix(SUBMS_PREFIX) {
+            Some(field) => companion_field(&format!("{EXCLUDED_PREFIX}{key}{field}")),
+            None => format!("{EXCLUDED_PREFIX}{k}"),
+        };
+        row.insert(name, v.clone());
     }
     row
 }

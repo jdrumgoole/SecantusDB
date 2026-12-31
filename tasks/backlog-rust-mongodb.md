@@ -2890,24 +2890,9 @@ operators, and a fresh database per scenario for defaults, indexes, views and
 writes). The Rust server differs on 1 (2026-11-09): text indexes, built since
 2026-12-29 (hashed ones since RM-732). It
 compares through the ICU
-57.1 mongod links, built from mongo's own copy (`crates/secantus-icu`,
+57.1 mongod links, built from its release (`crates/secantus-icu`,
 `vendor/icu4c-57.1`), so locales, per-locale defaults, order and sort-key
 bytes are ICU's. What is left, there and beside it:
-
-- [ ] **RUST MongoDB server: a HINTED query under a collation scans.** Since
-      2026-12-28 an unhinted query, count, update or delete under a
-      collation reads an index keyed by exactly that collation, as mongod's
-      planner does (`route_under`, `crates/secantus-storage/tests/collated_routing.rs`).
-      A query that also carries a `hint` is still answered by a collection
-      scan in `find_matching_with` (`force_collscan` when both are given):
-      the hinted walk (`candidates_from_hint`) reorders nested keys with
-      plain sort keys, which a collated index's order is not. Results are
-      right; the cost is a full scan.
-      **Decided 2026-10-16 (Joe):** where the router reads differently from
-      the plan explain reports, the router is brought to the plan.
-      Backlog-ID: RM-094
-      Verify: none -- explain already reports the hinted IXSCAN; the gap is the router scanning, a cost no reply shows
-
 
 ### 7.069 A WiredTiger panic opening a store, in CI on macOS -- 2026-10-10
 

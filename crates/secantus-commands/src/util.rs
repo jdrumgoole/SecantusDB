@@ -224,17 +224,91 @@ pub(crate) fn validate_hint(
     hint: Option<&Bson>,
     query: &crate::explain::CanonicalQuery,
 ) -> Result<(), CommandError> {
-    if hint_is_known(storage, db, coll, hint) {
+    let Some(refused) = hint_refusal(storage, db, coll, hint) else {
         return wildcard_hint(storage, db, coll, hint, query);
-    }
+    };
     // The planner fails, and `prepare` makes its one check as it does when
     // it succeeds (measured 8.2.11, 2026-12-11: a `find` with a hint naming
     // no index counts 4, a plain one 5 less its scans).
     crate::explain::refused_plan();
-    Err(CommandError::new(
-        2,
-        "BadValue",
-        query.planner_error("hint provided does not correspond to an existing index"),
+    Err(refused.error(|reason| query.planner_error(reason)))
+}
+
+/// Why mongod's planner takes no index from a hint.
+pub(crate) enum HintRefusal {
+    /// It names none.
+    Unknown,
+    /// It is a key pattern two indexes have (they differ in collation,
+    /// uniqueness, sparseness or partial filter), each as mongod prints it.
+    Ambiguous(String, String),
+}
+
+impl HintRefusal {
+    /// The error, its reason worded by `print` as the command words it.
+    pub(crate) fn error(&self, print: impl FnOnce(&str) -> String) -> CommandError {
+        match self {
+            Self::Unknown => CommandError::new(
+                2,
+                "BadValue",
+                print("hint provided does not correspond to an existing index"),
+            ),
+            Self::Ambiguous(a, b) => CommandError::new(
+                27,
+                "IndexNotFound",
+                print(&format!(
+                    "Hint matched multiple indexes, must hint by index name. Matched: {a} and {b}"
+                )),
+            ),
+        }
+    }
+}
+
+/// What is wrong with `hint` on `db.coll`, if anything.
+pub(crate) fn hint_refusal(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    hint: Option<&Bson>,
+) -> Option<HintRefusal> {
+    if !hint_is_known(storage, db, coll, hint) {
+        return Some(HintRefusal::Unknown);
+    }
+    let Some(Bson::Document(key)) = hint else {
+        return None;
+    };
+    let names = |i: &Document| {
+        i.get_bool("hidden") != Ok(true)
+            && i.get_document("key")
+                .is_ok_and(|k| secantus_core::order::same_key_pattern(k, key))
+    };
+    let stored = storage.list_indexes(db, coll).unwrap_or_default();
+    if stored.iter().filter(|i| names(i)).count() < 2 {
+        return None;
+    }
+    let mut matched = crate::admin::listed_indexes(storage, db, coll, false)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    matched.retain(names);
+    if matched.len() < 2 {
+        return None;
+    }
+    // mongod names the first two, however many there are (8.2.11, 2026-12-30).
+    matched.truncate(2);
+    let catalog = crate::explain::catalog_of_collection(storage, db, coll).unwrap_or_default();
+    let shown = |spec: &Document| {
+        let multikey = catalog
+            .iter()
+            .any(|i| spec.get_str("name") == Ok(i.name.as_str()) && i.is_multikey());
+        let spec = stored
+            .iter()
+            .find(|i| i.get_str("name") == spec.get_str("name"))
+            .map_or_else(|| spec.clone(), |s| crate::admin::catalog_spec(s, spec));
+        crate::explain::index_entry_text(&spec, multikey)
+    };
+    Some(HintRefusal::Ambiguous(
+        shown(&matched[0]),
+        shown(&matched[1]),
     ))
 }
 
@@ -253,7 +327,10 @@ fn wildcard_hint(
             .list_indexes(db, coll)
             .unwrap_or_default()
             .iter()
-            .find(|i| i.get_document("key").is_ok_and(|k| k == key))
+            .find(|i| {
+                i.get_document("key")
+                    .is_ok_and(|k| secantus_core::order::same_key_pattern(k, key))
+            })
             .and_then(|i| i.get_str("name").ok().map(str::to_string)),
         _ => None,
     };
@@ -345,10 +422,13 @@ pub(crate) fn hint_is_known(
                         .any(|i| i.get_str("name").map(|n| n == s).unwrap_or(false)))
         }
         Bson::Document(spec) => {
-            (spec.len() == 1 && (spec.contains_key("$natural") || spec.contains_key("_id")))
-                || indexes
-                    .iter()
-                    .any(|i| i.get_document("key").map(|k| k == spec).unwrap_or(false))
+            (spec.len() == 1
+                && (spec.contains_key("$natural")
+                    || secantus_core::order::same_key_pattern(spec, &bson::doc! {"_id": 1})))
+                || indexes.iter().any(|i| {
+                    i.get_document("key")
+                        .is_ok_and(|k| secantus_core::order::same_key_pattern(k, spec))
+                })
         }
         // The type error is raised by `argtypes::require_hint`.
         _ => true,

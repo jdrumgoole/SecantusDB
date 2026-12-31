@@ -1,119 +1,117 @@
-// The C surface secantus-icu calls: exactly the icu::Collator calls mongod
-// makes (src/mongo/db/query/collation/collator_factory_icu.cpp and
-// collator_interface_icu.cpp, r8.2.11), behind extern "C" so Rust needs no
-// knowledge of ICU's C++ ABI or its versioned symbol names.
+// The C ABI src/lib.rs calls. Nothing here throws: ICU reports through UErrorCode.
+#include <string.h>
 
-#include <cstring>
-#include <memory>
+#include <new>
 
 #include "unicode/coll.h"
 #include "unicode/locid.h"
-#include "unicode/sortkey.h"
 #include "unicode/stringpiece.h"
+#include "unicode/tblcoll.h"
 #include "unicode/ucol.h"
 #include "unicode/udata.h"
 #include "unicode/unistr.h"
 
+#ifndef U_LIB_SUFFIX_C_NAME
+#error "build.rs must define U_LIB_SUFFIX_C_NAME, or these symbols clash with a system ICU"
+#endif
+
+using icu::Collator;
+using icu::Locale;
+using icu::StringPiece;
+using icu::UnicodeString;
+
+namespace {
+
+// Copies s with its NUL. False when it does not fit.
+bool copy_name(const char *s, char *out, size_t cap) {
+    const size_t n = strlen(s) + 1;
+    if (n > cap) return false;
+    memcpy(out, s, n);
+    return true;
+}
+
+}  // namespace
+
 extern "C" {
 
-int32_t secantus_icu_set_common_data(const void* data) {
+// Locale names live in fixed buffers of this size on the Rust side.
+enum { SECANTUS_ICU_BOGUS = 1 };
+
+int32_t secantus_icu_set_data(const void *data) {
     UErrorCode status = U_ZERO_ERROR;
     udata_setCommonData(data, &status);
+    // No fallback to files: a missing item is an error, not a search of the disk.
+    if (U_SUCCESS(status)) udata_setFileAccess(UDATA_NO_FILES, &status);
     return status;
 }
 
-// `icu::Locale::createFromName` then `icu::Collator::createInstance`, as
-// mongod's makeFromBSON. On success `*out` owns the collator and `name` /
-// `valid` hold `userLocale.getName()` and the collator's ULOC_VALID_LOCALE.
-// `*bogus` is set when the locale itself does not parse.
-int32_t secantus_icu_open(const char* locale, void** out, int32_t* bogus, char* name,
-                          int32_t name_cap, char* valid, int32_t valid_cap) {
+// Opens the collator of a locale. *flags has SECANTUS_ICU_BOGUS, and *out stays null, when
+// icu::Locale calls the locale bogus. Returns a UErrorCode, positive on failure.
+int32_t secantus_icu_open(const char *locale, Collator **out, int32_t *flags, char *name,
+                          char *valid, size_t cap) {
     *out = nullptr;
-    auto user = icu::Locale::createFromName(locale);
-    *bogus = user.isBogus() ? 1 : 0;
-    if (*bogus) {
+    *flags = 0;
+    const Locale loc(locale);
+    if (loc.isBogus()) {
+        *flags = SECANTUS_ICU_BOGUS;
         return U_ZERO_ERROR;
     }
     UErrorCode status = U_ZERO_ERROR;
-    std::unique_ptr<icu::Collator> c(icu::Collator::createInstance(user, status));
+    Collator *coll = Collator::createInstance(loc, status);
+    if (U_SUCCESS(status) && coll == nullptr) status = U_MEMORY_ALLOCATION_ERROR;
+    if (U_SUCCESS(status)) {
+        const Locale got = coll->getLocale(ULOC_VALID_LOCALE, status);
+        if (U_SUCCESS(status) &&
+            !(copy_name(loc.getName(), name, cap) && copy_name(got.getName(), valid, cap))) {
+            status = U_BUFFER_OVERFLOW_ERROR;
+        }
+    }
     if (U_FAILURE(status)) {
+        delete coll;
         return status;
     }
-    icu::Locale got = c->getLocale(ULOC_VALID_LOCALE, status);
-    if (U_FAILURE(status)) {
-        return status;
-    }
-    std::strncpy(name, user.getName(), name_cap - 1);
-    name[name_cap - 1] = '\0';
-    std::strncpy(valid, got.getName(), valid_cap - 1);
-    valid[valid_cap - 1] = '\0';
-    *out = c.release();
+    *out = coll;
     return U_ZERO_ERROR;
 }
 
-void secantus_icu_close(void* c) {
-    delete static_cast<icu::Collator*>(c);
-}
+void secantus_icu_close(Collator *coll) { delete coll; }
 
-int32_t secantus_icu_get_attribute(void* c, int32_t attr, int32_t* value) {
+int32_t secantus_icu_get_attribute(const Collator *coll, int32_t attr, int32_t *value) {
     UErrorCode status = U_ZERO_ERROR;
-    *value = static_cast<icu::Collator*>(c)->getAttribute(static_cast<UColAttribute>(attr),
-                                                          status);
+    *value = coll->getAttribute(static_cast<UColAttribute>(attr), status);
     return status;
 }
 
-int32_t secantus_icu_set_attribute(void* c, int32_t attr, int32_t value) {
+int32_t secantus_icu_set_attribute(Collator *coll, int32_t attr, int32_t value) {
     UErrorCode status = U_ZERO_ERROR;
-    static_cast<icu::Collator*>(c)->setAttribute(static_cast<UColAttribute>(attr),
-                                                 static_cast<UColAttributeValue>(value), status);
+    coll->setAttribute(static_cast<UColAttribute>(attr), static_cast<UColAttributeValue>(value),
+                       status);
     return status;
 }
 
-int32_t secantus_icu_get_max_variable(void* c) {
-    return static_cast<icu::Collator*>(c)->getMaxVariable();
-}
+int32_t secantus_icu_max_variable(const Collator *coll) { return coll->getMaxVariable(); }
 
-int32_t secantus_icu_set_max_variable(void* c, int32_t group) {
+int32_t secantus_icu_set_max_variable(Collator *coll, int32_t group) {
     UErrorCode status = U_ZERO_ERROR;
-    static_cast<icu::Collator*>(c)->setMaxVariable(static_cast<UColReorderCode>(group), status);
+    coll->setMaxVariable(static_cast<UColReorderCode>(group), status);
     return status;
 }
 
-// `compareUTF8`: -1, 0 or 1; `*status` is ICU's error code (only an
-// allocation failure, mongod's fassert 34438).
-int32_t secantus_icu_compare(const void* c, const char* a, int32_t alen, const char* b,
-                             int32_t blen, int32_t* status) {
-    UErrorCode s = U_ZERO_ERROR;
-    UCollationResult r = static_cast<const icu::Collator*>(c)->compareUTF8(
-        icu::StringPiece(a, alen), icu::StringPiece(b, blen), s);
-    *status = s;
-    return r;
+// Returns a UErrorCode; *order is -1, 0 or 1.
+int32_t secantus_icu_compare(const Collator *coll, const char *a, int32_t alen, const char *b,
+                             int32_t blen, int32_t *order) {
+    UErrorCode status = U_ZERO_ERROR;
+    *order = coll->compareUTF8(StringPiece(a, alen), StringPiece(b, blen), status);
+    return status;
 }
 
-// `getCollationKey(UnicodeString::fromUTF8(s))` as mongod's
-// getComparisonKey: the key's bytes WITHOUT ICU's trailing NUL, copied into
-// `out` when they fit in `cap`. Returns the length, or -1 with `*status` set.
-int32_t secantus_icu_sort_key(const void* c, const char* s, int32_t len, uint8_t* out,
-                              int32_t cap, int32_t* status) {
-    UErrorCode st = U_ZERO_ERROR;
-    icu::CollationKey key;
-    static_cast<const icu::Collator*>(c)->getCollationKey(
-        icu::UnicodeString::fromUTF8(icu::StringPiece(s, len)), key, st);
-    *status = st;
-    if (U_FAILURE(st)) {
-        return -1;
-    }
-    int32_t n = 0;
-    const uint8_t* bytes = key.getByteArray(n);
-    if (n <= 0 || bytes == nullptr || bytes[n - 1] != 0) {
-        *status = U_INTERNAL_PROGRAM_ERROR;
-        return -1;
-    }
-    n -= 1;
-    if (n <= cap) {
-        std::memcpy(out, bytes, n);
-    }
-    return n;
+// Writes at most cap bytes of the key and returns the length it needs, final NUL included;
+// 0 when memory ran out.
+int32_t secantus_icu_sort_key(const Collator *coll, const char *s, int32_t len, uint8_t *out,
+                              int32_t cap) {
+    const UnicodeString u = UnicodeString::fromUTF8(StringPiece(s, len));
+    if (u.isBogus()) return 0;
+    return coll->getSortKey(u, out, cap);
 }
 
 }  // extern "C"

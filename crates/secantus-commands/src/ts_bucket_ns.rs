@@ -202,7 +202,7 @@ fn forget_written(
     name: &str,
     doc: &Document,
 ) {
-    let Some(catalog) = storage.bucket_catalog() else {
+    let Some(catalog) = storage.open_buckets() else {
         return;
     };
     let Ok(uuid) = storage.collection_uuid(db, buckets) else {
@@ -227,18 +227,18 @@ fn forget_written(
         _ => vec![doc.get_document("query").cloned().unwrap_or_default()],
     };
     for filter in filters {
-        match storage.find(db, buckets, &filter, None, None) {
-            Ok(rows) => {
-                for raw in rows {
-                    if let Ok(d) = secantus_core::bsondoc::from_bytes(&raw[..]) {
-                        if let Some(Bson::ObjectId(id)) = d.get("_id") {
-                            catalog.clear_bucket(&uuid, id);
-                        }
-                    }
+        // A filter the store cannot read fails the write too; a bucket that
+        // changed all the same is found out by its own insert, which writes
+        // only over what it read.
+        let rows = storage
+            .find(db, buckets, &filter, None, None)
+            .unwrap_or_default();
+        for raw in rows {
+            if let Ok(d) = secantus_core::bsondoc::from_bytes(&raw[..]) {
+                if let Some(Bson::ObjectId(id)) = d.get("_id") {
+                    catalog.changed(&uuid, id);
                 }
             }
-            // A filter the store cannot read: forget them all.
-            Err(_) => catalog.clear(&uuid),
         }
     }
 }

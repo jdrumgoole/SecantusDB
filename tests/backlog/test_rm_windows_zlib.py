@@ -1,6 +1,6 @@
 """`block_compressor=zlib` on Windows (RM-10013): mongod 8.2.11 there makes a
 zlib collection and a zlib index, and so does this server, since its
-WiredTiger is built with mongod's own zlib (vendor/zlib) on every platform.
+WiredTiger is built with vendor/zlib on every platform.
 Until 2026-12-14 it refused both with `22: Invalid argument` and would not
 start on a store holding a zlib table: its WiredTiger had no zlib on
 Windows. Measured 2026-12-14 on Windows 11 build 26300, mongod 8.2.11:

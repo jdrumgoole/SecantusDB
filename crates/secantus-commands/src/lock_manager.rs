@@ -688,7 +688,7 @@ impl LockManager {
                     Mode::X => 4,
                 };
                 return Err(crate::CommandError::new(
-                    24,
+                    LOCK_TIMEOUT,
                     "LockTimeout",
                     format!(
                         "Unable to acquire ticket with mode '{number}' due to detected lock \
@@ -1502,6 +1502,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+const LOCK_TIMEOUT: i32 = 24;
+
 /// The error that ended this thread's last ticket wait, when it was not
 /// the deadline (a kill's 11601, a full queue's 433, a transaction's
 /// LockTimeout): what a failed [`LockManager::acquire`] answers instead of
@@ -1581,7 +1583,7 @@ pub fn without_ticket<R>(wait: impl FnOnce() -> R) -> R {
     };
     lm.drop_ticket(owner);
     let out = wait();
-    if lm.take_ticket(owner, mode).is_err() {
+    if lm.retake_ticket(owner, mode).is_err() {
         take_ticket_error();
     }
     out
@@ -2863,6 +2865,24 @@ impl LockManager {
         taken
     }
 
+    /// Take again the ticket a statement let go while it kept its locks.
+    ///
+    /// mongod's yield lets the locks go as well, so it can wait for a ticket
+    /// as long as it takes. Here a request queued on one of those locks may
+    /// hold the ticket waited for. The statement then goes on without one,
+    /// rather than fail or wait for ever.
+    fn retake_ticket(&self, owner: Owner, mode: Mode) -> Result<(), MaxTimeMsExpired> {
+        let taken = self.take_ticket(owner, mode);
+        if taken.is_err() {
+            let error = take_ticket_error();
+            if error.as_ref().is_some_and(|e| e.code == LOCK_TIMEOUT) {
+                return Ok(());
+            }
+            TICKET_ERROR.with(|t| *t.borrow_mut() = error);
+        }
+        taken.map(|_| ())
+    }
+
     /// Count a re-take of `chain` as a yield's (see [`Guard::yields`]).
     /// mongod's yield returns the operation's execution ticket with its
     /// global lock and takes one again, a second admission for each yield
@@ -2886,7 +2906,7 @@ impl LockManager {
                     self.drop_ticket(who);
                 }
                 secantus_core::deadline::yield_pause();
-                self.take_ticket(who, *mode)?;
+                self.retake_ticket(who, *mode)?;
                 if !held {
                     self.drop_ticket(who);
                 }

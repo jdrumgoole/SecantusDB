@@ -52,7 +52,7 @@ use crate::index_bytes::Edge;
 use crate::util::{as_i64, command_error, decode_docs};
 use crate::{CommandContext, CommandError, HandlerResult, SERVER_VERSION};
 use bson::{doc, Bson, Document};
-pub(crate) use debug_string::CanonicalQuery;
+pub(crate) use debug_string::{index_entry_text, value as printed_value, CanonicalQuery};
 pub(crate) use node::IndexInfo;
 pub(crate) use node::Node;
 use node::{num, Stats};
@@ -176,32 +176,6 @@ fn bad_hint(hint: &Bson) -> CommandError {
     )
 }
 
-fn same_key(a: &Document, b: &Document) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|((ak, av), (bk, bv))| {
-            ak == bk
-                && match (as_i64(av), as_i64(bv)) {
-                    (Some(x), Some(y)) => x == y,
-                    _ => av == bv,
-                }
-        })
-}
-
-/// A hint naming no index, refused in mongod's planner's words for the
-/// query `s` makes of `ns`: an aggregate's under its collation (`simple`
-/// when it names none), a find's with its paging and projection.
-fn hint_refusal(ns: &str, s: &Shape) -> CommandError {
-    err(
-        2,
-        "BadValue",
-        planner_error(
-            ns,
-            s,
-            "hint provided does not correspond to an existing index",
-        ),
-    )
-}
-
 /// mongod's planner error for `s`, as it prints the query it was asked.
 fn planner_error(ns: &str, s: &Shape, reason: &str) -> String {
     with_canonical(ns, s, |query| query.planner_error(reason))
@@ -211,6 +185,11 @@ fn planner_error(ns: &str, s: &Shape, reason: &str) -> String {
 fn with_canonical(ns: &str, s: &Shape, print: impl Fn(&CanonicalQuery) -> String) -> String {
     let simple = doc! {"locale": "simple"};
     let named = s.options.get_document("collation").ok();
+    // An aggregate's collation is spelled out in full; a find's is as given.
+    let full = named
+        .filter(|_| s.pipeline)
+        .and_then(secantus_core::collation::parse);
+    let named = full.as_ref().map(|c| c.spec()).or(named);
     let query = CanonicalQuery {
         ns: ns.to_string(),
         filter: &s.filter,
@@ -243,7 +222,7 @@ fn resolve_hint(hint: Option<&Bson>, catalog: &[Arc<IndexInfo>]) -> Result<Hint,
             }
             catalog
                 .iter()
-                .find(|ix| same_key(&ix.key, d))
+                .find(|ix| secantus_core::order::same_key_pattern(&ix.key, d))
                 .map(|ix| Hint::Index(ix.name.clone()))
                 .ok_or_else(|| bad_hint(given))
         }
@@ -1104,7 +1083,13 @@ fn catalog(
         let name = spec.get_str("name").unwrap_or("").to_string();
         let plain = key.values().all(|v| matches!(as_i64(v), Some(1 | -1)))
             && !key.values().any(|v| matches!(v, Bson::String(_)));
-        let multikey_paths = if key.values().any(|v| v.as_str() == Some("2d")) {
+        let two_d = key.values().any(|v| v.as_str() == Some("2d"));
+        let several_points = two_d
+            && storage
+                .index_multikey_paths(db, coll, &name)?
+                .iter()
+                .any(|p| !p.is_empty());
+        let multikey_paths = if two_d {
             vec![vec![]; key.len()]
         } else if let Some(mut paths) = stored_paths {
             paths.resize(key.len(), vec![]);
@@ -1179,6 +1164,7 @@ fn catalog(
             sparse: secantus_core::index_keys::spec_flag(spec, "sparse"),
             partial: spec.get_document("partialFilterExpression").ok().cloned(),
             multikey_paths,
+            several_points,
             version: spec.get("v").and_then(as_i64).unwrap_or(2) as i32,
             // The `_id` index of a collection with a default collation
             // carries it, as `listIndexes` shows (RM-376).
@@ -1194,7 +1180,7 @@ fn catalog(
             // A wildcard index is not read as a plain one: its keys have a
             // `$_path` slot its field does not name.
             plain: plain && !is_wildcard,
-            geo: secantus_core::geoorder::GeoIndex::from_spec(spec),
+            geo: secantus_core::geoindex::GeoIndex::from_spec(spec),
             key: key.clone(),
             name,
         }));
@@ -1309,9 +1295,14 @@ fn plan_for(
     }
     let implies =
         plan::answered_once(|partial: &Document| storage.query_implies_partial(&s.filter, partial));
+    if let Some(refused) =
+        crate::util::hint_refusal(storage, &ctx.db_name, &s.coll, s.hint.as_ref())
+    {
+        return Err(refused.error(|reason| planner_error(&ns, s, reason)));
+    }
     let hint = resolve_hint(s.hint.as_ref(), &t.catalog).map_err(|e| {
         if e.code == 2 {
-            hint_refusal(&ns, s)
+            crate::util::HintRefusal::Unknown.error(|reason| planner_error(&ns, s, reason))
         } else {
             e
         }
@@ -6766,8 +6757,19 @@ fn listed_aggregate(
         &target_coll,
         pipeline.first().and_then(|s| s.get("$geoNear")),
     ) {
-        if inner.get("hint").is_none() {
-            crate::aggregate::check_geo_near_plan(spec, &ctx.db_name, coll, ctx.storage()?)?;
+        let storage = ctx.storage()?;
+        let collation = crate::util::effective_collation(storage, &ctx.db_name, coll, inner)?;
+        let _active = secantus_core::collation::activate(collation.as_ref());
+        match crate::argtypes::given_hint(inner) {
+            None => crate::aggregate::check_geo_near_plan(spec, &ctx.db_name, coll, storage)?,
+            Some(hint)
+                if storage
+                    .collection_exists(&ctx.db_name, coll)
+                    .unwrap_or(true) =>
+            {
+                crate::aggregate::check_geo_near_hint(spec, hint, &ctx.db_name, coll, storage)?;
+            }
+            Some(_) => {}
         }
     }
     // mongod runs the pipeline for `executionStats`, and a window

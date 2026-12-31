@@ -23,12 +23,15 @@ pub(crate) struct IndexInfo {
     pub partial: Option<Document>,
     /// Per key field, the path components that hold arrays.
     pub multikey_paths: Vec<Vec<String>>,
+    /// A `2d` index some document has more than one entry in: multikey, with
+    /// no paths to name.
+    pub several_points: bool,
     pub version: i32,
     pub collation: Option<Collation>,
     /// Every key value is `1` or `-1` (no text, geo, hashed or wildcard key).
     pub plain: bool,
     /// A `2d` or `2dsphere` index as mongod keys it, its ring search reads.
-    pub geo: Option<secantus_core::geoorder::GeoIndex>,
+    pub geo: Option<secantus_core::geoindex::GeoIndex>,
     /// A wildcard index; see [`Wildcard`].
     pub wildcard: Option<Arc<Wildcard>>,
     /// The entry is one term's keys in a text index, which a `$text` scans.
@@ -161,7 +164,9 @@ impl IndexInfo {
     }
 
     pub fn is_multikey(&self) -> bool {
-        self.text_multikey || self.multikey_paths.iter().any(|p| !p.is_empty())
+        self.several_points
+            || self.text_multikey
+            || self.multikey_paths.iter().any(|p| !p.is_empty())
     }
 
     pub fn fields(&self) -> Vec<(&str, i64)> {

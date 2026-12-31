@@ -2,7 +2,7 @@
 
 The Rust MongoDB server keeps a time-series collection as mongod does: bucket
 documents in `system.buckets.<name>`, placed by mongod's bucket catalog
-(`crates/secantus-commands/src/bucket_catalog.rs`). Each test runs the same
+(`crates/secantus-core/src/tsbuckets.rs`). Each test runs the same
 writes on both servers and compares what is stored and what is read back.
 
 Two things are normalised, because mongod's own answer is not stable: the

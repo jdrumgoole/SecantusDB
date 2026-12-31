@@ -411,6 +411,9 @@ pub struct OperationCounts {
     pub read_micros: i64,
     pub write_micros: i64,
     pub cache_wait_micros: i64,
+    /// WiredTiger's counters of its optional and its mandatory eviction waits.
+    pub cache_interruptible_micros: i64,
+    pub cache_mandatory_micros: i64,
     pub schema_lock_wait_micros: i64,
     pub handle_lock_wait_micros: i64,
     /// What a transaction still running has added to the cache.
@@ -435,6 +438,8 @@ impl OperationCounts {
         self.read_micros += o.read_micros;
         self.write_micros += o.write_micros;
         self.cache_wait_micros += o.cache_wait_micros;
+        self.cache_interruptible_micros += o.cache_interruptible_micros;
+        self.cache_mandatory_micros += o.cache_mandatory_micros;
         self.schema_lock_wait_micros += o.schema_lock_wait_micros;
         self.handle_lock_wait_micros += o.handle_lock_wait_micros;
         self.txn_bytes_dirty += o.txn_bytes_dirty;
@@ -1830,11 +1835,10 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// The server's time-series bucket catalog: one per server, kept in
-    /// memory (`mongod`'s `GlobalBucketCatalog`). `None` (the default) gives
-    /// each insert a catalog of its own, which reopens every bucket from
-    /// what is stored.
-    fn bucket_catalog(&self) -> Option<&crate::bucket_catalog::BucketCatalog> {
+    /// The time-series buckets the server holds in memory, one for the
+    /// server. `None` (the default) gives each insert one of its own, which
+    /// reopens every bucket from what is stored.
+    fn open_buckets(&self) -> Option<&crate::OpenBuckets> {
         None
     }
 

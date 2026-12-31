@@ -2176,7 +2176,7 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 
 [[package]]
 name = "secantus-admin"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "base64 0.22.1",
  "bson",
@@ -2200,7 +2200,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-auth"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-bench"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "bson",
  "rand 0.9.4",
@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-cloud"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "base64 0.22.1",
  "bson",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-commands"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "base64 0.22.1",
  "bson",
@@ -2276,14 +2276,14 @@ dependencies = [
 
 [[package]]
 name = "secantus-compressors"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "secantus-core"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "base64 0.22.1",
  "bson",
@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-core-py"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "bson",
  "pyo3",
@@ -2311,14 +2311,15 @@ dependencies = [
 
 [[package]]
 name = "secantus-icu"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "cc",
+ "serde_json",
 ]
 
 [[package]]
 name = "secantus-pg-query"
-version = "0.1.0-beta.23"
+version = "0.1.0-beta.24"
 dependencies = [
  "bindgen",
  "cc",
@@ -2335,14 +2336,14 @@ dependencies = [
 
 [[package]]
 name = "secantus-pgcatalog"
-version = "0.1.0-beta.23"
+version = "0.1.0-beta.24"
 dependencies = [
  "bson",
 ]
 
 [[package]]
 name = "secantus-pgplan"
-version = "0.1.0-beta.23"
+version = "0.1.0-beta.24"
 dependencies = [
  "aes",
  "blowfish 0.9.1",
@@ -2384,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-server"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "bson",
  "libc",
@@ -2403,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-vector"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "libc",
  "memmap2",
@@ -2424,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wire"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 dependencies = [
  "bson",
  "flate2",

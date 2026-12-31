@@ -275,7 +275,7 @@ Why batches: nine
     directory or any tracked file over 8 MB. Run it when in doubt; do not
     raise its limit to get something in.
   - The binaries that ARE committed on purpose: the PGO profile,
-    `crates/pgo/_secantus_server.profdata.tar.gz` (see Tooling), and mongo's
-    trimmed ICU data, `vendor/icu4c-57.1/source/mongo_sources/icudt57l.dat`
-    and `icudt57b.dat` (Joe, 2026-11-09: mongod's own data, built into
-    `crates/secantus-icu`). Adding another needs Joe's say-so.
+    `crates/pgo/_secantus_server.profdata.tar.gz` (see Tooling), and the
+    trimmed ICU data, `vendor/icu4c-57.1/data/icudt57l.dat` and
+    `icudt57b.dat`, which `trim_icu_data.py` beside them makes from ICU's
+    release. Adding another needs Joe's say-so.

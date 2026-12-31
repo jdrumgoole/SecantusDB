@@ -36,6 +36,7 @@ mod advisory;
 mod agg_state;
 mod aggregates;
 mod alter_system;
+mod altered_since;
 mod am_ssi;
 mod array_selfuncs;
 mod autovacuum;
@@ -2479,6 +2480,31 @@ impl PlHost<'_> {
             .map_err(|e| pl_error(&e))?
     }
 
+    /// Run `f`, one statement of the body. In a transaction that keeps its
+    /// snapshot, one that meets a row another transaction holds waits for
+    /// that transaction there, as in PostgreSQL, and is then run again: no
+    /// EXCEPTION block sees an error, and the body is not started over.
+    fn waiting_for_rows<T>(
+        &self,
+        f: impl Fn() -> Result<T, plpgsql_fn::PlError>,
+    ) -> Result<T, plpgsql_fn::PlError> {
+        let undo = self
+            .h
+            .undo_held()
+            .and_then(|held| self.h.open_statement_undo(held));
+        loop {
+            let out = f();
+            let (Err(e), Some(undo)) = (&out, &undo) else {
+                return out;
+            };
+            if e.sqlstate != "40001" || !undo.can_wait() {
+                return out;
+            }
+            self.h.wait_unwritten(undo).map_err(|e| pl_error(&e))?;
+            self.joined(|| self.h.undo_statement(undo).map_err(|e| pl_error(&e)))?;
+        }
+    }
+
     /// Run `f` as an ATOMIC context: a function it calls cannot COMMIT.
     fn atomic<T>(&self, f: impl FnOnce() -> T) -> T {
         let prev = self
@@ -2514,6 +2540,121 @@ impl PlHost<'_> {
         }
     }
 
+    /// [`plpgsql_fn::Host::query`], run once.
+    fn query_once(
+        &self,
+        sql: &str,
+        params: &[Bson],
+        types: &[String],
+    ) -> Result<plpgsql_fn::QueryOut, plpgsql_fn::PlError> {
+        self.check_volatility(sql, params, types)?;
+        // A statement of its own: it sees what the body wrote before it.
+        let _level = statement_views::StatementLevel::enter(self.h);
+        let (schema, rows) = self.joined(|| {
+            self.atomic(|| {
+                let stmt = self.plan(sql, params, types)?;
+                self.h.rows_with_schema(&stmt).map_err(|e| pl_error(&e))
+            })
+        })?;
+        let columns = schema
+            .iter()
+            .map(|f| {
+                let ty = secantus_pgplan::pgtypes::type_name_of_oid(i64::from(f.datatype().oid()))
+                    .or_else(|| self.h.user_type_name_for_oid(f.datatype().oid()))
+                    .unwrap_or_else(|| "text".to_string());
+                (f.name().to_string(), ty)
+            })
+            .collect();
+        let typmods = schema.iter().map(|f| f.type_modifier()).collect();
+        let rows = rows
+            .into_iter()
+            .map(|r| r.into_iter().map(|v| v.unwrap_or(Bson::Null)).collect())
+            .collect();
+        Ok(plpgsql_fn::QueryOut {
+            columns,
+            rows,
+            typmods,
+            domains: Vec::new(),
+        })
+    }
+
+    /// [`plpgsql_fn::Host::execute`], run once.
+    fn execute_once(
+        &self,
+        sql: &str,
+        params: &[Bson],
+        types: &[String],
+    ) -> Result<u64, plpgsql_fn::PlError> {
+        self.check_volatility(sql, params, types)?;
+        // A statement of its own: it sees what the body wrote before it.
+        let _level = statement_views::StatementLevel::enter(self.h);
+        let stmt = self.plan(sql, params, types)?;
+        let changes_catalog = PgHandler::may_change_catalog(&stmt);
+        let _nested = NestedStatement::enter(self.h);
+        // The statement's own text is its source: a view or rule it creates
+        // records offsets into it, as SPI parses it alone (RP-203).
+        let outer_source = self.h.enter_statement_source(sql);
+        // A nested CALL keeps the non-atomic context, and its statements
+        // join the transaction themselves (holding the guard across it would
+        // deadlock its COMMIT). Everything else is atomic and joins here,
+        // captured first for any subtransaction open around it.
+        let responses = if matches!(stmt, Statement::Call { .. }) {
+            self.h.execute_statement(stmt, 0).map_err(|e| pl_error(&e))
+        } else {
+            self.joined(|| {
+                self.atomic(|| {
+                    self.h
+                        .capture_for_savepoints(&stmt)
+                        .and_then(|()| self.h.execute_statement(stmt, 0))
+                        .map_err(|e| pl_error(&e))
+                })
+            })
+        };
+        self.h.restore_statement_source(outer_source);
+        let responses = responses?;
+        // The planner's catalog was published for the statement around this
+        // one: a DDL here republishes it, so the next statement of the same
+        // body sees what this one created or dropped (a DROP VIEW, then a
+        // DROP TABLE of what the view read).
+        if changes_catalog {
+            self.h.install_user_types();
+        }
+        Ok(responses
+            .iter()
+            .filter_map(|r| match r {
+                Response::Execution(tag) => tag.rows(),
+                _ => None,
+            })
+            .sum::<usize>() as u64)
+    }
+
+    /// [`plpgsql_fn::Host::returning`], run once.
+    fn returning_once(
+        &self,
+        sql: &str,
+        params: &[Bson],
+        types: &[String],
+    ) -> Result<plpgsql_fn::QueryOut, plpgsql_fn::PlError> {
+        self.check_volatility(sql, params, types)?;
+        // A statement of its own: it sees what the body wrote before it.
+        let _level = statement_views::StatementLevel::enter(self.h);
+        let stmt = self.plan(sql, params, types)?;
+        let (columns, rows) = self.joined(|| {
+            self.atomic(|| {
+                self.h
+                    .capture_for_savepoints(&stmt)
+                    .and_then(|()| self.h.dml_returning_values(stmt))
+                    .map_err(|e| pl_error(&e))
+            })
+        })?;
+        Ok(plpgsql_fn::QueryOut {
+            columns,
+            rows,
+            typmods: Vec::new(),
+            domains: Vec::new(),
+        })
+    }
+
     fn subtxn_name(token: u64) -> String {
         format!("\u{1}plpgsql subtransaction {token}")
     }
@@ -2532,7 +2673,11 @@ impl PlHost<'_> {
             .lock_nested_statement(sql)
             .map_err(|e| pl_error(&e))?;
         let run = |stmt: &Statement| self.h.subquery_rows(stmt);
-        let declared: Vec<Option<String>> = types.iter().map(|t| Some(t.clone())).collect();
+        // An empty name is a parameter with no declared type.
+        let declared: Vec<Option<String>> = types
+            .iter()
+            .map(|t| (!t.is_empty()).then(|| t.clone()))
+            .collect();
         // With the executor's hooks, as a top-level statement plans: a body
         // runs while its CALLER executes, after that statement's hooks are
         // gone, and without them `x := nextval('nosuch')` folded to NULL
@@ -3303,35 +3448,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
         params: &[Bson],
         types: &[String],
     ) -> Result<plpgsql_fn::QueryOut, plpgsql_fn::PlError> {
-        self.check_volatility(sql, params, types)?;
-        // A statement of its own: it sees what the body wrote before it.
-        let _level = statement_views::StatementLevel::enter(self.h);
-        let (schema, rows) = self.joined(|| {
-            self.atomic(|| {
-                let stmt = self.plan(sql, params, types)?;
-                self.h.rows_with_schema(&stmt).map_err(|e| pl_error(&e))
-            })
-        })?;
-        let columns = schema
-            .iter()
-            .map(|f| {
-                let ty = secantus_pgplan::pgtypes::type_name_of_oid(i64::from(f.datatype().oid()))
-                    .or_else(|| self.h.user_type_name_for_oid(f.datatype().oid()))
-                    .unwrap_or_else(|| "text".to_string());
-                (f.name().to_string(), ty)
-            })
-            .collect();
-        let typmods = schema.iter().map(|f| f.type_modifier()).collect();
-        let rows = rows
-            .into_iter()
-            .map(|r| r.into_iter().map(|v| v.unwrap_or(Bson::Null)).collect())
-            .collect();
-        Ok(plpgsql_fn::QueryOut {
-            columns,
-            rows,
-            typmods,
-            domains: Vec::new(),
-        })
+        self.waiting_for_rows(|| self.query_once(sql, params, types))
     }
 
     fn execute(
@@ -3340,47 +3457,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
         params: &[Bson],
         types: &[String],
     ) -> Result<u64, plpgsql_fn::PlError> {
-        self.check_volatility(sql, params, types)?;
-        // A statement of its own: it sees what the body wrote before it.
-        let _level = statement_views::StatementLevel::enter(self.h);
-        let stmt = self.plan(sql, params, types)?;
-        let changes_catalog = PgHandler::may_change_catalog(&stmt);
-        let _nested = NestedStatement::enter(self.h);
-        // The statement's own text is its source: a view or rule it creates
-        // records offsets into it, as SPI parses it alone (RP-203).
-        let outer_source = self.h.enter_statement_source(sql);
-        // A nested CALL keeps the non-atomic context, and its statements
-        // join the transaction themselves (holding the guard across it would
-        // deadlock its COMMIT). Everything else is atomic and joins here,
-        // captured first for any subtransaction open around it.
-        let responses = if matches!(stmt, Statement::Call { .. }) {
-            self.h.execute_statement(stmt, 0).map_err(|e| pl_error(&e))
-        } else {
-            self.joined(|| {
-                self.atomic(|| {
-                    self.h
-                        .capture_for_savepoints(&stmt)
-                        .and_then(|()| self.h.execute_statement(stmt, 0))
-                        .map_err(|e| pl_error(&e))
-                })
-            })
-        };
-        self.h.restore_statement_source(outer_source);
-        let responses = responses?;
-        // The planner's catalog was published for the statement around this
-        // one: a DDL here republishes it, so the next statement of the same
-        // body sees what this one created or dropped (a DROP VIEW, then a
-        // DROP TABLE of what the view read).
-        if changes_catalog {
-            self.h.install_user_types();
-        }
-        Ok(responses
-            .iter()
-            .filter_map(|r| match r {
-                Response::Execution(tag) => tag.rows(),
-                _ => None,
-            })
-            .sum::<usize>() as u64)
+        self.waiting_for_rows(|| self.execute_once(sql, params, types))
     }
 
     fn returning(
@@ -3389,24 +3466,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
         params: &[Bson],
         types: &[String],
     ) -> Result<plpgsql_fn::QueryOut, plpgsql_fn::PlError> {
-        self.check_volatility(sql, params, types)?;
-        // A statement of its own: it sees what the body wrote before it.
-        let _level = statement_views::StatementLevel::enter(self.h);
-        let stmt = self.plan(sql, params, types)?;
-        let (columns, rows) = self.joined(|| {
-            self.atomic(|| {
-                self.h
-                    .capture_for_savepoints(&stmt)
-                    .and_then(|()| self.h.dml_returning_values(stmt))
-                    .map_err(|e| pl_error(&e))
-            })
-        })?;
-        Ok(plpgsql_fn::QueryOut {
-            columns,
-            rows,
-            typmods: Vec::new(),
-            domains: Vec::new(),
-        })
+        self.waiting_for_rows(|| self.returning_once(sql, params, types))
     }
 
     fn call(
@@ -5718,6 +5778,9 @@ pub struct PgHandler {
     /// captured contents back. Capturing lazily is what keeps it affordable --
     /// a savepoint nobody writes through costs nothing.
     savepoints: Mutex<Vec<Savepoint>>,
+    /// The undo frame of the running statement ([`StatementUndo`]), 0 for
+    /// none.
+    statement_frame: Arc<std::sync::atomic::AtomicU64>,
     /// The session's database oid, for the cumulative statistics (RP-070).
     stat_db_oid: std::sync::OnceLock<i64>,
     /// The session's system caches, as PostgreSQL's backend holds them
@@ -6072,10 +6135,56 @@ struct Savepoint {
     /// closes every cursor declared since, as the subtransaction's abort
     /// drops its portals (`AtSubAbort_Portals`).
     cursor_mark: u64,
+    /// The sequence relations a statement since this savepoint replaced or
+    /// dropped, which go when no ROLLBACK TO can bring them back
+    /// (`PgHandler::unlink_sequence_relation`).
+    unlinks: Vec<String>,
 }
 
 /// A savepoint's frame in the undo journal, unique in the process.
 static NEXT_UNDO_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The undo frame of a running statement of a block that keeps one snapshot
+/// (`PgHandler::open_statement_undo`): its records go to the savepoint
+/// around it when the statement ends.
+struct StatementUndo {
+    held: secantus_storage::HeldRows,
+    id: u64,
+    open: Arc<std::sync::atomic::AtomicU64>,
+    outer: u64,
+}
+
+impl StatementUndo {
+    /// Is the last failure a collision with a row another transaction holds,
+    /// found before WiredTiger was asked to write, and can what was written
+    /// since be put back? Not a change to the catalogs, which this session
+    /// also keeps elsewhere.
+    fn can_wait(&self) -> bool {
+        if secantus_storage::unwritten_conflict().is_none() {
+            return false;
+        }
+        let h = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        h.undo.since(self.id).is_some_and(|frames| {
+            frames.iter().all(|f| {
+                f.collections.is_empty()
+                    && f.tables.is_empty()
+                    && f.rows.iter().all(|r| !r.coll.starts_with("__"))
+            })
+        })
+    }
+}
+
+impl Drop for StatementUndo {
+    fn drop(&mut self) {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .undo
+            .release(self.id);
+        self.open
+            .store(self.outer, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// A number for a cursor as it is declared, rising: a savepoint records
 /// the next one, and the cursors from it on are the subtransaction's.
@@ -6509,6 +6618,7 @@ impl PgHandler {
             ensured_catalog: Mutex::new(HashSet::new()),
             catalogs_ensured: AtomicBool::new(false),
             savepoints: Mutex::new(Vec::new()),
+            statement_frame: Arc::default(),
             stat_db_oid: std::sync::OnceLock::new(),
             catcache: Mutex::new(catcache::Backend::default()),
             stat_session_start: std::time::Instant::now(),
@@ -15152,6 +15262,7 @@ impl PgHandler {
     /// visible before its snapshot is taken.
     fn open_transaction_handle(&self) -> PgWireResult<UserTransactionHandle> {
         self.ensure_catalog_collections()?;
+        secantus_storage::set_row_claim(row_waits::claim);
         let handle = self
             .storage
             .begin_user_transaction()
@@ -17538,8 +17649,13 @@ impl PgHandler {
             return Ok(pending.clone().map(Arc::new));
         }
         let raw = self
-            .storage
-            .find_matching(self.db(), CATALOG_COLLECTION, &bson::doc! { "_id": name })
+            .read_latest_catalog(|| {
+                self.storage.find_matching(
+                    self.db(),
+                    CATALOG_COLLECTION,
+                    &bson::doc! { "_id": name },
+                )
+            })
             .map_err(|e| Self::storage_err("could not read the catalog", e))?;
         Ok(raw
             .iter()
@@ -21141,10 +21257,7 @@ impl PgHandler {
                     .iter()
                     .any(|c| def.column(c).is_some_and(Column::is_timestamp));
         let keys: Vec<Vec<Bson>> = if stored {
-            let raw = self
-                .storage
-                .find_matching(self.db(), table, &Document::new())
-                .map_err(|e| Self::storage_err("could not read", e))?;
+            let raw = self.rows_to_index(table)?;
             let mut keys = Vec::with_capacity(raw.len());
             for b in &raw {
                 let doc = bson::RawDocument::from_bytes(b)
@@ -21165,7 +21278,7 @@ impl PgHandler {
             }
             keys
         } else {
-            self.table_docs(table)?
+            self.docs_to_index(table)?
                 .iter()
                 .map(|d| {
                     fields
@@ -21284,10 +21397,11 @@ impl PgHandler {
     fn wait_for_table_locks(&self, sql: &str) -> PgWireResult<()> {
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         let (locks, truncates) = self.statement_lock_modes(sql)?;
-        for (table, mode) in locks {
-            self.log_access_exclusive_lock(&table, mode);
+        for (table, mode) in &locks {
+            let mode = *mode;
+            self.log_access_exclusive_lock(table, mode);
             table_locks::acquire(
-                &self.lock_tag(&table),
+                &self.lock_tag(table),
                 pid,
                 mode,
                 true,
@@ -21297,9 +21411,9 @@ impl PgHandler {
             )?;
             // PostgreSQL's TRUNCATE holds ShareLock on the table beside its
             // AccessExclusiveLock (RP-047's measured shape).
-            if mode == table_locks::ACCESS_EXCLUSIVE && truncates.iter().any(|t| t == &table) {
+            if mode == table_locks::ACCESS_EXCLUSIVE && truncates.iter().any(|t| t == table) {
                 table_locks::acquire(
-                    &self.lock_tag(&table),
+                    &self.lock_tag(table),
                     pid,
                     table_locks::SHARE,
                     true,
@@ -21309,7 +21423,7 @@ impl PgHandler {
                 )?;
             }
         }
-        Ok(())
+        self.read_tables_as_altered(&locks)
     }
 
     /// The locks a statement a function runs takes as it is parsed and
@@ -21425,7 +21539,7 @@ impl PgHandler {
             || Ok(()),
             Self::deadlock_error,
         )? {
-            return Ok(());
+            return self.read_tables_as_altered(&[(table.to_string(), mode)]);
         }
         table_locks::acquire(
             &self.lock_tag(table),
@@ -21436,7 +21550,8 @@ impl PgHandler {
             self.lock_wait_poll(),
             Self::deadlock_error,
         )?;
-        self.take_in_catalog_after_wait()
+        self.take_in_catalog_after_wait()?;
+        self.read_tables_as_altered(&[(table.to_string(), mode)])
     }
 
     /// PostgreSQL takes in the catalog changes other sessions committed as
@@ -21573,6 +21688,14 @@ impl PgHandler {
             let mut out = Vec::new();
             for (field, dir) in key {
                 if !def.columns.iter().any(|c| c.field() == *field) {
+                    // The snapshot's index, over a column another
+                    // transaction renamed or made the key since.
+                    if self.storage.has_rows_seen(self.db(), table) {
+                        return Err(Self::user_error(
+                            "40001",
+                            "could not serialize access due to concurrent update".into(),
+                        ));
+                    }
                     return Err(Self::user_error(
                         "0A000",
                         "CLUSTER on an expression index is not supported yet".into(),
@@ -21610,8 +21733,8 @@ impl PgHandler {
         }
         let keys = self.cluster_keys(table, index)?;
         // `cluster_rel` -> `finish_heap_swap`.
-        self.new_heap_relfilenodes(table)?;
-        let mut docs = self.table_docs(table)?;
+        self.copied_heap_relfilenodes(table)?;
+        let mut docs = self.rows_to_rewrite(table)?.tagged();
         let expressions = self
             .storage
             .list_indexes(self.db(), table)
@@ -21625,14 +21748,14 @@ impl PgHandler {
                 .iter()
                 .map(|e| secantus_pgplan::plan_check_expression(e, &def).map_err(|e| Self::err(&e)))
                 .collect::<PgWireResult<Vec<_>>>()?;
-            for d in &mut docs {
+            for (d, _) in &mut docs {
                 for (i, expr) in planned.iter().enumerate() {
                     let v = secantus_pgplan::apply_row_expr(expr, d).map_err(|e| Self::err(&e))?;
                     d.insert(format!("__cluster{i}"), v);
                 }
             }
         }
-        docs.sort_by(|a, b| {
+        docs.sort_by(|(a, _), (b, _)| {
             for (field, desc) in &keys {
                 let (x, y) = (
                     a.get(field).cloned().unwrap_or(Bson::Null),
@@ -21655,22 +21778,19 @@ impl PgHandler {
             std::cmp::Ordering::Equal
         });
         if let Some(exprs) = &expressions {
-            for d in &mut docs {
+            for (d, _) in &mut docs {
                 for i in 0..exprs.len() {
                     d.remove(format!("__cluster{i}"));
                 }
             }
         }
-        if !docs.is_empty() {
+        let mut rows = RowsToRewrite::of_tagged(docs);
+        if !(rows.docs.is_empty() && rows.past.is_empty()) {
             // A new heap, in the index's order (RP-069).
             if let Some(def) = self.lookup(table) {
-                self.rewrite_heap(table, &def, &mut docs)?;
+                self.rewrite_heap(table, &def, &mut rows.docs)?;
             }
-            let out = docs
-                .iter()
-                .map(|d| encode_doc(d).map_err(|e| Self::storage_err("could not encode a row", e)))
-                .collect::<PgWireResult<Vec<_>>>()?;
-            self.replace_table_rows(table, out)?;
+            self.replace_rows_in_place(table, rows)?;
         }
         let record = self.plan_internal(&format!(
             "ALTER TABLE {} CLUSTER ON {}",
@@ -22452,6 +22572,7 @@ impl PgHandler {
             }
             return Err(e);
         }
+        self.fill_unseen_rows_of(def, &index)?;
         self.storage
             .create_index(self.db(), &def.name, name, &key_spec, &options)
             .map_err(|e| Self::storage_err("could not create the index", e))?;
@@ -22538,10 +22659,7 @@ impl PgHandler {
         if !index.get_bool("unique").unwrap_or(false) {
             return self.check_expr_keys(def, index);
         }
-        let rows = self
-            .storage
-            .find_matching(self.db(), &def.name, &Document::new())
-            .map_err(|e| Self::storage_err("could not read", e))?;
+        let rows = self.rows_to_index(&def.name)?;
         let mut seen: Vec<(Vec<Bson>, String)> = Vec::new();
         let mut duplicate: Option<String> = None;
         for raw in rows {
@@ -23586,7 +23704,7 @@ impl PgHandler {
             let mut ix = options.clone();
             ix.insert("name", name.as_str());
             ix.insert("key", key_spec.clone());
-            let rows = self.table_docs(&def.name)?;
+            let rows = self.docs_to_index(&def.name)?;
             if let Some((_, columns, value)) = self.computed_unique_clash(&def, &ix, &[], &rows)? {
                 // CONCURRENTLY committed the index before this scan (RP-1454).
                 if ci.concurrent {
@@ -23630,35 +23748,46 @@ impl PgHandler {
         self.storage
             .create_index(self.db(), &def.name, name, key_spec, options)
             .map(|_| ())
-            .map_err(|e| match e {
-                secantus_storage::StorageError::DuplicateKey(c) => {
-                    // Each key field's column, and its value by its type's
-                    // output function (RP-1438).
-                    let (names, values): (Vec<String>, Vec<String>) = key_spec
-                        .keys()
-                        .map(|f| {
-                            let column = def.columns.iter().find(|col| col.field() == *f);
-                            (
-                                column.map_or_else(|| f.clone(), |col| col.name.clone()),
-                                detail_value_text(column, c.key_value.get(f)),
-                            )
-                        })
-                        .unzip();
-                    let mut info = ErrorInfo::new(
-                        "ERROR".into(),
-                        "23505".into(),
-                        format!("could not create unique index \"{name}\""),
-                    );
-                    info.detail = Some(format!(
-                        "Key ({})=({}) is duplicated.",
-                        names.join(", "),
-                        values.join(", ")
-                    ));
-                    PgWireError::UserError(Box::new(info))
-                }
-                other => Self::storage_err("could not create the index", other),
-            })
-            .map_err(|e| Self::index_build_fields(e, def))
+            .map_err(|e| Self::index_build_error(def, name, key_spec, e))
+    }
+
+    /// A storage error of building index `name` of `def` over its rows, as
+    /// PostgreSQL's build of it (`CREATE INDEX`, `REINDEX`) gives it.
+    pub(crate) fn index_build_error(
+        def: &TableDef,
+        name: &str,
+        key_spec: &Document,
+        e: secantus_storage::StorageError,
+    ) -> PgWireError {
+        let e = match e {
+            secantus_storage::StorageError::DuplicateKey(c) => {
+                // Each key field's column, and its value by its type's
+                // output function (RP-1438).
+                let (names, values): (Vec<String>, Vec<String>) = key_spec
+                    .keys()
+                    .map(|f| {
+                        let column = def.columns.iter().find(|col| col.field() == *f);
+                        (
+                            column.map_or_else(|| f.clone(), |col| col.name.clone()),
+                            detail_value_text(column, c.key_value.get(f)),
+                        )
+                    })
+                    .unzip();
+                let mut info = ErrorInfo::new(
+                    "ERROR".into(),
+                    "23505".into(),
+                    format!("could not create unique index \"{name}\""),
+                );
+                info.detail = Some(format!(
+                    "Key ({})=({}) is duplicated.",
+                    names.join(", "),
+                    values.join(", ")
+                ));
+                PgWireError::UserError(Box::new(info))
+            }
+            other => Self::storage_err("could not create the index", other),
+        };
+        Self::index_build_fields(e, def)
     }
 
     /// `CREATE [OR REPLACE] VIEW`: the definition is planned now, so a view
@@ -28117,6 +28246,45 @@ impl PgHandler {
         self.new_relfilenode_of(oid, false)
     }
 
+    /// Which rewrite wrote the tuples in each rewritten relation's file, by
+    /// oid. CLUSTER and VACUUM FULL copy them with the transactions that
+    /// wrote them (`rewrite_heap_tuple`), so any snapshot goes on seeing
+    /// them; the rows any other rewrite wrote are its own transaction's.
+    pub(crate) fn tuples_written(&self) -> PgWireResult<HashMap<i64, i64>> {
+        let docs = self
+            .storage
+            .find_matching(self.db(), Self::RELFILENODE_COLLECTION, &Document::new())
+            .map_err(|e| Self::storage_err("could not read the filenodes", e))?;
+        let mut out = HashMap::new();
+        for raw in &docs {
+            let d = decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+            let oid = d.get_str("_id").ok().and_then(|id| id.parse::<i64>().ok());
+            let written = d.get("tuples").or_else(|| d.get("filenode"));
+            if let (Some(oid), Some(written)) = (oid, written.and_then(bson_i64)) {
+                out.insert(oid, written);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::new_heap_relfilenodes`] for CLUSTER and VACUUM FULL, which
+    /// copy the tuples as they are ([`Self::tuples_written`]).
+    fn copied_heap_relfilenodes(&self, table: &str) -> PgWireResult<()> {
+        let oid = self.relation_oid(table);
+        let was = match oid {
+            Some(oid) => self.tuples_written()?.get(&oid).copied().unwrap_or(oid),
+            None => 0,
+        };
+        self.new_heap_relfilenodes(table)?;
+        let Some(oid) = oid else { return Ok(()) };
+        let Some(filenode) = self.relfilenodes().get(&oid).copied() else {
+            return Ok(());
+        };
+        let id = oid.to_string();
+        let doc = bson::doc! {"_id": id.as_str(), "filenode": filenode, "tuples": was};
+        self.put_comment_doc(Self::RELFILENODE_COLLECTION, &id, Some(doc))
+    }
+
     /// [`Self::new_relfilenode`] for a relation that may be a shared
     /// catalog (or its index), whose filenode, as its relation-map entry
     /// (`global/pg_filenode.map`), every database sees: kept with the
@@ -29928,11 +30096,7 @@ impl PgHandler {
                     secantus_pgcatalog::Column::new("backend_type", "text", false),
                 ],
             )),
-            // PostgreSQL 16's `pg_tables` view: every user table (and the
-            // catalog's own, so `where schemaname = 'pg_catalog'` finds
-            // `pg_class`). No index / rule / trigger / row-security support
-            // here, so those flags are false; `tablespace` is NULL as it is
-            // for a table in the default tablespace.
+            // The `pg_tables` view (`pg_tables_rows`).
             "pg_tables" => Some(TableDef::new(
                 "pg_tables",
                 vec![
@@ -31042,8 +31206,7 @@ impl PgHandler {
                     .filter(|c| c.identity.is_some())
                     .filter_map(|c| c.sequence.clone())
                     .collect();
-                self.all_sequence_docs()
-                    .ok()?
+                self.catalog_sequence_docs()
                     .into_iter()
                     .filter(|s| !identity.contains(s.get_str("_id").unwrap_or_default()))
                     .map(|s| {
@@ -31394,7 +31557,7 @@ impl PgHandler {
                     d.insert(f("relpartbound"), Bson::Null);
                     rows.push(d);
                 }
-                for s in self.all_sequence_docs().ok()? {
+                for s in self.catalog_sequence_docs() {
                     let name = s.get_str("_id").unwrap_or_default().to_string();
                     if other_name(&name) {
                         continue;
@@ -32836,7 +32999,7 @@ impl PgHandler {
             "pg_matviews" => {
                 let f = |name: &str| def.field_of(name).expect("column");
                 let texts = self.view_defs();
-                let owner = self.session_user_name();
+                let indexes = self.index_relations();
                 self.matviews()
                     .ok()?
                     .into_iter()
@@ -32844,7 +33007,14 @@ impl PgHandler {
                         let mut d = Document::new();
                         d.insert(f("schemaname"), "public");
                         d.insert(f("matviewname"), name.as_str());
-                        d.insert(f("matviewowner"), owner.as_str());
+                        let owner = self
+                            .lookup(&name)
+                            .map_or_else(|| self.session_user_name(), |t| self.table_owner(&t));
+                        d.insert(f("matviewowner"), owner);
+                        d.insert(
+                            f("hasindexes"),
+                            indexes.iter().any(|ix| ix.table.name == name),
+                        );
                         let text = texts
                             .iter()
                             .find(|(_, n, _)| *n == name)
@@ -33128,7 +33298,7 @@ impl PgHandler {
                 // three columns fixed by `sequence.c`'s `DefineSequence`
                 // (each NOT NULL), plus the system columns. Read from the
                 // same documents `pg_class` lists its relkind 'S' rows from.
-                for s in self.all_sequence_docs().ok()? {
+                for s in self.catalog_sequence_docs() {
                     let relid = self.sequence_relid(s.get_str("_id").unwrap_or_default());
                     if !wanted(relid) {
                         continue;
@@ -33818,58 +33988,7 @@ impl PgHandler {
                 rows.extend(aux.into_iter().map(background_row));
                 rows
             }
-            "pg_tables" => {
-                let field = |name: &str| def.field_of(name).expect("column");
-                let owner = self
-                    .session_user
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let mut rows: Vec<Document> = self
-                    .all_table_defs()
-                    .ok()?
-                    .into_iter()
-                    .map(|t| {
-                        let mut d = Document::new();
-                        d.insert(field("schemaname"), Self::schema_of(&t));
-                        d.insert(field("tablename"), t.name.as_str());
-                        d.insert(field("tableowner"), owner.as_str());
-                        d.insert(field("tablespace"), Bson::Null);
-                        d.insert(field("hasindexes"), t.columns.iter().any(|c| c.pk));
-                        d.insert(field("hasrules"), false);
-                        d.insert(field("hastriggers"), false);
-                        d.insert(field("rowsecurity"), false);
-                        d
-                    })
-                    .collect();
-                // The catalog relations this server answers for, as
-                // PostgreSQL lists its own: owned by the bootstrap
-                // superuser, indexed.
-                for name in [
-                    "pg_type",
-                    "pg_attribute",
-                    "pg_range",
-                    "pg_enum",
-                    "pg_extension",
-                    "pg_database",
-                    "pg_class",
-                    "pg_namespace",
-                    "pg_authid",
-                    "pg_constraint",
-                ] {
-                    let mut d = Document::new();
-                    d.insert(field("schemaname"), "pg_catalog");
-                    d.insert(field("tablename"), name);
-                    d.insert(field("tableowner"), "postgres");
-                    d.insert(field("tablespace"), Bson::Null);
-                    d.insert(field("hasindexes"), true);
-                    d.insert(field("hasrules"), false);
-                    d.insert(field("hastriggers"), false);
-                    d.insert(field("rowsecurity"), false);
-                    rows.push(d);
-                }
-                rows
-            }
+            "pg_tables" => self.pg_tables_rows(&def),
             "pg_prepared_xacts" => {
                 let field = |c: &str| def.field_of(c).expect("column");
                 self.storage
@@ -34368,8 +34487,10 @@ impl PgHandler {
         let filter = bson::doc! { "_id": name };
         // A storage error is a transient `None`, not a recorded absence.
         let rows = self
-            .storage
-            .find_matching(self.db(), CATALOG_COLLECTION, &filter)
+            .read_latest_catalog(|| {
+                self.storage
+                    .find_matching(self.db(), CATALOG_COLLECTION, &filter)
+            })
             .ok()?;
         let def = rows.first().and_then(|raw| {
             let d: Document = decode_doc(raw).ok()?;
@@ -34854,6 +34975,15 @@ impl PgHandler {
                         .find_matching(self.db(), table, &probe)
                         .map_err(|e| Self::storage_err("could not read", e))?;
                     let Some(bytes) = existing.first() else {
+                        // `ExecCheckTIDVisible`: the row that holds it was
+                        // committed since the transaction's snapshot.
+                        // Without a target every constraint arbitrates, so
+                        // that is the only way to be here.
+                        if (oc.target.is_none() && !self.read_committed_now())
+                            || self.committed_since_snapshot(table, &probe)?
+                        {
+                            return Err(Self::serialization_failure());
+                        }
                         // Nothing holds the ARBITER key, so the duplicate was on a
                         // different constraint: PostgreSQL raises it.
                         return Err(self.write_error(table, def, err, Some(&row)));
@@ -34949,6 +35079,24 @@ impl PgHandler {
             affected.push(after);
         }
         Ok((written, affected))
+    }
+
+    /// Does a row of `table` match `filter` that was committed since the
+    /// transaction's snapshot, which does not see it?
+    fn committed_since_snapshot(&self, table: &str, filter: &Document) -> PgWireResult<bool> {
+        let rows = self
+            .storage
+            .latest_rows(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        for raw in rows.iter().flat_map(|r| &r.unseen) {
+            let row = decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+            if secantus_core::query::matches(&row, filter, &secantus_core::vars::Vars::new(), None)
+                .unwrap_or(false)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The stored row an arbiter already holds the proposed row's key in,
@@ -35315,6 +35463,50 @@ impl PgHandler {
         Ok(())
     }
 
+    /// The key and options of the EXPRESSION index that enforces `uq`, when
+    /// no index over its columns can. A storage index reads `"dot.s"` as a
+    /// path and `"$x"` as nothing, so it would index every row as NULL and
+    /// enforce nothing; and it compares an unsized `bpchar` exactly, where
+    /// `bpcharcmp` ignores trailing blanks (RP-693). The index keys a hidden
+    /// field instead, holding the key as the constraint compares it.
+    fn unique_expression_index(
+        def: &TableDef,
+        uq: &secantus_pgcatalog::UniqueConstraint,
+    ) -> PgWireResult<Option<(Document, Document)>> {
+        if !uq.columns.iter().any(|c| unique_needs_expression(def, c)) {
+            return Ok(None);
+        }
+        // The key as `pg_get_indexdef` and a 23505 name it: quoted only
+        // where PostgreSQL's `quote_identifier` would.
+        let quoted: Vec<String> = uq
+            .columns
+            .iter()
+            .map(|c| secantus_pgplan::scalar::quote_identifier(c))
+            .collect();
+        let exprs: Vec<String> = uq.columns.iter().map(|c| column_key(def, c)).collect();
+        let (key, partial) = Self::expression_index_storage(
+            def,
+            &uq.name,
+            &exprs,
+            &[],
+            true,
+            uq.nulls_not_distinct,
+            false,
+        )?;
+        let mut options = bson::doc! {
+            "unique": true,
+            "sqlExpressions": exprs,
+            "sqlKeys": quoted,
+        };
+        if let Some(p) = partial {
+            options.insert("partialFilterExpression", p);
+        }
+        if uq.nulls_not_distinct {
+            options.insert("sqlNullsNotDistinct", true);
+        }
+        Ok(Some((key, options)))
+    }
+
     /// The storage index that enforces one UNIQUE constraint (or an added
     /// PRIMARY KEY's uniqueness).
     fn create_unique_index(
@@ -35340,42 +35532,7 @@ impl PgHandler {
             if fields.len() != uq.columns.len() {
                 return Ok(());
             }
-            if uq.columns.iter().any(|c| unique_needs_expression(def, c)) {
-                // A storage index reads `"dot.s"` as a path and `"$x"` as
-                // nothing, so it would index every row as NULL and enforce
-                // nothing; and it compares an unsized `bpchar` exactly, where
-                // `bpcharcmp` ignores trailing blanks (RP-693). Such a
-                // constraint is an EXPRESSION index instead: a hidden field
-                // holding the key as the constraint compares it, which
-                // storage can index.
-                // The key as `pg_get_indexdef` and a 23505 name it: quoted
-                // only where PostgreSQL's `quote_identifier` would.
-                let quoted: Vec<String> = uq
-                    .columns
-                    .iter()
-                    .map(|c| secantus_pgplan::scalar::quote_identifier(c))
-                    .collect();
-                let exprs: Vec<String> = uq.columns.iter().map(|c| column_key(def, c)).collect();
-                let (key, partial) = Self::expression_index_storage(
-                    def,
-                    &uq.name,
-                    &exprs,
-                    &[],
-                    true,
-                    uq.nulls_not_distinct,
-                    false,
-                )?;
-                let mut options = bson::doc! {
-                    "unique": true,
-                    "sqlExpressions": exprs,
-                    "sqlKeys": quoted,
-                };
-                if let Some(p) = partial {
-                    options.insert("partialFilterExpression", p);
-                }
-                if uq.nulls_not_distinct {
-                    options.insert("sqlNullsNotDistinct", true);
-                }
+            if let Some((key, options)) = Self::unique_expression_index(def, uq)? {
                 storage
                     .create_index(db, &def.name, &uq.name, &key, &options)
                     .map_err(|e| Self::storage_err("could not create the unique index", e))?;
@@ -39961,8 +40118,10 @@ impl PgHandler {
     /// written since the savepoint, as a subtransaction's abort does; the
     /// tables' size does not come into it.
     ///
-    /// A collection created since is dropped. One dropped since is made
-    /// again and given its rows, all of which the drop recorded. Otherwise
+    /// A collection created since is dropped. One dropped since has its table
+    /// listed again; one the transaction itself created before the savepoint
+    /// may have none yet, and is made again and given its rows, all of which
+    /// the drop recorded. Otherwise
     /// each row is put back as it was, or deleted when it did not exist --
     /// except a sequence's: `nextval` is not transactional, so an advance is
     /// kept, and only a sequence created or dropped since is undone.
@@ -39989,6 +40148,10 @@ impl PgHandler {
                 .collection_exists(db, coll)
                 .map_err(|e| Self::storage_err("could not check a table", e))
         };
+        let swapped = |db: &str, coll: &str| {
+            let mut tables = frame.tables.iter();
+            tables.find(|t| t.db == db && t.coll == coll)
+        };
         for c in &frame.collections {
             let (db, coll) = (c.db.as_str(), c.coll.as_str());
             if exists(db, coll)? {
@@ -39996,7 +40159,8 @@ impl PgHandler {
                     .drop_collection(db, coll)
                     .map_err(|e| Self::storage_err("could not drop the table", e))?;
             }
-            if !c.existed {
+            // One whose old table is known comes back below, with its rows.
+            if !c.existed || swapped(db, coll).is_some() {
                 continue;
             }
             self.storage
@@ -40010,8 +40174,19 @@ impl PgHandler {
                 .collect();
             self.insert_restored(db, coll, docs)?;
         }
+        // A table written to a new file since, or dropped: the old one, which
+        // holds its rows as they were at that time, another transaction's
+        // that this one's snapshot does not see among them.
+        for t in &frame.tables {
+            if existed.get(&(t.db.as_str(), t.coll.as_str())) == Some(&false) {
+                continue;
+            }
+            self.storage
+                .restore_table(t)
+                .map_err(|e| Self::storage_err("could not restore the table", e))?;
+        }
         for key in order {
-            if existed.contains_key(&key) {
+            if existed.contains_key(&key) && (swapped(key.0, key.1).is_none() || !existed[&key]) {
                 continue;
             }
             let (db, coll) = key;
@@ -40028,7 +40203,9 @@ impl PgHandler {
         coll: &str,
         rows: &[&secantus_storage::UndoRow],
     ) -> PgWireResult<()> {
-        let sequence = db == self.db() && Self::is_sequence_collection(coll);
+        // Not the sequences' catalog, whose rows are undone as any other's:
+        // what a savepoint leaves alone is a sequence's own row.
+        let sequence = db == self.db() && Self::is_sequence_relation(coll);
         let key_of = |id: &Bson| -> PgWireResult<Vec<u8>> {
             bson::to_vec(&bson::doc! { "k": id.clone() })
                 .map_err(|e| Self::storage_err("could not encode a key", e))
@@ -40490,6 +40667,26 @@ impl PgHandler {
                         ),
                     ))));
                 }
+                // `StoreAttrMissingVal`: a constant value is what the rows
+                // there read as; any other is written into each.
+                let missing = match column.default_expr() {
+                    _ if column.extra.get_str("generated").is_ok() => None,
+                    Some(expr) if secantus_pgplan::correlated::default_sql_is_volatile(expr) => {
+                        None
+                    }
+                    Some(expr) => Some(
+                        self.eval_constant_sql(&format!("SELECT ({expr})::{}", column.pg_type))?,
+                    ),
+                    None => typed_default(column)?,
+                };
+                if let Some(missing) = missing.filter(|v| *v != Bson::Null) {
+                    let mut column = column.clone();
+                    column.extra.insert(altered_since::MISSING_KEY, missing);
+                    return Ok(Some(A::AddColumn {
+                        column,
+                        if_not_exists: *if_not_exists,
+                    }));
+                }
             }
             A::DropColumn {
                 name,
@@ -40630,9 +40827,9 @@ impl PgHandler {
     /// rows in the tree's root, shaped as rows of the partition (they are
     /// stored under the root's fields, not in the partition's own table).
     fn alter_check_rows(&self, table: &str, before: &TableDef) -> PgWireResult<Vec<Document>> {
-        match self.partition_rows(before)? {
+        match self.partition_rows_to_check(before)? {
             Some((root, rows)) => Self::reshape_rows(&root, before, &rows),
-            None => self.table_docs(table),
+            None => self.docs_to_index(table),
         }
     }
 
@@ -40736,6 +40933,10 @@ impl PgHandler {
                     &uq.columns,
                     uq.nulls_not_distinct,
                 )?;
+                if let Some((key, options)) = Self::unique_expression_index(def, uq)? {
+                    let ix = Self::expression_index_doc(&uq.name, &key, &options);
+                    self.fill_unseen_rows_of(def, &ix)?;
+                }
                 Self::create_unique_index(&self.storage, self.db(), def, uq)?;
                 // A constraint over a `"dot.s"` / `"$x"` column is an
                 // expression index: the existing rows take its field now, or
@@ -40873,18 +41074,42 @@ impl PgHandler {
                 if let Some(expr) = column.default_expr() {
                     let sql = format!("SELECT ({expr})::{}", column.pg_type);
                     let field = column.field();
-                    return self.rewrite_rows(table, |d| {
+                    let set = |d: &mut Document| {
                         let value = self.eval_constant_sql(&sql)?;
                         check(&value)?;
                         let stored = secantus_pgplan::carry_subms(d, &field, value);
                         d.insert(field.clone(), stored);
                         Ok(())
-                    });
+                    };
+                    // `contain_volatile_functions`: a value of its own for
+                    // each row is a rewrite (`tab->rewrite`), whose rows the
+                    // transaction then sees.
+                    return if secantus_pgplan::correlated::default_sql_is_volatile(expr) {
+                        self.rewrite_rows_seen(table, set)
+                    } else {
+                        self.rewrite_rows(table, set)
+                    };
                 }
                 let value = typed_default(column)?.unwrap_or(Bson::Null);
+                if value == Bson::Null {
+                    // A row committed since the snapshot is left without the
+                    // field, which reads as NULL.
+                    if let Err(e) = check(&value) {
+                        if !self.docs_to_index(table)?.is_empty() {
+                            return Err(e);
+                        }
+                    }
+                    // No row has to be written for it, and one committed
+                    // since the snapshot cannot be.
+                    if self.behind_rows(table)? {
+                        return Ok(());
+                    }
+                }
                 self.rewrite_rows(table, |d| {
                     check(&value)?;
-                    d.insert(column.field(), value.clone());
+                    let field = column.field();
+                    let stored = secantus_pgplan::carry_subms(d, &field, value.clone());
+                    d.insert(field, stored);
                     Ok(())
                 })
             }
@@ -40972,16 +41197,11 @@ impl PgHandler {
                     .unwrap_or_else(|| column.clone());
                 let ty = Self::alter_type_target(pg_type, domain.as_deref());
                 let tz = self.session_timezone();
-                // A change between binary-coercible types (`varchar` and
-                // `text`) is a catalog change only; any other rewrites the
-                // table (`ATColumnChangeRequiresRewrite`, RP-069).
-                let old_ty = before
-                    .user_column(column)
-                    .map(|c| c.pg_type.clone())
-                    .unwrap_or_default();
-                let stringy = |t: &str| matches!(t, "text" | "varchar");
-                let rewrite = !(stringy(&old_ty) && stringy(&ty));
                 let old = before.user_column(column).cloned();
+                let rewrite = old.as_ref().is_none_or(|c| {
+                    let typmod = def.column(column).map_or(-1, |c| c.typmod);
+                    type_change_rewrites((&c.pg_type, c.typmod), (&ty, typmod))
+                });
                 let from = old.as_ref().map_or_else(|| field.clone(), Column::field);
                 let as_written = def
                     .column(column)
@@ -41142,6 +41362,30 @@ impl PgHandler {
             .to_string()
     }
 
+    /// [`Self::rewrite_rows`] for an ALTER that rewrites the table on
+    /// PostgreSQL: its transaction sees every row from then on.
+    fn rewrite_rows_seen(
+        &self,
+        table: &str,
+        mut f: impl FnMut(&mut Document) -> PgWireResult<()>,
+    ) -> PgWireResult<()> {
+        self.new_heap_relfilenodes(table)?;
+        for leaf in self.leaf_partitions(table)? {
+            self.new_heap_relfilenodes(&leaf)?;
+        }
+        let mut docs = self.docs_to_index(table)?;
+        if docs.is_empty() && !self.behind_rows(table)? {
+            return Ok(());
+        }
+        docs.iter_mut().try_for_each(&mut f)?;
+        let out = docs
+            .iter()
+            .map(encode_doc)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Self::storage_err("could not encode a row", e))?;
+        self.replace_table_rows(table, out)
+    }
+
     /// Read every row of a table, transform it, and write the table back.
     ///
     /// A whole-table rewrite, which is what makes an ALTER O(table) here where
@@ -41153,16 +41397,12 @@ impl PgHandler {
         table: &str,
         mut f: impl FnMut(&mut Document) -> PgWireResult<()>,
     ) -> PgWireResult<()> {
-        let docs = self.table_docs(table)?;
-        if docs.is_empty() {
+        let mut rows = self.rows_to_rewrite(table)?;
+        if rows.docs.is_empty() && rows.past.is_empty() {
             return Ok(());
         }
-        let mut out = Vec::with_capacity(docs.len());
-        for mut d in docs {
-            f(&mut d)?;
-            out.push(Self::encode_row(d)?);
-        }
-        self.replace_table_rows(table, out)
+        rows.each(&mut f)?;
+        self.replace_rows_in_place(table, rows)
     }
 
     /// One of the many rows of a rewrite, which may be more than there is
@@ -41187,7 +41427,7 @@ impl PgHandler {
         };
         // `cluster_rel` -> `finish_heap_swap`: new files for the table and
         // its indexes.
-        self.new_heap_relfilenodes(table)?;
+        self.copied_heap_relfilenodes(table)?;
         let mut docs = self.table_docs(table)?;
         if docs.is_empty() {
             return self.reset_heap(table);
@@ -41219,8 +41459,8 @@ impl PgHandler {
                 self.new_heap_relfilenodes(&p.name)?;
             }
         }
-        let mut docs = self.table_docs(table)?;
-        if docs.is_empty() {
+        let mut docs = self.docs_to_index(table)?;
+        if docs.is_empty() && !self.behind_rows(table)? {
             return Ok(());
         }
         docs.sort_by_key(|d| heap::ctid_of(d).unwrap_or(i64::MAX));
@@ -41243,17 +41483,22 @@ impl PgHandler {
         self.btree_rebuild_models(table)
     }
 
-    /// Replace every row of `table` with `rows`, ATOMICALLY: the rewrite is a
-    /// delete of everything and an insert of the new rows, and outside a
-    /// transaction a failing insert (a key the new rows repeat) used to leave
-    /// the table EMPTIED -- the old rows deleted and committed, the new ones
-    /// never written. Inside a block the block's transaction already covers it.
-    fn replace_table_rows(&self, table: &str, rows: Vec<Vec<u8>>) -> PgWireResult<()> {
-        let run = || -> PgWireResult<()> {
-            let vectors = self.take_vector_indexes(table, None)?;
-            // The old heap's rows, not dead tuples of the new one.
-            heap::without_dead_tuples(|| {
-                self.storage.delete_matching(
+    /// Leave `table` with no row, in a new file: what it held are not dead
+    /// tuples. A transaction whose snapshot sees every row deletes them,
+    /// which comes to the same; one that cannot write some of them, because
+    /// they were committed since its snapshot, gives the table a new file as
+    /// PostgreSQL always does (`Storage::start_new_table`).
+    pub(crate) fn clear_table(&self, table: &str, failure: &'static str) -> PgWireResult<()> {
+        let failed = |e: StorageError| Self::storage_err(failure, e);
+        heap::without_dead_tuples(|| {
+            if self.behind_rows(table)? {
+                return self
+                    .storage
+                    .start_new_table(self.db(), table)
+                    .map_err(failed);
+            }
+            self.storage
+                .delete_matching(
                     self.db(),
                     table,
                     &Document::new(),
@@ -41261,8 +41506,119 @@ impl PgHandler {
                     &secantus_core::vars::Vars::new(),
                     None,
                 )
-            })
-            .map_err(|e| Self::storage_err("could not clear the table", e))?;
+                .map(|_| ())
+                .map_err(failed)
+        })
+    }
+
+    /// Does the running transaction's snapshot see other rows of `table`
+    /// than it holds now?
+    pub(crate) fn behind_rows(&self, table: &str) -> PgWireResult<bool> {
+        self.storage
+            .latest_rows(self.db(), table)
+            .map(|rows| rows.is_some())
+            .map_err(|e| Self::storage_err("could not read", e))
+    }
+
+    /// The rows of `table`, for an ALTER that writes them all again where
+    /// PostgreSQL leaves the table's file as it is.
+    fn rows_to_rewrite(&self, table: &str) -> PgWireResult<RowsToRewrite> {
+        let decode = |raw: &Vec<u8>| {
+            decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))
+        };
+        let latest = self
+            .storage
+            .latest_rows(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        let Some(rows) = latest else {
+            return Ok(RowsToRewrite {
+                docs: self.table_docs(table)?,
+                ..RowsToRewrite::default()
+            });
+        };
+        let mut past = Vec::with_capacity(rows.past.len());
+        for (at, raw) in &rows.past {
+            past.push((*at, decode(raw)?));
+        }
+        Ok(RowsToRewrite {
+            docs: rows.all.iter().map(decode).collect::<PgWireResult<_>>()?,
+            hidden: rows.hidden,
+            past,
+        })
+    }
+
+    /// Replace every row of `table` with `rows`, whose transaction goes on
+    /// seeing the ones its snapshot sees: PostgreSQL has not written them.
+    /// Under READ COMMITTED the next statement sees them all.
+    fn replace_rows_in_place(&self, table: &str, rows: RowsToRewrite) -> PgWireResult<()> {
+        let encode = |d: &Document| {
+            encode_doc(d).map_err(|e| Self::storage_err("could not encode a row", e))
+        };
+        let RowsToRewrite {
+            mut docs,
+            hidden,
+            mut past,
+        } = rows;
+        if (hidden.is_empty() && past.is_empty()) || self.read_committed_now() {
+            let out = docs.iter().map(encode).collect::<PgWireResult<_>>()?;
+            return self.replace_table_rows(table, out);
+        }
+        // The storage gives a row without a key one of its own; these are
+        // told apart by it.
+        for d in docs.iter_mut().chain(past.iter_mut().map(|(_, d)| d)) {
+            if !d.contains_key("_id") {
+                let mut keyed = bson::doc! {"_id": bson::oid::ObjectId::new()};
+                keyed.extend(std::mem::take(d));
+                *d = keyed;
+            }
+        }
+        let failed = |e| Self::storage_err("could not rewrite the table", e);
+        self.atomically(|| {
+            let vectors = self.take_vector_indexes(table, None)?;
+            self.clear_table(table, "could not clear the table")?;
+            let mut done = 0;
+            let mut seen = Vec::with_capacity(past.len());
+            for (at, d) in &past {
+                self.insert_rewritten(table, docs[done..*at].iter().map(encode).collect())?;
+                done = *at;
+                let recordid = self
+                    .storage
+                    .reserve_record_id(self.db(), table)
+                    .map_err(failed)?;
+                seen.push((recordid, encode(d)?));
+            }
+            self.insert_rewritten(table, docs[done..].iter().map(encode).collect())?;
+            let hidden: Vec<Bson> = hidden
+                .iter()
+                .filter_map(|at| docs[*at].get("_id").cloned())
+                .collect();
+            self.storage
+                .note_rows_seen(self.db(), table, &hidden, seen)
+                .map_err(failed)?;
+            if let Some(def) = self.lookup(table).filter(|_| !vectors.is_empty()) {
+                self.put_back_vector_indexes(&def, vectors, None)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn insert_rewritten(&self, table: &str, rows: PgWireResult<Vec<Vec<u8>>>) -> PgWireResult<()> {
+        let rows = rows?;
+        if !rows.is_empty() {
+            self.insert_checked(table, rows, "could not rewrite the table")?;
+        }
+        Ok(())
+    }
+
+    /// Replace every row of `table` with `rows`, ATOMICALLY: the rewrite is a
+    /// delete of everything and an insert of the new rows, and outside a
+    /// transaction a failing insert (a key the new rows repeat) used to leave
+    /// the table EMPTIED -- the old rows deleted and committed, the new ones
+    /// never written. Inside a block the block's transaction already covers it.
+    pub(crate) fn replace_table_rows(&self, table: &str, rows: Vec<Vec<u8>>) -> PgWireResult<()> {
+        let run = || -> PgWireResult<()> {
+            let vectors = self.take_vector_indexes(table, None)?;
+            self.clear_table(table, "could not clear the table")?;
             if !rows.is_empty() {
                 self.insert_checked(table, rows, "could not rewrite the table")?;
             }
@@ -41407,7 +41763,7 @@ impl PgHandler {
         columns: &[String],
         deferrable: bool,
     ) -> PgWireResult<()> {
-        let docs = self.table_docs(table)?;
+        let mut rows = self.rows_to_rewrite(table)?;
         // Each key column's field BEFORE it became the key -- in table-column
         // order, which a composite key's subdocument follows. A column this
         // same statement added is at its ordinary (non-key) field.
@@ -41424,7 +41780,8 @@ impl PgHandler {
             })
             .collect();
         for (col, field) in &old {
-            if docs
+            if rows
+                .docs
                 .iter()
                 .any(|d| d.get(field).is_none_or(|v| *v == Bson::Null))
             {
@@ -41445,8 +41802,7 @@ impl PgHandler {
             || old
                 .iter()
                 .any(|(c, _)| def.column(c).is_some_and(Column::is_timestamp));
-        let mut out = Vec::with_capacity(docs.len());
-        for mut d in docs {
+        rows.each(|d| {
             let mut key = Document::new();
             let mut single = Bson::Null;
             for (col, field) in &old {
@@ -41499,9 +41855,9 @@ impl PgHandler {
                     single
                 },
             );
-            out.push(encode_doc(&d).map_err(|e| Self::storage_err("could not encode a row", e))?);
-        }
-        self.replace_table_rows(table, out)
+            Ok(())
+        })?;
+        self.replace_rows_in_place(table, rows)
             .map_err(|e| Self::unique_rebuild_error(e, def))?;
         // Indexes over a key column now read the column at its new field.
         let moved: Vec<(String, String)> = old
@@ -41673,9 +42029,8 @@ impl PgHandler {
                 )
             })
             .collect();
-        let docs = self.table_docs(table)?;
-        let mut out = Vec::with_capacity(docs.len());
-        for mut d in docs {
+        let mut rows = self.rows_to_rewrite(table)?;
+        rows.each(|d| {
             // A composite key's columns come back as `_id.<column>` fields
             // (`table_docs` flattens the key), a single key's as `_id`.
             let mut values = Vec::with_capacity(keyed.len());
@@ -41686,7 +42041,7 @@ impl PgHandler {
                         Some(Bson::Document(k)) => k.get(sub).cloned(),
                         _ => None,
                     });
-                values.push(match secantus_pgplan::field_value(&d, from) {
+                values.push(match secantus_pgplan::field_value(d, from) {
                     Bson::Null => nested.unwrap_or(Bson::Null),
                     v => v,
                 });
@@ -41703,12 +42058,12 @@ impl PgHandler {
                 d.remove(&k);
             }
             for ((_, to), v) in keyed.iter().zip(values) {
-                let v = secantus_pgplan::carry_subms(&mut d, to, v);
+                let v = secantus_pgplan::carry_subms(d, to, v);
                 d.insert(to.clone(), v);
             }
-            out.push(encode_doc(&d).map_err(|e| Self::storage_err("could not encode a row", e))?);
-        }
-        self.replace_table_rows(table, out)?;
+            Ok(())
+        })?;
+        self.replace_rows_in_place(table, rows)?;
         // Indexes over a key column read it at its own field now.
         let moved: Vec<(String, String)> = keyed;
         for ix in self
@@ -42143,6 +42498,16 @@ impl PgHandler {
         self.read_sequences(|| self.all_sequence_docs_here())
     }
 
+    /// [`Self::all_sequence_docs`] for a virtual catalog's rows, which have no
+    /// error of their own to return: a failure is noted, and the statement
+    /// reading the rows raises it.
+    pub(crate) fn catalog_sequence_docs(&self) -> Vec<Document> {
+        self.all_sequence_docs().unwrap_or_else(|e| {
+            note_catalog_fill_error(e);
+            Vec::new()
+        })
+    }
+
     fn all_sequence_docs_here(&self) -> PgWireResult<Vec<Document>> {
         if !self
             .storage
@@ -42495,8 +42860,10 @@ impl PgHandler {
         let bytes = loop {
             let rel = Self::sequence_relation_of(&doc)?;
             let raw = self
-                .storage
-                .find_matching(self.db(), &rel, &Document::new())
+                .in_sequence_scope(&rel, || {
+                    self.storage
+                        .find_matching(self.db(), &rel, &Document::new())
+                })
                 .map_err(|e| Self::storage_err("could not read the sequence", e))?;
             if let Some(bytes) = raw.into_iter().next() {
                 break bytes;
@@ -42528,6 +42895,71 @@ impl PgHandler {
             }
         }
         Ok(doc)
+    }
+
+    /// Run `f`, a read or write of the sequence relation `rel`'s row, outside
+    /// the open transaction, unless that transaction made the relation.
+    ///
+    /// A sequence's row is not transactional: every session reads it as it
+    /// stands, and no rollback takes back an advance. That holds in a block
+    /// that has renamed the sequence, or altered it and rolled back to a
+    /// savepoint, as in any other: the row is still the one every session
+    /// shares. A relation the transaction made is seen by no other session
+    /// and goes with the transaction.
+    fn in_sequence_scope<T>(
+        &self,
+        rel: &str,
+        f: impl FnOnce() -> secantus_storage::Result<T>,
+    ) -> secantus_storage::Result<T> {
+        let shared = self.storage.in_user_txn()
+            && self
+                .storage
+                .outside_user_transaction(|| self.storage.collection_exists(self.db(), rel))?;
+        if shared {
+            secantus_storage::without_commit_count(|| self.storage.outside_user_transaction(f))
+        } else {
+            f()
+        }
+    }
+
+    /// Drop the relation a sequence no longer has. Under a savepoint only
+    /// once none can bring it back, as PostgreSQL unlinks a relation's file
+    /// at the commit (`RelationDropStorage`): put back from the transaction's
+    /// snapshot, it would hand out again what was drawn since.
+    fn unlink_sequence_relation(&self, rel: String, context: &str) -> PgWireResult<()> {
+        if let Some(sp) = self
+            .savepoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_mut()
+        {
+            sp.unlinks.push(rel);
+            return Ok(());
+        }
+        self.storage
+            .drop_collection(self.db(), &rel)
+            .map_err(|e| Self::storage_err(context, e))?;
+        Ok(())
+    }
+
+    /// Drop the relations [`Self::unlink_sequence_relation`] kept, in the
+    /// open transaction.
+    fn drop_unlinked(&self, rels: &[String]) -> PgWireResult<()> {
+        for rel in rels {
+            self.storage
+                .drop_collection(self.db(), rel)
+                .map_err(|e| Self::storage_err("could not drop a sequence's relation", e))?;
+        }
+        Ok(())
+    }
+
+    /// The transaction is ending: close its savepoints, and give the
+    /// relations they kept, which a commit drops ([`Self::drop_unlinked`]).
+    fn close_savepoints(&self) -> Vec<String> {
+        std::mem::take(&mut *self.savepoints.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_iter()
+            .flat_map(|sp| sp.unlinks)
+            .collect()
     }
 
     /// Write `doc` (a whole sequence, as [`Self::sequence_doc`] reads it) as
@@ -42595,9 +43027,7 @@ impl PgHandler {
         }
         self.create_sequence_relation(&doc, context)?;
         self.note_sequence_logged(&doc)?;
-        self.storage
-            .drop_collection(self.db(), &old)
-            .map_err(|e| Self::storage_err(context, e))?;
+        self.unlink_sequence_relation(old, context)?;
         Ok(doc)
     }
 
@@ -42666,8 +43096,8 @@ impl PgHandler {
         context: &str,
     ) -> PgWireResult<()> {
         let rel = Self::sequence_relation_of(doc)?;
-        self.storage
-            .update_matching(
+        self.in_sequence_scope(&rel, || {
+            self.storage.update_matching(
                 self.db(),
                 &rel,
                 &bson::doc! { "_id": 1i32 },
@@ -42684,7 +43114,8 @@ impl PgHandler {
                 None,
                 false,
             )
-            .map_err(|e| Self::storage_err(context, e))?;
+        })
+        .map_err(|e| Self::storage_err(context, e))?;
         Ok(())
     }
 
@@ -42709,9 +43140,7 @@ impl PgHandler {
                 None,
             )
             .map_err(|e| Self::storage_err(context, e))?;
-        self.storage
-            .drop_collection(self.db(), &Self::sequence_relation_of(&doc)?)
-            .map_err(|e| Self::storage_err(context, e))?;
+        self.unlink_sequence_relation(Self::sequence_relation_of(&doc)?, context)?;
         Ok(true)
     }
 
@@ -44052,9 +44481,9 @@ impl PgHandler {
         secantus_pgplan::read_apart::reads_several(query) || self.names_a_view(query)
     }
 
-    /// Does `query`'s text hold the name of a partitioned table, an
-    /// inheritance parent, or a view that reads several relations? A view of
-    /// one relation reads as that relation does.
+    /// Does `query` read a partitioned table, an inheritance parent, or a
+    /// view that reads several relations? A view of one relation reads as
+    /// that relation does.
     fn names_a_view(&self, query: &str) -> bool {
         let views = self.views_shared().unwrap_or_default();
         let parents = self.inheritance().1;
@@ -44064,16 +44493,12 @@ impl PgHandler {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut texts = vec![query];
         while let Some(text) = texts.pop() {
-            let text = text.to_ascii_lowercase();
-            let named = |key: &str| {
-                let (_, name) = secantus_pgplan::schemas::split_key(key);
-                text.contains(&name.to_ascii_lowercase())
-            };
-            if parents.iter().any(|(p, _)| named(p)) {
+            let named = secantus_pgplan::read_apart::Named::new(text);
+            if parents.iter().any(|(p, _)| named.has(p)) {
                 return true;
             }
             for (view, definition) in views.iter() {
-                if !seen.contains(view.as_str()) && named(view) {
+                if !seen.contains(view.as_str()) && named.has(view) {
                     seen.insert(view);
                     if secantus_pgplan::read_apart::reads_several(definition) {
                         return true;
@@ -44215,10 +44640,7 @@ impl PgHandler {
         // nothing open after its statement.
         self.lo_close_all();
         self.close_cursors_on_txn_end(true);
-        self.savepoints
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let unlinks = self.close_savepoints();
         // The block is over either way, so the failed-transaction gate
         // lifts with it. Left set it would refuse every later statement on
         // this connection, forever.
@@ -44230,7 +44652,10 @@ impl PgHandler {
         if let Some(mut handle) = self.txn.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let checked = self
                 .storage
-                .with_user_transaction(&mut handle, || self.run_deferred_checks())
+                .with_user_transaction(&mut handle, || {
+                    self.run_deferred_checks()?;
+                    self.drop_unlinked(&unlinks)
+                })
                 .map_err(|e| Self::storage_err("transaction failed", e))
                 .and_then(|r| r);
             if let Err(e) = checked {
@@ -44883,6 +45308,9 @@ impl PgHandler {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|h| h.write_set_len());
+        let undo = written_before
+            .and_then(|_| self.undo_held())
+            .and_then(|held| self.open_statement_undo(held));
         let mut planned = match templated {
             Some(stmt) => Ok(stmt),
             None => plan_now(),
@@ -44891,14 +45319,18 @@ impl PgHandler {
         // and is planned again, as the same write would at execution.
         if let Some(start) = written_before {
             let mut tries = 0;
-            while matches!(&planned, Err(e) if Self::plan_write_conflict(e)) && tries < 1000 {
+            while let Err(e) = &planned {
+                if !Self::plan_write_conflict(e) || tries >= 1000 {
+                    break;
+                }
                 tries += 1;
-                if !self.replan_after_conflict(start)? {
+                if !self.replan_after_conflict(start, e, undo.as_ref())? {
                     break;
                 }
                 planned = plan_now();
             }
         }
+        drop(undo);
         // A cancel that cut one of planning's walks short is taken here,
         // before anything uses the plan (`with_walk_checks`).
         self.check_cancel()?;
@@ -45588,6 +46020,9 @@ impl PgHandler {
                     let mut poll = fresh.then(|| self.lock_wait_poll());
                     let mut delay = std::time::Duration::from_millis(2);
                     let mut collided = false;
+                    let undo = writes
+                        .then(|| self.open_statement_undo(handle.held_rows()))
+                        .flatten();
                     loop {
                         let handle = if cursor_op {
                             &mut *handle
@@ -45627,6 +46062,16 @@ impl PgHandler {
                             }
                         };
                         match (&out, poll.as_mut()) {
+                            // Found before anything was written: the block
+                            // goes on in its own snapshot.
+                            (Err(e), _)
+                                if undo.as_ref().is_some_and(|u| self.can_run_again(e, u)) =>
+                            {
+                                collided = true;
+                                if let Some(u) = &undo {
+                                    self.wait_and_undo(handle, u)?;
+                                }
+                            }
                             (Err(e), Some(poll)) if Self::is_write_conflict(e) => {
                                 // PostgreSQL waits for the transaction holding
                                 // the row -- holding this one's rows meanwhile,
@@ -45643,38 +46088,10 @@ impl PgHandler {
                                     // committed at all since the snapshot)
                                     // does the statement go on, on a snapshot
                                     // that sees the same rows.
-                                    //
-                                    // A key another transaction committed is
-                                    // PostgreSQL's 23505 whatever the
-                                    // snapshot (`_bt_check_unique` reads it
-                                    // dirty): the statement runs once more on
-                                    // the moved snapshot for that answer. Its
-                                    // error ends the block, so the newer
-                                    // snapshot is never read; any other
-                                    // outcome keeps the 40001.
-                                    let key_row = target.as_ref().is_some_and(|t| {
-                                        t.1.ends_with(secantus_storage::ID_KEY_ROW_SUFFIX)
-                                    });
-                                    if !(waited || key_row) {
-                                        break out;
-                                    }
-                                    if self.move_snapshot(handle, 0)? {
+                                    if waited && self.move_snapshot(handle, 0)? {
                                         continue;
                                     }
-                                    if !key_row {
-                                        break out;
-                                    }
-                                    let again = self
-                                        .storage
-                                        .with_user_transaction(handle, || {
-                                            self.execute(stmt.clone(), max_rows)
-                                        })
-                                        .map_err(|e| Self::storage_err("transaction failed", e))
-                                        .and_then(|r| r);
-                                    match again {
-                                        Err(e) if !Self::is_write_conflict(&e) => break Err(e),
-                                        _ => break Err(Self::serialization_failure()),
-                                    }
+                                    break out;
                                 }
                                 self.storage
                                     .rollback_user_transaction(handle)
@@ -45954,7 +46371,7 @@ impl PgHandler {
                     }
                 }
             }
-            if !self.move_snapshot(handle, start)? && !read_committed {
+            if !self.move_snapshot(handle, start)? {
                 return Err(Self::serialization_failure());
             }
             let out = self
@@ -46010,11 +46427,24 @@ impl PgHandler {
     /// block onto a fresh snapshot keeping its writes from before the
     /// statement (`start`), as `rerun_after_conflict` does at execution.
     /// `true` to plan again: at READ COMMITTED always; under REPEATABLE
-    /// READ when nothing committed since the snapshot, or when the
-    /// collision was on a key the holder committed (PostgreSQL's 23505, or
-    /// SSI's failure, whatever the snapshot). `false` keeps the 40001.
-    fn replan_after_conflict(&self, start: usize) -> PgWireResult<bool> {
+    /// READ in the block's own snapshot when the collision was found before
+    /// anything was written, else when nothing committed since the snapshot.
+    /// `false` keeps the 40001.
+    fn replan_after_conflict(
+        &self,
+        start: usize,
+        e: &PlanError,
+        undo: Option<&StatementUndo>,
+    ) -> PgWireResult<bool> {
         let read_committed = self.read_committed_now();
+        if let Some(undo) = undo.filter(|u| self.can_run_again(&Self::err(e), u)) {
+            let mut guard = self.txn.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.as_mut() else {
+                return Ok(false);
+            };
+            self.wait_and_undo(handle, undo)?;
+            return Ok(true);
+        }
         let target = secantus_storage::last_row_written();
         {
             let mut guard = self.txn.lock().unwrap_or_else(|e| e.into_inner());
@@ -46029,18 +46459,94 @@ impl PgHandler {
             let mut poll = self.lock_wait_poll();
             self.wait_for_row_holder(target.as_ref(), &mut poll)?
         };
-        let key_row = target
-            .as_ref()
-            .is_some_and(|t| t.1.ends_with(secantus_storage::ID_KEY_ROW_SUFFIX));
-        if !waited && !key_row && !read_committed {
+        if !waited && !read_committed {
             return Ok(false);
         }
         let mut guard = self.txn.lock().unwrap_or_else(|e| e.into_inner());
         let Some(handle) = guard.as_mut() else {
             return Ok(false);
         };
-        let unseen = self.move_snapshot(handle, start)?;
-        Ok(read_committed || unseen || key_row)
+        self.move_snapshot(handle, start)
+    }
+
+    /// Open an undo frame for the statement about to run in the transaction
+    /// whose rows are `held`, when it keeps one snapshot to its end: a
+    /// statement that collides is then undone and run again in it. `None` at
+    /// READ COMMITTED, whose block moves to a new snapshot instead.
+    fn open_statement_undo(&self, held: secantus_storage::HeldRows) -> Option<StatementUndo> {
+        let one_snapshot = !self.read_committed_now();
+        let mut h = held.lock().unwrap_or_else(|e| e.into_inner());
+        h.one_snapshot = one_snapshot;
+        if !one_snapshot {
+            return None;
+        }
+        let id = NEXT_UNDO_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        h.undo.open(id);
+        drop(h);
+        secantus_storage::forget_unwritten_conflict();
+        let open = Arc::clone(&self.statement_frame);
+        let outer = open.swap(id, std::sync::atomic::Ordering::Relaxed);
+        Some(StatementUndo {
+            held,
+            id,
+            open,
+            outer,
+        })
+    }
+
+    /// Is `e` a collision with a row another transaction holds, found before
+    /// WiredTiger was asked to write, in a statement whose writes since
+    /// `undo` can be put back?
+    fn can_run_again(&self, e: &PgWireError, undo: &StatementUndo) -> bool {
+        Self::is_write_conflict(e) && undo.can_wait()
+    }
+
+    /// Wait for the transaction holding the row the last collision was on,
+    /// this block's own transaction being as it was.
+    fn wait_unwritten(&self, undo: &StatementUndo) -> PgWireResult<()> {
+        let target = secantus_storage::unwritten_conflict();
+        secantus_storage::forget_unwritten_conflict();
+        if let Some(t) = &target {
+            let mut held = undo.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.rows.remove(t);
+        }
+        let mut poll = self.lock_wait_poll();
+        poll()?;
+        self.wait_for_row_holder(target.as_ref(), &mut poll)?;
+        Ok(())
+    }
+
+    /// Put back, in the open transaction, what the statement has written
+    /// since `undo` was opened.
+    fn undo_statement(&self, undo: &StatementUndo) -> PgWireResult<()> {
+        let frame = undo
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .undo
+            .rollback_to(undo.id)
+            .ok_or_else(Self::serialization_failure)?;
+        let _paused = secantus_storage::UndoPause::new(&undo.held);
+        secantus_storage::new_table::as_held(|| self.apply_undo(&frame))
+    }
+
+    /// Wait as `wait_unwritten` does and undo the client's statement, for it
+    /// to run again in `handle`'s transaction.
+    fn wait_and_undo(
+        &self,
+        handle: &mut UserTransactionHandle,
+        undo: &StatementUndo,
+    ) -> PgWireResult<()> {
+        self.wait_unwritten(undo)?;
+        // It starts again: what its calls wrote is hidden from nothing.
+        undo.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .views
+            .reset();
+        self.storage
+            .with_user_transaction(handle, || self.undo_statement(undo))
+            .map_err(|e| Self::storage_err("transaction failed", e))?
     }
 
     /// PostgreSQL's answer to a write that collided under REPEATABLE READ.
@@ -46053,18 +46559,23 @@ impl PgHandler {
 
     /// Move the open transaction onto a fresh snapshot, keeping its first
     /// `keep` write-set entries (`UserTransactionHandle::write_set_len`):
-    /// the writes before the statement (or savepoint) being undone. `true`
-    /// when nothing committed since the old snapshot, so the new one sees
-    /// the same rows (what REPEATABLE READ needs to carry on). A transaction
+    /// the writes before the statement (or savepoint) being undone. Under
+    /// REPEATABLE READ only when nothing committed since the old snapshot,
+    /// so that the new one sees the same rows: `false`, and nothing is
+    /// moved, otherwise. A transaction
     /// that cannot be moved (DDL, a write with no oplog entry) is 40001; one
     /// lost in the move fails too, with nothing of it committed.
     fn move_snapshot(&self, handle: &mut UserTransactionHandle, keep: usize) -> PgWireResult<bool> {
         let epoch = handle.snapshot_epoch();
-        match self
-            .storage
-            .rebase_user_transaction_keeping(handle, &|i, _| i < keep)
-        {
-            Ok(true) => Ok(secantus_storage::Storage::no_commit_since(epoch)),
+        let unchanged = (!self.read_committed_now()).then_some(epoch);
+        match self.storage.rebase_user_transaction_to(
+            handle,
+            &|i, _| i < keep,
+            usize::MAX,
+            unchanged,
+        ) {
+            Ok(true) => Ok(true),
+            Ok(false) if unchanged.is_some() => Ok(false),
             Ok(false) => Err(Self::serialization_failure()),
             Err(e) => {
                 eprintln!("secantusd-pg: could not move a transaction to a new snapshot: {e}");
@@ -48306,12 +48817,12 @@ impl PgHandler {
         let (Some(pos), Some(lock_pos)) = (write_pos, lock_pos) else {
             return Ok(false);
         };
-        // A sequence's rows: its catalog row, and the state row of its own
-        // relation (RP-1076).
+        // The state row of a sequence's own relation (RP-1076). Its catalog
+        // row is undone as any other's.
         let db_prefix = format!("{}.", self.db());
         let sequence_ns = |ns: &str| -> bool {
             ns.strip_prefix(db_prefix.as_str())
-                .is_some_and(Self::is_sequence_collection)
+                .is_some_and(Self::is_sequence_relation)
         };
         // The sequences created since the savepoint, met in write order
         // (a sequence's insert comes before any advance of it), by
@@ -48457,7 +48968,10 @@ impl PgHandler {
                 if let Some(held) = self.undo_held() {
                     let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
                     if first {
-                        held.undo.reset();
+                        held.undo.reset(
+                            self.statement_frame
+                                .load(std::sync::atomic::Ordering::Relaxed),
+                        );
                     }
                     held.undo.open(undo_frame);
                 }
@@ -48484,6 +48998,7 @@ impl PgHandler {
                         shared_pos,
                         lock_pos,
                         cursor_mark: next_cursor_born(),
+                        unlinks: Vec::new(),
                     });
                 Ok(vec![Response::Execution(Tag::new("SAVEPOINT"))])
             }
@@ -48495,7 +49010,11 @@ impl PgHandler {
             TransactionControl::Release(_) => {
                 let mut savepoints = self.savepoints.lock().unwrap_or_else(|e| e.into_inner());
                 let idx = index(&savepoints).ok_or_else(missing)?;
-                let dropped: Vec<Savepoint> = savepoints.split_off(idx);
+                let mut dropped: Vec<Savepoint> = savepoints.split_off(idx);
+                let unlinks: Vec<String> = dropped
+                    .iter_mut()
+                    .flat_map(|sp| std::mem::take(&mut sp.unlinks))
+                    .collect();
                 if let Some(held) = self.undo_held() {
                     held.lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -48508,6 +49027,11 @@ impl PgHandler {
                             outer.indexes.entry(table).or_insert(docs);
                         }
                     }
+                    outer.unlinks.extend(unlinks);
+                } else if !unlinks.is_empty() {
+                    // No savepoint is left to bring them back.
+                    drop(savepoints);
+                    self.in_open_transaction(|| self.drop_unlinked(&unlinks))?;
                 }
                 Ok(vec![Response::Execution(Tag::new("RELEASE"))])
             }
@@ -48549,6 +49073,8 @@ impl PgHandler {
                     // The savepoint itself stays open, and starts capturing
                     // again from the state just restored.
                     savepoints[idx].indexes.clear();
+                    // The relations replaced since are the sequences' own again.
+                    savepoints[idx].unlinks.clear();
                     (
                         (undo_frame, restore_indexes),
                         uncommitted,
@@ -48577,7 +49103,11 @@ impl PgHandler {
                     match (held, frame) {
                         (Some(held), Some(frame)) => {
                             let _paused = secantus_storage::UndoPause::new(&held);
-                            self.in_open_transaction(|| self.apply_undo(&frame))?;
+                            // Every row the transaction wrote, its snapshot's or
+                            // not.
+                            self.in_open_transaction(|| {
+                                secantus_storage::new_table::as_held(|| self.apply_undo(&frame))
+                            })?;
                         }
                         // Nothing written since the savepoint: nothing to undo.
                         _ if matches!(
@@ -48844,12 +49374,11 @@ impl PgHandler {
             self.pending.clear();
         }
         // Every savepoint belongs to the block that is starting or ending.
-        if !nested {
-            self.savepoints
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-        }
+        let unlinks = if nested {
+            Vec::new()
+        } else {
+            self.close_savepoints()
+        };
         let mut guard = self.txn.lock().unwrap_or_else(|e| e.into_inner());
         // A COMMIT of a FAILED transaction is a rollback, and PostgreSQL says
         // so in the command tag: `ROLLBACK`, not `COMMIT`. A client that
@@ -48954,7 +49483,10 @@ impl PgHandler {
                     // it after the deferred triggers).
                     let checked = self
                         .storage
-                        .with_user_transaction(&mut handle, || self.run_deferred_checks())
+                        .with_user_transaction(&mut handle, || {
+                            self.run_deferred_checks()?;
+                            self.drop_unlinked(&unlinks)
+                        })
                         .map_err(|e| Self::storage_err("transaction failed", e))
                         .and_then(|r| r)
                         .and_then(|()| self.persist_holdable_cursors())
@@ -49030,7 +49562,7 @@ impl PgHandler {
                         "no transaction handle for the open block",
                     )
                 })?;
-                if let Err(e) = self.prepare_block(handle, &gid) {
+                if let Err(e) = self.prepare_block(handle, &gid, &unlinks) {
                     // The refused transaction is rolled back and over: the
                     // `ReadyForQuery` after the error says IDLE.
                     self.settle_notifies(false);
@@ -49087,8 +49619,19 @@ impl PgHandler {
     /// makes, in its order, then the storage parks the transaction. On any
     /// error the transaction is rolled back -- a refused PREPARE ends the
     /// block just as an accepted one does.
-    fn prepare_block(&self, mut handle: UserTransactionHandle, gid: &str) -> PgWireResult<()> {
-        if let Err(e) = self.prepare_gate(&mut handle, gid) {
+    fn prepare_block(
+        &self,
+        mut handle: UserTransactionHandle,
+        gid: &str,
+        unlinks: &[String],
+    ) -> PgWireResult<()> {
+        let ready = self.prepare_gate(&mut handle, gid).and_then(|()| {
+            self.storage
+                .with_user_transaction(&mut handle, || self.drop_unlinked(unlinks))
+                .map_err(|e| Self::storage_err("transaction failed", e))
+                .and_then(|r| r)
+        });
+        if let Err(e) = ready {
             self.storage
                 .rollback_user_transaction(&mut handle)
                 .map_err(|e| Self::storage_err("could not roll back", e))?;
@@ -50030,7 +50573,12 @@ impl PgHandler {
             (None, _) if Self::virtual_table(&sel.table).is_some() => {
                 let docs = self
                     .virtual_rows_checked(&sel.table, &sel.filter)?
-                    .expect("checked");
+                    .ok_or_else(|| {
+                        Self::storage_err(
+                            "could not read a system catalog",
+                            format!("\"{}\" gave no rows and no error", sel.table),
+                        )
+                    })?;
                 (docs, Self::virtual_table(&sel.table).expect("checked"))
             }
             // A sequence read as a relation: its one row, built from the
@@ -50676,6 +51224,7 @@ impl PgHandler {
                 let err = Self::storage_err("could not lock the selected rows", e);
                 if Self::is_write_conflict(&err) {
                     if lock.wait == RowLockWait::Nowait {
+                        secantus_storage::forget_unwritten_conflict();
                         return Err(nowait());
                     }
                     row_waits::set_wait_strength(lock.strength);
@@ -62160,6 +62709,10 @@ impl PgHandler {
                         .filter(|n| secantus_pgplan::schemas::split_key(n).0 == *schema)
                         .collect();
                     for t in &named {
+                        // A partition's indexes are corrected with its root's.
+                        if !self.partition_root_is_among(t, &named) {
+                            self.reindex_stored(t, None)?;
+                        }
                         self.btree_reindex(t)?;
                         self.reindex_vectors(t, None)?;
                         self.new_index_relfilenodes(t)?;
@@ -62172,6 +62725,10 @@ impl PgHandler {
                         tables.iter().map(|(t, _)| t.clone()).collect()
                     };
                     for t in &named {
+                        // A partition's indexes are corrected with its root's.
+                        if !self.partition_root_is_among(t, &named) {
+                            self.reindex_stored(t, None)?;
+                        }
                         self.btree_reindex(t)?;
                         self.reindex_vectors(t, None)?;
                         self.new_index_relfilenodes(t)?;
@@ -62195,9 +62752,17 @@ impl PgHandler {
                             .index_relations()
                             .into_iter()
                             .find(|ix| ix.is_named(index))
-                            .map(|ix| (ix.table.name.clone(), ix.name, ix.oid));
-                        if let Some((t, name, oid)) = owner {
-                            self.new_relfilenode(oid)?;
+                            .map(|ix| (ix.table.name.clone(), ix.name));
+                        if let Some((t, name)) = owner {
+                            self.reindex_stored(&t, Some(&name))?;
+                            if let Some(oid) = self
+                                .index_relations()
+                                .into_iter()
+                                .find(|ix| ix.is_named(index))
+                                .map(|ix| ix.oid)
+                            {
+                                self.new_relfilenode(oid)?;
+                            }
                             self.btree_reindex_one(&t, &name)?;
                             self.reindex_vectors(&t, Some(&name))?;
                             self.debug_index_rebuilt(&t, &name);
@@ -63681,20 +64246,7 @@ impl PgHandler {
                         heap::without_dead_tuples(|| self.delete_partition_rows(&def))?;
                         continue;
                     }
-                    self.emptying_vectors(table, || {
-                        heap::without_dead_tuples(|| {
-                            self.storage.delete_matching(
-                                self.db(),
-                                table,
-                                &Document::new(),
-                                0,
-                                &secantus_core::vars::Vars::new(),
-                                None,
-                            )
-                        })
-                        .map(|_| ())
-                        .map_err(|e| Self::storage_err("could not truncate", e))
-                    })?;
+                    self.emptying_vectors(table, || self.clear_table(table, "could not truncate"))?;
                 }
                 for (table, in_place) in tables.iter().zip(&in_place) {
                     let Some(def) = self.lookup(table) else {
@@ -64058,6 +64610,73 @@ impl PgHandler {
                 .map_err(|e| Self::storage_err("could not lock the updated rows", e))?;
         }
         Ok(outcome.matched)
+    }
+}
+
+/// Which holds a row of [`RowsToRewrite`]: the table, the transaction's
+/// snapshot, or both.
+#[derive(Clone, Copy)]
+enum RowSeen {
+    Both,
+    Hidden,
+    Past,
+}
+
+/// A table's rows, for an ALTER that writes them all again
+/// (`PgHandler::rows_to_rewrite`).
+#[derive(Default)]
+struct RowsToRewrite {
+    /// Every row the table holds.
+    docs: Vec<Document>,
+    /// Where in `docs` the ones committed since the snapshot are.
+    hidden: Vec<usize>,
+    /// The rows the snapshot sees that the table does not hold, each with
+    /// the place in `docs` it comes before.
+    past: Vec<(usize, Document)>,
+}
+
+impl RowsToRewrite {
+    /// Give every row its new shape.
+    fn each(&mut self, mut f: impl FnMut(&mut Document) -> PgWireResult<()>) -> PgWireResult<()> {
+        self.docs.iter_mut().try_for_each(&mut f)?;
+        self.past.iter_mut().try_for_each(|(_, d)| f(d))
+    }
+
+    /// The rows as one list in natural order, each with what it is, to be
+    /// put in another order.
+    fn tagged(self) -> Vec<(Document, RowSeen)> {
+        let mut hidden = self.hidden.into_iter().peekable();
+        let mut past = self.past.into_iter().peekable();
+        let mut out = Vec::with_capacity(self.docs.len());
+        for (at, d) in self.docs.into_iter().enumerate() {
+            while let Some((_, p)) = past.next_if(|(before, _)| *before <= at) {
+                out.push((p, RowSeen::Past));
+            }
+            let seen = if hidden.next_if_eq(&at).is_some() {
+                RowSeen::Hidden
+            } else {
+                RowSeen::Both
+            };
+            out.push((d, seen));
+        }
+        out.extend(past.map(|(_, p)| (p, RowSeen::Past)));
+        out
+    }
+
+    /// [`Self::tagged`]'s list, in the order it is now in.
+    fn of_tagged(rows: Vec<(Document, RowSeen)>) -> Self {
+        let mut out = RowsToRewrite::default();
+        for (d, seen) in rows {
+            match seen {
+                RowSeen::Past => out.past.push((out.docs.len(), d)),
+                RowSeen::Hidden => {
+                    out.hidden.push(out.docs.len());
+                    out.docs.push(d);
+                }
+                RowSeen::Both => out.docs.push(d),
+            }
+        }
+        out
     }
 }
 
@@ -65782,6 +66401,22 @@ impl PgHandler {
 /// type and modifier on the way in, as PostgreSQL coerces it when the INSERT
 /// runs it: a numeric(4,1) stores `1.3`, and a `varchar(2)` default `'abc'`
 /// is 22001, as an inserted literal would be.
+/// `ATColumnChangeRequiresRewrite` for a column of one type and typmod given
+/// another: a change between binary-coercible types is a catalog change only
+/// (RP-069), but where the new type's length has to be applied to the values.
+/// `varchar_support` leaves that out for a `varchar` no shorter than the old.
+fn type_change_rewrites(old: (&str, i32), new: (&str, i32)) -> bool {
+    match (old.0, new.0) {
+        ("text" | "varchar", "varchar") => {
+            new.1 >= 0 && !(old.0 == "varchar" && old.1 >= 0 && new.1 >= old.1)
+        }
+        ("text" | "varchar", "text") => false,
+        ("text" | "varchar", "bpchar") => new.1 >= 0,
+        ("bpchar", "bpchar") => new.1 >= 0 && new.1 != old.1,
+        _ => true,
+    }
+}
+
 fn typed_default(column: &Column) -> PgWireResult<Option<Bson>> {
     let Some(default) = column.default.as_ref() else {
         return Ok(None);
@@ -65807,7 +66442,8 @@ fn apply_column_defaults(def: &TableDef, rows: &mut [Document]) -> PgWireResult<
         let field = column.field();
         for row in rows.iter_mut() {
             if !row.contains_key(&field) {
-                row.insert(field.clone(), default.clone());
+                let value = secantus_pgplan::carry_subms(row, &field, default.clone());
+                row.insert(field.clone(), value);
             }
         }
     }
@@ -73415,7 +74051,10 @@ impl PgHandler {
             }
             let mut doc = Document::new();
             for (field, value) in state.fields.iter().zip(raw) {
-                doc.insert(field.clone(), value.unwrap_or(Bson::Null));
+                // A timestamp's microseconds go beside it, as an INSERT's do.
+                let value = value.unwrap_or(Bson::Null);
+                let value = secantus_pgplan::carry_subms(&mut doc, field, value);
+                doc.insert(field.clone(), value);
             }
             parsed_rows.push(doc);
             lines.push(line);

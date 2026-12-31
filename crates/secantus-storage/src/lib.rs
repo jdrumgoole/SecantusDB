@@ -79,10 +79,12 @@ mod index_build;
 mod ixkeys;
 mod kept_sizes;
 mod key_upgrade;
+pub mod latest_rows;
 mod lockfile;
 mod partial_cover;
 pub use lockfile::LockFileRecord;
 pub mod mdb_catalog;
+pub mod new_table;
 mod scan_bounds;
 pub mod search_index;
 mod sizes;
@@ -360,12 +362,17 @@ pub fn with_read_overlay<T>(overlays: ReadOverlays, f: impl FnOnce() -> T) -> T 
     f()
 }
 
-fn overlay_for(db: &str, coll: &str) -> Option<TableOverlay> {
+fn overlay_for(db: &str, coll: &str) -> Option<Arc<TableOverlay>> {
     let installed = READ_OVERLAY.with(|o| {
         o.borrow()
             .as_ref()
             .and_then(|m| m.get(&(db.to_string(), coll.to_string())).cloned())
     });
+    // What the snapshot saw of a table the transaction gave a new file goes
+    // under both. The two do not meet: a block's own is READ COMMITTED's.
+    let installed = installed
+        .map(Arc::new)
+        .or_else(|| new_table::rows_seen(db, coll));
     // The running statement's view of the rows its calls wrote (RP-473)
     // goes over the block's own: it is what they were before the calls.
     let Some(held) = active_held_rows() else {
@@ -375,11 +382,11 @@ fn overlay_for(db: &str, coll: &str) -> Option<TableOverlay> {
     let Some(view) = h.views.overlay(db, coll) else {
         return installed;
     };
-    let mut out = installed.unwrap_or_default();
+    let mut out = installed.map_or_else(TableOverlay::default, |o| (*o).clone());
     for (k, row) in &view.rows {
         out.rows.insert(k.clone(), row.clone());
     }
-    Some(out)
+    Some(Arc::new(out))
 }
 
 /// Opaque handle for a multi-document transaction. Owns a **dedicated** WT
@@ -492,6 +499,9 @@ pub struct UserTransactionHandle {
     /// of its planner writes: no other transaction, and no other state of
     /// this one's, ever has the same (see `Storage::txn_planner_stamp`).
     planner_stamp: u64,
+    /// The `(db, collection, index)`es it built over rows its snapshot does
+    /// not see, which it does not read through ([`latest_rows`]).
+    indexes_past_snapshot: BTreeSet<(String, String, String)>,
     /// Collections created inside the transaction are held here, not
     /// written to the registry, until it commits (`set_defer_collection_creates`):
     /// `(db, collection) -> options blob`. Only the transaction itself reads
@@ -3375,8 +3385,8 @@ impl IdIndex {
 /// The key value a geo index holds for one of its cells: a `2d` geohash is
 /// BinData of subtype 128 holding the 64-bit hash big-endian (`appendHashMin`),
 /// a `2dsphere` cell the S2 cell id as a NumberLong (index version 3).
-fn geo_part_value(part: &secantus_core::geoorder::KeyPart) -> Bson {
-    use secantus_core::geoorder::KeyPart;
+fn geo_part_value(part: &secantus_core::geoindex::KeyPart) -> Bson {
+    use secantus_core::geoindex::KeyPart;
     match part {
         KeyPart::Cell(c) => Bson::Int64(*c),
         KeyPart::Hash(h) => Bson::Binary(Binary {
@@ -3393,13 +3403,9 @@ fn index_holds_prefix(cur: &Cursor, seed: &[u8]) -> Result<bool> {
 }
 
 /// The geo index's cells for the value at `field`, distinct and in the order
-/// the covering gave them.
-fn geo_cells(index: &secantus_core::geoorder::GeoIndex, doc: &Document) -> Vec<Bson> {
-    index
-        .geo_key_parts(doc)
-        .iter()
-        .map(geo_part_value)
-        .collect()
+/// an index holds them.
+fn geo_cells(index: &secantus_core::geoindex::GeoIndex, doc: &Document) -> Vec<Bson> {
+    index.geo_parts(doc).iter().map(geo_part_value).collect()
 }
 
 /// A `2d` geohash index's parameters (field + bucketing range / precision).
@@ -3409,7 +3415,7 @@ struct Geo2d {
     lo: f64,
     hi: f64,
     /// The index as mongod keys it.
-    index: secantus_core::geoorder::GeoIndex,
+    index: secantus_core::geoindex::GeoIndex,
 }
 
 impl Geo2d {
@@ -3432,7 +3438,7 @@ impl Geo2d {
                         if at == self.index.geo_at {
                             return cell.clone();
                         }
-                        secantus_core::geoorder::GeoIndex::flat_value(doc, field)
+                        secantus_core::geoindex::keys::flat_value(doc, field)
                     })
                     .collect()
             })
@@ -3460,7 +3466,7 @@ fn parse_geo_2d(key_spec: &Document, opts: &Document) -> Option<Geo2d> {
     // The options read as mongod's converter reads them. `createIndexes`
     // refuses a spec they do not make a converter for; a store written
     // before it did may still hold one, read as it was then.
-    let params = secantus_core::geoshape::flat_index(opts).unwrap_or_else(|_| {
+    let grid = secantus_core::geoindex::Grid::from_options(opts).unwrap_or_else(|_| {
         let numf = |k: &str, default: f64| -> f64 {
             match opts.get(k) {
                 Some(Bson::Double(x)) => *x,
@@ -3474,27 +3480,14 @@ fn parse_geo_2d(key_spec: &Document, opts: &Document) -> Option<Geo2d> {
             Some(Bson::Int64(b)) => (*b).clamp(1, 32) as u32,
             _ => 26,
         };
-        secantus_core::geoshape::FlatIndex {
-            bits,
-            min: numf("min", -180.0),
-            max: numf("max", 180.0),
-        }
+        secantus_core::geoindex::Grid::new(bits, numf("min", -180.0), numf("max", 180.0))
     });
+    let kind = secantus_core::geoindex::Kind::Flat(grid);
     Some(Geo2d {
         field: field.clone(),
-        lo: params.min,
-        hi: params.max,
-        index: secantus_core::geoorder::GeoIndex {
-            name: String::new(),
-            kind: secantus_core::geoorder::Kind::Flat(secantus_core::geohash2d::Converter::new(
-                params.bits,
-                params.min,
-                params.max,
-            )),
-            fields: key_spec.keys().cloned().collect(),
-            descending: secantus_core::geoorder::descending_fields(key_spec),
-            geo_at,
-        },
+        lo: grid.min,
+        hi: grid.max,
+        index: secantus_core::geoindex::GeoIndex::new("", key_spec, geo_at, kind),
     })
 }
 
@@ -3503,7 +3496,7 @@ fn parse_geo_2d(key_spec: &Document, opts: &Document) -> Option<Geo2d> {
 struct GeoSphere {
     field: String,
     /// The index as mongod keys it.
-    index: secantus_core::geoorder::GeoIndex,
+    index: secantus_core::geoindex::GeoIndex,
 }
 
 impl GeoSphere {
@@ -3542,12 +3535,11 @@ impl GeoSphere {
 
     /// The distinct values a field other than the geo one holds for `doc`.
     fn trailing_values(doc: &Document, field: &str) -> Vec<Bson> {
-        let mut values: Vec<Bson> =
-            secantus_core::geoorder::extract_elements_along_path(doc, field, true, true)
-                .0
-                .into_iter()
-                .cloned()
-                .collect();
+        let mut values: Vec<Bson> = secantus_core::geoindex::values_on_path(doc, field, true, true)
+            .0
+            .into_iter()
+            .cloned()
+            .collect();
         values.sort_by(order::cmp);
         values.dedup_by(|a, b| order::cmp(a, b) == std::cmp::Ordering::Equal);
         if values.is_empty() {
@@ -3597,13 +3589,12 @@ fn parse_geo_sphere(key_spec: &Document, opts: &Document) -> Option<GeoSphere> {
         .find(|(_, (_, v))| v.as_str() == Some("2dsphere"))?;
     Some(GeoSphere {
         field: field.clone(),
-        index: secantus_core::geoorder::GeoIndex {
-            name: String::new(),
-            kind: secantus_core::geoorder::sphere_kind(opts),
-            fields: key_spec.keys().cloned().collect(),
-            descending: secantus_core::geoorder::descending_fields(key_spec),
+        index: secantus_core::geoindex::GeoIndex::new(
+            "",
+            key_spec,
             geo_at,
-        },
+            secantus_core::geoindex::sphere_options(opts),
+        ),
     })
 }
 
@@ -3937,7 +3928,7 @@ pub fn wt_config(
 // newly created tables get lz4, and a mixed store is fine.
 //
 // **Windows** WiredTiger is built without lz4 (mongod 8.2.11 there refuses it
-// too), but with snappy, zstd and zlib, which are compiled from mongo's copies
+// too), but with snappy, zstd and zlib, which are compiled from `vendor/`
 // everywhere (zlib since 2026-12-14, RM-10013).
 // RecordId keying: the doc table is keyed by (db, coll, RecordId:i64) — the
 // monotonic per-collection insertion seq — not by id_key. This puts the table in
@@ -3945,7 +3936,7 @@ pub fn wt_config(
 // maps `_id` -> RecordId. See tasks/rust-recordid-plan.md.
 //
 // **snappy, everywhere** (2026-11-19): mongod's own collection compressor,
-// built into WiredTiger on every platform from mongo's copy
+// built into WiredTiger on every platform from `vendor/zlib`
 // (crates/secantus-compressors), so a store's tables are the ones mongod
 // writes (tasks/mongod-storage-model-plan.md). lz4 and zlib stay linked for
 // the reasons above; no table this build creates uses them.
@@ -4348,6 +4339,7 @@ impl From<WtError> for StorageError {
         // converted here a cursor has often closed on the way out, and that
         // call reset the session's own.
         if e.is_rollback() {
+            forget_unwritten_conflict();
             // The reason WiredTiger gave at the failing call, and whether
             // that call was on the transaction's own session; for an error
             // made elsewhere, what that session holds now.
@@ -5287,7 +5279,7 @@ fn multikey_components(doc: &Document, key_spec: &Document) -> Vec<Vec<String>> 
                 if is_geo(v) {
                     BTreeSet::new()
                 } else {
-                    secantus_core::geoorder::extract_elements_along_path(doc, field, true, true).1
+                    secantus_core::geoindex::values_on_path(doc, field, true, true).1
                 }
             })
             .collect()
@@ -6419,6 +6411,7 @@ fn sort_values_are_nested(blobs: &[Vec<u8>], spec: &[(String, i32)]) -> bool {
 fn order_by_key_pattern_if_text(
     docs: Vec<Vec<u8>>,
     spec: &[(String, i32)],
+    collation: Option<&Collation>,
 ) -> Result<Vec<Vec<u8>>> {
     let mut decoded = Vec::with_capacity(docs.len());
     let mut text = false;
@@ -6444,7 +6437,7 @@ fn order_by_key_pattern_if_text(
     }
     let mut keyed: Vec<(Vec<SortPart>, Vec<u8>)> = Vec::with_capacity(docs.len());
     for (d, blob) in decoded.iter().zip(docs) {
-        keyed.push((sort_key(d, spec, None)?, blob));
+        keyed.push((sort_key(d, spec, collation)?, blob));
     }
     keyed.sort_by(|a, b| compare_sort_keys(&a.0, &b.0, spec));
     Ok(keyed.into_iter().map(|(_, b)| b).collect())
@@ -6535,8 +6528,14 @@ fn partition_compound_range_filter(filter: &Document) -> Option<(Document, Strin
     Some((eq_fields, of, operator_ops.unwrap_or_default()))
 }
 
-/// `(index name, packed entry key)` pairs an update must insert or remove.
-type EntryOps = Vec<(String, EntryKey)>;
+/// What an update does to the entries of its indexes, each with its index's
+/// name: [`ixkeys::EntryChanges`] over all of them.
+#[derive(Default)]
+struct EntryOps {
+    added: Vec<(String, EntryKey)>,
+    retyped: Vec<(String, EntryKey)>,
+    removed: Vec<(String, EntryKey)>,
+}
 
 /// The per-collection write-lock registry: `(db, coll) → lock`.
 /// The per-collection write locks, and the size at which the next new
@@ -7277,6 +7276,22 @@ pub struct Held {
     /// [`StatementViews`]). Kept across a move onto a new WiredTiger
     /// transaction, as the journal is.
     pub views: StatementViews,
+    /// What the snapshot sees of the tables the transaction gave a new file,
+    /// where that differs from what they hold
+    /// ([`Storage::note_rows_seen`]).
+    rows_seen: HashMap<(String, String), Arc<TableOverlay>>,
+    /// Those of them another transaction altered
+    /// ([`Storage::note_rows_altered`]).
+    rows_altered: HashSet<(String, String)>,
+    /// The transaction keeps one snapshot to its end, as REPEATABLE READ and
+    /// SERIALIZABLE do: a row another transaction holds ([`RowClaim`]) and a
+    /// unique key one has committed since ([`Storage::key_committed_since`])
+    /// are found before anything is written. Not emptied by [`Held::clear`].
+    pub one_snapshot: bool,
+    /// The tables it has unlisted, to be dropped when it commits.
+    leaving: new_table::Leaving,
+    /// What the SQL layer has compared with the transaction's snapshot.
+    pub compared: new_table::Compared,
 }
 
 /// The rows a statement's reads see of the transaction's own writes made by
@@ -7420,6 +7435,11 @@ pub struct UndoFrame {
     pub rows: Vec<UndoRow>,
     /// Each collection first created or dropped since the savepoint.
     pub collections: Vec<UndoCollection>,
+    /// The tables of each collection given new ones since the savepoint
+    /// ([`Storage::start_new_table`]) or dropped since, as they were at the
+    /// first time. No row written to it after that is recorded: listing the old tables again
+    /// takes them all away.
+    pub tables: Vec<new_table::UndoTable>,
 }
 
 /// A row as it was when its savepoint was taken.
@@ -7446,9 +7466,15 @@ impl UndoFrame {
     /// this frame's are the older.
     fn absorb(&mut self, other: UndoFrame) {
         let UndoFrame {
-            rows, collections, ..
+            rows,
+            collections,
+            tables,
+            ..
         } = other;
         for row in rows {
+            if self.has_new_table(&row.db, &row.coll) {
+                continue;
+            }
             let key = (row.db.clone(), row.coll.clone(), undo_id_key(&row.id));
             if self.seen.insert(key) {
                 self.rows.push(row);
@@ -7459,6 +7485,16 @@ impl UndoFrame {
                 self.collections.push(c);
             }
         }
+        for t in tables {
+            if !self.has_new_table(&t.db, &t.coll) {
+                self.tables.push(t);
+            }
+        }
+    }
+
+    /// Has `(db, coll)` been given a new table since the savepoint?
+    fn has_new_table(&self, db: &str, coll: &str) -> bool {
+        self.tables.iter().any(|t| t.db == db && t.coll == coll)
     }
 }
 
@@ -7489,9 +7525,16 @@ impl UndoJournal {
         });
     }
 
-    /// Forget every frame (no savepoint is open).
-    pub fn reset(&mut self) {
-        self.frames.clear();
+    /// Forget every frame but the running statement's, `statement` (no
+    /// savepoint is open).
+    pub fn reset(&mut self, statement: u64) {
+        self.frames.retain(|f| f.id == statement);
+    }
+
+    /// The frame `id` and the ones inside it, as they stand.
+    pub fn since(&self, id: u64) -> Option<&[UndoFrame]> {
+        let p = self.frames.iter().position(|f| f.id == id)?;
+        Some(&self.frames[p..])
     }
 
     /// Is a frame open for savepoint `id`?
@@ -7582,7 +7625,7 @@ fn undo_note_row(
         }
         let key = (db.to_string(), coll.to_string(), id_k.to_vec());
         let frame = h.undo.frames.last_mut().expect("recording");
-        if frame.seen.contains(&key) {
+        if frame.seen.contains(&key) || frame.has_new_table(db, coll) {
             return Ok(());
         }
         let src = prior.unwrap_or(id_src);
@@ -7634,6 +7677,21 @@ fn undo_note_collection(db: &str, coll: &str, existed: bool) {
     });
 }
 
+/// Record, for the user transaction running on this thread, the tables a
+/// collection had before it was given new ones (see [`UndoFrame::tables`]).
+fn undo_note_table(was: new_table::UndoTable) {
+    if let Some(held) = active_held_rows() {
+        let mut h = held.lock().unwrap_or_else(|e| e.into_inner());
+        if !h.undo.recording() {
+            return;
+        }
+        let frame = h.undo.frames.last_mut().expect("recording");
+        if !frame.has_new_table(&was.db, &was.coll) {
+            frame.tables.push(was);
+        }
+    }
+}
+
 /// The rows of the user transaction running on this thread (its undo
 /// journal among them); `None` outside one.
 pub fn active_held_rows() -> Option<HeldRows> {
@@ -7671,6 +7729,11 @@ impl Held {
         self.rows.clear();
         self.collections.clear();
         self.key_rows.clear();
+        self.rows_seen.clear();
+        self.rows_altered.clear();
+        // What runs at the transaction's end has the old one.
+        self.leaving = Default::default();
+        self.compared = new_table::Compared::default();
     }
 
     /// This set's identity in the shared-lock table.
@@ -8318,6 +8381,16 @@ fn note_unique_claim(db: &str, coll: &str, index: &str, esc: &[u8]) -> Result<()
     note_id_key(db, coll, &key)
 }
 
+/// Has the running transaction written the document row `recordid` of
+/// `(db, coll)`?
+fn wrote_row(db: &str, coll: &str, recordid: &RecordId) -> bool {
+    let row = (db.to_string(), coll.to_string(), row_key(recordid));
+    active_held_rows().is_some_and(|h| {
+        let h = h.lock().unwrap_or_else(|e| e.into_inner());
+        h.rows.contains(&row)
+    })
+}
+
 /// The number a row is known by in a [`WrittenRow`]: its RecordId when that is
 /// a counter, else a hash of the key bytes of a clustered collection's row.
 /// It only names a row for the locks and write sets (a collision makes two
@@ -8344,6 +8417,7 @@ fn row_key(recordid: &RecordId) -> i64 {
 fn note_row(db: &str, coll: &str, recordid: &RecordId) -> Result<()> {
     let row = (db.to_string(), coll.to_string(), row_key(recordid));
     let mut me = 0usize;
+    let claimed = claim_row(&row);
     // Outside a user transaction (a MongoDB-server write) no store is
     // known, and no shared lock -- a PostgreSQL-server feature -- applies.
     let mut store = 0usize;
@@ -8357,8 +8431,10 @@ fn note_row(db: &str, coll: &str, recordid: &RecordId) -> Result<()> {
                 if !held.collections.iter().any(|(d, c)| d == db && c == base) {
                     held.collections.push((db.to_string(), base.to_string()));
                 }
-                held.rows.insert(row.clone());
-                if share_locks::key_write() {
+                if claimed {
+                    held.rows.insert(row.clone());
+                }
+                if claimed && share_locks::key_write() {
                     held.key_rows.insert(row.clone());
                 }
             }
@@ -8374,7 +8450,7 @@ fn note_row(db: &str, coll: &str, recordid: &RecordId) -> Result<()> {
             }
         });
     }
-    let blocked = store != 0 && share_locks::write_blocked(store, &row, me);
+    let blocked = !claimed || (store != 0 && share_locks::write_blocked(store, &row, me));
     if me != 0 {
         test_point(
             if blocked {
@@ -8387,9 +8463,67 @@ fn note_row(db: &str, coll: &str, recordid: &RecordId) -> Result<()> {
     }
     LAST_ROW.with(|l| *l.borrow_mut() = Some(row));
     if blocked {
+        UNWRITTEN.with(|u| *u.borrow_mut() = last_row_written());
         return Err(StorageError::WriteConflict);
     }
     Ok(())
+}
+
+/// Take a row for the transaction whose rows are the second argument, unless
+/// another open transaction holds it: `false` then. Checked and taken in one
+/// step. The storage does not know the other sessions' transactions; the
+/// PostgreSQL server does, and sets this ([`set_row_claim`]).
+pub type RowClaim = fn(&WrittenRow, &HeldRows) -> bool;
+
+static ROW_CLAIM: std::sync::OnceLock<RowClaim> = std::sync::OnceLock::new();
+
+/// See [`RowClaim`].
+pub fn set_row_claim(claim: RowClaim) {
+    let _ = ROW_CLAIM.set(claim);
+}
+
+/// Claim `row`, a document's or a unique key's, for the running transaction
+/// when it keeps one snapshot ([`Held::one_snapshot`]). WiredTiger would refuse the
+/// write as well, but a transaction it has refused one can only roll back,
+/// and one that keeps its snapshot cannot be replaced by another.
+fn claim_row(row: &WrittenRow) -> bool {
+    let Some(claim) = ROW_CLAIM.get() else {
+        return true;
+    };
+    let Some(held) = active_held_rows() else {
+        return true;
+    };
+    if !held.lock().unwrap_or_else(|e| e.into_inner()).one_snapshot {
+        return true;
+    }
+    claim(row, &held)
+}
+
+/// Does the running transaction keep one snapshot
+/// ([`Held::one_snapshot`])? An update in it writes the row before its index
+/// entries, as PostgreSQL does: a row that is another transaction's, or was
+/// changed since the snapshot, is the answer before any duplicate key, and a
+/// statement turned away leaves no entry of a row it never wrote. (Nothing
+/// outside the transaction reads between the two.)
+fn keeps_one_snapshot() -> bool {
+    active_held_rows().is_some_and(|h| h.lock().unwrap_or_else(|e| e.into_inner()).one_snapshot)
+}
+
+thread_local! {
+    static UNWRITTEN: RefCell<Option<WrittenRow>> = const { RefCell::new(None) };
+}
+
+/// The row this thread was turned away from before WiredTiger was asked to
+/// write it, since the last [`forget_unwritten_conflict`] and with no
+/// rollback by WiredTiger after it: the transaction is as it was, and can
+/// go on once the row's holder has ended.
+pub fn unwritten_conflict() -> Option<WrittenRow> {
+    UNWRITTEN.with(|u| u.borrow().clone())
+}
+
+/// See [`unwritten_conflict`].
+pub fn forget_unwritten_conflict() {
+    UNWRITTEN.with(|u| u.borrow_mut().take());
 }
 
 /// A point in the move of a transaction ([`Storage::rebase_user_transaction_to`])
@@ -12526,14 +12660,7 @@ impl Storage {
                 self.vector_build_gone(ident).store(true, Ordering::SeqCst);
             }
         }
-        let pending = self.drop_pending.clone();
-        session.on_transaction_end(Box::new(move |committed| {
-            if committed {
-                let mut pending = pending.lock();
-                pending.push(p.ident);
-                pending.extend(p.indexes.into_values());
-            }
-        }));
+        self.drop_on_commit(session, p.idents().cloned().collect());
         Ok(())
     }
 
@@ -15083,6 +15210,7 @@ impl Storage {
             planner_colls: BTreeSet::new(),
             planner_reset: false,
             planner_stamp: PLANNER_STAMPS.fetch_add(1, Ordering::Relaxed) + 1,
+            indexes_past_snapshot: BTreeSet::new(),
             defer_creates: false,
             deferred_creates: BTreeMap::new(),
             deferred_placements: BTreeMap::new(),
@@ -17704,12 +17832,11 @@ impl Storage {
                 if !descs.is_empty() {
                     // `update_by_id` is a bare-`_id` path (not used for timeseries), so the
                     // key is the canonical `id_key(_id)` — let the helper recompute it.
-                    let (additions, removals) =
-                        self.index_entry_diff(&old_doc, &doc, &descs, &recordid)?;
+                    let entry_ops = self.index_entry_diff(&old_doc, &doc, &descs, &recordid)?;
                     self.move_unique_claims(&session, db, coll, &old_doc, &doc, &descs, &recordid)?;
                     self.count_index_keys(&session, db, coll, Some(&old_doc), Some(&doc), &descs)?;
-                    self.insert_index_entries(&session, db, coll, &additions)?;
-                    self.remove_index_entries(&session, db, coll, &removals)?;
+                    self.insert_index_entries(&session, db, coll, &entry_ops)?;
+                    self.remove_index_entries(&session, db, coll, &entry_ops.removed)?;
                     self.maybe_mark_multikey(&session, db, coll, &doc, &descs)?;
                 }
                 self.index_build_side_write(
@@ -18433,7 +18560,9 @@ impl Storage {
                         None
                     };
                     let records = self.count_records(&session, db, coll)?;
+                    self.note_table_dropped(&session, db, coll)?;
                     self.purge_collection_tables(&session, db, coll)?;
+                    new_table::forget_rows_seen(db, coll);
                     let c = session.open_cursor(COLL_TABLE, None)?;
                     c.set_key_ss(db, coll);
                     match c.search() {
@@ -19893,6 +20022,9 @@ impl Storage {
         let Some(plan) = self.plan_index(session, db, coll, name, key_spec, options)? else {
             return Ok(false);
         };
+        if self.latest_rows_on(session, db, coll)?.is_some() {
+            latest_rows::note_index_past_snapshot(db, coll, name);
+        }
         let ident = make_index_table(
             self,
             session,
@@ -20001,7 +20133,7 @@ impl Storage {
             None
         };
         self.plan_index_entries(
-            session,
+            &|| self.rows_to_index(session, db, coll),
             db,
             coll,
             name,
@@ -20123,7 +20255,7 @@ impl Storage {
     #[allow(clippy::too_many_arguments)]
     fn plan_index_entries(
         &self,
-        session: &Session,
+        scan: &dyn Fn() -> Result<Vec<ScannedDoc>>,
         db: &str,
         coll: &str,
         name: &str,
@@ -20150,7 +20282,7 @@ impl Storage {
             let shape =
                 KeyShape::new(key_spec, None, build_order).version(ixkeys::key_version(options));
             let mut flat_paths: Vec<Vec<String>> = vec![Vec::new(); key_spec.len()];
-            let rows = self.scan_docs(session, db, coll)?;
+            let rows = scan()?;
             for (scanned, (rid, blob)) in rows.into_iter().enumerate() {
                 // The scan itself polls, but building the entries is per-document
                 // work of its own (decode + sort-key encode), so a large
@@ -20202,7 +20334,7 @@ impl Storage {
                 KeyShape::new(key_spec, None, build_order).version(ixkeys::key_version(options));
             let mut multikey = false;
             let mut sphere_paths: Vec<Vec<String>> = vec![Vec::new(); key_spec.len()];
-            let rows = self.scan_docs(session, db, coll)?;
+            let rows = scan()?;
             for (scanned, (rid, blob)) in rows.into_iter().enumerate() {
                 // The scan itself polls, but building the entries is per-document
                 // work of its own (decode + sort-key encode), so a large
@@ -20254,8 +20386,7 @@ impl Storage {
             let shape = desc.shape();
             let mut out: Vec<EntryKey> = Vec::new();
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            for (scanned, (rid, blob)) in self.scan_docs(session, db, coll)?.into_iter().enumerate()
-            {
+            for (scanned, (rid, blob)) in scan()?.into_iter().enumerate() {
                 if deadline::check().is_err() {
                     return Err(StorageError::MaxTimeExpired);
                 }
@@ -20308,8 +20439,7 @@ impl Storage {
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
             let shape = KeyShape::new(key_spec, key_coll.clone(), build_order)
                 .version(ixkeys::key_version(options));
-            for (scanned, (rid, blob)) in self.scan_docs(session, db, coll)?.into_iter().enumerate()
-            {
+            for (scanned, (rid, blob)) in scan()?.into_iter().enumerate() {
                 // The scan itself polls, but building the entries is per-document
                 // work of its own (decode + sort-key encode), so a large
                 // collection can outlive its budget here even after the read
@@ -21261,43 +21391,37 @@ impl Storage {
         db: &str,
         coll: &str,
     ) -> Result<Vec<(String, Document, Document)>> {
-        let mut indexes = self.iter_indexes(session, db, coll)?;
+        let mut indexes = self.hintable_indexes(session, db, coll)?;
         indexes.retain(|(_, _, opts)| {
-            !opts.get_bool("hidden").unwrap_or(false)
-                && index_ready(opts)
-                && query_reads_keys_of(
-                    index_key_collation(opts).as_ref(),
-                    opts.contains_key(COLLATION_KEYS),
-                )
-                && !(query_collated()
-                    && opts
-                        .get_document("partialFilterExpression")
-                        .is_ok_and(|d| !d.is_empty()))
-                && index_serves_this_thread(opts)
+            query_reads_keys_of(
+                index_key_collation(opts).as_ref(),
+                opts.contains_key(COLLATION_KEYS),
+            ) && !(query_collated()
+                && opts
+                    .get_document("partialFilterExpression")
+                    .is_ok_and(|d| !d.is_empty()))
         });
         Ok(indexes)
     }
 
-    /// Whether a hint names an index keyed by a collation. Such an index is
-    /// real, so the hint is accepted, but its entries are collation sort keys
-    /// the planner cannot bound: the query is answered by a scan, which
-    /// returns the same documents.
-    fn is_collation_keyed(
+    /// The indexes a hint may name: every index that is not hidden, whatever
+    /// collation its entries are keyed by. mongod reads the index hinted even
+    /// when its keys cannot bound the query, so the index still decides which
+    /// documents there are (a sparse or partial one).
+    fn hintable_indexes(
         &self,
         session: &Session,
         db: &str,
         coll: &str,
-        named: impl Fn(&str, &Document) -> bool,
-    ) -> Result<bool> {
-        Ok(self
-            .iter_indexes(session, db, coll)?
-            .iter()
-            .any(|(n, k, o)| {
-                o.contains_key(COLLATION_KEYS)
-                    && !o.get_bool("hidden").unwrap_or(false)
-                    && index_ready(o)
-                    && named(n, k)
-            }))
+    ) -> Result<Vec<(String, Document, Document)>> {
+        let mut indexes = self.iter_indexes(session, db, coll)?;
+        indexes.retain(|(name, _, opts)| {
+            !opts.get_bool("hidden").unwrap_or(false)
+                && index_ready(opts)
+                && latest_rows::index_within_snapshot(db, coll, name)
+                && index_serves_this_thread(opts)
+        });
+        Ok(indexes)
     }
 
     /// [`Self::index_descs`] without the hidden indexes (see
@@ -21328,6 +21452,7 @@ impl Storage {
                 // other fields.
                 && d.text.is_none()
                 && d.vector.is_none()
+                && latest_rows::index_within_snapshot(db, coll, &d.name)
                 && query_reads_keys_of(d.collation.as_ref(), d.collation_keyed)
                 // Whether a query implies a partial filter is decided by plain
                 // value order, which is not a collation's.
@@ -21661,6 +21786,25 @@ impl Storage {
         cur.reset()?;
         CONFLICT_CAUSE.with(|c| c.borrow_mut().take());
         note_id_index_conflict(note_id_key(db, coll, &entry.key), &ix.uri)?;
+        if Self::key_committed_since(session, db, coll) {
+            let latest = self.pooled_session()?;
+            let held = match latest.open_cursor(&ix.uri, None) {
+                Ok(now) => {
+                    now.set_key_u(&entry.key);
+                    match now.search() {
+                        Ok(()) => ixkeys::id_entry_rid(&now.get_value_u()?),
+                        Err(e) if e.is_not_found() => None,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                // The table was dropped since: the commit answers for that.
+                Err(e) if e.is_missing_table() => None,
+                Err(e) => return Err(e.into()),
+            };
+            if held.is_some_and(|rid| !wrote_row(db, coll, &RecordId::Long(rid))) {
+                return Err(StorageError::DuplicateId);
+            }
+        }
         cur.set_key_u(&entry.key);
         cur.set_value_u(&entry.value);
         note_id_index_conflict(
@@ -22455,6 +22599,7 @@ impl Storage {
                 let exact = shape.exact(&values)?;
                 cur.reset()?;
                 let mut more = seek_ge(&cur, &exact)?;
+                let mut own = false;
                 while more {
                     let row = cur.get_key_u()?;
                     if !row.starts_with(&exact) {
@@ -22477,7 +22622,13 @@ impl Storage {
                             .of_text_key(&values)
                         })));
                     }
+                    own = true;
                     more = cur.next()?;
+                }
+                // The row has the key already, in the index as it stands: no
+                // other row can have been given it.
+                if own && keeps_one_snapshot() {
+                    continue;
                 }
                 if self.committed_entry_held(session, (db, coll), desc, &exact, exclude_recordid)? {
                     return Ok(Some(with_bindata_order(desc.key_order, || {
@@ -22497,6 +22648,31 @@ impl Storage {
         Ok(None)
     }
 
+    /// Write `new` over the document row `old` with `cur`, recording it for
+    /// the transaction's locks and savepoints.
+    fn update_row(
+        &self,
+        session: &Session,
+        cur: &DocCursor,
+        (db, coll): (&str, &str),
+        recordid: &RecordId,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<()> {
+        note_row(db, coll, recordid)?;
+        undo_note_row(db, coll, &id_key_of_blob(old)?, Some((recordid, old)), old)?;
+        cur.set_key_ssq(db, coll, recordid);
+        cur.set_value_u(new)?;
+        cur.update()?;
+        self.sizes.adjust(
+            session,
+            db,
+            coll,
+            Delta::replace(cur.stored_len(old), cur.stored_len(new)),
+        );
+        Ok(())
+    }
+
     /// For a write maintaining `(db, coll)`'s indexes by the committed
     /// catalog ([`WriteCatalog`]): does a committed entry of `desc` under
     /// `prefix` belong to a row other than `exclude`? An index built after
@@ -22513,7 +22689,8 @@ impl Storage {
         prefix: &[u8],
         exclude: Option<&RecordId>,
     ) -> Result<bool> {
-        if !write_catalog_entered(db, coll) {
+        let since = Self::key_committed_since(session, db, coll);
+        if !since && !write_catalog_entered(db, coll) {
             return Ok(false);
         }
         let Some(ident) = index_ident(session, db, coll, &desc.name)? else {
@@ -22522,10 +22699,16 @@ impl Storage {
         // An index the snapshot holds was read through the snapshot, which
         // sees this transaction's own deletes; only one built after it has
         // entries the snapshot cannot see.
-        let snapshot_ident = effective_placement(session, db, coll)?
-            .and_then(|p| p.indexes.get(&desc.name).cloned());
-        if snapshot_ident.as_deref() == Some(ident.as_str()) {
-            return Ok(false);
+        //
+        // A transaction that keeps its snapshot looks at the entries others
+        // have committed since as well, leaving out the rows it has itself
+        // written: it sees those as they are.
+        if !since {
+            let snapshot_ident = effective_placement(session, db, coll)?
+                .and_then(|p| p.indexes.get(&desc.name).cloned());
+            if snapshot_ident.as_deref() == Some(ident.as_str()) {
+                return Ok(false);
+            }
         }
         let committed = self.pooled_session()?;
         let cur = match committed.open_cursor(&mdb_catalog::table_uri(&ident), None) {
@@ -22533,14 +22716,19 @@ impl Storage {
             Err(e) if e.is_missing_table() => return Err(index_gone()),
             Err(e) => return Err(e.into()),
         };
-        let mut more = seek_ge(&cur, prefix)?;
+        // Another session's cursor steps over every entry this transaction has
+        // written and not committed, so it is kept to the one key.
+        cur.bound_to_prefix_u(prefix)?;
+        let mut more = cur.next()?;
         while more {
             let (held, rid) =
                 cur.with_key_u(|k| (k.starts_with(prefix), ixkeys::entry_rid(k, desc.rid_bytes)))?;
             if !held {
                 break;
             }
-            if rid.is_none() || rid.as_ref() != exclude {
+            if (rid.is_none() || rid.as_ref() != exclude)
+                && !(since && rid.as_ref().is_some_and(|r| wrote_row(db, coll, r)))
+            {
                 return Ok(true);
             }
             more = cur.next()?;
@@ -22548,10 +22736,20 @@ impl Storage {
         Ok(false)
     }
 
+    /// Can a unique key of `(db, coll)` have been committed since the
+    /// snapshot of the running transaction, which keeps it to its end? As
+    /// `_bt_check_unique` reads the heap with a dirty snapshot, such a key is
+    /// a duplicate although the transaction cannot see its row, and it is
+    /// looked for before WiredTiger refuses the write.
+    fn key_committed_since(session: &Session, db: &str, coll: &str) -> bool {
+        keeps_one_snapshot() && Self::behind_commits(session, db, coll)
+    }
+
     /// Write one index entry with `cur` (opened `overwrite=false` on the
     /// index's own table), counting its bytes into the index's size when it
     /// is new. One a document already has (two geo cells sharing an ancestor,
-    /// an array repeating a value) is there once and counted once.
+    /// an array repeating a value) is there once and counted once: `false`,
+    /// and it is left as it was.
     fn put_index_entry(
         &self,
         session: &Session,
@@ -22560,9 +22758,10 @@ impl Storage {
         coll: &str,
         name: &str,
         entry: &EntryKey,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if vector_index::is_vector_entry(entry) {
-            return self.put_vector_entry(session, (db, coll, name), entry);
+            self.put_vector_entry(session, (db, coll, name), entry)?;
+            return Ok(true);
         }
         cur.reset()?;
         cur.set_key_u(&entry.key);
@@ -22575,9 +22774,9 @@ impl Storage {
                     coll,
                     Delta::entries(name, entry.key.len() as i64),
                 );
-                Ok(())
+                Ok(true)
             }
-            Err(e) if e.is_duplicate_key() => Ok(()),
+            Err(e) if e.is_duplicate_key() => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -22607,53 +22806,47 @@ impl Storage {
         }
     }
 
-    /// Index maintenance for an update: the set difference between the old and
-    /// new doc's packed entry keys, per index. Unchanged keys get NO WT
-    /// operations — which is both the fast path (a `$set` of an unindexed
-    /// field touches no entries at all) and the correctness path for
-    /// lock-free readers: the old delete-everything-then-rewrite scheme
-    /// opened a window where a doc vanished from an index whose value the
-    /// update never changed. Callers insert `additions` before or right after
-    /// the doc-row write and remove `removals` last, so an interleaving
-    /// reader only ever sees a superset (deduped and re-verified by the
-    /// matcher), never a missing entry for a committed doc.
+    /// Index maintenance for an update: what changes between the entries of
+    /// the old and the new document, per index ([`ixkeys::entry_changes`]).
+    /// Unchanged entries get NO WT operations — which is both the fast path
+    /// (a `$set` of an unindexed field touches no entries at all) and the
+    /// correctness path for lock-free readers: the old
+    /// delete-everything-then-rewrite scheme opened a window where a doc
+    /// vanished from an index whose value the update never changed. Callers
+    /// write `added` and `retyped` before or right after the doc-row write
+    /// ([`Self::insert_index_entries`]) and remove `removed` last, so an
+    /// interleaving reader only ever sees a superset (deduped and re-verified
+    /// by the matcher), never a missing entry for a committed doc.
     fn index_entry_diff(
         &self,
         old_doc: &Document,
         new_doc: &Document,
         descs: &[IndexDesc],
         recordid: &RecordId,
-    ) -> Result<(EntryOps, EntryOps)> {
-        let mut additions = Vec::new();
-        let mut removals = Vec::new();
-        if descs.is_empty() {
-            return Ok((additions, removals));
-        }
+    ) -> Result<EntryOps> {
+        let mut ops = EntryOps::default();
         // `_id` is immutable, so an update keeps the SAME RecordId — one value
         // serves both sides of the diff.
         for desc in descs {
-            let old_keys: HashSet<EntryKey> = self
-                .packed_entry_keys(old_doc, desc, recordid)?
-                .into_iter()
-                .collect();
-            let new_keys: HashSet<EntryKey> = self
-                .packed_entry_keys(new_doc, desc, recordid)?
-                .into_iter()
-                .collect();
-            for packed in new_keys.difference(&old_keys) {
-                additions.push((desc.name.clone(), packed.clone()));
-            }
-            for packed in old_keys.difference(&new_keys) {
-                if desc.vector.is_some() || is_metadata_entry(packed) {
+            let old_keys = self.packed_entry_keys(old_doc, desc, recordid)?;
+            let new_keys = self.packed_entry_keys(new_doc, desc, recordid)?;
+            let changes = ixkeys::entry_changes(&old_keys, &new_keys);
+            let named = |e: &EntryKey| (desc.name.clone(), e.clone());
+            ops.added.extend(changes.added.into_iter().map(named));
+            ops.retyped.extend(changes.retyped.into_iter().map(named));
+            // A wildcard index's metadata keys belong to no document, and a
+            // vector index keeps a row's old vector until it is cleaned.
+            for entry in changes.removed {
+                if desc.vector.is_some() || is_metadata_entry(entry) {
                     if search_index::is_search_row(&desc.name) {
                         self.note_dead_vector(&desc.name);
                     }
                     continue;
                 }
-                removals.push((desc.name.clone(), packed.clone()));
+                ops.removed.push(named(entry));
             }
         }
-        Ok((additions, removals))
+        Ok(ops)
     }
 
     /// The keys mongod holds for `doc` in the index `desc`, as a set
@@ -22736,15 +22929,19 @@ impl Storage {
         Ok(())
     }
 
+    /// Write the entries an update adds, and give the ones it retypes their
+    /// new type note.
     fn insert_index_entries(
         &self,
         session: &Session,
         db: &str,
         coll: &str,
-        items: &[(String, EntryKey)],
+        ops: &EntryOps,
     ) -> Result<()> {
         let mut open: Option<(&str, Cursor)> = None;
-        for (name, entry) in items {
+        let added = ops.added.iter().map(|op| (op, false));
+        let retyped = ops.retyped.iter().map(|op| (op, true));
+        for ((name, entry), retype) in added.chain(retyped) {
             if vector_index::is_vector_entry(entry) {
                 self.put_vector_entry(session, (db, coll, name), entry)?;
                 continue;
@@ -22754,7 +22951,14 @@ impl Storage {
                 open = Some((name.as_str(), cur));
             }
             let (_, cur) = open.as_ref().expect("just opened");
-            self.put_index_entry(session, cur, db, coll, name, entry)?;
+            // Inserted first, a retyped entry too: an index an earlier build
+            // took the document out of has no entry to update.
+            if !self.put_index_entry(session, cur, db, coll, name, entry)? && retype {
+                cur.reset()?;
+                cur.set_key_u(&entry.key);
+                cur.set_value_u(&entry.note);
+                cur.update()?;
+            }
         }
         Ok(())
     }
@@ -22833,13 +23037,13 @@ impl Storage {
             return Ok((self.index_descs(session, db, coll)?, WriteCatalog::none()));
         }
         let committed = self.pooled_session()?;
-        // Only over the same table: a collection rewritten since the
-        // snapshot (a new table) has indexes over the new table's rows, not
-        // the rows this write puts in the table its snapshot names.
+        // Only over the same table. One replaced since the snapshot
+        // ([`Self::start_new_table`]) is the collection's no more, and a row
+        // written there would be lost.
         let mine = effective_placement(session, db, coll)?;
         let theirs = effective_placement(&committed, db, coll)?;
         if mine.as_ref().map(|p| &p.ident) != theirs.as_ref().map(|p| &p.ident) {
-            return Ok((self.index_descs(session, db, coll)?, WriteCatalog::none()));
+            return Err(StorageError::WriteConflict);
         }
         // Nothing built or dropped since the snapshot: its own catalog is
         // the committed one, and its own reads see its own deletes.
@@ -24432,10 +24636,10 @@ impl Storage {
         // Under a collation the router reads only the indexes keyed by exactly
         // that collation (`route_under`, RM-094): their bounds and their order
         // are the collation's. Every candidate is still matched below with the
-        // collation, so a read wider than the predicate stays right. A hint
-        // under a collation is still answered by a scan.
+        // collation, so a read wider than the predicate stays right. A hinted
+        // index is walked whole, whatever its collation, and gives the sort
+        // only when it is the query's.
         let _routing = route_under(coll_opt);
-        let force_collscan = coll_opt.is_some() && hint.is_some();
         let mut filtered = false;
 
         // A block's own rows laid over this snapshot (`with_read_overlay`):
@@ -24454,12 +24658,11 @@ impl Storage {
                 blobs.reverse();
             }
             blobs
-        } else if force_collscan {
-            self.scan_blobs_natural(&session, db, coll)?
         } else if let Some(h) = hint {
             let resolved = self.resolve_hint(&session, db, coll, h)?;
-            let (cands, ord) =
-                self.candidates_from_hint(&session, db, coll, &resolved, sort_field, sort_dir)?;
+            let (cands, ord) = self.candidates_from_hint(
+                &session, db, coll, &resolved, sort_field, sort_dir, coll_opt,
+            )?;
             in_sort_order = ord;
             cands
         } else if let Some(id_keys) = {
@@ -24610,7 +24813,8 @@ impl Storage {
         force_scan: bool,
     ) -> Result<Vec<ScannedDoc>> {
         let pages = self.candidate_pages(session, db, coll, filter, force_scan)?;
-        self.read_whole(session, db, coll, pages)
+        let rows = self.read_whole(session, db, coll, pages)?;
+        new_table::writable(db, coll, filter, rows)
     }
 
     /// [`Self::candidate_docs`], not yet read: the RecordIds the router
@@ -25273,7 +25477,7 @@ impl Storage {
         if let Some(h) = hint {
             if let ResolvedHint::Named(name) = self.resolve_hint(&session, db, coll, h)? {
                 let found = self
-                    .visible_indexes(&session, db, coll)?
+                    .hintable_indexes(&session, db, coll)?
                     .into_iter()
                     .find(|(n, _, _)| n == &name);
                 if let Some((_, key_spec, opts)) = found {
@@ -25645,7 +25849,7 @@ impl Storage {
         id_idx.insert("name", ID_INDEX_NAME.to_string());
         let mut out = vec![(id_idx, vec![Vec::new()])];
         for (name, key_spec, opts) in self.iter_indexes(&session, db, coll)? {
-            if !index_ready(&opts) {
+            if !index_ready(&opts) || !latest_rows::index_within_snapshot(db, coll, &name) {
                 continue;
             }
             let paths = if opts.get_bool("multikey").unwrap_or(false) {
@@ -25788,11 +25992,14 @@ impl Storage {
         // its documents hold, and a pair of coordinates is an array a scan
         // would take for a multikey path that mongod never records: what
         // the row records (several locations in one document) is all of it.
-        let geo_alone = key_spec.len() == 1
-            && key_spec
-                .values()
-                .all(|kind| matches!(kind.as_str(), Some("2d" | "2dsphere")));
         // mongod records no paths for a text index.
+        // A `2d` index keeps its other fields whole in a key, so an array in
+        // one of them is no path either.
+        let geo_alone = key_spec.values().any(|kind| kind.as_str() == Some("2d"))
+            || (key_spec.len() == 1
+                && key_spec
+                    .values()
+                    .all(|kind| kind.as_str() == Some("2dsphere")));
         let recorded = geo_alone
             || secantus_core::fts::is_text_key(key_spec)
             || row_opts
@@ -26049,6 +26256,8 @@ impl Storage {
         let lock = self.coll_lock(db, coll);
         let _c = lock.lock().unwrap_or_else(|e| e.into_inner());
         let session = self.op_session()?;
+        // A lock on a row of a table replaced since would hold nothing.
+        self.write_index_descs(&session, db, coll)?;
         let vars = Vars::new();
         let mut rows = Vec::new();
         for (recordid, blob) in self.candidate_docs(&session, db, coll, filter, false)? {
@@ -26726,13 +26935,21 @@ impl Storage {
                     exec: true,
                 });
             }
+            let new_blob = encode_doc(&new)?;
+            let write_row = || -> Result<()> {
+                cur.reset()?;
+                self.update_row(session, &cur, (db, coll), &recordid, &blob, &new_blob)
+            };
+            let row_first = keeps_one_snapshot();
+            if row_first && new_blob.len() <= MAX_BSON_OBJECT_SIZE {
+                write_row()?;
+            }
             if let Some(c) =
                 self.unique_conflict(session, db, coll, &new, &descs, Some(&recordid))?
             {
                 stopped = Some(StorageError::DuplicateKey(Box::new(c)));
                 break;
             }
-            let new_blob = encode_doc(&new)?;
             if new_blob.len() > MAX_BSON_OBJECT_SIZE {
                 stopped = Some(update_too_large(
                     new_blob.len(),
@@ -26743,25 +26960,15 @@ impl Storage {
             }
             modified += 1;
             chunk_bytes += new_blob.len();
-            let (additions, removals) = self.index_entry_diff(&doc, &new, &descs, &recordid)?;
+            let entry_ops = self.index_entry_diff(&doc, &new, &descs, &recordid)?;
             self.move_unique_claims(session, db, coll, &doc, &new, &descs, &recordid)?;
             self.count_index_keys(session, db, coll, Some(&doc), Some(&new), &descs)?;
-            self.insert_index_entries(session, db, coll, &additions)?;
-            cur.reset()?;
-            note_row(db, coll, &recordid)?;
-            let id_k = id_key_of_blob(&blob)?;
-            undo_note_row(db, coll, &id_k, Some((&recordid, &blob)), &blob)?;
-            cur.set_key_ssq(db, coll, &recordid);
-            cur.set_value_u(&new_blob)?;
-            cur.update()?;
-            self.sizes.adjust(
-                session,
-                db,
-                coll,
-                Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
-            );
+            self.insert_index_entries(session, db, coll, &entry_ops)?;
+            if !row_first {
+                write_row()?;
+            }
             self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
-            self.remove_index_entries(session, db, coll, &removals)?;
+            self.remove_index_entries(session, db, coll, &entry_ops.removed)?;
             self.maybe_mark_multikey(session, db, coll, &new, &descs)?;
             self.index_build_side_write(session, db, coll, Some(&doc), Some(&new), &recordid)?;
             if oplog_on {
@@ -26914,12 +27121,21 @@ impl Storage {
                                 exec: true,
                             });
                         }
+                        let new_blob = encode_doc(&new)?;
+                        // The doc stays at its RecordId (unchanged — `_id` is immutable).
+                        let write_row = || -> Result<()> {
+                            let cur = open_doc_cursor(&session, db, coll, None)?;
+                            self.update_row(&session, &cur, (db, coll), &recordid, &blob, &new_blob)
+                        };
+                        let row_first = keeps_one_snapshot();
+                        if row_first && new_blob.len() <= MAX_BSON_OBJECT_SIZE {
+                            write_row()?;
+                        }
                         if let Some(c) =
                             self.unique_conflict(&session, db, coll, &new, &descs, Some(&recordid))?
                         {
                             return Err(StorageError::DuplicateKey(Box::new(c)));
                         }
-                        let new_blob = encode_doc(&new)?;
                         if new_blob.len() > MAX_BSON_OBJECT_SIZE {
                             return Err(update_too_large(
                                 new_blob.len(),
@@ -26932,27 +27148,15 @@ impl Storage {
                         // before the doc-row write and removals after, so a lock-free
                         // reader interleaving here sees at worst a superset (see
                         // `index_entry_diff`), never a missing entry for this doc.
-                        let (additions, removals) =
-                            self.index_entry_diff(&doc, &new, &descs, &recordid)?;
+                        let entry_ops = self.index_entry_diff(&doc, &new, &descs, &recordid)?;
                         self.move_unique_claims(&session, db, coll, &doc, &new, &descs, &recordid)?;
                         self.count_index_keys(&session, db, coll, Some(&doc), Some(&new), &descs)?;
-                        self.insert_index_entries(&session, db, coll, &additions)?;
-                        // The doc stays at its RecordId (unchanged — `_id` is immutable).
-                        let cur = open_doc_cursor(&session, db, coll, None)?;
-                        note_row(db, coll, &recordid)?;
-                        let id_k = id_key_of_blob(&blob)?;
-                        undo_note_row(db, coll, &id_k, Some((&recordid, &blob)), &blob)?;
-                        cur.set_key_ssq(db, coll, &recordid);
-                        cur.set_value_u(&new_blob)?;
-                        cur.update()?;
-                        self.sizes.adjust(
-                            &session,
-                            db,
-                            coll,
-                            Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
-                        );
+                        self.insert_index_entries(&session, db, coll, &entry_ops)?;
+                        if !row_first {
+                            write_row()?;
+                        }
                         self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
-                        self.remove_index_entries(&session, db, coll, &removals)?;
+                        self.remove_index_entries(&session, db, coll, &entry_ops.removed)?;
                         self.maybe_mark_multikey(&session, db, coll, &new, &descs)?;
                         self.index_build_side_write(
                             &session,
@@ -27307,7 +27511,8 @@ impl Storage {
         hint: Option<&Hint>,
     ) -> Result<Vec<ScannedDoc>> {
         let pages = self.delete_candidate_pages(session, db, coll, filter, force_scan, hint)?;
-        self.read_whole(session, db, coll, pages)
+        let rows = self.read_whole(session, db, coll, pages)?;
+        new_table::writable(db, coll, filter, rows)
     }
 
     /// [`Self::delete_candidates`], not yet read
@@ -27342,7 +27547,7 @@ impl Storage {
                 // The hinted read returns documents; each one's row is found
                 // again through its `_id`.
                 let (blobs, _) =
-                    self.candidates_from_hint(session, db, coll, &resolved, None, 1)?;
+                    self.candidates_from_hint(session, db, coll, &resolved, None, 1, None)?;
                 let mut out = Vec::with_capacity(blobs.len());
                 for blob in blobs {
                     let doc = decode_doc(&blob)?;
@@ -28031,9 +28236,6 @@ impl Storage {
         coll: &str,
         hint: &Hint,
     ) -> Result<ResolvedHint> {
-        // A hint names any index the collection has, whatever the query's
-        // collation: it is resolved as it was before collated routing (RM-094).
-        let _plain = route_under(None);
         // A hint is validated during query PLANNING, and there is nothing to
         // plan against when the collection does not exist -- so mongod accepts
         // any hint there and returns an empty result. Measured 8.2.11
@@ -28070,13 +28272,10 @@ impl Storage {
                 if *s == id_name {
                     return Ok(ResolvedHint::IdIndex);
                 }
-                for (name, _k, _o) in self.visible_indexes(session, db, coll)? {
+                for (name, _k, _o) in self.hintable_indexes(session, db, coll)? {
                     if &name == s {
                         return Ok(ResolvedHint::Named(name));
                     }
-                }
-                if self.is_collation_keyed(session, db, coll, |n, _| n == s)? {
-                    return Ok(ResolvedHint::Natural);
                 }
                 Err(StorageError::BadHint(format!(
                     "hint {s:?} does not correspond to an existing index"
@@ -28092,16 +28291,13 @@ impl Storage {
                     }
                     return Ok(ResolvedHint::Natural);
                 }
-                if spec.len() == 1 && spec.get("_id").and_then(direction_of) == Some(1) {
+                if secantus_core::order::same_key_pattern(spec, &bson::doc! {"_id": 1}) {
                     return Ok(ResolvedHint::IdIndex);
                 }
-                for (name, key_spec, _o) in self.visible_indexes(session, db, coll)? {
-                    if &key_spec == spec {
+                for (name, key_spec, _o) in self.hintable_indexes(session, db, coll)? {
+                    if secantus_core::order::same_key_pattern(&key_spec, spec) {
                         return Ok(ResolvedHint::Named(name));
                     }
-                }
-                if self.is_collation_keyed(session, db, coll, |_, k| k == spec)? {
-                    return Ok(ResolvedHint::Natural);
                 }
                 // `{spec:?}` was Rust's `Debug` on a `Document`, which leaked
                 // the RUST TYPE NAMES to the client:
@@ -28120,7 +28316,9 @@ impl Storage {
     }
 
     /// Candidate doc blobs for a resolved hint, plus whether they're already in
-    /// the requested sort order. Mirrors `storage._candidates_from_hint`.
+    /// the requested sort order under `collation`, the query's. Mirrors
+    /// `storage._candidates_from_hint`.
+    #[allow(clippy::too_many_arguments)]
     fn candidates_from_hint(
         &self,
         session: &Session,
@@ -28129,6 +28327,7 @@ impl Storage {
         resolved: &ResolvedHint,
         sort_field: Option<&str>,
         sort_dir: i32,
+        collation: Option<&Collation>,
     ) -> Result<(Vec<Vec<u8>>, bool)> {
         match resolved {
             // `$natural` is insertion order — walk the natural-order index.
@@ -28141,7 +28340,7 @@ impl Storage {
             ResolvedHint::IdIndex => {
                 // The doc table is keyed by id_key, so this scan IS _id order.
                 let mut docs = self.scan_blobs(session, db, coll)?;
-                let in_order = sort_field == Some("_id");
+                let in_order = sort_field == Some("_id") && collation.is_none();
                 if in_order && sort_dir == -1 {
                     docs.reverse();
                 }
@@ -28150,7 +28349,7 @@ impl Storage {
             ResolvedHint::Named(name) => {
                 let mut leading: Option<(String, i32)> = None;
                 let mut found: Option<(Document, Document)> = None;
-                for (n, key_spec, o) in self.visible_indexes(session, db, coll)? {
+                for (n, key_spec, o) in self.hintable_indexes(session, db, coll)? {
                     if &n == name {
                         // The keys of a hashed field order nothing.
                         if let Some((f, dv)) = key_spec
@@ -28164,16 +28363,33 @@ impl Storage {
                         break;
                     }
                 }
+                // The entries follow the index's own collation, which orders the
+                // query's sort only when the two are the same.
+                let keyed_by = found.as_ref().and_then(|(_, o)| index_key_collation(o));
+                let same_order =
+                    found
+                        .as_ref()
+                        .is_some_and(|(_, o)| match (collation, &keyed_by) {
+                            (None, None) => !o.contains_key(COLLATION_KEYS),
+                            (Some(a), Some(b)) => a.same(b),
+                            _ => false,
+                        });
                 if let Some((key_spec, opts)) = &found {
-                    if let Some(docs) =
-                        self.multikey_hint_docs(session, db, coll, key_spec, opts)?
-                    {
+                    if let Some(docs) = self.multikey_hint_docs(
+                        session,
+                        db,
+                        coll,
+                        key_spec,
+                        opts,
+                        keyed_by.as_ref(),
+                    )? {
                         // Already in the index's own order; only a forward
                         // sort on its leading field is satisfied by that.
-                        let in_order = matches!(
-                            (&leading, sort_field),
-                            (Some((f, d)), Some(sf)) if f == sf && *d == sort_dir
-                        );
+                        let in_order = same_order
+                            && matches!(
+                                (&leading, sort_field),
+                                (Some((f, d)), Some(sf)) if f == sf && *d == sort_dir
+                            );
                         return Ok((docs, in_order));
                     }
                 }
@@ -28193,7 +28409,8 @@ impl Storage {
                             let mut keyed: Vec<(Vec<SortPart>, Vec<u8>)> =
                                 Vec::with_capacity(docs.len());
                             for blob in docs {
-                                keyed.push((sort_key(&decode_doc(&blob)?, &spec, None)?, blob));
+                                let key = sort_key(&decode_doc(&blob)?, &spec, keyed_by.as_ref())?;
+                                keyed.push((key, blob));
                             }
                             keyed.sort_by(|a, b| compare_sort_keys(&a.0, &b.0, &spec));
                             docs = keyed.into_iter().map(|(_, b)| b).collect();
@@ -28201,7 +28418,7 @@ impl Storage {
                     }
                 }
                 let in_order = match (&leading, sort_field) {
-                    (Some((f, _)), Some(sf)) => f == sf,
+                    (Some((f, _)), Some(sf)) => same_order && f == sf,
                     _ => false,
                 };
                 if in_order && sort_dir != leading.as_ref().map(|l| l.1).unwrap_or(1) {
@@ -28233,6 +28450,7 @@ impl Storage {
         coll: &str,
         key_spec: &Document,
         opts: &Document,
+        keyed_by: Option<&Collation>,
     ) -> Result<Option<Vec<Vec<u8>>>> {
         if !opts.get_bool("multikey").unwrap_or(false) {
             return Ok(None);
@@ -28261,7 +28479,7 @@ impl Storage {
                     continue;
                 }
             }
-            keyed.push((sort_key(&d, &spec, None)?, blob));
+            keyed.push((sort_key(&d, &spec, keyed_by)?, blob));
         }
         // Stable, so equal keys stay in RecordId order -- as in the entries.
         keyed.sort_by(|a, b| compare_sort_keys(&a.0, &b.0, &spec));
@@ -28300,9 +28518,9 @@ impl Storage {
         // inverted bytes, which do not reverse a prefix: inverted, "s" still
         // comes before "sa", where the index order has "sa" first. Such a walk
         // is put in the key pattern's order before it is used as one.
-        if let Some(spec) = self.descending_text_spec(session, db, coll, name)? {
+        if let Some((spec, keyed_by)) = self.descending_text_spec(session, db, coll, name)? {
             let docs = self.docs_by_recordids(session, db, coll, &recordids)?;
-            let mut docs = order_by_key_pattern_if_text(docs, &spec)?;
+            let mut docs = order_by_key_pattern_if_text(docs, &spec, keyed_by.as_ref())?;
             if reverse {
                 docs.reverse();
             }
@@ -28315,14 +28533,16 @@ impl Storage {
     }
 
     /// The key pattern of index `name` when it has a descending column and is
-    /// not multikey: the walks whose order `walk_index_in_order` checks.
+    /// not multikey: the walks whose order `walk_index_in_order` checks. With
+    /// it, the collation the index is keyed by.
+    #[allow(clippy::type_complexity)]
     fn descending_text_spec(
         &self,
         session: &Session,
         db: &str,
         coll: &str,
         name: &str,
-    ) -> Result<Option<Vec<(String, i32)>>> {
+    ) -> Result<Option<(Vec<(String, i32)>, Option<Collation>)>> {
         for (n, key, opts) in self.iter_indexes(session, db, coll)? {
             if n != name {
                 continue;
@@ -28334,9 +28554,9 @@ impl Storage {
                 .iter()
                 .map(|(f, d)| direction_of(d).map(|di| (f.clone(), di)))
                 .collect();
-            return Ok(spec.filter(|p| {
-                p.iter().all(|(_, d)| d.abs() == 1) && p.iter().any(|(_, d)| *d == -1)
-            }));
+            return Ok(spec
+                .filter(|p| p.iter().all(|(_, d)| d.abs() == 1) && p.iter().any(|(_, d)| *d == -1))
+                .map(|p| (p, index_key_collation(&opts))));
         }
         Ok(None)
     }
@@ -28817,20 +29037,23 @@ impl Storage {
                 continue;
             };
             let shape = self.index_shape(session, db, coll, &desc.name)?;
-            let mut seen: HashSet<i64> = HashSet::new();
+            // The entries hash the value's collation key when the index has a
+            // collation, which is then the query's (RM-094). They are read in
+            // the index's order, which is the hashes'.
+            let mut hashes: Vec<i64> = values
+                .into_iter()
+                .filter_map(|v| {
+                    match secantus_core::hashed::index_key(Some(v), desc.collation.as_ref()) {
+                        Bson::Int64(h) => Some(h),
+                        _ => None,
+                    }
+                })
+                .collect();
+            hashes.sort_unstable();
+            hashes.dedup();
             let mut rids: Vec<RecordId> = Vec::new();
             let mut got: HashSet<RecordId> = HashSet::new();
-            for v in values {
-                // The entries hash the value's collation key when the index
-                // has a collation, which is then the query's (RM-094).
-                let Bson::Int64(h) =
-                    secantus_core::hashed::index_key(Some(v), desc.collation.as_ref())
-                else {
-                    continue;
-                };
-                if !seen.insert(h) {
-                    continue;
-                }
+            for h in hashes {
                 for rid in self.scan_index_for_id_keys(
                     session,
                     db,
@@ -28915,7 +29138,7 @@ impl Storage {
             Some(x) => x,
             None => return Ok(None),
         };
-        let secantus_core::geoorder::Kind::Flat(conv) = &g.index.kind else {
+        let secantus_core::geoindex::Kind::Flat(grid) = &g.index.kind else {
             return Ok(None);
         };
         // The geohash is the key's first field: a scan of a range of it.
@@ -28926,26 +29149,35 @@ impl Storage {
             Some(b) => b,
             None => return Ok(None),
         };
-        // Both corners of the box: every
-        // point of the box hashes between them (the hash is interleaved
-        // coordinate bits, which only grow with either coordinate).
-        // A box reaching past the range (a `$centerSphere` over the
-        // antimeridian wraps round it) is the whole range.
+        // A `$centerSphere` reaching past the range (over the antimeridian,
+        // say) is the whole range. Any other shape is the ranges of cells
+        // mongod reads for it: they decide the order the documents come in,
+        // where one has several points.
         if [min_x, min_y, max_x, max_y].iter().any(|v| v.is_nan()) {
             return Ok(None);
         }
         let inside = |v: f64| v >= g.lo && v <= g.hi;
-        let (min_x, min_y, max_x, max_y) = if [min_x, min_y, max_x, max_y].into_iter().all(inside) {
-            (min_x, min_y, max_x, max_y)
+        let past = ![min_x, min_y, max_x, max_y].into_iter().all(inside);
+        let ranges = if past && within.contains_key("$centerSphere") {
+            let (Some(lo), Some(hi)) = (grid.cell(g.lo, g.lo), grid.cell(g.hi, g.hi)) else {
+                return Ok(None);
+            };
+            vec![(lo.first(), hi.last())]
         } else {
-            (g.lo, g.lo, g.hi, g.hi)
+            match g
+                .index
+                .predicate_bounds("$geoWithin", &Bson::Document(within.clone()))
+            {
+                Some(secantus_core::geoindex::FieldBounds::Hashes(ranges)) => ranges,
+                _ => return Ok(None),
+            }
         };
-        let (Some(lo), Some(hi)) = (conv.hash(min_x, min_y), conv.hash(max_x, max_y)) else {
-            return Ok(None);
-        };
-        let lo = geo_part_value(&secantus_core::geoorder::KeyPart::Hash(lo.hash_min()));
-        let hi = geo_part_value(&secantus_core::geoorder::KeyPart::Hash(hi.hash_max()));
-        Ok(Some((name, shape, vec![(lo, hi)])))
+        let value = |h| geo_part_value(&secantus_core::geoindex::KeyPart::Hash(h));
+        let cells = ranges
+            .into_iter()
+            .map(|(lo, hi)| (value(lo), value(hi)))
+            .collect();
+        Ok(Some((name, shape, cells)))
     }
 
     /// Find the `2dsphere` index covering `field`, as `(index_name, params)`.
@@ -29027,7 +29259,7 @@ impl Storage {
         if gs.index.geo_at != 0 {
             return Ok(None);
         }
-        let Some(secantus_core::geoorder::FieldBounds::Cells(intervals)) = gs
+        let Some(secantus_core::geoindex::FieldBounds::Cells(intervals)) = gs
             .index
             .predicate_bounds("$geoWithin", &Bson::Document(within.clone()))
         else {

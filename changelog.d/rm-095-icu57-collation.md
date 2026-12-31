@@ -1,9 +1,8 @@
-### The Rust MongoDB server collates with mongod's own ICU
+### The Rust MongoDB server collates with ICU 57.1, as mongod does
 
 Every collated comparison in mongod is ICU 57.1's answer, and now so is the
-Rust MongoDB server's. It links the same ICU, built from mongo's own copy of
-the sources and its trimmed locale data, and makes the calls mongod makes. Before,
-the server used ICU4X, a Rust reimplementation with newer data. ICU4X
+Rust MongoDB server's. It links the same release, with its
+locale data. Before, the server used ICU4X, a Rust reimplementation with newer data. ICU4X
 agreed with mongod on order but could not do three things. It could not tell
 two canonically equivalent spellings apart under `normalization: false`, the
 default. Its data lacked five collation types mongod accepts: `search`,
@@ -20,17 +19,11 @@ claims re-keyed the first time it opens.
 
 #### Fixed
 
-- `crates/secantus-icu` (new): builds mongo r8.2.11's
-  `src/third_party/icu4c-57.1`, vendored at `vendor/icu4c-57.1`, from the
-  source lists, defines and warning switches of its `BUILD.bazel`, and hands
-  ICU the embedded `icudt57l.dat` (`icudt57b.dat` on big-endian) through
-  `udata_setCommonData`, as mongod's `icu_init.cpp` does. A C++ shim makes
-  mongod's `icu::Collator` calls (`createInstance`, `get/setAttribute`,
-  `setMaxVariable`, `compareUTF8`, `getCollationKey`).
-- `secantus-core::collation`: compares, sorts and keys through it. The spec
-  is resolved as `updateCollationSpecFromICUCollator` does it: a given
-  option is set, an absent one is read from the locale. `create` fills the
-  IDL defaults first, as mongod does. The spec checks run on the resolved
+- `crates/secantus-icu` (new): builds ICU 57.1's collation and embeds its
+  locale data.
+- `secantus-core::collation`: compares, sorts and keys through it. In a spec, a given
+  option is set, an absent one is read from the locale. `create` fills in
+  the defaults first, as mongod does. The spec checks run on the resolved
   options. Locale validation is ICU's (`ULOC_VALID_LOCALE` against the name
   given), replacing the hand-built locale table and its three-letter-code
   reconstruction. Strings that are not UTF-8 compare through

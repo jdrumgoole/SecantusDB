@@ -40,7 +40,7 @@ mod sys {
 // Named so the bundled WiredTiger and its compressors are actually linked.
 #[cfg(feature = "bundled")]
 extern crate secantus_wiredtiger_sys;
-// mongo's snappy, zstd and zlib, for a prebuilt WiredTiger linked without the
+// The vendored snappy, zstd and zlib, for a prebuilt WiredTiger linked without the
 // bundled crate (`--no-default-features`).
 extern crate secantus_compressors;
 
@@ -600,13 +600,26 @@ impl Connection {
     /// Open a new session (thread-affine — open one per thread). Inside a
     /// [`TransactionScope`] it never waits for room in the cache.
     pub fn open_session(&self) -> Result<Session> {
+        self.open_session_with(false)
+    }
+
+    /// [`Self::open_session`] at `read-uncommitted`: outside a transaction,
+    /// its cursors read the newest version of every key, whichever
+    /// transaction wrote it, one still running included. For reading alone,
+    /// while the caller keeps other writers off what it reads.
+    pub fn open_uncommitted_session(&self) -> Result<Session> {
+        self.open_session_with(true)
+    }
+
+    fn open_session_with(&self, uncommitted: bool) -> Result<Session> {
         let open = unsafe { (*self.ptr).open_session }.unwrap();
         let mut sptr: *mut sys::WT_SESSION = ptr::null_mut();
         let ignores_cache = in_transaction_scope();
-        let config = if ignores_cache {
-            c"ignore_cache_size=true".as_ptr()
-        } else {
-            ptr::null()
+        let config = match (ignores_cache, uncommitted) {
+            (true, true) => c"ignore_cache_size=true,isolation=read-uncommitted".as_ptr(),
+            (true, false) => c"ignore_cache_size=true".as_ptr(),
+            (false, true) => c"isolation=read-uncommitted".as_ptr(),
+            (false, false) => ptr::null(),
         };
         check(unsafe { open(self.ptr, ptr::null_mut(), config, &mut sptr) })?;
         Ok(Session {
@@ -1181,6 +1194,12 @@ pub struct OperationStats {
     pub write_micros: i64,
     /// `time waiting for cache (usecs)`.
     pub cache_wait_micros: i64,
+    /// `time waiting for cache interruptible eviction (usecs)`: the waits
+    /// WiredTiger would let the application break off, which mongod 8.2.11 does
+    /// for neither a `maxTimeMS` nor a `killOp` (2026-12-30).
+    pub cache_interruptible_micros: i64,
+    /// `time waiting for mandatory cache eviction (usecs)`.
+    pub cache_mandatory_micros: i64,
     /// `schema lock wait time (usecs)`.
     pub schema_lock_wait_micros: i64,
     /// `dhandle lock wait time (usecs)`.
@@ -1203,6 +1222,8 @@ impl OperationStats {
         self.read_micros += o.read_micros;
         self.write_micros += o.write_micros;
         self.cache_wait_micros += o.cache_wait_micros;
+        self.cache_interruptible_micros += o.cache_interruptible_micros;
+        self.cache_mandatory_micros += o.cache_mandatory_micros;
         self.schema_lock_wait_micros += o.schema_lock_wait_micros;
         self.handle_lock_wait_micros += o.handle_lock_wait_micros;
         self.txn_bytes_dirty += o.txn_bytes_dirty;
@@ -1334,6 +1355,10 @@ impl Session {
                 sys::WT_STAT_SESSION_READ_TIME => out.read_micros = value,
                 sys::WT_STAT_SESSION_WRITE_TIME => out.write_micros = value,
                 sys::WT_STAT_SESSION_CACHE_TIME => out.cache_wait_micros = value,
+                sys::WT_STAT_SESSION_CACHE_TIME_INTERRUPTIBLE => {
+                    out.cache_interruptible_micros = value
+                }
+                sys::WT_STAT_SESSION_CACHE_TIME_MANDATORY => out.cache_mandatory_micros = value,
                 sys::WT_STAT_SESSION_LOCK_SCHEMA_WAIT => out.schema_lock_wait_micros = value,
                 sys::WT_STAT_SESSION_LOCK_DHANDLE_WAIT => out.handle_lock_wait_micros = value,
                 sys::WT_STAT_SESSION_TXN_BYTES_DIRTY => out.txn_bytes_dirty = value,
@@ -1923,6 +1948,27 @@ impl Cursor {
         let mut exact: c_int = 0;
         self.check(unsafe { cur_fn!(self, search_near)(self.ptr, &mut exact) })?;
         Ok(exact as i32)
+    }
+    /// Keep the cursor to the raw-byte keys that begin with `prefix`, until it
+    /// is reset: `next` then answers the first of them, without stepping over
+    /// the entries beyond that this cursor's transaction may not see.
+    pub fn bound_to_prefix_u(&self, prefix: &[u8]) -> Result<()> {
+        self.set_key_u(prefix);
+        self.check(unsafe { cur_fn!(self, bound)(self.ptr, c"action=set,bound=lower".as_ptr()) })?;
+        // The least key after every one with the prefix; none when it is all
+        // 0xff, and the range then runs to the end of the table.
+        let mut end = prefix.to_vec();
+        while end.last() == Some(&0xff) {
+            end.pop();
+        }
+        if let Some(last) = end.last_mut() {
+            *last += 1;
+            self.set_key_u(&end);
+            self.check(unsafe {
+                cur_fn!(self, bound)(self.ptr, c"action=set,bound=upper,inclusive=false".as_ptr())
+            })?;
+        }
+        Ok(())
     }
     /// Advance to the next row. Returns `false` at end-of-table (`WT_NOTFOUND`).
     pub fn next(&self) -> Result<bool> {

@@ -4499,7 +4499,9 @@ def test_each_icu_collation_carries_its_own_comment(pg: Any, pg15: Any) -> None:
         "select classoid::regclass::text, count(*) from pg_description"
         " where classoid in ('pg_ts_dict'::regclass, 'pg_ts_config'::regclass,"
         " 'pg_ts_template'::regclass, 'pg_extension'::regclass, 'pg_language'::regclass)"
-        " group by 1 order by 1"
+        # What `initdb` made: an extension someone added to the reference
+        # brings a comment of its own.
+        " and objoid < 16384 group by 1 order by 1"
     )
     assert _fresh_rows(pg, sql) == _fresh_rows(pg15, sql)
     sql = (

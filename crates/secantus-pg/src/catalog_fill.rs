@@ -11,7 +11,7 @@ use std::sync::Arc;
 use bson::{Bson, Document};
 use secantus_pgcatalog::{Column, TableDef};
 
-use crate::{PgHandler, TableDefs};
+use crate::{bson_i64, PgHandler, TableDefs};
 
 /// The `default` collation, and the one a `name` column carries (`C`).
 const DEFAULT_COLLATION: i64 = 100;
@@ -236,6 +236,71 @@ impl PgHandler {
             .collect()
     }
 
+    /// `pg_tables`, as `system_views.sql` defines it: `pg_class`'s tables and
+    /// partitioned tables, with the names of their schema and tablespace.
+    pub(crate) fn pg_tables_rows(&self, def: &TableDef) -> Vec<Document> {
+        let read = |table: &str| {
+            let def = Self::virtual_table(table);
+            let rows = self.virtual_rows(table, &Document::new());
+            def.zip(rows)
+        };
+        let names = |table: &str, column: &str| -> HashMap<i64, String> {
+            let Some((def, rows)) = read(table) else {
+                return HashMap::new();
+            };
+            let (Some(oid), Some(name)) = (def.field_of("oid"), def.field_of(column)) else {
+                return HashMap::new();
+            };
+            rows.iter()
+                .filter_map(|r| Some((bson_i64(r.get(&oid)?)?, r.get_str(&name).ok()?.to_string())))
+                .collect()
+        };
+        let Some((class, rows)) = read("pg_class") else {
+            return Vec::new();
+        };
+        let schemas = names("pg_namespace", "nspname");
+        let spaces = names("pg_tablespace", "spcname");
+        let c = |name: &str| class.field_of(name).unwrap_or_default();
+        let f = |name: &str| def.field_of(name).unwrap_or_default();
+        let (kind, nsp, owner, space) = (
+            c("relkind"),
+            c("relnamespace"),
+            c("relowner"),
+            c("reltablespace"),
+        );
+        let name = |of: &HashMap<i64, String>, v: Option<&Bson>| {
+            v.and_then(bson_i64)
+                .and_then(|oid| of.get(&oid).cloned())
+                .map_or(Bson::Null, Bson::String)
+        };
+        let copied = [
+            ("tablename", "relname"),
+            ("hasindexes", "relhasindex"),
+            ("hasrules", "relhasrules"),
+            ("hastriggers", "relhastriggers"),
+            ("rowsecurity", "relrowsecurity"),
+        ]
+        .map(|(to, from)| (f(to), c(from)));
+        rows.iter()
+            .filter(|r| matches!(r.get_str(&kind), Ok("r" | "p")))
+            .map(|r| {
+                let mut d = Document::new();
+                d.insert(f("schemaname"), name(&schemas, r.get(&nsp)));
+                d.insert(
+                    f("tableowner"),
+                    secantus_pgplan::regobj::role_name(
+                        r.get(&owner).and_then(bson_i64).unwrap_or(10),
+                    ),
+                );
+                d.insert(f("tablespace"), name(&spaces, r.get(&space)));
+                for (to, from) in &copied {
+                    d.insert(to.clone(), r.get(from).cloned().unwrap_or(Bson::Null));
+                }
+                d
+            })
+            .collect()
+    }
+
     /// Every user relation's `(oid, name, owner oid)`, as `pg_class` lists
     /// them.
     pub(crate) fn relation_owners(&self) -> Vec<(i64, String, i64)> {
@@ -289,7 +354,7 @@ impl PgHandler {
         let defs = self.shared_table_defs().unwrap_or_default();
         let mut out = self.builtin_catalog_rows("pg_depend", def).to_vec();
         // Sequences owned by a column.
-        for s in self.all_sequence_docs().unwrap_or_default() {
+        for s in self.catalog_sequence_docs() {
             let (Ok(seq), Ok(owner)) = (s.get_str("_id"), s.get_str("owned_by")) else {
                 continue;
             };
@@ -366,8 +431,7 @@ impl PgHandler {
                             .strip_prefix("public.")
                             .map_or(name.clone(), str::to_string);
                         if self
-                            .all_sequence_docs()
-                            .unwrap_or_default()
+                            .catalog_sequence_docs()
                             .iter()
                             .any(|s| s.get_str("_id") == Ok(name.as_str()))
                         {
@@ -734,8 +798,7 @@ impl PgHandler {
 
     pub(crate) fn pg_sequence_rows(&self, def: &TableDef) -> Vec<Document> {
         let f = |name: &str| def.field_of(name).expect("column");
-        self.all_sequence_docs()
-            .unwrap_or_default()
+        self.catalog_sequence_docs()
             .iter()
             .map(|s| {
                 let int = |k: &str, dflt: i64| {
@@ -779,8 +842,7 @@ impl PgHandler {
     /// only once `nextval` has handed one out (NULL before, as on 15.19).
     pub(crate) fn pg_sequences_rows(&self, def: &TableDef) -> Vec<Document> {
         let f = |name: &str| def.field_of(name).expect("column");
-        self.all_sequence_docs()
-            .unwrap_or_default()
+        self.catalog_sequence_docs()
             .iter()
             .map(|s| {
                 let int = |k: &str, dflt: i64| {
@@ -1632,8 +1694,11 @@ impl PgHandler {
                             "relchecks" => {
                                 Bson::Int32(table.map_or(0, |t| t.check_constraints.len() as i32))
                             }
-                            // A view is its `_RETURN` rule.
-                            "relhasrules" => Bson::Boolean(kind == "v" || self.has_rules(&relname)),
+                            // A view is its `_RETURN` rule, and a materialized
+                            // view has one too.
+                            "relhasrules" => Bson::Boolean(
+                                matches!(kind.as_str(), "v" | "m") || self.has_rules(&relname),
+                            ),
                             // A FOREIGN KEY is enforced by RI triggers on
                             // BOTH tables, so either side has triggers --
                             // which is what makes psql print its FK footers.
@@ -2014,7 +2079,7 @@ impl PgHandler {
                             _ => Bson::Int64(validator),
                         }
                     }
-                    ("pg_matviews", _) => Bson::Boolean(false),
+                    ("pg_matviews", c) => get(row, c).unwrap_or(Bson::Boolean(false)),
                     ("pg_extension", c) => match c {
                         "extowner" => Bson::Int64(10),
                         // plpgsql lives in pg_catalog, an installed extension

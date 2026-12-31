@@ -1,6 +1,6 @@
 [package]
 name = "secantus-vector"
-version = "0.5.3-beta.204"
+version = "0.5.3-beta.205"
 edition = "2021"
 description = "Vector distance kernels and the HNSW and IVFFlat index algorithms of SecantusDB's servers, over a storage trait. Internal to SecantusDB: no semver promise."
 license = "Apache-2.0 AND PostgreSQL"

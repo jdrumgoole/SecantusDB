@@ -56,8 +56,7 @@ use std::sync::Arc;
 
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
-use secantus_core::geoorder::near::{Candidate, Measure, NearSearch, Source};
-use secantus_core::geoorder::FieldBounds;
+use secantus_core::geoindex::{Candidate, FieldBounds, Measure, Search, Source};
 use secantus_core::heap::{Heap, HeapOrder};
 use secantus_core::pulled;
 use secantus_core::sortkey::{self, COMPOUND_SEP};
@@ -1247,7 +1246,7 @@ impl Merge {
 /// A `$near`'s search: mongod's `GeoNear2DStage` / `GeoNear2DSphereStage`,
 /// run as the batches ask.
 struct NearStage {
-    search: NearSearch<(RecordId, Vec<u8>)>,
+    search: Search<(RecordId, Vec<u8>)>,
     measure: Measure,
     /// The command's filter, which each document the search hands out is
     /// matched against (the rest of the query is a filter over what the
@@ -1290,10 +1289,7 @@ impl Source<(RecordId, Vec<u8>)> for NearSource<'_, '_, '_> {
                 // their place orders and distinguishes them exactly as
                 // their RecordIds do, whatever kind they are. The real
                 // RecordId rides in the payload to the member it makes.
-                out.push(
-                    self.measure
-                        .candidate(place as i64 + 1, &doc, true, (rid, blob)),
-                );
+                out.push(self.measure.candidate(place as i64 + 1, &doc, (rid, blob)));
             }
             *self.held = Some(out);
         }
@@ -1815,7 +1811,7 @@ impl Stage {
             Stage::Skip { input, .. } => input.is_eof(),
             Stage::Or { inputs, pos, .. } => *pos >= inputs.len(),
             Stage::Merge(m) => m.is_eof(),
-            Stage::Near(n) => n.search.is_eof(),
+            Stage::Near(n) => n.search.counts().is_eof,
         }
     }
 
@@ -1904,8 +1900,7 @@ impl Stage {
                     held,
                     t,
                 } = n.as_mut();
-                let (keys, docs) = (search.keys_examined, search.docs_examined);
-                let estimated = search.estimate_keys_examined;
+                let before = search.counts();
                 let out = {
                     let mut source = NearSource {
                         cx: &*cx,
@@ -1932,11 +1927,12 @@ impl Stage {
                         });
                     }
                 };
-                let keys = search.keys_examined - keys;
-                let docs = search.docs_examined - docs;
+                let after = search.counts();
+                let keys = after.keys_examined - before.keys_examined;
+                let docs = after.docs_examined - before.docs_examined;
                 // The density estimator's keys count on the operation's line
                 // and not in explain's stages, as mongod's do (RM-363).
-                cx.keys += keys + (search.estimate_keys_examined - estimated);
+                cx.keys += keys + (after.search_keys - before.search_keys);
                 cx.docs += docs;
                 t.keys += keys;
                 t.docs += docs;
@@ -3290,7 +3286,7 @@ impl Stream {
         limit: i64,
     ) -> Stream {
         let root = Stage::Near(Box::new(NearStage {
-            search: NearSearch::new(measure.clone(), base),
+            search: measure.search(base),
             measure,
             filter: (!filter.is_empty()).then(|| filter.clone().into()),
             held: None,

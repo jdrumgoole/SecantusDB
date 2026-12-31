@@ -4,11 +4,11 @@
 $ref", as was any query that names `$ref`, `$id` or `$db` as a field. An array
 filter was checked less than a query is, so an operator MongoDB does not know
 was ignored and the update ran, and `$pull` took a condition that begins with
-`$not`, which MongoDB refuses, and removed what it matched. A validator, a partial index's filter and a change stream's
-`$match` were each checked by a list of their own, so a reference was refused
-in two of them, and a validator naming an operator or a variable that does not
-exist was stored. Each is compared with MongoDB 8.2.11 in
-`tests/mongod_live/test_dbref_queries.py` and
+`$not`, which MongoDB refuses, and removed what it matched. A validator, a
+partial index's filter and a change stream's `$match` were each checked by a
+list of their own, so a reference was refused in two of them, and a validator
+naming an operator or a variable that does not exist was stored. Each is
+compared with MongoDB 8.2.11 in `tests/mongod_live/test_dbref_queries.py` and
 `tests/mongod_live/test_filters_that_are_not_queries.py`.
 
 #### Fixed

@@ -94,7 +94,7 @@ fn main() {
     // CARGO_CFG_TARGET_OS is set by cargo to the *target* OS (correct under
     // cross-compilation too), unlike a host-evaluated cfg!.
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    // zlib is not linked here: WT's builtin zlib extension calls mongo's copy,
+    // zlib is not linked here: WT's builtin zlib extension calls our copy,
     // which secantus-compressors (a dependency of this crate) compiles and
     // links on every platform (RM-10013), as it does snappy and zstd.
     // `SECANTUS_WT_STATIC_COMPRESSORS=1` links lz4 from its static archive
@@ -135,7 +135,7 @@ fn main() {
         println!("cargo:rustc-link-lib={kind}=lz4");
     }
 
-    // snappy, zstd and zlib are mongo's own copies, compiled and linked by
+    // snappy, zstd and zlib are the vendored copies, compiled and linked by
     // the secantus-compressors dependency on every platform.
     // `SECANTUS_WT_EXTRA_LIBDIR` adds a search path (e.g. Homebrew's
     // /opt/homebrew/lib) for any of them.
