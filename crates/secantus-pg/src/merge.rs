@@ -32,6 +32,11 @@ thread_local! {
     static MERGING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Is a MERGE running on this thread?
+pub(crate) fn merging() -> bool {
+    MERGING.with(|m| m.borrow().is_some())
+}
+
 pub(crate) fn statement_triggers_suppressed(table: &str) -> bool {
     MERGING.with(|m| m.borrow().as_deref() == Some(table))
 }

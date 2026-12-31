@@ -79,6 +79,7 @@ mod key_upgrade;
 pub mod latest_rows;
 mod lockfile;
 mod partial_cover;
+pub mod statement_recheck;
 pub use lockfile::LockFileRecord;
 pub mod mdb_catalog;
 pub mod new_table;
@@ -295,6 +296,9 @@ pub struct TableOverlay {
     /// `_id` key -> the block's current `(RecordId, document)`, or `None` for
     /// a row it deleted.
     pub rows: BTreeMap<Vec<u8>, Option<(RecordId, Vec<u8>)>>,
+    /// The table's indexes have every row `rows` does not name: a read can
+    /// go through one and leave out those it does.
+    pub indexed: bool,
 }
 
 /// Per-table overlays, by `(db, collection)`.
@@ -335,7 +339,8 @@ fn overlay_for(db: &str, coll: &str) -> Option<Arc<TableOverlay>> {
     // under both. The two do not meet: a block's own is READ COMMITTED's.
     let installed = installed
         .map(Arc::new)
-        .or_else(|| new_table::rows_seen(db, coll));
+        .or_else(|| new_table::rows_seen(db, coll))
+        .or_else(|| statement_recheck::overlay(db, coll));
     // The running statement's view of the rows its calls wrote (RP-473)
     // goes over the block's own: it is what they were before the calls.
     let Some(held) = active_held_rows() else {
@@ -349,6 +354,7 @@ fn overlay_for(db: &str, coll: &str) -> Option<Arc<TableOverlay>> {
     for (k, row) in &view.rows {
         out.rows.insert(k.clone(), row.clone());
     }
+    out.indexed = false;
     Some(Arc::new(out))
 }
 
@@ -491,6 +497,11 @@ pub struct UserTransactionHandle {
     /// The catalog-change counter just before the transaction's snapshot was
     /// taken: see [`UserTransactionHandle::catalog_changed_since_snapshot`].
     catalog_epoch: u64,
+    /// What the running statements that have waited saw when they started,
+    /// innermost last ([`statement_recheck`]).
+    statement_views: Vec<statement_recheck::StatementView>,
+    /// The row the innermost one has just waited for.
+    missed: Option<WrittenRow>,
 }
 
 impl UserTransactionHandle {
@@ -6739,6 +6750,11 @@ pub struct Held {
     /// unique key one has committed since ([`Storage::key_committed_since`])
     /// are found before anything is written. Not emptied by [`Held::clear`].
     pub one_snapshot: bool,
+    /// The innermost running statement's view of the rows changed since it
+    /// started, when it has waited ([`statement_recheck`]).
+    statement_view: statement_recheck::LaidView,
+    /// The rows whose `_id` it changed ([`Storage::note_row_moved`]).
+    moved: Vec<statement_recheck::MovedRow>,
     /// The tables it has unlisted, to be dropped when it commits.
     leaving: new_table::Leaving,
     /// What the SQL layer has compared with the transaction's snapshot.
@@ -6976,6 +6992,21 @@ impl UndoJournal {
         });
     }
 
+    /// Forget what the open frames have recorded.
+    pub fn forget_records(&mut self) {
+        for f in &mut self.frames {
+            *f = UndoFrame {
+                id: f.id,
+                ..UndoFrame::default()
+            };
+        }
+    }
+
+    /// Is any frame open?
+    pub fn is_open(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
     /// Forget every frame but the running statement's, `statement` (no
     /// savepoint is open).
     pub fn reset(&mut self, statement: u64) {
@@ -7182,6 +7213,8 @@ impl Held {
         self.key_rows.clear();
         self.rows_seen.clear();
         self.rows_altered.clear();
+        self.moved.clear();
+        self.statement_view.clear();
         // What runs at the transaction's end has the old one.
         self.leaving = Default::default();
         self.compared = new_table::Compared::default();
@@ -7934,6 +7967,14 @@ fn claim_row(row: &WrittenRow) -> bool {
 /// outside the transaction reads between the two.)
 fn keeps_one_snapshot() -> bool {
     active_held_rows().is_some_and(|h| h.lock().unwrap_or_else(|e| e.into_inner()).one_snapshot)
+}
+
+/// Is a row written before its index entries, in any transaction of a server
+/// that waits for rows ([`RowClaim`])? Its statement waits with what it has
+/// written still in place, so that a key entered first held up the very
+/// transaction it waited for.
+fn claims_rows_first() -> bool {
+    ROW_CLAIM.get().is_some() && active_held_rows().is_some()
 }
 
 thread_local! {
@@ -14461,6 +14502,8 @@ impl Storage {
             unattributed: false,
             catalog_docs: CatalogDocWrites::default(),
             registry_gen: 0,
+            statement_views: Vec::new(),
+            missed: None,
             planner_gen: None,
             catalog_epoch: 0,
             opened_at: std::time::SystemTime::now()
@@ -14902,6 +14945,10 @@ impl Storage {
                     return Err(e);
                 }
             }
+            let _logging = {
+                let held = handle.held.lock().unwrap_or_else(|e| e.into_inner());
+                statement_recheck::Logging::begin(&held)
+            };
             let began = handle.began;
             handle.began = false;
             if began {
@@ -15139,6 +15186,24 @@ impl Storage {
         })
     }
 
+    /// Begin `fresh`, just opened, and take its snapshot.
+    fn pin_snapshot(&self, fresh: &mut UserTransactionHandle) -> Result<()> {
+        let session = fresh
+            .session
+            .as_ref()
+            .ok_or_else(|| StorageError::Internal("transaction already closed".into()))?;
+        fresh.epoch = Some(COMMITS_DONE.load(Ordering::SeqCst));
+        fresh.registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
+        fresh.planner_gen = planner_settled();
+        fresh.catalog_epoch = catalog_changes::catalog_epoch();
+        session.begin_transaction(None)?;
+        fresh.began = true;
+        // Any read takes the snapshot; the collection registry always exists.
+        let cur = session.open_cursor(COLL_TABLE, None)?;
+        cur.next()?;
+        Ok(())
+    }
+
     /// Move a READ COMMITTED transaction that has written onto a FRESH
     /// snapshot, keeping its writes: PostgreSQL's wait-then-recheck after a
     /// write conflict, which WiredTiger cannot do in place (a transaction that
@@ -15230,22 +15295,7 @@ impl Storage {
         // watching it. The rollback below empties it; the replay refills it.
         fresh.held = Arc::clone(&handle.held);
         // Pin the new snapshot NOW, before the old transaction lets go.
-        {
-            let session = fresh
-                .session
-                .as_ref()
-                .ok_or_else(|| StorageError::Internal("transaction already closed".into()))?;
-            fresh.epoch = Some(COMMITS_DONE.load(Ordering::SeqCst));
-            fresh.registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
-            fresh.planner_gen = planner_settled();
-            fresh.catalog_epoch = catalog_changes::catalog_epoch();
-            session.begin_transaction(None)?;
-            fresh.began = true;
-            // Any read takes the snapshot; the collection registry always
-            // exists.
-            let cur = session.open_cursor(COLL_TABLE, None)?;
-            cur.next()?;
-        }
+        self.pin_snapshot(&mut fresh)?;
         if let Some(epoch) = unchanged_since {
             if !Self::no_commit_since(epoch) {
                 // The fresh transaction shares the old one's held set, which
@@ -15254,6 +15304,22 @@ impl Storage {
                 self.rollback_user_transaction(&mut fresh)?;
                 return Ok(false);
             }
+        }
+        // Before the old snapshot is gone, while the rows are still held. Not
+        // the held set: it is shared, and emptied by the rollback below.
+        let (own, moved_ids) = {
+            let held = handle.held.lock().unwrap_or_else(|e| e.into_inner());
+            let own = if handle.has_statement_view() {
+                held.rows.clone()
+            } else {
+                HashSet::new()
+            };
+            (own, held.moved.clone())
+        };
+        if let Err(e) = self.carry_statement_views(handle, &mut fresh, &own) {
+            fresh.held = HeldRows::default();
+            self.rollback_user_transaction(&mut fresh)?;
+            return Err(e);
         }
         // The collections it holds until commit move with it: the replay
         // finds them there rather than creating them again.
@@ -15332,14 +15398,16 @@ impl Storage {
         // here. Bounded, so a replay that cannot succeed still ends.
         let mut attempt = 0u32;
         loop {
-            let applied = self.with_user_transaction(&mut fresh, || -> Result<()> {
-                for op in &ops {
-                    replay::apply_entry_strict(self, op)?;
-                }
-                for (db, coll, recordid) in &relock {
-                    self.relock_row(db, coll, &RecordId::Long(*recordid))?;
-                }
-                Ok(())
+            let applied = self.with_user_transaction(&mut fresh, || {
+                statement_recheck::reading_latest(|| -> Result<()> {
+                    for op in &ops {
+                        replay::apply_entry_strict(self, op)?;
+                    }
+                    for (db, coll, recordid) in &relock {
+                        self.relock_row(db, coll, &RecordId::Long(*recordid))?;
+                    }
+                    Ok(())
+                })
             });
             match applied.and_then(|r| r) {
                 Ok(()) => break,
@@ -15348,22 +15416,26 @@ impl Storage {
                     // Detach the shared held set (the guard keeps the rows),
                     // let the failed attempt go, and start on a newer snapshot.
                     fresh.held = HeldRows::default();
-                    self.rollback_user_transaction(&mut fresh)?;
+                    if !fresh.has_statement_view() {
+                        self.rollback_user_transaction(&mut fresh)?;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(u64::from(
                         attempt.min(20),
                     )));
-                    fresh = self.begin_user_transaction()?;
-                    fresh.opened_at = handle.opened_at;
-                    fresh.held = Arc::clone(&handle.held);
-                    let session = fresh.session.as_ref().ok_or_else(|| {
-                        StorageError::Internal("transaction already closed".into())
-                    })?;
-                    fresh.epoch = Some(COMMITS_DONE.load(Ordering::SeqCst));
-                    fresh.registry_gen = COLL_TABLE_GEN.load(Ordering::SeqCst);
-                    fresh.planner_gen = planner_settled();
-                    fresh.catalog_epoch = catalog_changes::catalog_epoch();
-                    session.begin_transaction(None)?;
-                    fresh.began = true;
+                    let mut next = self.begin_user_transaction()?;
+                    next.opened_at = handle.opened_at;
+                    next.held = Arc::clone(&handle.held);
+                    self.pin_snapshot(&mut next)?;
+                    if fresh.has_statement_view() {
+                        // What the failed attempt saw goes over to the next.
+                        let carried = self.carry_statement_views(&mut fresh, &mut next, &own);
+                        self.rollback_user_transaction(&mut fresh)?;
+                        if let Err(e) = carried {
+                            self.rollback_user_transaction(&mut next)?;
+                            return Err(e);
+                        }
+                    }
+                    fresh = next;
                     // REPEATABLE READ may move only onto a snapshot that sees
                     // what the old one did.
                     if let Some(epoch) = unchanged_since {
@@ -15380,6 +15452,9 @@ impl Storage {
                 }
             }
         }
+        fresh.held.lock().unwrap_or_else(|e| e.into_inner()).moved = moved_ids;
+        // Rolling back emptied what the two share.
+        fresh.show_statement_view();
         *handle = fresh;
         Ok(true)
     }
@@ -15465,6 +15540,11 @@ impl Storage {
         // handle through the same pointer, and only when its scope ends.
         let handle = unsafe { &mut *hp };
         harvest_minted(handle);
+        // The entries of what it has written, held until the commit, as well:
+        // left on the thread, they were taken for the replay's own, and the
+        // rows an INSERT had written before its trigger's EXCEPTION block
+        // rolled back were lost.
+        PENDING_OPLOG.with(|p| handle.pending_async.extend(p.borrow_mut().drain(..)));
         handle.dirty_bytes += PENDING_DIRTY_BYTES.with(|c| c.replace(0));
         handle.lock_only |= LOCKED_ONLY.with(|l| l.replace(false));
         let rows = LOCKED_ROWS.with(|l| std::mem::take(&mut *l.borrow_mut()));
@@ -15831,7 +15911,10 @@ impl Storage {
         let session = handle.session.as_ref().expect("checked above");
         let mut rows = BTreeMap::new();
         if ids.is_empty() {
-            return Ok(Some(TableOverlay { rows }));
+            return Ok(Some(TableOverlay {
+                rows,
+                indexed: false,
+            }));
         }
         let cur = open_doc_cursor(session, db, coll, None)?;
         for (k, id) in ids {
@@ -15853,7 +15936,10 @@ impl Storage {
             };
             rows.insert(k, found);
         }
-        Ok(Some(TableOverlay { rows }))
+        Ok(Some(TableOverlay {
+            rows,
+            indexed: false,
+        }))
     }
 
     fn read_prepared_row(&self, gid: &str) -> Result<Option<Document>> {
@@ -23386,7 +23472,22 @@ impl Storage {
         // no index can be trusted for them, so the overlaid table is scanned
         // in natural order and filtered / sorted below like any scan.
         let overlay = overlay_for(db, coll);
-        let blobs: Vec<Vec<u8>> = if let Some(ov) = &overlay {
+        let routed = match &overlay {
+            Some(ov) if ov.indexed && hint.is_none() => {
+                self.try_index_id_keys(&session, db, coll, filter)?
+            }
+            _ => None,
+        };
+        let blobs: Vec<Vec<u8>> = if let (Some(ov), Some(ids)) = (&overlay, routed) {
+            let mut blobs = Vec::new();
+            for blob in self.docs_by_recordids(&session, db, coll, &ids)? {
+                if !ov.rows.contains_key(&id_key_of_blob(&blob)?) {
+                    blobs.push(blob);
+                }
+            }
+            blobs.extend(ov.rows_for(filter).into_iter().map(|(_, (_, b))| b.clone()));
+            blobs
+        } else if let Some(ov) = &overlay {
             let mut blobs = self.overlaid_natural(&session, db, coll, ov)?;
             let backward = matches!(hint, Some(Hint::KeySpec(k)) if k.get("$natural").is_some_and(|v| match v {
                 Bson::Int32(n) => *n < 0,
@@ -23549,7 +23650,12 @@ impl Storage {
     ) -> Result<Vec<ScannedDoc>> {
         let pages = self.candidate_pages(session, db, coll, filter, force_scan)?;
         let rows = self.read_whole(session, db, coll, pages)?;
-        new_table::writable(db, coll, filter, rows)
+        statement_recheck::writable(
+            db,
+            coll,
+            filter,
+            new_table::writable(db, coll, filter, rows)?,
+        )
     }
 
     /// [`Self::candidate_docs`], not yet read: the RecordIds the router
@@ -25669,7 +25775,7 @@ impl Storage {
                 cur.reset()?;
                 self.update_row(session, &cur, (db, coll), &recordid, &blob, &new_blob)
             };
-            let row_first = keeps_one_snapshot();
+            let row_first = claims_rows_first();
             if row_first && new_blob.len() <= MAX_BSON_OBJECT_SIZE {
                 write_row()?;
             }
@@ -25853,7 +25959,7 @@ impl Storage {
                             let cur = open_doc_cursor(&session, db, coll, None)?;
                             self.update_row(&session, &cur, (db, coll), &recordid, &blob, &new_blob)
                         };
-                        let row_first = keeps_one_snapshot();
+                        let row_first = claims_rows_first();
                         if row_first && new_blob.len() <= MAX_BSON_OBJECT_SIZE {
                             write_row()?;
                         }
@@ -26238,7 +26344,12 @@ impl Storage {
     ) -> Result<Vec<ScannedDoc>> {
         let pages = self.delete_candidate_pages(session, db, coll, filter, force_scan, hint)?;
         let rows = self.read_whole(session, db, coll, pages)?;
-        new_table::writable(db, coll, filter, rows)
+        statement_recheck::writable(
+            db,
+            coll,
+            filter,
+            new_table::writable(db, coll, filter, rows)?,
+        )
     }
 
     /// [`Self::delete_candidates`], not yet read

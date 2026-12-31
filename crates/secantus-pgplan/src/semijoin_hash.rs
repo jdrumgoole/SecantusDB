@@ -820,6 +820,14 @@ pub(crate) fn lookup(sql: &str, params: &[Bson], run: Runner) -> Result<Option<V
     })
 }
 
+/// Is `e` one that no other way of running the query can answer past: a lost
+/// lock or write conflict (class 40), a lock not to be had (55), resources
+/// gone (53) or a cancel (57)? The transaction the probe ran in is spoiled
+/// by it, so dropping it would let the statement go on and fail at COMMIT.
+fn ends_the_statement(e: &crate::Error) -> bool {
+    matches!(e.sqlstate().get(..2), Some("40" | "53" | "55" | "57"))
+}
+
 fn build(sql: &str, run: Runner) -> Result<Entry> {
     let Some(Rewritten {
         sql: rewritten,
@@ -836,10 +844,14 @@ fn build(sql: &str, run: Runner) -> Result<Entry> {
         // t.b`, which pg_dump asks of pg_cast and pg_transform for every
         // function) still costs one run when the rest of the WHERE admits
         // no row at all.
-        return Ok(match empty_probe(sql) {
-            Some(probe) if matches!(run(&probe, &[]), Ok(rows) if rows.is_empty()) => Entry::Empty,
-            _ => Entry::No,
-        });
+        let Some(probe) = empty_probe(sql) else {
+            return Ok(Entry::No);
+        };
+        return match run(&probe, &[]) {
+            Ok(rows) if rows.is_empty() => Ok(Entry::Empty),
+            Err(e) if ends_the_statement(&e) => Err(e),
+            _ => Ok(Entry::No),
+        };
     };
     // Run once, the select list is evaluated over EVERY row -- also rows
     // no outer value reaches, where PostgreSQL never evaluates it. A data
@@ -852,8 +864,12 @@ fn build(sql: &str, run: Runner) -> Result<Entry> {
         Ok(rows) => rows,
         Err(e) if e.sqlstate().starts_with("22") => {
             return match without_select_list(&rewritten) {
-                Some(probe) if run(&probe, &[]).is_ok() => Ok(Entry::No),
-                _ => Err(e),
+                Some(probe) => match run(&probe, &[]) {
+                    Ok(_) => Ok(Entry::No),
+                    Err(probed) if ends_the_statement(&probed) => Err(probed),
+                    Err(_) => Err(e),
+                },
+                None => Err(e),
             };
         }
         Err(e) => return Err(e),
@@ -955,7 +971,10 @@ fn build(sql: &str, run: Runner) -> Result<Entry> {
                     return Ok(Entry::No);
                 }
                 if collations[i].is_none() {
-                    let Some(c) = probes.get(i).and_then(|p| column_collation(p, run)) else {
+                    let Some(c) = probes
+                        .get(i)
+                        .map_or(Ok(None), |p| column_collation(p, run))?
+                    else {
                         return Ok(Entry::No);
                     };
                     collations[i] = Some(c);
@@ -1040,26 +1059,29 @@ fn plain_text(ty: &Bson) -> bool {
 /// (`pg_collation_for(col)` over the FROM): `Some(None)` for the default --
 /// byte order -- or `C` / `POSIX`, `Some(Some(name))` for another one, and
 /// `None` when it cannot be learned (the per-row path then answers).
-fn column_collation(probe: &str, run: Runner) -> Option<Option<String>> {
-    let rows = run(probe, &[]).ok()?;
+fn column_collation(probe: &str, run: Runner) -> Result<Option<Option<String>>> {
+    let rows = match run(probe, &[]) {
+        Ok(rows) => rows,
+        Err(e) if ends_the_statement(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let Some(row) = rows.first() else {
         // No rows: nothing will be compared.
-        return Some(None);
+        return Ok(Some(None));
     };
     let Some(Bson::String(name)) = row.first() else {
-        return None;
+        return Ok(None);
     };
     let name = name
         .strip_prefix('"')
         .and_then(|n| n.strip_suffix('"'))
         .map_or_else(|| name.clone(), |n| n.replace("\"\"", "\""));
-    match name.as_str() {
+    Ok(match name.as_str() {
         "default" | "C" | "POSIX" | "ucs_basic" => Some(None),
-        _ => {
-            crate::collation::resolve(&name).ok()?;
-            Some(Some(name))
-        }
-    }
+        _ => crate::collation::resolve(&name)
+            .is_ok()
+            .then_some(Some(name)),
+    })
 }
 
 fn nondeterministic_collation_exists() -> bool {
