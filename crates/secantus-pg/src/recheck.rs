@@ -68,12 +68,16 @@ impl PgHandler {
         if storage_recheck::rechecks_pending() {
             return Ok((None, true));
         }
+        let arbiter = row_waits::take_arbiter_wait();
+        if arbiter == Some(row_waits::ArbiterWait::Stale) {
+            return Ok((None, true));
+        }
         let target = secantus_storage::last_row_written();
         if let Some(t) = &target {
             handle.release_row(t);
         }
         let waited = self.wait_for_row_holder(target.as_ref(), poll)?;
-        Ok((target, waited))
+        Ok((target.filter(|_| arbiter.is_none()), waited))
     }
 
     /// Put a new transaction under a READ COMMITTED statement that has waited
@@ -149,6 +153,70 @@ impl PgHandler {
             }
         }
         Ok(())
+    }
+
+    /// `ON CONFLICT DO NOTHING` has found `existing` holding the key of the row
+    /// it proposes; `still` says of a newer version whether it holds it too.
+    /// PostgreSQL looks with a dirty snapshot and waits for a transaction that
+    /// has changed the row, since the key may be free when it ends
+    /// (`check_exclusion_or_unique_constraint`). With one snapshot to the end
+    /// of the transaction, the row must also be as that snapshot sees it
+    /// (`ExecCheckTupleVisible`).
+    pub(crate) fn conflicting_row_stays(
+        &self,
+        table: &str,
+        existing: &Document,
+        still: impl Fn(&Document) -> PgWireResult<bool>,
+    ) -> PgWireResult<()> {
+        if !self.storage.in_user_txn() {
+            return Ok(());
+        }
+        // Looked at in this order throughout: a holder that commits in between
+        // is then either still seen or its version is there.
+        let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        if !row_waits::others_hold_rows_of(pid, self.db(), table)
+            && self
+                .storage
+                .unchanged_since_snapshot(self.db(), table)
+                .map_err(|e| Self::storage_err("could not read a row", e))?
+        {
+            return Ok(());
+        }
+        let Some(id) = stored_row_id(existing) else {
+            return Ok(());
+        };
+        let Some(row) = self
+            .storage
+            .row_of_id(self.db(), table, &id)
+            .map_err(|e| Self::storage_err("could not find a row", e))?
+        else {
+            return Ok(());
+        };
+        if !row_waits::holders_in_mode(&row, pid, row_waits::Want::Outcome).is_empty()
+            || self.storage.prepared_changes(&row)
+        {
+            secantus_storage::set_unwritten_conflict(row);
+            row_waits::set_wait_strength(row_waits::Want::Outcome);
+            return Err(Self::serialization_failure());
+        }
+        let stays = match self
+            .storage
+            .row_since_snapshot(&row)
+            .map_err(|e| Self::storage_err("could not read a row", e))?
+        {
+            storage_recheck::RowSince::Same => true,
+            _ if !self.read_committed_now() => false,
+            storage_recheck::RowSince::Gone => false,
+            storage_recheck::RowSince::Changed(now) => still(
+                &decode_doc(&now).map_err(|e| Self::storage_err("could not decode a row", e))?,
+            )?,
+        };
+        if stays {
+            return Ok(());
+        }
+        secantus_storage::forget_unwritten_conflict();
+        row_waits::set_arbiter_wait(Some(row_waits::ArbiterWait::Stale));
+        Err(Self::serialization_failure())
     }
 
     /// `f` with the transaction the session's statements run in: the one
@@ -248,6 +316,7 @@ impl PgHandler {
                 || message != Self::CONCURRENT_UPDATE
                 || raised
                 || !(storage_recheck::rechecks_pending()
+                    || row_waits::arbiter_wait().is_some()
                     || secantus_storage::last_row_written().is_some())
             {
                 return out;
@@ -270,7 +339,9 @@ impl PgHandler {
         poll: &mut dyn FnMut() -> PgWireResult<()>,
         delay: &mut std::time::Duration,
     ) -> PgWireResult<bool> {
-        let (missed, waited) = if storage_recheck::rechecks_pending() {
+        let rechecks = storage_recheck::rechecks_pending();
+        let arbiter = row_waits::take_arbiter_wait().filter(|_| !rechecks);
+        let (missed, waited) = if rechecks || arbiter == Some(row_waits::ArbiterWait::Stale) {
             (None, true)
         } else {
             let target = secantus_storage::last_row_written();
@@ -278,7 +349,7 @@ impl PgHandler {
                 self.with_open_handle(|h| h.release_row(t));
             }
             let waited = self.wait_for_row_holder(target.as_ref(), poll)?;
-            (target, waited)
+            (target.filter(|_| arbiter.is_none()), waited)
         };
         if !waited {
             poll()?;

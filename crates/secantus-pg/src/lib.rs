@@ -34626,6 +34626,24 @@ impl PgHandler {
         rows: Vec<Document>,
         oc: &secantus_pgplan::OnConflict,
     ) -> PgWireResult<(usize, Vec<Document>)> {
+        row_waits::set_arbiter_wait(None);
+        let out = self.insert_or_arbitrate(table, def, rows, oc);
+        if matches!(&out, Err(e) if Self::is_write_conflict(e))
+            && row_waits::arbiter_wait().is_none()
+        {
+            row_waits::set_arbiter_wait(Some(row_waits::ArbiterWait::Row));
+        }
+        out
+    }
+
+    /// [`Self::insert_on_conflict`], which notes a conflict as the arbiter's.
+    fn insert_or_arbitrate(
+        &self,
+        table: &str,
+        def: &TableDef,
+        rows: Vec<Document>,
+        oc: &secantus_pgplan::OnConflict,
+    ) -> PgWireResult<(usize, Vec<Document>)> {
         let mut affected: Vec<Document> = Vec::new();
         let mut written = 0usize;
         // A column target naming a unique INDEX: resolved here, before any
@@ -34649,14 +34667,18 @@ impl PgHandler {
             // A computed predicate's arbiter: the stored row it admits that
             // holds the proposed row's key, found before the insert (RP-236).
             let conflicting = match &computed {
-                Some(ix) => self.computed_unique_holder(table, ix, &row)?,
+                Some(ix) => self
+                    .computed_unique_holder(table, ix, &row)?
+                    .map(|existing| (existing, None)),
                 // `ExecCheckIndexConstraints`: the arbiters are checked
                 // BEFORE anything is written, so a row they find is never
                 // stamped and takes no xid (RP-1718). The speculative
                 // insert below stays the backstop for what this misses.
-                None => self.arbiter_holder(table, def, oc, &row, &index_filter, &expr_arbiter)?,
+                None => self
+                    .arbiter_holder(table, def, oc, &row, &index_filter, &expr_arbiter)?
+                    .map(|(existing, probe)| (existing, Some(probe))),
             };
-            let existing = match conflicting {
+            let (existing, probe) = match conflicting {
                 Some(existing) => existing,
                 None => {
                     self.stamp_inserted(table, def, std::slice::from_mut(&mut row))?;
@@ -34740,7 +34762,9 @@ impl PgHandler {
                         // different constraint: PostgreSQL raises it.
                         return Err(self.write_error(table, def, err, Some(&row)));
                     };
-                    decode_doc(bytes).map_err(|e| Self::storage_err("could not decode a row", e))?
+                    let existing = decode_doc(bytes)
+                        .map_err(|e| Self::storage_err("could not decode a row", e))?;
+                    (existing, Some(probe))
                 }
             };
             let secantus_pgplan::ConflictAction::Update {
@@ -34749,6 +34773,17 @@ impl PgHandler {
                 filter,
             } = &oc.action
             else {
+                self.conflicting_row_stays(table, &existing, |now| match (&probe, &computed) {
+                    (Some(probe), _) => secantus_core::query::matches(
+                        now,
+                        probe,
+                        &secantus_core::vars::Vars::new(),
+                        None,
+                    )
+                    .map_err(|e| Self::storage_err("could not test a row", format!("{e:?}"))),
+                    (None, Some(Some(cu))) => Ok(cu.holds_key_of(now, &row)),
+                    (None, _) => Ok(false),
+                })?;
                 continue; // DO NOTHING: skipped, and not counted.
             };
             // A row this command inserted or updated: PostgreSQL refuses
@@ -34854,7 +34889,8 @@ impl PgHandler {
     /// The stored row an arbiter already holds the proposed row's key in,
     /// looked up before the insert, as `ExecCheckIndexConstraints` does.
     /// Without a target every unique constraint and the primary key arbitrate.
-    /// A key with a NULL in it conflicts with nothing.
+    /// A key with a NULL in it conflicts with nothing. With the row comes the
+    /// filter it was found by.
     fn arbiter_holder(
         &self,
         table: &str,
@@ -34863,7 +34899,7 @@ impl PgHandler {
         row: &Document,
         index_filter: &Option<Option<Document>>,
         expr_arbiter: &Option<(String, Vec<crate::expr_index::ExprIndex>)>,
-    ) -> PgWireResult<Option<Document>> {
+    ) -> PgWireResult<Option<(Document, Document)>> {
         let mut probes: Vec<Document> = Vec::new();
         if let Some((name, indexes)) = expr_arbiter {
             let mut filled = row.clone();
@@ -34905,10 +34941,9 @@ impl PgHandler {
                 .find_matching(self.db(), table, &probe)
                 .map_err(|e| Self::storage_err("could not read", e))?;
             if let Some(bytes) = found.first() {
-                return Ok(Some(
-                    decode_doc(bytes)
-                        .map_err(|e| Self::storage_err("could not decode a row", e))?,
-                ));
+                let holder = decode_doc(bytes)
+                    .map_err(|e| Self::storage_err("could not decode a row", e))?;
+                return Ok(Some((holder, probe)));
             }
         }
         Ok(None)
@@ -50811,7 +50846,12 @@ impl PgHandler {
             return Ok(());
         }
         let filter = ids_filter(ids);
-        let take = || self.storage.lock_matching(self.db(), table, &filter);
+        let take = || {
+            secantus_storage::share_locks::locking_as(
+                secantus_storage::share_locks::LockKind::OnlyLocked,
+                || self.storage.lock_matching(self.db(), table, &filter),
+            )
+        };
         let out = if lock.strength == RowLockStrength::Update {
             secantus_storage::share_locks::with_key_write(take)
         } else {
@@ -76130,6 +76170,12 @@ impl ComputedUnique {
         a.iter()
             .zip(b)
             .all(|(x, y)| compare_values(x, y) == Ordering::Equal)
+    }
+
+    /// Is `held` a row the index admits, under the key of `row`?
+    fn holds_key_of(&self, held: &Document, row: &Document) -> bool {
+        self.admits(held)
+            && matches!((self.key(held), self.key(row)), (Some(a), Some(b)) if Self::same(&a, &b))
     }
 }
 

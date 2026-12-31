@@ -58,6 +58,37 @@ thread_local! {
     static KEY_WRITE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Why a row is rewritten unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LockKind {
+    /// By an UPDATE that left it as it was, which makes a new version of it.
+    #[default]
+    Changed,
+    /// To lock it only (`FOR UPDATE`).
+    OnlyLocked,
+}
+
+thread_local! {
+    static LOCKING: Cell<LockKind> = const { Cell::new(LockKind::Changed) };
+}
+
+/// Run `f` with the rows this thread takes held as `kind`.
+pub fn locking_as<T>(kind: LockKind, f: impl FnOnce() -> T) -> T {
+    struct Reset(LockKind);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOCKING.with(|k| k.set(self.0));
+        }
+    }
+    let _reset = Reset(LOCKING.with(|k| k.replace(kind)));
+    f()
+}
+
+/// What the rows this thread takes now are held as ([`locking_as`]).
+pub(crate) fn locking() -> LockKind {
+    LOCKING.with(Cell::get)
+}
+
 /// Run `f` with this thread's writes taking the KEY-strength lock (they
 /// conflict with `FOR KEY SHARE` too).
 pub fn with_key_write<T>(f: impl FnOnce() -> T) -> T {

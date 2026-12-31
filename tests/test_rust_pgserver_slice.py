@@ -23923,3 +23923,170 @@ def test_pg_tables_and_pg_matviews_are_views_over_pg_class(home: Path) -> None:
         assert rows == [("information_schema", 4), ("pg_catalog", 64)]
         shared = "select tablespace from pg_tables where tablename = 'pg_authid'"
         assert conn.execute(shared).fetchone() == ("pg_global",)
+
+
+_DN = "insert into oc values (1, 1, 1) on conflict do nothing"
+_DN_ID = "insert into oc values (1, 5, 5), (3, 3, 3) on conflict (id) do nothing returning id"
+_DN_U = "insert into oc values (7, 7, 1) on conflict (u) do nothing"
+_DN_SELF = "insert into oc select * from oc on conflict do nothing"
+
+
+@pytest.mark.parametrize(
+    ("hold", "then", "sql", "got", "rows"),
+    [
+        ("update oc set n = 9 where id = 1", "commit", _DN, 0, [(1, 9, 1), (2, 2, 2)]),
+        (
+            "update oc set n = 9 where id = 1",
+            "commit",
+            _DN_ID,
+            [(3,)],
+            [(1, 9, 1), (2, 2, 2), (3, 3, 3)],
+        ),
+        ("update oc set n = 9 where id = 1", "commit", _DN_U, 0, [(1, 9, 1), (2, 2, 2)]),
+        ("update oc set n = 9 where id = 1", "commit", _DN_SELF, 0, [(1, 9, 1), (2, 2, 2)]),
+        ("update oc set n = 9 where id = 1", "rollback", _DN, 0, [(1, 1, 1), (2, 2, 2)]),
+        ("delete from oc where id = 1", "commit", _DN, 1, [(1, 1, 1), (2, 2, 2)]),
+        (
+            "delete from oc where id = 1",
+            "commit",
+            _DN_ID,
+            [(1,), (3,)],
+            [(1, 5, 5), (2, 2, 2), (3, 3, 3)],
+        ),
+        ("delete from oc where id = 1", "commit", _DN_U, 1, [(2, 2, 2), (7, 7, 1)]),
+        ("delete from oc where id = 1", "commit", _DN_SELF, 1, [(1, 1, 1), (2, 2, 2)]),
+        ("delete from oc where id = 1", "rollback", _DN, 0, [(1, 1, 1), (2, 2, 2)]),
+        (
+            "update oc set id = 8, u = 8 where id = 1",
+            "commit",
+            _DN,
+            1,
+            [(1, 1, 1), (2, 2, 2), (8, 1, 8)],
+        ),
+        (
+            "update oc set id = 8, u = 8 where id = 1",
+            "commit",
+            _DN_ID,
+            [(1,), (3,)],
+            [(1, 5, 5), (2, 2, 2), (3, 3, 3), (8, 1, 8)],
+        ),
+        (
+            "update oc set id = 8, u = 8 where id = 1",
+            "commit",
+            _DN_U,
+            1,
+            [(2, 2, 2), (7, 7, 1), (8, 1, 8)],
+        ),
+        (
+            "update oc set id = 8, u = 8 where id = 1",
+            "commit",
+            _DN_SELF,
+            1,
+            [(1, 1, 1), (2, 2, 2), (8, 1, 8)],
+        ),
+        ("update oc set id = 8, u = 8 where id = 1", "rollback", _DN, 0, [(1, 1, 1), (2, 2, 2)]),
+    ],
+)
+def test_on_conflict_do_nothing_waits_for_a_change_of_the_row(
+    home: Path, hold: str, then: str, sql: str, got: object, rows: list[tuple[int, int, int]]
+) -> None:
+    """PostgreSQL waits for a transaction that has changed the row holding the
+    key, since the key may be free once it ends. The server skipped the row at
+    once, and where the other session then deleted it neither row was left.
+    The answers are PostgreSQL 16's."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table oc (id int primary key, n int, u int unique)")
+        a.execute("insert into oc values (1, 1, 1), (2, 2, 2)")
+        assert _while_held(a, b, [hold], sql, then) == got
+        assert b.execute("select * from oc order by id").fetchall() == rows
+
+
+@pytest.mark.parametrize("lock", ["for update", "for no key update", "for share", "for key share"])
+def test_on_conflict_do_nothing_does_not_wait_for_a_lock(home: Path, lock: str) -> None:
+    """A row that is only locked stays, however its locker ends."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table oc (id int primary key, n int, u int unique)")
+        a.execute("insert into oc values (1, 1, 1)")
+        a.execute("set lock_timeout = '3s'")
+        b.execute("begin")
+        b.execute(f"select * from oc where id = 1 {lock}")
+        assert a.execute(_DN).rowcount == 0
+        # Changed as well, it is in doubt; changed back by a ROLLBACK TO, not.
+        b.execute("savepoint s")
+        b.execute("update oc set n = 2 where id = 1")
+        b.execute("rollback to s")
+        assert a.execute(_DN).rowcount == 0
+        b.execute("update oc set n = 2 where id = 1")
+        a.execute("set lock_timeout = '200ms'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            a.execute(_DN)
+        b.execute("commit")
+
+
+@pytest.mark.parametrize("level", ["repeatable read", "serializable"])
+@pytest.mark.parametrize(
+    ("then", "got"), [("commit", "40001"), ("rollback", 0)], ids=["commit", "rollback"]
+)
+def test_on_conflict_do_nothing_in_one_snapshot(
+    home: Path, level: str, then: str, got: object
+) -> None:
+    """The row it would skip for must be as the snapshot sees it."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table oc (id int primary key, n int, u int unique)")
+        a.execute("insert into oc values (1, 1, 1), (2, 2, 2)")
+        a.execute(f"begin isolation level {level}")
+        a.execute("select count(*) from oc")
+        assert _while_held(a, b, ["update oc set n = 9 where id = 1"], _DN, then) == got
+        a.execute("rollback")
+        # Changed and committed before the INSERT, there is nothing to wait for.
+        a.execute(f"begin isolation level {level}")
+        a.execute("select count(*) from oc")
+        b.execute("update oc set n = 10 where id = 1")
+        assert _answer(a, _DN) == "40001"
+        a.execute("rollback")
+
+
+def test_on_conflict_do_nothing_waits_for_a_prepared_transaction(home: Path) -> None:
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table oc (id int primary key, n int, u int unique)")
+        a.execute("insert into oc values (1, 1, 1)")
+        b.execute("begin")
+        b.execute("delete from oc")
+        b.execute("prepare transaction 'oc'")
+        out: list[object] = []
+        t = threading.Thread(target=lambda: out.append(_answer(a, _DN)))
+        t.start()
+        t.join(0.4)
+        assert t.is_alive()
+        b.execute("commit prepared 'oc'")
+        t.join(20)
+        assert out == [1]
+        assert b.execute("select * from oc").fetchall() == [(1, 1, 1)]
+
+
+def test_on_conflict_do_nothing_deadlock(home: Path) -> None:
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table oc (id int primary key, n int, u int unique)")
+        a.execute("insert into oc values (1, 1, 1), (2, 2, 2)")
+        a.execute("begin")
+        b.execute("begin")
+        a.execute("delete from oc where id = 2")
+        b.execute("delete from oc where id = 1")
+        out: list[object] = []
+
+        def insert() -> None:
+            out.append(_answer(a, _DN))
+            a.execute("rollback")
+
+        t = threading.Thread(target=insert)
+        t.start()
+        t.join(0.4)
+        out.append(_answer(b, "insert into oc values (2, 2, 2) on conflict do nothing"))
+        b.execute("rollback")
+        t.join(20)
+        assert sorted(out, key=str) == [0, "40P01"]
