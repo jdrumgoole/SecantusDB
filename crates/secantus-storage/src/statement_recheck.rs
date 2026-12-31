@@ -397,6 +397,15 @@ impl Drop for InnerStatement {
     }
 }
 
+/// See [`Storage::row_since_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowSince {
+    Same,
+    /// The document it holds now.
+    Changed(Vec<u8>),
+    Gone,
+}
+
 /// The documents of `(db, coll)` as one session sees them, by RecordId;
 /// none when it sees no such table.
 struct RowsOf<'a> {
@@ -733,6 +742,55 @@ impl Storage {
     ) -> Option<T> {
         // SAFETY: see `active_handle`.
         Self::active_handle().map(|hp| f(unsafe { &mut *hp }))
+    }
+
+    /// Has a transaction parked by `PREPARE TRANSACTION` changed `row`
+    /// ([`Held::changes`])?
+    pub fn prepared_changes(&self, row: &WrittenRow) -> bool {
+        self.prepared_xacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|h| {
+                h.held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .changes(row)
+            })
+    }
+
+    /// Is every row of `(db, coll)` as the running transaction sees it, as
+    /// far as commits and prepared transactions go?
+    pub fn unchanged_since_snapshot(&self, db: &str, coll: &str) -> Result<bool> {
+        Ok(self
+            .prepared_xacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+            && !Self::behind_commits(&*self.op_session()?, db, coll))
+    }
+
+    /// What others have made of `row` since the running transaction's snapshot,
+    /// in which it is there; a row the transaction holds itself is as it was.
+    pub fn row_since_snapshot(&self, row: &WrittenRow) -> Result<RowSince> {
+        let (db, coll, rid) = row;
+        let session = self.op_session()?;
+        let own = active_held_rows().is_some_and(|h| {
+            h.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rows
+                .contains(row)
+        });
+        if own || !Self::behind_commits(&session, db, coll) {
+            return Ok(RowSince::Same);
+        }
+        let seen = row_at(&session, db, coll, *rid)?;
+        let now = row_at(&*self.pooled_session()?, db, coll, *rid)?;
+        Ok(match now {
+            None => RowSince::Gone,
+            now if now == seen => RowSince::Same,
+            Some(now) => RowSince::Changed(now),
+        })
     }
 
     /// A write of the row `id` that does not look for it (a shared lock): a

@@ -58,6 +58,17 @@ pub fn wrote_collection(pid: i32, pred: impl Fn(&str, &str) -> bool) -> bool {
     })
 }
 
+/// Does an open transaction of a session other than `pid` hold a row of
+/// `(db, coll)`?
+pub fn others_hold_rows_of(pid: i32, db: &str, coll: &str) -> bool {
+    let map = holders().lock().unwrap_or_else(|e| e.into_inner());
+    map.iter().filter(|(p, _)| **p != pid).any(|(_, h)| {
+        let h = h.lock().unwrap_or_else(|e| e.into_inner());
+        h.collections.iter().any(|(d, c)| d == db && c == coll)
+            || h.moving.iter().any(|(d, c, _)| d == db && c == coll)
+    })
+}
+
 /// Take `row` for the transaction whose rows are `me`, unless another
 /// session's open transaction holds it
 /// ([`secantus_storage::RowClaim`]).
@@ -97,24 +108,70 @@ pub fn forget(pid: i32) {
 /// once (`take_wait_strength`). A plain write's wait is FOR NO KEY UPDATE.
 type Strength = secantus_pgplan::RowLockStrength;
 
-thread_local! {
-    static WAIT_STRENGTH: std::cell::Cell<Option<Strength>> = const { std::cell::Cell::new(None) };
+/// What a session wants of a row another transaction holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// To lock it.
+    Lock(Strength),
+    /// To know whether it stays: `ON CONFLICT DO NOTHING` waits for a
+    /// transaction that has changed the row and not for one that has only
+    /// locked it, as `check_exclusion_or_unique_constraint` does for the xid
+    /// a dirty snapshot (`HeapTupleSatisfiesDirty`) reports.
+    Outcome,
 }
 
-/// The next row wait of this thread is for a lock of `s`.
-pub fn set_wait_strength(s: Strength) {
-    WAIT_STRENGTH.with(|w| w.set(Some(s)));
+impl From<Strength> for Want {
+    fn from(s: Strength) -> Self {
+        Want::Lock(s)
+    }
+}
+
+/// A conflict an `ON CONFLICT` arbiter met: the statement chose no row of its
+/// own, so its reads show none in a newer version when it is run again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArbiterWait {
+    /// With a row another transaction may hold.
+    Row,
+    /// With one changed since the statement's snapshot: nothing to wait for.
+    Stale,
+}
+
+thread_local! {
+    static WAIT_STRENGTH: std::cell::Cell<Option<Want>> = const { std::cell::Cell::new(None) };
+    static ARBITER: std::cell::Cell<Option<ArbiterWait>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set or clear what [`take_arbiter_wait`] answers.
+pub fn set_arbiter_wait(w: Option<ArbiterWait>) {
+    ARBITER.with(|a| a.set(w));
+}
+
+pub fn arbiter_wait() -> Option<ArbiterWait> {
+    ARBITER.with(std::cell::Cell::get)
+}
+
+/// Was the conflict about to be waited for an `ON CONFLICT` arbiter's?
+pub fn take_arbiter_wait() -> Option<ArbiterWait> {
+    ARBITER.with(std::cell::Cell::take)
+}
+
+/// The next row wait of this thread is for `want`.
+pub fn set_wait_strength(want: impl Into<Want>) {
+    let want = want.into();
+    WAIT_STRENGTH.with(|w| w.set(Some(want)));
 }
 
 /// The strength the current row wait is for (see `set_wait_strength`).
-pub fn wait_strength() -> Strength {
-    WAIT_STRENGTH.with(std::cell::Cell::get).unwrap_or(
-        if secantus_storage::share_locks::key_write_now() {
-            Strength::Update
-        } else {
-            Strength::NoKeyUpdate
-        },
-    )
+pub fn wait_strength() -> Want {
+    WAIT_STRENGTH
+        .with(std::cell::Cell::get)
+        .unwrap_or(Want::Lock(
+            if secantus_storage::share_locks::key_write_now() {
+                Strength::Update
+            } else {
+                Strength::NoKeyUpdate
+            },
+        ))
 }
 
 /// The row wait is over.
@@ -127,8 +184,11 @@ pub fn clear_wait_strength() {
 /// conflicts only with UPDATE; SHARE with NO KEY UPDATE and UPDATE; NO KEY
 /// UPDATE with SHARE and up; UPDATE with everything. A written row is held
 /// FOR NO KEY UPDATE, or FOR UPDATE when the write was a key-strength one.
-fn conflicts(h: &secantus_storage::Held, row: &WrittenRow, want: Strength) -> bool {
+fn conflicts(h: &secantus_storage::Held, row: &WrittenRow, want: Want) -> bool {
     use secantus_storage::share_locks::ShareMode;
+    let Want::Lock(want) = want else {
+        return h.changes(row);
+    };
     let shared = h.shared.get(row).copied();
     // A row of a transaction moving onto a new WiredTiger transaction is
     // held throughout the move, whatever the mode.
@@ -144,8 +204,9 @@ fn conflicts(h: &secantus_storage::Held, row: &WrittenRow, want: Strength) -> bo
 }
 
 /// The sessions other than `pid` whose open transaction holds `row` in a
-/// mode a lock of `want` conflicts with.
-pub fn holders_in_mode(row: &WrittenRow, pid: i32, want: Strength) -> Vec<i32> {
+/// mode that `want` waits for.
+pub fn holders_in_mode(row: &WrittenRow, pid: i32, want: impl Into<Want>) -> Vec<i32> {
+    let want = want.into();
     let map = holders().lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<i32> = map
         .iter()

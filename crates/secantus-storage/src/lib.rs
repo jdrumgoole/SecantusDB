@@ -69,6 +69,7 @@ pub mod pitr_archive;
 pub mod repair;
 pub mod replay;
 pub mod share_locks;
+use share_locks::LockKind;
 pub mod spill;
 
 mod adopt;
@@ -428,7 +429,7 @@ pub struct UserTransactionHandle {
     lock_only: bool,
     /// The rows those locks are on, so a move onto a new transaction takes
     /// them again (`rebase_user_transaction_keeping`).
-    locked: Vec<WrittenRow>,
+    locked: Vec<LockedRow>,
     /// A move of a RUNNING statement's transaction failed part-way
     /// ([`Storage::rebase_active_transaction_to`]): the work before it is
     /// gone, so the transaction can only fail. Its statement carries on
@@ -631,8 +632,11 @@ fn harvest_minted(handle: &mut UserTransactionHandle) {
     });
 }
 
+/// A row locked by rewriting it unchanged, and what for.
+type LockedRow = (WrittenRow, LockKind);
+
 /// Add the rows a statement locked by rewriting them unchanged to `handle`'s.
-fn harvest_locked(handle: &mut UserTransactionHandle, rows: Vec<WrittenRow>) {
+fn harvest_locked(handle: &mut UserTransactionHandle, rows: Vec<LockedRow>) {
     for row in rows {
         if !handle.locked.contains(&row) {
             handle.locked.push(row);
@@ -6679,7 +6683,7 @@ thread_local! {
     static LOCKED_ONLY: Cell<bool> = const { Cell::new(false) };
     /// The rows `lock_matching` locked in the current user-transaction
     /// statement; harvested onto the handle (`locked`).
-    static LOCKED_ROWS: RefCell<Vec<WrittenRow>> = const { RefCell::new(Vec::new()) };
+    static LOCKED_ROWS: RefCell<Vec<LockedRow>> = const { RefCell::new(Vec::new()) };
     /// The document row this thread last wrote (or tried to): the row a
     /// write conflict surfacing from that write collided on.
     static LAST_ROW: RefCell<Option<WrittenRow>> = const { RefCell::new(None) };
@@ -6717,6 +6721,11 @@ pub struct Held {
     /// The rows of `rows` it took with the KEY-strength lock (a DELETE, a
     /// `FOR UPDATE`): the ones a `FOR KEY SHARE` must wait for.
     pub key_rows: HashSet<WrittenRow>,
+    /// The rows of `rows` it has locked (`FOR UPDATE`) and not changed, for
+    /// [`Held::changes`]. Not emptied by [`Held::clear`]: it says how a row
+    /// of `rows` or `moving` is held, and is brought up to date as each is
+    /// taken.
+    only_locked: HashSet<WrittenRow>,
     /// The rows it holds a SHARED lock on (`FOR SHARE` / `FOR KEY SHARE`;
     /// see [`share_locks`]), with the strongest mode taken.
     pub shared: HashMap<WrittenRow, share_locks::ShareMode>,
@@ -7219,6 +7228,13 @@ impl Held {
         // What runs at the transaction's end has the old one.
         self.leaving = Default::default();
         self.compared = new_table::Compared::default();
+    }
+
+    /// Has the transaction changed `row`: written, deleted or, by an UPDATE
+    /// that left it as it was, rewritten it? A row it has only locked is not
+    /// in doubt: whether it commits or not, it stays.
+    pub fn changes(&self, row: &WrittenRow) -> bool {
+        (self.rows.contains(row) || self.moving.contains(row)) && !self.only_locked.contains(row)
     }
 
     /// This set's identity in the shared-lock table.
@@ -7893,7 +7909,12 @@ fn note_row(db: &str, coll: &str, recordid: &RecordId) -> Result<()> {
                     held.collections.push((db.to_string(), base.to_string()));
                 }
                 if claimed {
-                    held.rows.insert(row.clone());
+                    let new = held.rows.insert(row.clone());
+                    if share_locks::locking() == LockKind::Changed {
+                        held.only_locked.remove(&row);
+                    } else if new {
+                        held.only_locked.insert(row.clone());
+                    }
                 }
                 if claimed && share_locks::key_write() {
                     held.key_rows.insert(row.clone());
@@ -7988,6 +8009,13 @@ thread_local! {
 /// go on once the row's holder has ended.
 pub fn unwritten_conflict() -> Option<WrittenRow> {
     UNWRITTEN.with(|u| u.borrow().clone())
+}
+
+/// Turn this thread away from `row`, which another transaction holds, before
+/// anything is written: [`unwritten_conflict`] and [`last_row_written`] name it.
+pub fn set_unwritten_conflict(row: WrittenRow) {
+    UNWRITTEN.with(|u| *u.borrow_mut() = Some(row.clone()));
+    set_last_row(row);
 }
 
 /// See [`unwritten_conflict`].
@@ -14772,7 +14800,7 @@ impl Storage {
             }
         }
         let _lock_harvest = LockHarvest(hp, LOCKED_ONLY.with(|l| l.replace(false)));
-        struct LockedHarvest(*mut UserTransactionHandle, Vec<WrittenRow>);
+        struct LockedHarvest(*mut UserTransactionHandle, Vec<LockedRow>);
         impl Drop for LockedHarvest {
             fn drop(&mut self) {
                 let mine = LOCKED_ROWS.with(|l| l.replace(std::mem::take(&mut self.1)));
@@ -15404,8 +15432,10 @@ impl Storage {
                     for op in &ops {
                         replay::apply_entry_strict(self, op)?;
                     }
-                    for (db, coll, recordid) in &relock {
-                        self.relock_row(db, coll, &RecordId::Long(*recordid))?;
+                    for ((db, coll, recordid), kind) in &relock {
+                        share_locks::locking_as(*kind, || {
+                            self.relock_row(db, coll, &RecordId::Long(*recordid))
+                        })?;
                     }
                     Ok(())
                 })
@@ -25054,8 +25084,10 @@ impl Storage {
         let value = cur.get_value_u()?;
         LOCKED_ONLY.with(|l| l.set(true));
         LOCKED_ROWS.with(|l| {
-            l.borrow_mut()
-                .push((db.to_string(), coll.to_string(), row_key(recordid)))
+            l.borrow_mut().push((
+                (db.to_string(), coll.to_string(), row_key(recordid)),
+                share_locks::locking(),
+            ))
         });
         note_row(db, coll, recordid)?;
         cur.set_key_ssq(db, coll, recordid);
@@ -25105,8 +25137,10 @@ impl Storage {
         }
         for (recordid, blob) in &rows {
             LOCKED_ROWS.with(|l| {
-                l.borrow_mut()
-                    .push((db.to_string(), coll.to_string(), row_key(recordid)))
+                l.borrow_mut().push((
+                    (db.to_string(), coll.to_string(), row_key(recordid)),
+                    share_locks::locking(),
+                ))
             });
             note_row(db, coll, recordid)?;
             cur.set_key_ssq(db, coll, recordid);
