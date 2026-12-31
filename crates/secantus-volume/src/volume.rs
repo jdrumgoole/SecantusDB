@@ -38,8 +38,8 @@ pub(crate) fn index_key(volume: &str, seq: u64) -> String {
     format!("{volume}/idx/{:016x}", u64::MAX - seq)
 }
 /// Where the first segment is noted from which every moment is still kept.
-pub(crate) fn floor_key(volume: &str) -> String {
-    format!("{volume}/floor")
+pub(crate) fn floor_key(volume: &str, n: u64) -> String {
+    format!("{volume}/kept/{n:016x}")
 }
 pub(crate) fn key_number(key: &str) -> Result<u64> {
     key.rsplit('/')
@@ -109,6 +109,12 @@ pub fn branch(store: &dyn ObjectStore, parent: &str, at: Option<u64>, child: &st
     let note = format!("{parent}/branch/{at:016x}-{child}");
     store.put(&note, b"")?;
     let kept = floor(store, parent)?;
+    // Nor is it if the parent has been deleted since: what says that it keeps
+    // nothing goes after the parent itself.
+    if let Err(gone) = meta(store, parent) {
+        store.delete(&note)?;
+        return Err(gone);
+    }
     if at < kept {
         store.delete(&note)?;
         return Err(Error::NotFound(format!(
@@ -149,13 +155,27 @@ pub(crate) fn meta(store: &dyn ObjectStore, volume: &str) -> Result<Meta> {
 
 /// The first segment from which `volume` keeps every moment.
 pub(crate) fn floor(store: &dyn ObjectStore, volume: &str) -> Result<u64> {
-    let key = floor_key(volume);
-    match store.get(&key)? {
-        None => Ok(0),
-        Some(bytes) => String::from_utf8_lossy(&bytes)
-            .parse()
-            .map_err(|_| Error::Corrupt(format!("{key} is not a number"))),
+    let floors = floors(store, volume)?;
+    Ok(floors.iter().map(|(n, _)| *n).max().unwrap_or(0))
+}
+
+/// Everybody who ever cleaned the volume says for himself what he keeps, and
+/// the last of it counts: one who is slower than another cannot take back what
+/// that one said.
+pub(crate) fn floors(store: &dyn ObjectStore, volume: &str) -> Result<Vec<(u64, String)>> {
+    let not = |key: &str| Error::Corrupt(format!("{key} is not a number"));
+    let mut out = Vec::new();
+    for key in store.list(&format!("{volume}/kept/"), None, 1000)? {
+        let n = key.rsplit('/').next().unwrap_or_default();
+        out.push((u64::from_str_radix(n, 16).map_err(|_| not(&key))?, key));
     }
+    // As it was said when there was one for all.
+    let key = format!("{volume}/floor");
+    if let Some(n) = store.get(&key)? {
+        let n = String::from_utf8_lossy(&n).parse();
+        out.push((n.map_err(|_| not(&key))?, key));
+    }
+    Ok(out)
 }
 
 /// The branches made of `volume`: the segment each was made at, and its name.

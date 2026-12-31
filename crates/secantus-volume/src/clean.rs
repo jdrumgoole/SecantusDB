@@ -14,7 +14,7 @@ use crate::index::{decode_leaf, Loc, State};
 use crate::segment::{header, Op, Place, HEADER};
 use crate::store::{ObjectStore, KEYS_AT_ONCE};
 use crate::volume::{
-    branches, floor, floor_key, index_key, key_number, meta, meta_key, segment_key, Volume,
+    branches, floor, floor_key, floors, index_key, key_number, meta, meta_key, segment_key, Volume,
     SEGMENT_FULL,
 };
 
@@ -134,14 +134,36 @@ pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<Cl
     let segments = format!("{volume}/seg/");
     let last = segment_key(volume, keep_from.unwrap_or(base));
     let more = !store.list(&segments, Some(&last), 1)?.is_empty();
-    let kept = floor(store, volume)?;
+    let said = floors(store, volume)?;
+    let kept = said.iter().map(|(n, _)| *n).max().unwrap_or(0);
     let Some(keep_from) = keep_from.filter(|n| *n > kept) else {
         return Ok(Cleaned { removed: 0, more });
     };
     // First say that earlier moments are going, then look who still needs
     // one. A branch being made does it the other way round, so one of the
     // two sees the other.
-    store.put(&floor_key(volume), keep_from.to_string().as_bytes())?;
+    store.put(&floor_key(volume, keep_from), b"")?;
+    for (_, key) in said {
+        store.delete(&key)?;
+    }
+    match give_back(store, volume, base, keep_from, indexes) {
+        Ok(removed) => Ok(Cleaned { removed, more }),
+        // Another who cleans it has gone further meanwhile.
+        Err(_) if floor(store, volume)? > keep_from => Ok(Cleaned { removed: 0, more }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove what is before `keep_from` and nobody needs. Returns how many objects
+/// went.
+fn give_back(
+    store: &dyn ObjectStore,
+    volume: &str,
+    base: u64,
+    keep_from: u64,
+    indexes: Vec<u64>,
+) -> Result<u64> {
+    let segments = format!("{volume}/seg/");
     let mut needs = Needs::default();
     needs.index(store, volume, keep_from)?;
     for (at, _) in branches(store, volume)? {
@@ -169,21 +191,26 @@ pub fn clean(store: &dyn ObjectStore, volume: &str, before_ms: u64) -> Result<Cl
             gone.push(index_key(volume, n));
         }
     }
-    Ok(Cleaned {
-        removed: store.remove(&gone)?,
-        more,
-    })
+    store.remove(&gone)
 }
 
 /// Remove a volume that nobody has open and that has no branches. If it is
 /// interrupted, call it again.
 pub fn delete(store: &dyn ObjectStore, volume: &str) -> Result<()> {
-    let meta = meta(store, volume)?;
+    let nothing = floor_key(volume, u64::MAX);
+    let meta = match meta(store, volume) {
+        Err(Error::NotFound(why)) => {
+            // This may be all an earlier call left.
+            store.delete(&nothing)?;
+            return Err(Error::NotFound(why));
+        }
+        meta => meta?,
+    };
     // Say that nothing is kept and then look for branches, as `clean` does.
-    let kept = floor(store, volume)?;
-    store.put(&floor_key(volume), u64::MAX.to_string().as_bytes())?;
+    let said = floors(store, volume)?;
+    store.put(&nothing, b"")?;
     if let Some((_, child)) = branches(store, volume)?.first() {
-        store.put(&floor_key(volume), kept.to_string().as_bytes())?;
+        store.delete(&nothing)?;
         return Err(Error::Store(format!(
             "volume {volume} has a branch, {child}, which needs it"
         )));
@@ -191,13 +218,17 @@ pub fn delete(store: &dyn ObjectStore, volume: &str) -> Result<()> {
     for kind in ["seg", "idx"] {
         store.clear(&format!("{volume}/{kind}/"))?;
     }
-    store.delete(&floor_key(volume))?;
+    for (_, key) in said.into_iter().filter(|(_, key)| *key != nothing) {
+        store.delete(&key)?;
+    }
     // The parent's note goes before the last trace of the volume does, so
     // that no interruption leaves a note about nothing.
     if let Some((parent, at)) = meta.parent {
         store.delete(&format!("{parent}/branch/{at:016x}-{volume}"))?;
     }
-    store.delete(&meta_key(volume))
+    store.delete(&meta_key(volume))?;
+    // And last this: a branch being made that missed it finds no volume.
+    store.delete(&nothing)
 }
 
 impl Volume {
