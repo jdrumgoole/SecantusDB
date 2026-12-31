@@ -764,6 +764,12 @@ pub(crate) fn filter(filter: &Document) {
     found.count();
 }
 
+/// Whether a collection's options are neither a view's nor a time-series
+/// collection's, so that a pipeline over it runs as it is written.
+pub(crate) fn is_plain(options: &Document) -> bool {
+    !options.contains_key("viewOn") && crate::ts_buckets::Layout::of(options).is_none()
+}
+
 /// A pipeline over `db.coll` was parsed: that of an `aggregate`, or of what
 /// another read of a view becomes.
 pub(crate) fn aggregation(
@@ -774,8 +780,9 @@ pub(crate) fn aggregation(
 ) {
     let mut found = Mentions::default();
     let source = storage.zip(coll).filter(|(storage, coll)| {
-        crate::views::is_view(*storage, db, coll)
-            || crate::ts_store::layout_of(*storage, db, coll).is_some()
+        storage
+            .get_collection_options(db, coll)
+            .is_ok_and(|options| !is_plain(&options))
     });
     let resolved = source.and_then(|(storage, coll)| {
         crate::aggregate::resolve_view(storage, db, coll, pipeline.to_vec()).ok()

@@ -462,12 +462,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .rev()
         .skip(1)
         .any(|s| matches!(stage_name(s), "$out" | "$merge"));
-    if !explained && !misplaced && nested_stage_problem(&pipeline).is_none() {
-        if let Ok(written) = doc.get_array("pipeline") {
-            let storage = ctx.storage().ok();
-            crate::operator_counters::aggregation(storage, &ctx.db_name, coll.as_deref(), written);
-        }
-    }
+    let counted = !explained && !misplaced && nested_stage_problem(&pipeline).is_none();
     let mut pipeline = pipeline;
     argtypes::normalise_pipeline_sorts(&mut pipeline);
     // Every `$sort` has parsed: one a later `$sort` overrides goes, as
@@ -480,12 +475,20 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     // A time-series `$group` on the meta field that only counts sums each
     // bucket's `control.count` on mongod (RM-719).
+    let mut plain = true;
     if let (Ok(storage), Some(c)) = (ctx.storage(), coll.as_deref()) {
         crate::agg_stream::count_bucket_controls(storage, &ctx.db_name, c, &mut pipeline);
         let options = storage.get_collection_options(&ctx.db_name, c).ok();
+        plain = options
+            .as_ref()
+            .is_none_or(crate::operator_counters::is_plain);
         if let Some(fields) = options.and_then(|o| crate::timeseries::Fields::of(&o)) {
             crate::explain::ts_engine::absorb_sort(&mut pipeline, &fields);
         }
+    }
+    if let (true, Ok(written)) = (counted, doc.get_array("pipeline")) {
+        let storage = ctx.storage().ok().filter(|_| !plain);
+        crate::operator_counters::aggregation(storage, &ctx.db_name, coll.as_deref(), written);
     }
     // A `$geoNear` over a time-series collection must name its `key`:
     // mongod refuses it while it optimizes, 5892921 (RM-1045).
