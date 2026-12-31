@@ -8736,13 +8736,7 @@ impl PgHandler {
             return None;
         }
         let counted: std::cell::OnceCell<Option<usize>> = std::cell::OnceCell::new();
-        let count = || {
-            *counted.get_or_init(|| {
-                self.storage
-                    .count_matching(self.db(), table, &Document::new(), None)
-                    .ok()
-            })
-        };
+        let count = || *counted.get_or_init(|| self.storage.rows_held(self.db(), table).ok());
         let pt = self.planner_table_lazy(table, &count)?;
         let never = HashMap::new();
         let stats = pt.analyzed.as_ref().unwrap_or(&never);

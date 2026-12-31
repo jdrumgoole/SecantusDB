@@ -275,6 +275,20 @@ impl PgHandler {
         levels
     }
 
+    /// The index the storage reads the rows of `table` under `filter` by,
+    /// when it is one: also that of a conjunct (`id = 1 AND n <> 2`), which
+    /// the plan it explains does not look into.
+    fn index_read(&self, table: &str, filter: &bson::Document) -> Option<String> {
+        if let Ok(secantus_storage::ExplainPlan::IxScan { index_name, .. }) =
+            self.storage.explain_plan(self.db(), table, filter)
+        {
+            return Some(index_name);
+        }
+        let conjuncts = filter.get_array("$and").ok()?;
+        let mut parts = conjuncts.iter().filter_map(bson::Bson::as_document);
+        parts.find_map(|part| self.index_read(table, part))
+    }
+
     /// A query's scan of `table` under `filter` returned `rows`: a
     /// sequential scan, which reads every visible tuple, or an index scan,
     /// which returns the entries the index bounds give -- whichever the
@@ -283,8 +297,8 @@ impl PgHandler {
         if !self.tracking() || table.starts_with("__") || !self.has_heap(table) {
             return;
         }
-        match self.storage.explain_plan(self.db(), table, filter) {
-            Ok(secantus_storage::ExplainPlan::IxScan { index_name, .. }) => {
+        match self.index_read(table, filter) {
+            Some(index_name) => {
                 let oid = self.stat_index_oid(table, &index_name);
                 let ctids: Vec<i64> = rows.iter().filter_map(|b| raw_ctid(b)).collect();
                 self.stat_index_scan(table, oid, &ctids);
@@ -329,12 +343,9 @@ impl PgHandler {
             return None;
         }
         let rel = self.relation_oid(table).unwrap_or(0);
-        let index = match self.storage.explain_plan(self.db(), table, filter) {
-            Ok(secantus_storage::ExplainPlan::IxScan { index_name, .. }) => {
-                Some(self.stat_index_oid(table, &index_name))
-            }
-            _ => None,
-        };
+        let index = self
+            .index_read(table, filter)
+            .map(|name| self.stat_index_oid(table, &name));
         let total = if index.is_some() {
             Some(0)
         } else if whole && filter.is_empty() {
@@ -368,7 +379,7 @@ impl PgHandler {
         if !self.tracking() || table.starts_with("__") || !self.has_heap(table) {
             return;
         }
-        if self.collection_scan(table, filter) {
+        if self.index_read(table, filter).is_none() && self.collection_scan(table, filter) {
             let total = self
                 .storage
                 .count_matching(self.db(), table, &bson::Document::new(), None)

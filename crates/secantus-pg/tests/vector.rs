@@ -617,10 +617,12 @@ fn an_index_built_under_an_older_snapshot_holds_every_row() {
             for c in [&c, &other] {
                 assert!(agrees(c, what, &ix).await, "{what}");
             }
-            other
-                .batch_execute("update t set v = v + '[0.125,0]' where id % 2 = 0; vacuum t")
-                .await
-                .expect("changes");
+            for sql in [
+                "update t set v = v + '[0.125,0]' where id % 2 = 0",
+                "vacuum t",
+            ] {
+                other.batch_execute(sql).await.expect(sql);
+            }
             assert!(agrees(&c, what, &ix).await, "{what}");
             for again in ["reindex table t", "reindex index tv"] {
                 behind(&c, &other, Some(&ix)).await;
@@ -665,10 +667,9 @@ fn an_index_answers_as_its_table_after_every_rewrite() {
             c.batch_execute(ddl).await.expect(ddl);
             other.batch_execute(fill).await.expect(fill);
             assert!(agrees(&other, ddl, &PLAIN).await, "{ddl}");
-            other
-                .batch_execute("update t set v = '[1,3]' where id = 310; vacuum t")
-                .await
-                .expect("vacuum");
+            for sql in ["update t set v = '[1,3]' where id = 310", "vacuum t"] {
+                other.batch_execute(sql).await.expect(sql);
+            }
             assert!(agrees(&c, ddl, &PLAIN).await, "{ddl}");
             if ddl.starts_with("vacuum") {
                 continue;

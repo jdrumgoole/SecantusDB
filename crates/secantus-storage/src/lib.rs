@@ -19233,6 +19233,16 @@ impl Storage {
         Ok(self.sizes.get(db, coll))
     }
 
+    /// How many rows a planner takes `(db, coll)` to hold: what is kept of
+    /// its size, so that planning a statement reads no row. Counted only
+    /// where this transaction sees rows the table does not hold.
+    pub fn rows_held(&self, db: &str, coll: &str) -> Result<usize> {
+        if overlay_for(db, coll).is_some() {
+            return self.count_matching(db, coll, &Document::new(), None);
+        }
+        Ok(self.collection_sizes(db, coll)?.records.max(0) as usize)
+    }
+
     /// The `local.oplog.rs` view's entry count and their summed BSON bytes:
     /// its entries live in the oplog tables, not the document tables a
     /// collection's sizes are read from (RM-419: the oplog's size read 0).
