@@ -33,3 +33,8 @@ changes.
   does.
 - A volume whose parent ends before the moment it branched at is refused by name
   instead of opened on less than it began with.
+- Two servers that clean up old moments of one database at the same time, as while
+  one replaces the other, no longer fail over each other, and a moment one of them
+  gave up is not offered for a branch again.
+- A branch made while its parent is deleted is refused. It could be made and then
+  not be opened.

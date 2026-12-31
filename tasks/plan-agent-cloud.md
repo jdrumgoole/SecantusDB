@@ -251,7 +251,14 @@ only if it has all before it that the store has not.
 3. creates `log/<place+1>`, conditionally. If somebody has, it begins anew.
 
 It does nothing to the log or the store before step 3, so all that ever did
-something are one chain, each with a majority that refuses those before it.
+something are one chain, each with a majority that refuses those before it. The
+objects of `log/` stay for ever, one small one for each start: a place that was
+free again would be taken by one that looked before it was used. Each also says
+its own *round*, and the next takes a higher one whichever keepers it has.
+
+A keeper is known by its identity and never by its address. When a link finds
+another behind an address than before, or one that another link had, what was known
+of either is given up: two keepers that change places are not three that agree.
 
 **Other keepers** (a disk was lost; five instead of three): with `M` of the
 old ones, after step 3, everything goes to the store; then it creates
@@ -271,6 +278,13 @@ opened for the first time by this gateway is started at `M` too when it has
 nothing, so a segment nobody acknowledged, on a keeper that was away, cannot
 appear after somebody has read the database without it.
 
+The store may be further than any keeper says: the gateway before this one may have
+written a volume's first segment there itself, and its request may arrive late.
+Whoever looks the end up again and finds it further on goes on from there. And
+before a writer is told that a segment is in the store already, or that its first
+one is, a majority has to answer once more at the gateway's ballot (`confirm`): the
+store alone does not say that no other gateway has taken over.
+
 **Upload.** Per volume, in order, one object at a time, committed segments only:
 after `--log-upload-seconds` (default 2), or 8 MB, or at once when somebody
 needs it. One segment is `seg/<n>` as before; several are
@@ -281,7 +295,8 @@ they hold is the same, because it was committed. Then `trim`; and `forget` once 
 `N` have trimmed, never sooner, so that "not held" and an old log cannot be found
 side by side. While the keepers change the gateway has a link to some of the old
 ones only, and nothing is forgotten. A keeper that was away as the others trimmed
-is told when it is back.
+is told when it is back, and again if it then says that it holds more: what was on its
+way over a connection that broke can arrive after what was said over the next.
 
 **What waits for the upload, and what does not.** An index is put in the store after the
 segments it covers, so what the store has of a volume can always be opened by
@@ -301,8 +316,21 @@ gateway was quicker, and all who look are told the same; only after such a segme
 do the keepers take any. `seg/z<place>d` says so for good, and a new volume gets it
 as it is made. A gateway does not read a volume marked by one after it. One that
 stops with everything uploaded adds `log/<place>-drained`, which says so. Without that after the
-newest `log/`, a gateway started without the option refuses; with it, marks up to
-that place mean nothing any more.
+newest `log/`, a gateway started without the option refuses. With it, it takes the
+next place itself, `log/<place+1>` that names no keepers, by the same conditional
+create, and serves only then: one with keepers that starts at the same moment
+takes the place or finds it taken, and never do both serve. Marks up to that place
+mean nothing any more. A place without keepers counts as drained with everything in
+the store, whatever is found on keepers later: what a log given up as lost still
+held does not come back into what was written since.
+
+After `-drained` the next gateway may have any keepers if all of them answer, or a
+majority of the same ones. A volume whose marks are of before it and that has
+segments on the keepers is uploaded first and then looked at again. From the moment
+a gateway has found that everything is in the store until it has said so, or has
+gone over to other keepers, it settles and uploads nothing more: a keeper that comes
+back then may have a write that failed, and that must not arrive after the next
+gateway has shown the volume without it.
 
 **When something fails**
 
@@ -312,6 +340,7 @@ that place mean nothing any more.
 | the gateway, or its host | 1-3, then each volume as it is asked for |
 | a gateway believed dead goes on | refused by one of any `M`: it answers nothing more and stops; what it still uploads was committed |
 | one keeper of three | nothing waits. Back, it answers `promise` with what it has and is started where it is behind |
+| a keeper is killed between making a file and syncing its directory | the next start syncs the directories of its files, and the one above, before it answers. Old files go one at a time, each synced away before the next, so what a crash leaves has no gap |
 | a torn tail | the last file is cut at the first record that is not whole. A record begins with, and is checksummed with, the keeper's identity, which nobody who chooses what is in a segment knows. Each says how much of the file was synced before it; one damaged below that is not a torn tail, and the keeper refuses to start |
 | a keeper's sync fails | it stops. When it starts again it writes the last file's bytes anew before it syncs: the system may hold bytes that never got to the disk and say that they did |
 | a keeper hangs with what a volume needs | another that has the same is asked after 2 s |
@@ -323,6 +352,37 @@ that place mean nothing any more.
 
 A keeper takes requests from one who proves, over a nonce, that he has the shared token,
 and proves the same; `--log-keeper-ca` adds TLS.
+
+**Two that clean one volume, or delete and branch it.** What `clean` keeps is said by
+`<volume>/kept/<segment>`, one name for each time, and the highest counts (the one
+object `floor` of before is still read). One object that each wrote could go back.
+`delete` puts the highest there is, looks for branches, and removes that name after
+the volume's `meta`; a branch leaves its note, then looks at what is kept, then at
+`meta`. So one of the two sees the other.
+
+**Checked** by going through all orders, not by drawing some:
+
+- `keepers/store/model.rs`: worlds of 1 to 5 keepers, 1 to 4 gateways and a store,
+  in which any message, request, crash, loss, restart or pause may come next. What
+  decides is the code itself (`quorum.rs`, `log.rs`, `Core`, `course`, `chain`,
+  `JoinedStore`); what `Shared` does with threads and clocks is told again there,
+  with the name of what it tells. Depth first, since only the worlds on the way
+  are held whole; a world seen before is known by a digest of 128 bits in which
+  keepers that differ in nothing are the same. Checked in each: everything
+  acknowledged is in what any gateway serves, two that read are never told
+  different things, a write nobody was told of does not appear once a gateway has
+  served without it, the store holds a beginning of that, "drained" is true, and from
+  there everything can still be written, uploaded and ended, a replaced gateway
+  learns of it with nobody asking, and keepers give up what the store has.
+  `SECANTUS_MODEL="<world or all>/<worlds visited>/<ends well: one in>[/<orders>]"
+  cargo test -p secantus-cloud --lib model::worlds::chosen -- --ignored --nocapture`; for
+  the larger ones with `CARGO_PROFILE_TEST_OPT_LEVEL=2`.
+- `keepers/disk/faults.rs`: a keeper stopped before each write, sync, rename and
+  removal, by a kill or a power cut, with what was not synced there, gone or half
+  there; and again as it starts. `SECANTUS_FAULTS_STEPS`, `SECANTUS_FAULTS_DEEP`.
+- `secantus-volume/tests/interleaved.rs`: `clean`, `delete`, a branch, an open and a
+  late upload two at a time, all orders of their requests with up to two changes
+  from one to the other (`SECANTUS_INTERLEAVED`).
 
 **Measured** (2026-12-31, 4 shared cores with a load average of 1 to 7, clients,
 gateway and three keepers on that one machine, rows of 200 bytes, 12 s each, over a
