@@ -622,7 +622,9 @@ def test_a_create_table_in_a_block_costs_the_same_at_1600_tables(
     time a statement did not grow: 13.2 ms with none, 14.8 with 400, 13.7
     with 1,600, 14.1 with 4,800 (arm64 macOS). So it is asked at 1,600
     tables with the same growth allowed for each: real growth is four
-    times as large there and the noise is not."""
+    times as large there and the noise is not. Ten runs each on CI's
+    runner (run 53003789524): 0.1 to 0.5 ms more than with none, of the 3
+    ms allowed, and before #3494 5.1 to 5.7 ms more, of 3.7 allowed."""
     small, large = pg_pair
     _grow(large, "rp_bg", 4 * GROWTH_TABLES)
     rounds: dict[int, list[list[float]]] = {0: [], 1: []}
