@@ -28,6 +28,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
 
@@ -23163,6 +23164,166 @@ def test_a_varchar_change_rewrites_the_table_only_to_apply_a_length(home: Path) 
                 c.execute(f"alter table t alter a type {new}")
                 now = c.execute("select pg_relation_filenode('t')").fetchone()
                 assert (now == was) == (new in same), (old, new)
+
+
+_DUPLICATE_WRITES = {
+    "insert": ("insert into w values (3, 3)", "23505"),
+    "second row": ("insert into w values (7, 7), (3, 3)", "23505"),
+    "update": ("update w set id = 3 where id = 1", "23505"),
+    "function": ("select f()", "23505"),
+    "on conflict": ("insert into w values (3, 3) on conflict do nothing", "40001"),
+    "merge": (
+        "merge into w using (select 3 as a) s on w.id = s.a "
+        "when not matched then insert values (3, 3)",
+        "23505",
+    ),
+}
+
+
+@pytest.mark.parametrize("key", ["primary key", "unique"])
+@pytest.mark.parametrize("wait", [False, True], ids=["committed", "waits"])
+@pytest.mark.parametrize(("write", "code"), _DUPLICATE_WRITES.values(), ids=list(_DUPLICATE_WRITES))
+def test_a_duplicate_of_a_newer_row_leaves_the_block_on_its_snapshot(
+    home: Path, write: str, code: str, wait: bool, key: str
+) -> None:
+    """The block moved to a newer snapshot to find the duplicate, and read
+    other sessions' newer rows after the ROLLBACK TO."""
+    with (
+        _Server(home) as server,
+        server.connect() as a,
+        server.connect() as b,
+        server.connect() as c,
+    ):
+        a.autocommit = b.autocommit = c.autocommit = True
+        c.execute(f"create table w (id int {key}, n int)")
+        c.execute("create table other (x int)")
+        c.execute("insert into w values (1, 1), (2, 2)")
+        c.execute(
+            "create function f() returns int language plpgsql as "
+            "$$ begin insert into w values (3, 3); return 1; end $$"
+        )
+        a.execute("begin isolation level repeatable read")
+        a.execute("insert into w values (5, 5)")
+        a.execute("savepoint s")
+        b.execute("begin")
+        b.execute("insert into w values (3, 3)")
+        c.execute("insert into other values (1)")
+        if not wait:
+            b.execute("commit")
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(a.execute, write)
+            if wait:
+                time.sleep(0.3)
+                assert not running.done()
+                b.execute("commit")
+            with pytest.raises(psycopg.Error) as err:
+                running.result(timeout=30)
+        assert err.value.sqlstate == code
+        a.execute("rollback to s")
+        assert a.execute("select * from w order by 1").fetchall() == [(1, 1), (2, 2), (5, 5)]
+        assert a.execute("select * from other").fetchall() == []
+        a.execute("insert into w values (6, 6)")
+        a.execute("commit")
+        want = [(1, 1), (2, 2), (3, 3), (5, 5), (6, 6)]
+        assert c.execute("select * from w order by 1").fetchall() == want
+
+
+def test_a_block_goes_on_in_its_snapshot_once_a_key_holder_rolls_back(home: Path) -> None:
+    """Also when something else was committed meanwhile, which was 40001; the
+    statement's own rows are written once, and no EXCEPTION block runs."""
+    writes = {
+        "insert into w values (7, 7), (3, 3)": [(3, 3), (7, 7)],
+        "select f()": [(3, 3)],
+        "do $$ begin insert into w values (3, 3); "
+        "exception when others then insert into w values (99, 99); end $$": [(3, 3)],
+    }
+    with (
+        _Server(home) as server,
+        server.connect() as a,
+        server.connect() as b,
+        server.connect() as c,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        a.autocommit = b.autocommit = c.autocommit = True
+        c.execute("create table w (id int unique, n int)")
+        c.execute("create table other (x int)")
+        c.execute(
+            "create function f() returns int language plpgsql as "
+            "$$ begin insert into w values (3, 3); return 1; end $$"
+        )
+        for write, rows in writes.items():
+            c.execute("truncate w, other")
+            a.execute("begin isolation level repeatable read")
+            a.execute("select * from w")
+            b.execute("begin")
+            b.execute("insert into w values (3, 3)")
+            c.execute("insert into other values (1)")
+            running = pool.submit(a.execute, write)
+            time.sleep(0.3)
+            assert not running.done(), write
+            b.execute("rollback")
+            running.result(timeout=30)
+            assert a.execute("select * from other").fetchall() == [], write
+            a.execute("commit")
+            assert c.execute("select * from w order by 1").fetchall() == rows, write
+
+
+def test_an_update_turned_away_from_a_row_leaves_no_index_entry(home: Path) -> None:
+    """The entries were written before the row was claimed, and stayed after
+    a lock timeout and ROLLBACK TO: the value was a duplicate of no row."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        b.execute("create table w (id int primary key, u int unique)")
+        b.execute("insert into w values (1, 1), (2, 2)")
+        a.execute("begin isolation level repeatable read")
+        a.execute("savepoint s")
+        a.execute("set local lock_timeout = '150ms'")
+        b.execute("begin")
+        b.execute("update w set u = 100 where id = 1")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            a.execute("update w set u = 50 where id = 1")
+        a.execute("rollback to s")
+        b.execute("rollback")
+        a.execute("commit")
+        b.execute("insert into w values (3, 50)")
+        assert b.execute("select id from w where u = 50").fetchall() == [(3,)]
+
+
+def test_a_changed_row_is_the_answer_before_a_duplicate_key(home: Path) -> None:
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        b.execute("create table w (id int primary key, u int unique)")
+        b.execute("insert into w values (1, 1), (2, 2)")
+        a.execute("begin isolation level repeatable read")
+        a.execute("select * from w")
+        b.execute("update w set u = 100 where id = 1")
+        b.execute("insert into w values (3, 3)")
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            a.execute("update w set u = 3 where id = 1")
+        a.execute("rollback")
+
+
+def test_a_block_may_take_a_key_it_has_freed_itself(home: Path) -> None:
+    """The committed row that holds the key is not a duplicate when the
+    transaction has deleted or moved it, whatever was committed since."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        for key in ("primary key", "unique"):
+            b.execute("drop table if exists w")
+            b.execute(f"create table w (id int {key}, n int)")
+            b.execute("insert into w values (1, 1), (2, 2), (3, 3)")
+            a.execute("begin isolation level repeatable read")
+            a.execute("select * from w")
+            b.execute("insert into w values (4, 4)")
+            a.execute("delete from w where id = 1")
+            a.execute("insert into w values (1, 10)")
+            a.execute("update w set id = 30 where id = 3")
+            a.execute("insert into w values (3, 31)")
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                b.execute("insert into w values (2, 2)")
+            a.execute("commit")
+            want = [(1, 10), (2, 2), (3, 31), (4, 4), (30, 3)]
+            assert b.execute("select * from w order by 1").fetchall() == want
 
 
 @pytest.mark.parametrize("own", [False, True])

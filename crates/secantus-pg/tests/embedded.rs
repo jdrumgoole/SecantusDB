@@ -643,6 +643,11 @@ fn a_block_reads_sequences_as_they_stand() {
 /// either begun to wait for the collection's lock (the move now) or already
 /// rolled back (a move that does not take it): the writer then writes, into
 /// the gap only if there is one.
+///
+/// A writer in a REPEATABLE READ block is turned away at the check itself,
+/// which looks for the row's holder and takes the row in one step: it never
+/// reaches the gap, and the mover's block moves while it waits. (A lone
+/// statement has no snapshot to keep, and is held as at READ COMMITTED.)
 #[test]
 fn a_write_cannot_slip_in_under_a_moving_transactions_guard() {
     let _serial = HOOK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -674,6 +679,8 @@ fn a_write_slips_under_a_guard(writer_isolation: &str, writer_sql: &str) {
         parked: bool,
         go: bool,
         refused: bool,
+        /// The writer was refused the row when it first asked for it.
+        refused_at_once: bool,
     }
     let stage = Arc::new((Mutex::new(Stage::default()), Condvar::new()));
     let wait_until = {
@@ -742,6 +749,12 @@ fn a_write_slips_under_a_guard(writer_isolation: &str, writer_sql: &str) {
             TestPoint::GuardedConflict => {
                 let (lock, cv) = &*hook_stage;
                 let mut g = lock.lock().unwrap();
+                if g.armed {
+                    g.armed = false;
+                    g.parked = true;
+                    g.go = true;
+                    g.refused_at_once = true;
+                }
                 if g.go {
                     g.refused = true;
                     cv.notify_all();
@@ -813,6 +826,11 @@ fn a_write_slips_under_a_guard(writer_isolation: &str, writer_sql: &str) {
                 .await
                 .unwrap(),
             "the writer never reached its check"
+        );
+        assert_eq!(
+            stage.0.lock().unwrap().refused_at_once,
+            writer_isolation != "read committed" && writer_sql.starts_with("BEGIN"),
+            "where a writer at {writer_isolation} was held ({writer_sql})"
         );
         let moved = mover
             .batch_execute("UPDATE rc_gap_hot SET n = n + 1 WHERE id = 3")

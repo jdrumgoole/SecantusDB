@@ -1882,6 +1882,27 @@ impl Cursor {
         self.check(unsafe { cur_fn!(self, search_near)(self.ptr, &mut exact) })?;
         Ok(exact as i32)
     }
+    /// Keep the cursor to the raw-byte keys that begin with `prefix`, until it
+    /// is reset: `next` then answers the first of them, without stepping over
+    /// the entries beyond that this cursor's transaction may not see.
+    pub fn bound_to_prefix_u(&self, prefix: &[u8]) -> Result<()> {
+        self.set_key_u(prefix);
+        self.check(unsafe { cur_fn!(self, bound)(self.ptr, c"action=set,bound=lower".as_ptr()) })?;
+        // The least key after every one with the prefix; none when it is all
+        // 0xff, and the range then runs to the end of the table.
+        let mut end = prefix.to_vec();
+        while end.last() == Some(&0xff) {
+            end.pop();
+        }
+        if let Some(last) = end.last_mut() {
+            *last += 1;
+            self.set_key_u(&end);
+            self.check(unsafe {
+                cur_fn!(self, bound)(self.ptr, c"action=set,bound=upper,inclusive=false".as_ptr())
+            })?;
+        }
+        Ok(())
+    }
     /// Advance to the next row. Returns `false` at end-of-table (`WT_NOTFOUND`).
     pub fn next(&self) -> Result<bool> {
         step(unsafe { cur_fn!(self, next)(self.ptr) })
