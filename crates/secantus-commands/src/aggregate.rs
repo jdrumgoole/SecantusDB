@@ -454,6 +454,20 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             return Ok(problem.into_reply());
         }
     }
+    // An `explain` counts what it explains itself.
+    let explained =
+        crate::explain::order::is_uncounted() || doc.get("explain") == Some(&Bson::Boolean(true));
+    let misplaced = pipeline
+        .iter()
+        .rev()
+        .skip(1)
+        .any(|s| matches!(stage_name(s), "$out" | "$merge"));
+    if !explained && !misplaced && nested_stage_problem(&pipeline).is_none() {
+        if let Ok(written) = doc.get_array("pipeline") {
+            let storage = ctx.storage().ok();
+            crate::operator_counters::aggregation(storage, &ctx.db_name, coll.as_deref(), written);
+        }
+    }
     let mut pipeline = pipeline;
     argtypes::normalise_pipeline_sorts(&mut pipeline);
     // Every `$sort` has parsed: one a later `$sort` overrides goes, as
@@ -8313,15 +8327,11 @@ fn apply_merge(
         }
         // A write round per document, as mongod takes them.
         let _rounds = crate::lock_manager::write_rounds(&merge.db, &merge.coll, chunk.len());
-        let reply = match crate::crud::update_in(
-            &command,
-            &merge.db,
-            storage,
-            false,
-            false,
-            None,
-            Err(false),
-        ) {
+        // Counted when the `$merge` was parsed.
+        let written = crate::operator_counters::quietly(|| {
+            crate::crud::update_in(&command, &merge.db, storage, false, false, None, Err(false))
+        });
+        let reply = match written {
             Ok(reply) => reply,
             Err(e) => return Err(during(e)),
         };

@@ -621,6 +621,15 @@ pub fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let created = storage
         .create_collection_with_options(&ctx.db_name, &coll, &opts)
         .map_err(command_error)?;
+    if created {
+        if let Ok(validator) = doc.get_document("validator") {
+            crate::operator_counters::filter(validator);
+        }
+        if let Some(def) = &ts_def {
+            let time = def.get_str("timeField").unwrap_or_default();
+            crate::operator_counters::filter(&crate::ts_buckets::validator(time));
+        }
+    }
     if !created {
         // mongod answers ok when the collection already exists with the SAME
         // options -- a bare `create` of an existing collection included -- and
@@ -915,6 +924,7 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             );
             return Ok(problem.into_reply());
         }
+        crate::operator_counters::filter(v);
     }
     // `viewOn` / `pipeline` redefine a view and nothing else; a view takes
     // none of a collection's options. Until 2026-10-09 a view's `collMod` was
@@ -2216,7 +2226,15 @@ fn waits_for_commit_point(ctx: &CommandContext, doc: &Document) -> bool {
 
 /// `createIndexes` — create one or more indexes (auto-creating the collection).
 pub fn create_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    let reply = create_indexes_inner(doc, ctx)?;
+    let reply = create_indexes_inner(doc, ctx);
+    match &reply {
+        Ok(reply) => crate::index_build_counts::answered(
+            reply.get_i32("code").unwrap_or(0),
+            reply.get_str("errmsg").unwrap_or_default(),
+        ),
+        Err(e) => crate::index_build_counts::answered(e.code, &e.errmsg),
+    }
+    let reply = reply?;
     sync_bucket_indexes_after(doc, "createIndexes", ctx, &reply)?;
     Ok(reply)
 }
@@ -2842,6 +2860,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     // 8.2.11, 2026-10-24; RM-299). An empty collection builds in the
     // command, which logs alone.
     if any_created && (scans || scans_buckets) {
+        crate::index_build_counts::committed(build_started.elapsed());
         log_build_line(ctx, storage, doc, &coll, &build_line, build_started);
     }
     std::mem::drop(build_counts);
@@ -5971,6 +5990,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     let txns = ctx.transactions.as_ref().map(|t| t.counts());
     let mut metrics = Document::new();
     if let Some(status) = status {
+        metrics.insert("aggStageCounters", crate::operator_counters::stages());
         metrics.insert("commands", status.commands());
     }
     if let Some(cursors) = ctx.cursors.as_ref() {
@@ -5979,6 +5999,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if let Some(status) = status {
         metrics.insert("document", status.document());
         metrics.insert("operation", status.operation());
+        metrics.insert("operatorCounters", crate::operator_counters::operators());
         metrics.insert("query", status.query(ctx.storage.as_deref()));
     }
     metrics.insert("queryExecutor", crate::query_executor::document());
@@ -6118,6 +6139,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if let Some(status) = status {
         reply.insert("globalLock", global_lock(status, up_millis, ctx));
     }
+    reply.insert("indexBuilds", crate::index_build_counts::section());
     if let Some(indexes) = index_stats {
         reply.insert("indexStats", indexes);
     }

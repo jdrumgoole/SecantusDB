@@ -2246,7 +2246,9 @@ fn deferred_get_more(
     cursor.insert("batchSize", Bson::Int64(size));
     run.insert("cursor", cursor);
     crate::aggregate::express_get_more_check(&command, ctx);
-    let reply = match crate::aggregate::aggregate(&run, ctx) {
+    // The `aggregate` itself counted what the pipeline mentions.
+    let ran = crate::operator_counters::quietly(|| crate::aggregate::aggregate(&run, ctx));
+    let reply = match ran {
         Ok(reply) if reply.ok_number() != Ok(0.0) => reply,
         Ok(reply) => {
             cursors.return_stream(cursor_id, stream, true);

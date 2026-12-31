@@ -1907,6 +1907,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // nothing else and refuses the whole command before any statement
         // runs (`write_command_problem`).
         let limit = delete_limit(spec.get("limit"))?;
+        crate::operator_counters::write(&filter, None, is_plain(spec));
         statements.delete(&ctx.db_name, &coll, spec, n, write_errors.len());
         if let Err(e) = crate::notablescan::check(
             ctx,
@@ -2307,6 +2308,9 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .and_then(|o| o.get_str("viewOn").ok().map(String::from));
     // What the count's plan examined, as it read (RM-023), and whether its
     // read took the skip and limit itself.
+    if view_on.is_none() {
+        crate::operator_counters::count_of_time_series(storage, &ctx.db_name, &coll, &filter);
+    }
     let mut examined: Option<(i64, i64)> = None;
     let mut paged = false;
     let mut planned = false;
@@ -2868,6 +2872,11 @@ pub fn update(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 /// server's, when the statements are an `update` command's own.
 /// `cluster_time`: what `$$CLUSTER_TIME` reads, on a replica-set member;
 /// else whether the server is a standalone, where reading it is refused.
+/// A write statement with neither a hint nor a collation.
+fn is_plain(statement: &Document) -> bool {
+    !statement.contains_key("hint") && !statement.contains_key("collation")
+}
+
 pub(crate) fn update_in(
     doc: &Document,
     db_name: &str,
@@ -2885,6 +2894,7 @@ pub(crate) fn update_in(
         return Ok(e.into_reply());
     }
     let updates = array_field(doc, "updates");
+    crate::operator_counters::update_stages(updates);
     // NOTE: an unresolvable `hint` is a PER-STATEMENT writeError, not a
     // command-level failure. mongod answers `ok: 1` with
     // `writeErrors: [{index, code: 2}]` and applies the other statements in the
@@ -3387,6 +3397,9 @@ pub(crate) fn update_in(
                 break;
             }
             continue;
+        }
+        if index == 0 {
+            crate::operator_counters::write(&q, spec.get("u"), is_plain(spec));
         }
         if let Some((code, errmsg)) = sort_spec.as_ref().and_then(argtypes::sort_spec_problem) {
             write_errors.push(Bson::Document(doc! {

@@ -161,6 +161,9 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             collation.as_ref(),
         );
     let _engine = secantus_core::sbe::enter(sbe);
+    if !on_view {
+        crate::operator_counters::distinct_of_time_series(storage, &ctx.db_name, &coll, &filter);
+    }
     let as_view = on_view
         || storage
             .get_collection_options(&ctx.db_name, &coll)
