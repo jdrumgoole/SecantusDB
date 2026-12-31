@@ -58,6 +58,29 @@ pub fn wrote_collection(pid: i32, pred: impl Fn(&str, &str) -> bool) -> bool {
     })
 }
 
+/// Take `row` for the transaction whose rows are `me`, unless another
+/// session's open transaction holds it
+/// ([`secantus_storage::RowClaim`]).
+pub fn claim(row: &WrittenRow, me: &HeldRows) -> bool {
+    // Held throughout, so that of two sessions claiming one key one gets it.
+    let map = holders().lock().unwrap_or_else(|e| e.into_inner());
+    let store = me.lock().unwrap_or_else(|e| e.into_inner()).store;
+    let taken = map
+        .values()
+        .filter(|h| !std::sync::Arc::ptr_eq(h, me))
+        .any(|h| {
+            let h = h.lock().unwrap_or_else(|e| e.into_inner());
+            h.store == store && (h.rows.contains(row) || h.moving.contains(row))
+        });
+    if !taken {
+        me.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rows
+            .insert(row.clone());
+    }
+    !taken
+}
+
 /// `pid`'s transaction ended: it holds no rows, and no session waits on
 /// it for one (`lock_manager::released`) once this returns -- before the
 /// COMMIT or ROLLBACK answers, as in PostgreSQL.

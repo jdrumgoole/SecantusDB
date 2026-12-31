@@ -2446,6 +2446,31 @@ impl PlHost<'_> {
             .map_err(|e| pl_error(&e))?
     }
 
+    /// Run `f`, one statement of the body. In a transaction that keeps its
+    /// snapshot, one that meets a row another transaction holds waits for
+    /// that transaction there, as in PostgreSQL, and is then run again: no
+    /// EXCEPTION block sees an error, and the body is not started over.
+    fn waiting_for_rows<T>(
+        &self,
+        f: impl Fn() -> Result<T, plpgsql_fn::PlError>,
+    ) -> Result<T, plpgsql_fn::PlError> {
+        let undo = self
+            .h
+            .undo_held()
+            .and_then(|held| self.h.open_statement_undo(held));
+        loop {
+            let out = f();
+            let (Err(e), Some(undo)) = (&out, &undo) else {
+                return out;
+            };
+            if e.sqlstate != "40001" || !undo.can_wait() {
+                return out;
+            }
+            self.h.wait_unwritten(undo).map_err(|e| pl_error(&e))?;
+            self.joined(|| self.h.undo_statement(undo).map_err(|e| pl_error(&e)))?;
+        }
+    }
+
     /// Run `f` as an ATOMIC context: a function it calls cannot COMMIT.
     fn atomic<T>(&self, f: impl FnOnce() -> T) -> T {
         let prev = self
@@ -2479,6 +2504,120 @@ impl PlHost<'_> {
             Some(tag) => Err(pl_error(&non_volatile_error(&tag))),
             None => Ok(()),
         }
+    }
+
+    /// [`plpgsql_fn::Host::query`], run once.
+    fn query_once(
+        &self,
+        sql: &str,
+        params: &[Bson],
+        types: &[String],
+    ) -> Result<plpgsql_fn::QueryOut, plpgsql_fn::PlError> {
+        self.check_volatility(sql, params, types)?;
+        // A statement of its own: it sees what the body wrote before it.
+        let _level = statement_views::StatementLevel::enter(self.h);
+        let (schema, rows) = self.joined(|| {
+            self.atomic(|| {
+                let stmt = self.plan(sql, params, types)?;
+                self.h.rows_with_schema(&stmt).map_err(|e| pl_error(&e))
+            })
+        })?;
+        let columns = schema
+            .iter()
+            .map(|f| {
+                let ty = secantus_pgplan::pgtypes::type_name_of_oid(i64::from(f.datatype().oid()))
+                    .unwrap_or_else(|| "text".to_string());
+                (f.name().to_string(), ty)
+            })
+            .collect();
+        let typmods = schema.iter().map(|f| f.type_modifier()).collect();
+        let rows = rows
+            .into_iter()
+            .map(|r| r.into_iter().map(|v| v.unwrap_or(Bson::Null)).collect())
+            .collect();
+        Ok(plpgsql_fn::QueryOut {
+            columns,
+            rows,
+            typmods,
+            domains: Vec::new(),
+        })
+    }
+
+    /// [`plpgsql_fn::Host::execute`], run once.
+    fn execute_once(
+        &self,
+        sql: &str,
+        params: &[Bson],
+        types: &[String],
+    ) -> Result<u64, plpgsql_fn::PlError> {
+        self.check_volatility(sql, params, types)?;
+        // A statement of its own: it sees what the body wrote before it.
+        let _level = statement_views::StatementLevel::enter(self.h);
+        let stmt = self.plan(sql, params, types)?;
+        let changes_catalog = PgHandler::may_change_catalog(&stmt);
+        let _nested = NestedStatement::enter(self.h);
+        // The statement's own text is its source: a view or rule it creates
+        // records offsets into it, as SPI parses it alone (RP-203).
+        let outer_source = self.h.enter_statement_source(sql);
+        // A nested CALL keeps the non-atomic context, and its statements
+        // join the transaction themselves (holding the guard across it would
+        // deadlock its COMMIT). Everything else is atomic and joins here,
+        // captured first for any subtransaction open around it.
+        let responses = if matches!(stmt, Statement::Call { .. }) {
+            self.h.execute_statement(stmt, 0).map_err(|e| pl_error(&e))
+        } else {
+            self.joined(|| {
+                self.atomic(|| {
+                    self.h
+                        .capture_for_savepoints(&stmt)
+                        .and_then(|()| self.h.execute_statement(stmt, 0))
+                        .map_err(|e| pl_error(&e))
+                })
+            })
+        };
+        self.h.restore_statement_source(outer_source);
+        let responses = responses?;
+        // The planner's catalog was published for the statement around this
+        // one: a DDL here republishes it, so the next statement of the same
+        // body sees what this one created or dropped (a DROP VIEW, then a
+        // DROP TABLE of what the view read).
+        if changes_catalog {
+            self.h.install_user_types();
+        }
+        Ok(responses
+            .iter()
+            .filter_map(|r| match r {
+                Response::Execution(tag) => tag.rows(),
+                _ => None,
+            })
+            .sum::<usize>() as u64)
+    }
+
+    /// [`plpgsql_fn::Host::returning`], run once.
+    fn returning_once(
+        &self,
+        sql: &str,
+        params: &[Bson],
+        types: &[String],
+    ) -> Result<plpgsql_fn::QueryOut, plpgsql_fn::PlError> {
+        self.check_volatility(sql, params, types)?;
+        // A statement of its own: it sees what the body wrote before it.
+        let _level = statement_views::StatementLevel::enter(self.h);
+        let stmt = self.plan(sql, params, types)?;
+        let (columns, rows) = self.joined(|| {
+            self.atomic(|| {
+                self.h
+                    .capture_for_savepoints(&stmt)
+                    .and_then(|()| self.h.dml_returning_values(stmt))
+                    .map_err(|e| pl_error(&e))
+            })
+        })?;
+        Ok(plpgsql_fn::QueryOut {
+            columns,
+            rows,
+            typmods: Vec::new(),
+            domains: Vec::new(),
+        })
     }
 
     fn subtxn_name(token: u64) -> String {
@@ -3268,34 +3407,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
         params: &[Bson],
         types: &[String],
     ) -> Result<plpgsql_fn::QueryOut, plpgsql_fn::PlError> {
-        self.check_volatility(sql, params, types)?;
-        // A statement of its own: it sees what the body wrote before it.
-        let _level = statement_views::StatementLevel::enter(self.h);
-        let (schema, rows) = self.joined(|| {
-            self.atomic(|| {
-                let stmt = self.plan(sql, params, types)?;
-                self.h.rows_with_schema(&stmt).map_err(|e| pl_error(&e))
-            })
-        })?;
-        let columns = schema
-            .iter()
-            .map(|f| {
-                let ty = secantus_pgplan::pgtypes::type_name_of_oid(i64::from(f.datatype().oid()))
-                    .unwrap_or_else(|| "text".to_string());
-                (f.name().to_string(), ty)
-            })
-            .collect();
-        let typmods = schema.iter().map(|f| f.type_modifier()).collect();
-        let rows = rows
-            .into_iter()
-            .map(|r| r.into_iter().map(|v| v.unwrap_or(Bson::Null)).collect())
-            .collect();
-        Ok(plpgsql_fn::QueryOut {
-            columns,
-            rows,
-            typmods,
-            domains: Vec::new(),
-        })
+        self.waiting_for_rows(|| self.query_once(sql, params, types))
     }
 
     fn execute(
@@ -3304,47 +3416,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
         params: &[Bson],
         types: &[String],
     ) -> Result<u64, plpgsql_fn::PlError> {
-        self.check_volatility(sql, params, types)?;
-        // A statement of its own: it sees what the body wrote before it.
-        let _level = statement_views::StatementLevel::enter(self.h);
-        let stmt = self.plan(sql, params, types)?;
-        let changes_catalog = PgHandler::may_change_catalog(&stmt);
-        let _nested = NestedStatement::enter(self.h);
-        // The statement's own text is its source: a view or rule it creates
-        // records offsets into it, as SPI parses it alone (RP-203).
-        let outer_source = self.h.enter_statement_source(sql);
-        // A nested CALL keeps the non-atomic context, and its statements
-        // join the transaction themselves (holding the guard across it would
-        // deadlock its COMMIT). Everything else is atomic and joins here,
-        // captured first for any subtransaction open around it.
-        let responses = if matches!(stmt, Statement::Call { .. }) {
-            self.h.execute_statement(stmt, 0).map_err(|e| pl_error(&e))
-        } else {
-            self.joined(|| {
-                self.atomic(|| {
-                    self.h
-                        .capture_for_savepoints(&stmt)
-                        .and_then(|()| self.h.execute_statement(stmt, 0))
-                        .map_err(|e| pl_error(&e))
-                })
-            })
-        };
-        self.h.restore_statement_source(outer_source);
-        let responses = responses?;
-        // The planner's catalog was published for the statement around this
-        // one: a DDL here republishes it, so the next statement of the same
-        // body sees what this one created or dropped (a DROP VIEW, then a
-        // DROP TABLE of what the view read).
-        if changes_catalog {
-            self.h.install_user_types();
-        }
-        Ok(responses
-            .iter()
-            .filter_map(|r| match r {
-                Response::Execution(tag) => tag.rows(),
-                _ => None,
-            })
-            .sum::<usize>() as u64)
+        self.waiting_for_rows(|| self.execute_once(sql, params, types))
     }
 
     fn returning(
@@ -3353,24 +3425,7 @@ impl plpgsql_fn::Host for PlHost<'_> {
         params: &[Bson],
         types: &[String],
     ) -> Result<plpgsql_fn::QueryOut, plpgsql_fn::PlError> {
-        self.check_volatility(sql, params, types)?;
-        // A statement of its own: it sees what the body wrote before it.
-        let _level = statement_views::StatementLevel::enter(self.h);
-        let stmt = self.plan(sql, params, types)?;
-        let (columns, rows) = self.joined(|| {
-            self.atomic(|| {
-                self.h
-                    .capture_for_savepoints(&stmt)
-                    .and_then(|()| self.h.dml_returning_values(stmt))
-                    .map_err(|e| pl_error(&e))
-            })
-        })?;
-        Ok(plpgsql_fn::QueryOut {
-            columns,
-            rows,
-            typmods: Vec::new(),
-            domains: Vec::new(),
-        })
+        self.waiting_for_rows(|| self.returning_once(sql, params, types))
     }
 
     fn call(
@@ -5652,6 +5707,9 @@ pub struct PgHandler {
     /// captured contents back. Capturing lazily is what keeps it affordable --
     /// a savepoint nobody writes through costs nothing.
     savepoints: Mutex<Vec<Savepoint>>,
+    /// The undo frame of the running statement ([`StatementUndo`]), 0 for
+    /// none.
+    statement_frame: Arc<std::sync::atomic::AtomicU64>,
     /// The session's database oid, for the cumulative statistics (RP-070).
     stat_db_oid: std::sync::OnceLock<i64>,
     /// The session's system caches, as PostgreSQL's backend holds them
@@ -6012,6 +6070,48 @@ struct Savepoint {
 
 /// A savepoint's frame in the undo journal, unique in the process.
 static NEXT_UNDO_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The undo frame of a running statement of a block that keeps one snapshot
+/// (`PgHandler::open_statement_undo`): its records go to the savepoint
+/// around it when the statement ends.
+struct StatementUndo {
+    held: secantus_storage::HeldRows,
+    id: u64,
+    open: Arc<std::sync::atomic::AtomicU64>,
+    outer: u64,
+}
+
+impl StatementUndo {
+    /// Is the last failure a collision with a row another transaction holds,
+    /// found before WiredTiger was asked to write, and can what was written
+    /// since be put back? Not a change to the catalogs, which this session
+    /// also keeps elsewhere.
+    fn can_wait(&self) -> bool {
+        if secantus_storage::unwritten_conflict().is_none() {
+            return false;
+        }
+        let h = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        h.undo.since(self.id).is_some_and(|frames| {
+            frames.iter().all(|f| {
+                f.collections.is_empty()
+                    && f.tables.is_empty()
+                    && f.rows.iter().all(|r| !r.coll.starts_with("__"))
+            })
+        })
+    }
+}
+
+impl Drop for StatementUndo {
+    fn drop(&mut self) {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .undo
+            .release(self.id);
+        self.open
+            .store(self.outer, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// A number for a cursor as it is declared, rising: a savepoint records
 /// the next one, and the cursors from it on are the subtransaction's.
@@ -6442,6 +6542,7 @@ impl PgHandler {
             ensured_catalog: Mutex::new(HashSet::new()),
             catalogs_ensured: AtomicBool::new(false),
             savepoints: Mutex::new(Vec::new()),
+            statement_frame: Arc::default(),
             stat_db_oid: std::sync::OnceLock::new(),
             catcache: Mutex::new(catcache::Backend::default()),
             stat_session_start: std::time::Instant::now(),
@@ -15046,6 +15147,7 @@ impl PgHandler {
     /// visible before its snapshot is taken.
     fn open_transaction_handle(&self) -> PgWireResult<UserTransactionHandle> {
         self.ensure_catalog_collections()?;
+        secantus_storage::set_row_claim(row_waits::claim);
         let handle = self
             .storage
             .begin_user_transaction()
@@ -34674,7 +34776,11 @@ impl PgHandler {
                     let Some(bytes) = existing.first() else {
                         // `ExecCheckTIDVisible`: the row that holds it was
                         // committed since the transaction's snapshot.
-                        if self.committed_since_snapshot(table, &probe)? {
+                        // Without a target every constraint arbitrates, so
+                        // that is the only way to be here.
+                        if (oc.target.is_none() && !self.read_committed_now())
+                            || self.committed_since_snapshot(table, &probe)?
+                        {
                             return Err(Self::serialization_failure());
                         }
                         // Nothing holds the ARBITER key, so the duplicate was on a
@@ -44858,6 +44964,9 @@ impl PgHandler {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|h| h.write_set_len());
+        let undo = written_before
+            .and_then(|_| self.undo_held())
+            .and_then(|held| self.open_statement_undo(held));
         let mut planned = match templated {
             Some(stmt) => Ok(stmt),
             None => plan_now(),
@@ -44866,14 +44975,18 @@ impl PgHandler {
         // and is planned again, as the same write would at execution.
         if let Some(start) = written_before {
             let mut tries = 0;
-            while matches!(&planned, Err(e) if Self::plan_write_conflict(e)) && tries < 1000 {
+            while let Err(e) = &planned {
+                if !Self::plan_write_conflict(e) || tries >= 1000 {
+                    break;
+                }
                 tries += 1;
-                if !self.replan_after_conflict(start)? {
+                if !self.replan_after_conflict(start, e, undo.as_ref())? {
                     break;
                 }
                 planned = plan_now();
             }
         }
+        drop(undo);
         // A cancel that cut one of planning's walks short is taken here,
         // before anything uses the plan (`with_walk_checks`).
         self.check_cancel()?;
@@ -45563,6 +45676,9 @@ impl PgHandler {
                     let mut poll = fresh.then(|| self.lock_wait_poll());
                     let mut delay = std::time::Duration::from_millis(2);
                     let mut collided = false;
+                    let undo = writes
+                        .then(|| self.open_statement_undo(handle.held_rows()))
+                        .flatten();
                     loop {
                         let handle = if cursor_op {
                             &mut *handle
@@ -45602,6 +45718,16 @@ impl PgHandler {
                             }
                         };
                         match (&out, poll.as_mut()) {
+                            // Found before anything was written: the block
+                            // goes on in its own snapshot.
+                            (Err(e), _)
+                                if undo.as_ref().is_some_and(|u| self.can_run_again(e, u)) =>
+                            {
+                                collided = true;
+                                if let Some(u) = &undo {
+                                    self.wait_and_undo(handle, u)?;
+                                }
+                            }
                             (Err(e), Some(poll)) if Self::is_write_conflict(e) => {
                                 // PostgreSQL waits for the transaction holding
                                 // the row -- holding this one's rows meanwhile,
@@ -45618,38 +45744,10 @@ impl PgHandler {
                                     // committed at all since the snapshot)
                                     // does the statement go on, on a snapshot
                                     // that sees the same rows.
-                                    //
-                                    // A key another transaction committed is
-                                    // PostgreSQL's 23505 whatever the
-                                    // snapshot (`_bt_check_unique` reads it
-                                    // dirty): the statement runs once more on
-                                    // the moved snapshot for that answer. Its
-                                    // error ends the block, so the newer
-                                    // snapshot is never read; any other
-                                    // outcome keeps the 40001.
-                                    let key_row = target.as_ref().is_some_and(|t| {
-                                        t.1.ends_with(secantus_storage::ID_KEY_ROW_SUFFIX)
-                                    });
-                                    if !(waited || key_row) {
-                                        break out;
-                                    }
-                                    if self.move_snapshot(handle, 0)? {
+                                    if waited && self.move_snapshot(handle, 0)? {
                                         continue;
                                     }
-                                    if !key_row {
-                                        break out;
-                                    }
-                                    let again = self
-                                        .storage
-                                        .with_user_transaction(handle, || {
-                                            self.execute(stmt.clone(), max_rows)
-                                        })
-                                        .map_err(|e| Self::storage_err("transaction failed", e))
-                                        .and_then(|r| r);
-                                    match again {
-                                        Err(e) if !Self::is_write_conflict(&e) => break Err(e),
-                                        _ => break Err(Self::serialization_failure()),
-                                    }
+                                    break out;
                                 }
                                 self.storage
                                     .rollback_user_transaction(handle)
@@ -45929,7 +46027,7 @@ impl PgHandler {
                     }
                 }
             }
-            if !self.move_snapshot(handle, start)? && !read_committed {
+            if !self.move_snapshot(handle, start)? {
                 return Err(Self::serialization_failure());
             }
             let out = self
@@ -45985,11 +46083,24 @@ impl PgHandler {
     /// block onto a fresh snapshot keeping its writes from before the
     /// statement (`start`), as `rerun_after_conflict` does at execution.
     /// `true` to plan again: at READ COMMITTED always; under REPEATABLE
-    /// READ when nothing committed since the snapshot, or when the
-    /// collision was on a key the holder committed (PostgreSQL's 23505, or
-    /// SSI's failure, whatever the snapshot). `false` keeps the 40001.
-    fn replan_after_conflict(&self, start: usize) -> PgWireResult<bool> {
+    /// READ in the block's own snapshot when the collision was found before
+    /// anything was written, else when nothing committed since the snapshot.
+    /// `false` keeps the 40001.
+    fn replan_after_conflict(
+        &self,
+        start: usize,
+        e: &PlanError,
+        undo: Option<&StatementUndo>,
+    ) -> PgWireResult<bool> {
         let read_committed = self.read_committed_now();
+        if let Some(undo) = undo.filter(|u| self.can_run_again(&Self::err(e), u)) {
+            let mut guard = self.txn.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.as_mut() else {
+                return Ok(false);
+            };
+            self.wait_and_undo(handle, undo)?;
+            return Ok(true);
+        }
         let target = secantus_storage::last_row_written();
         {
             let mut guard = self.txn.lock().unwrap_or_else(|e| e.into_inner());
@@ -46004,18 +46115,94 @@ impl PgHandler {
             let mut poll = self.lock_wait_poll();
             self.wait_for_row_holder(target.as_ref(), &mut poll)?
         };
-        let key_row = target
-            .as_ref()
-            .is_some_and(|t| t.1.ends_with(secantus_storage::ID_KEY_ROW_SUFFIX));
-        if !waited && !key_row && !read_committed {
+        if !waited && !read_committed {
             return Ok(false);
         }
         let mut guard = self.txn.lock().unwrap_or_else(|e| e.into_inner());
         let Some(handle) = guard.as_mut() else {
             return Ok(false);
         };
-        let unseen = self.move_snapshot(handle, start)?;
-        Ok(read_committed || unseen || key_row)
+        self.move_snapshot(handle, start)
+    }
+
+    /// Open an undo frame for the statement about to run in the transaction
+    /// whose rows are `held`, when it keeps one snapshot to its end: a
+    /// statement that collides is then undone and run again in it. `None` at
+    /// READ COMMITTED, whose block moves to a new snapshot instead.
+    fn open_statement_undo(&self, held: secantus_storage::HeldRows) -> Option<StatementUndo> {
+        let one_snapshot = !self.read_committed_now();
+        let mut h = held.lock().unwrap_or_else(|e| e.into_inner());
+        h.one_snapshot = one_snapshot;
+        if !one_snapshot {
+            return None;
+        }
+        let id = NEXT_UNDO_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        h.undo.open(id);
+        drop(h);
+        secantus_storage::forget_unwritten_conflict();
+        let open = Arc::clone(&self.statement_frame);
+        let outer = open.swap(id, std::sync::atomic::Ordering::Relaxed);
+        Some(StatementUndo {
+            held,
+            id,
+            open,
+            outer,
+        })
+    }
+
+    /// Is `e` a collision with a row another transaction holds, found before
+    /// WiredTiger was asked to write, in a statement whose writes since
+    /// `undo` can be put back?
+    fn can_run_again(&self, e: &PgWireError, undo: &StatementUndo) -> bool {
+        Self::is_write_conflict(e) && undo.can_wait()
+    }
+
+    /// Wait for the transaction holding the row the last collision was on,
+    /// this block's own transaction being as it was.
+    fn wait_unwritten(&self, undo: &StatementUndo) -> PgWireResult<()> {
+        let target = secantus_storage::unwritten_conflict();
+        secantus_storage::forget_unwritten_conflict();
+        if let Some(t) = &target {
+            let mut held = undo.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.rows.remove(t);
+        }
+        let mut poll = self.lock_wait_poll();
+        poll()?;
+        self.wait_for_row_holder(target.as_ref(), &mut poll)?;
+        Ok(())
+    }
+
+    /// Put back, in the open transaction, what the statement has written
+    /// since `undo` was opened.
+    fn undo_statement(&self, undo: &StatementUndo) -> PgWireResult<()> {
+        let frame = undo
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .undo
+            .rollback_to(undo.id)
+            .ok_or_else(Self::serialization_failure)?;
+        let _paused = secantus_storage::UndoPause::new(&undo.held);
+        secantus_storage::new_table::as_held(|| self.apply_undo(&frame))
+    }
+
+    /// Wait as `wait_unwritten` does and undo the client's statement, for it
+    /// to run again in `handle`'s transaction.
+    fn wait_and_undo(
+        &self,
+        handle: &mut UserTransactionHandle,
+        undo: &StatementUndo,
+    ) -> PgWireResult<()> {
+        self.wait_unwritten(undo)?;
+        // It starts again: what its calls wrote is hidden from nothing.
+        undo.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .views
+            .reset();
+        self.storage
+            .with_user_transaction(handle, || self.undo_statement(undo))
+            .map_err(|e| Self::storage_err("transaction failed", e))?
     }
 
     /// PostgreSQL's answer to a write that collided under REPEATABLE READ.
@@ -46028,18 +46215,23 @@ impl PgHandler {
 
     /// Move the open transaction onto a fresh snapshot, keeping its first
     /// `keep` write-set entries (`UserTransactionHandle::write_set_len`):
-    /// the writes before the statement (or savepoint) being undone. `true`
-    /// when nothing committed since the old snapshot, so the new one sees
-    /// the same rows (what REPEATABLE READ needs to carry on). A transaction
+    /// the writes before the statement (or savepoint) being undone. Under
+    /// REPEATABLE READ only when nothing committed since the old snapshot,
+    /// so that the new one sees the same rows: `false`, and nothing is
+    /// moved, otherwise. A transaction
     /// that cannot be moved (DDL, a write with no oplog entry) is 40001; one
     /// lost in the move fails too, with nothing of it committed.
     fn move_snapshot(&self, handle: &mut UserTransactionHandle, keep: usize) -> PgWireResult<bool> {
         let epoch = handle.snapshot_epoch();
-        match self
-            .storage
-            .rebase_user_transaction_keeping(handle, &|i, _| i < keep)
-        {
-            Ok(true) => Ok(secantus_storage::Storage::no_commit_since(epoch)),
+        let unchanged = (!self.read_committed_now()).then_some(epoch);
+        match self.storage.rebase_user_transaction_to(
+            handle,
+            &|i, _| i < keep,
+            usize::MAX,
+            unchanged,
+        ) {
+            Ok(true) => Ok(true),
+            Ok(false) if unchanged.is_some() => Ok(false),
             Ok(false) => Err(Self::serialization_failure()),
             Err(e) => {
                 eprintln!("secantusd-pg: could not move a transaction to a new snapshot: {e}");
@@ -48446,7 +48638,10 @@ impl PgHandler {
                 if let Some(held) = self.undo_held() {
                     let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
                     if first {
-                        held.undo.reset();
+                        held.undo.reset(
+                            self.statement_frame
+                                .load(std::sync::atomic::Ordering::Relaxed),
+                        );
                     }
                     held.undo.open(undo_frame);
                 }
@@ -50648,6 +50843,7 @@ impl PgHandler {
                 let err = Self::storage_err("could not lock the selected rows", e);
                 if Self::is_write_conflict(&err) {
                     if lock.wait == RowLockWait::Nowait {
+                        secantus_storage::forget_unwritten_conflict();
                         return Err(nowait());
                     }
                     row_waits::set_wait_strength(lock.strength);

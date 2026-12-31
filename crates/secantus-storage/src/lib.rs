@@ -3868,6 +3868,7 @@ impl From<WtError> for StorageError {
         // converted here a cursor has often closed on the way out, and that
         // call reset the session's own.
         if e.is_rollback() {
+            forget_unwritten_conflict();
             // The reason WiredTiger gave at the failing call, and whether
             // that call was on the transaction's own session; for an error
             // made elsewhere, what that session holds now.
@@ -6733,6 +6734,11 @@ pub struct Held {
     /// Those of them another transaction altered
     /// ([`Storage::note_rows_altered`]).
     rows_altered: HashSet<(String, String)>,
+    /// The transaction keeps one snapshot to its end, as REPEATABLE READ and
+    /// SERIALIZABLE do: a row another transaction holds ([`RowClaim`]) and a
+    /// unique key one has committed since ([`Storage::key_committed_since`])
+    /// are found before anything is written. Not emptied by [`Held::clear`].
+    pub one_snapshot: bool,
     /// The tables it has unlisted, to be dropped when it commits.
     leaving: new_table::Leaving,
     /// What the SQL layer has compared with the transaction's snapshot.
@@ -6970,9 +6976,16 @@ impl UndoJournal {
         });
     }
 
-    /// Forget every frame (no savepoint is open).
-    pub fn reset(&mut self) {
-        self.frames.clear();
+    /// Forget every frame but the running statement's, `statement` (no
+    /// savepoint is open).
+    pub fn reset(&mut self, statement: u64) {
+        self.frames.retain(|f| f.id == statement);
+    }
+
+    /// The frame `id` and the ones inside it, as they stand.
+    pub fn since(&self, id: u64) -> Option<&[UndoFrame]> {
+        let p = self.frames.iter().position(|f| f.id == id)?;
+        Some(&self.frames[p..])
     }
 
     /// Is a frame open for savepoint `id`?
@@ -7795,6 +7808,16 @@ fn note_unique_claim(db: &str, coll: &str, index: &str, esc: &[u8]) -> Result<()
     note_id_key(db, coll, &key)
 }
 
+/// Has the running transaction written the document row `recordid` of
+/// `(db, coll)`?
+fn wrote_row(db: &str, coll: &str, recordid: &RecordId) -> bool {
+    let row = (db.to_string(), coll.to_string(), row_key(recordid));
+    active_held_rows().is_some_and(|h| {
+        let h = h.lock().unwrap_or_else(|e| e.into_inner());
+        h.rows.contains(&row)
+    })
+}
+
 /// The number a row is known by in a [`WrittenRow`]: its RecordId when that is
 /// a counter, else a hash of the key bytes of a clustered collection's row.
 /// It only names a row for the locks and write sets (a collision makes two
@@ -7821,6 +7844,7 @@ fn row_key(recordid: &RecordId) -> i64 {
 fn note_row(db: &str, coll: &str, recordid: &RecordId) -> Result<()> {
     let row = (db.to_string(), coll.to_string(), row_key(recordid));
     let mut me = 0usize;
+    let claimed = claim_row(&row);
     // Outside a user transaction (a MongoDB-server write) no store is
     // known, and no shared lock -- a PostgreSQL-server feature -- applies.
     let mut store = 0usize;
@@ -7834,8 +7858,10 @@ fn note_row(db: &str, coll: &str, recordid: &RecordId) -> Result<()> {
                 if !held.collections.iter().any(|(d, c)| d == db && c == base) {
                     held.collections.push((db.to_string(), base.to_string()));
                 }
-                held.rows.insert(row.clone());
-                if share_locks::key_write() {
+                if claimed {
+                    held.rows.insert(row.clone());
+                }
+                if claimed && share_locks::key_write() {
                     held.key_rows.insert(row.clone());
                 }
             }
@@ -7851,7 +7877,7 @@ fn note_row(db: &str, coll: &str, recordid: &RecordId) -> Result<()> {
             }
         });
     }
-    let blocked = store != 0 && share_locks::write_blocked(store, &row, me);
+    let blocked = !claimed || (store != 0 && share_locks::write_blocked(store, &row, me));
     if me != 0 {
         test_point(
             if blocked {
@@ -7864,9 +7890,67 @@ fn note_row(db: &str, coll: &str, recordid: &RecordId) -> Result<()> {
     }
     LAST_ROW.with(|l| *l.borrow_mut() = Some(row));
     if blocked {
+        UNWRITTEN.with(|u| *u.borrow_mut() = last_row_written());
         return Err(StorageError::WriteConflict);
     }
     Ok(())
+}
+
+/// Take a row for the transaction whose rows are the second argument, unless
+/// another open transaction holds it: `false` then. Checked and taken in one
+/// step. The storage does not know the other sessions' transactions; the
+/// PostgreSQL server does, and sets this ([`set_row_claim`]).
+pub type RowClaim = fn(&WrittenRow, &HeldRows) -> bool;
+
+static ROW_CLAIM: std::sync::OnceLock<RowClaim> = std::sync::OnceLock::new();
+
+/// See [`RowClaim`].
+pub fn set_row_claim(claim: RowClaim) {
+    let _ = ROW_CLAIM.set(claim);
+}
+
+/// Claim `row`, a document's or a unique key's, for the running transaction
+/// when it keeps one snapshot ([`Held::one_snapshot`]). WiredTiger would refuse the
+/// write as well, but a transaction it has refused one can only roll back,
+/// and one that keeps its snapshot cannot be replaced by another.
+fn claim_row(row: &WrittenRow) -> bool {
+    let Some(claim) = ROW_CLAIM.get() else {
+        return true;
+    };
+    let Some(held) = active_held_rows() else {
+        return true;
+    };
+    if !held.lock().unwrap_or_else(|e| e.into_inner()).one_snapshot {
+        return true;
+    }
+    claim(row, &held)
+}
+
+/// Does the running transaction keep one snapshot
+/// ([`Held::one_snapshot`])? An update in it writes the row before its index
+/// entries, as PostgreSQL does: a row that is another transaction's, or was
+/// changed since the snapshot, is the answer before any duplicate key, and a
+/// statement turned away leaves no entry of a row it never wrote. (Nothing
+/// outside the transaction reads between the two.)
+fn keeps_one_snapshot() -> bool {
+    active_held_rows().is_some_and(|h| h.lock().unwrap_or_else(|e| e.into_inner()).one_snapshot)
+}
+
+thread_local! {
+    static UNWRITTEN: RefCell<Option<WrittenRow>> = const { RefCell::new(None) };
+}
+
+/// The row this thread was turned away from before WiredTiger was asked to
+/// write it, since the last [`forget_unwritten_conflict`] and with no
+/// rollback by WiredTiger after it: the transaction is as it was, and can
+/// go on once the row's holder has ended.
+pub fn unwritten_conflict() -> Option<WrittenRow> {
+    UNWRITTEN.with(|u| u.borrow().clone())
+}
+
+/// See [`unwritten_conflict`].
+pub fn forget_unwritten_conflict() {
+    UNWRITTEN.with(|u| u.borrow_mut().take());
 }
 
 /// A point in the move of a transaction ([`Storage::rebase_user_transaction_to`])
@@ -20660,6 +20744,25 @@ impl Storage {
         cur.reset()?;
         CONFLICT_CAUSE.with(|c| c.borrow_mut().take());
         note_id_index_conflict(note_id_key(db, coll, &entry.key), &ix.uri)?;
+        if Self::key_committed_since(session, db, coll) {
+            let latest = self.pooled_session()?;
+            let held = match latest.open_cursor(&ix.uri, None) {
+                Ok(now) => {
+                    now.set_key_u(&entry.key);
+                    match now.search() {
+                        Ok(()) => ixkeys::id_entry_rid(&now.get_value_u()?),
+                        Err(e) if e.is_not_found() => None,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                // The table was dropped since: the commit answers for that.
+                Err(e) if e.is_missing_table() => None,
+                Err(e) => return Err(e.into()),
+            };
+            if held.is_some_and(|rid| !wrote_row(db, coll, &RecordId::Long(rid))) {
+                return Err(StorageError::DuplicateId);
+            }
+        }
         cur.set_key_u(&entry.key);
         cur.set_value_u(&entry.value);
         note_id_index_conflict(
@@ -21383,6 +21486,7 @@ impl Storage {
                 let exact = shape.exact(&values)?;
                 cur.reset()?;
                 let mut more = seek_ge(&cur, &exact)?;
+                let mut own = false;
                 while more {
                     let row = cur.get_key_u()?;
                     if !row.starts_with(&exact) {
@@ -21404,7 +21508,13 @@ impl Storage {
                             )
                         })));
                     }
+                    own = true;
                     more = cur.next()?;
+                }
+                // The row has the key already, in the index as it stands: no
+                // other row can have been given it.
+                if own && keeps_one_snapshot() {
+                    continue;
                 }
                 if self.committed_entry_held(session, (db, coll), desc, &exact, exclude_recordid)? {
                     return Ok(Some(with_bindata_order(desc.key_order, || {
@@ -21423,6 +21533,31 @@ impl Storage {
         Ok(None)
     }
 
+    /// Write `new` over the document row `old` with `cur`, recording it for
+    /// the transaction's locks and savepoints.
+    fn update_row(
+        &self,
+        session: &Session,
+        cur: &DocCursor,
+        (db, coll): (&str, &str),
+        recordid: &RecordId,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<()> {
+        note_row(db, coll, recordid)?;
+        undo_note_row(db, coll, &id_key_of_blob(old)?, Some((recordid, old)), old)?;
+        cur.set_key_ssq(db, coll, recordid);
+        cur.set_value_u(new)?;
+        cur.update()?;
+        self.sizes.adjust(
+            session,
+            db,
+            coll,
+            Delta::replace(cur.stored_len(old), cur.stored_len(new)),
+        );
+        Ok(())
+    }
+
     /// For a write maintaining `(db, coll)`'s indexes by the committed
     /// catalog ([`WriteCatalog`]): does a committed entry of `desc` under
     /// `prefix` belong to a row other than `exclude`? An index built after
@@ -21439,7 +21574,8 @@ impl Storage {
         prefix: &[u8],
         exclude: Option<&RecordId>,
     ) -> Result<bool> {
-        if !write_catalog_entered(db, coll) {
+        let since = Self::key_committed_since(session, db, coll);
+        if !since && !write_catalog_entered(db, coll) {
             return Ok(false);
         }
         let Some(ident) = index_ident(session, db, coll, &desc.name)? else {
@@ -21448,10 +21584,16 @@ impl Storage {
         // An index the snapshot holds was read through the snapshot, which
         // sees this transaction's own deletes; only one built after it has
         // entries the snapshot cannot see.
-        let snapshot_ident = effective_placement(session, db, coll)?
-            .and_then(|p| p.indexes.get(&desc.name).cloned());
-        if snapshot_ident.as_deref() == Some(ident.as_str()) {
-            return Ok(false);
+        //
+        // A transaction that keeps its snapshot looks at the entries others
+        // have committed since as well, leaving out the rows it has itself
+        // written: it sees those as they are.
+        if !since {
+            let snapshot_ident = effective_placement(session, db, coll)?
+                .and_then(|p| p.indexes.get(&desc.name).cloned());
+            if snapshot_ident.as_deref() == Some(ident.as_str()) {
+                return Ok(false);
+            }
         }
         let committed = self.pooled_session()?;
         let cur = match committed.open_cursor(&mdb_catalog::table_uri(&ident), None) {
@@ -21459,19 +21601,33 @@ impl Storage {
             Err(e) if e.is_missing_table() => return Err(index_gone()),
             Err(e) => return Err(e.into()),
         };
-        let mut more = seek_ge(&cur, prefix)?;
+        // Another session's cursor steps over every entry this transaction has
+        // written and not committed, so it is kept to the one key.
+        cur.bound_to_prefix_u(prefix)?;
+        let mut more = cur.next()?;
         while more {
             let (held, rid) =
                 cur.with_key_u(|k| (k.starts_with(prefix), ixkeys::entry_rid(k, desc.rid_bytes)))?;
             if !held {
                 break;
             }
-            if rid.is_none() || rid.as_ref() != exclude {
+            if (rid.is_none() || rid.as_ref() != exclude)
+                && !(since && rid.as_ref().is_some_and(|r| wrote_row(db, coll, r)))
+            {
                 return Ok(true);
             }
             more = cur.next()?;
         }
         Ok(false)
+    }
+
+    /// Can a unique key of `(db, coll)` have been committed since the
+    /// snapshot of the running transaction, which keeps it to its end? As
+    /// `_bt_check_unique` reads the heap with a dirty snapshot, such a key is
+    /// a duplicate although the transaction cannot see its row, and it is
+    /// looked for before WiredTiger refuses the write.
+    fn key_committed_since(session: &Session, db: &str, coll: &str) -> bool {
+        keeps_one_snapshot() && Self::behind_commits(session, db, coll)
     }
 
     /// Write one index entry with `cur` (opened `overwrite=false` on the
@@ -25508,13 +25664,21 @@ impl Storage {
                     exec: true,
                 });
             }
+            let new_blob = encode_doc(&new)?;
+            let write_row = || -> Result<()> {
+                cur.reset()?;
+                self.update_row(session, &cur, (db, coll), &recordid, &blob, &new_blob)
+            };
+            let row_first = keeps_one_snapshot();
+            if row_first && new_blob.len() <= MAX_BSON_OBJECT_SIZE {
+                write_row()?;
+            }
             if let Some(c) =
                 self.unique_conflict(session, db, coll, &new, &descs, Some(&recordid))?
             {
                 stopped = Some(StorageError::DuplicateKey(Box::new(c)));
                 break;
             }
-            let new_blob = encode_doc(&new)?;
             if new_blob.len() > MAX_BSON_OBJECT_SIZE {
                 stopped = Some(update_too_large(
                     new_blob.len(),
@@ -25529,19 +25693,9 @@ impl Storage {
             self.move_unique_claims(session, db, coll, &doc, &new, &descs, &recordid)?;
             self.count_index_keys(session, db, coll, Some(&doc), Some(&new), &descs)?;
             self.insert_index_entries(session, db, coll, &entry_ops)?;
-            cur.reset()?;
-            note_row(db, coll, &recordid)?;
-            let id_k = id_key_of_blob(&blob)?;
-            undo_note_row(db, coll, &id_k, Some((&recordid, &blob)), &blob)?;
-            cur.set_key_ssq(db, coll, &recordid);
-            cur.set_value_u(&new_blob)?;
-            cur.update()?;
-            self.sizes.adjust(
-                session,
-                db,
-                coll,
-                Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
-            );
+            if !row_first {
+                write_row()?;
+            }
             self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
             self.remove_index_entries(session, db, coll, &entry_ops.removed)?;
             self.maybe_mark_multikey(session, db, coll, &new, &descs)?;
@@ -25693,12 +25847,21 @@ impl Storage {
                                 exec: true,
                             });
                         }
+                        let new_blob = encode_doc(&new)?;
+                        // The doc stays at its RecordId (unchanged — `_id` is immutable).
+                        let write_row = || -> Result<()> {
+                            let cur = open_doc_cursor(&session, db, coll, None)?;
+                            self.update_row(&session, &cur, (db, coll), &recordid, &blob, &new_blob)
+                        };
+                        let row_first = keeps_one_snapshot();
+                        if row_first && new_blob.len() <= MAX_BSON_OBJECT_SIZE {
+                            write_row()?;
+                        }
                         if let Some(c) =
                             self.unique_conflict(&session, db, coll, &new, &descs, Some(&recordid))?
                         {
                             return Err(StorageError::DuplicateKey(Box::new(c)));
                         }
-                        let new_blob = encode_doc(&new)?;
                         if new_blob.len() > MAX_BSON_OBJECT_SIZE {
                             return Err(update_too_large(
                                 new_blob.len(),
@@ -25715,20 +25878,9 @@ impl Storage {
                         self.move_unique_claims(&session, db, coll, &doc, &new, &descs, &recordid)?;
                         self.count_index_keys(&session, db, coll, Some(&doc), Some(&new), &descs)?;
                         self.insert_index_entries(&session, db, coll, &entry_ops)?;
-                        // The doc stays at its RecordId (unchanged — `_id` is immutable).
-                        let cur = open_doc_cursor(&session, db, coll, None)?;
-                        note_row(db, coll, &recordid)?;
-                        let id_k = id_key_of_blob(&blob)?;
-                        undo_note_row(db, coll, &id_k, Some((&recordid, &blob)), &blob)?;
-                        cur.set_key_ssq(db, coll, &recordid);
-                        cur.set_value_u(&new_blob)?;
-                        cur.update()?;
-                        self.sizes.adjust(
-                            &session,
-                            db,
-                            coll,
-                            Delta::replace(cur.stored_len(&blob), cur.stored_len(&new_blob)),
-                        );
+                        if !row_first {
+                            write_row()?;
+                        }
                         self.observe(db, coll, || ObservedOp::Put(new_blob.to_vec()));
                         self.remove_index_entries(&session, db, coll, &entry_ops.removed)?;
                         self.maybe_mark_multikey(&session, db, coll, &new, &descs)?;
