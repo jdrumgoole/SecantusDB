@@ -43,6 +43,7 @@ seccompiler = "0.5"
 
 [dev-dependencies]
 bson = "2"
+mongodb = { version = "3", features = ["sync"] }
 tempfile = "3"
 
 [[test]]
