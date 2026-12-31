@@ -292,6 +292,22 @@ that place mean nothing any more.
 A keeper takes requests from one who proves, over a nonce, that he has the shared token,
 and proves the same; `--log-keeper-ca` adds TLS.
 
+**Measured** (2026-12-31, 4 shared cores with a load average of 1 to 7, clients,
+gateway and three keepers on that one machine, rows of 200 bytes, 12 s each, over a
+directory whose writes were made to take 30 ms, `SECANTUS_CLOUD_STORE_DELAY_MS`;
+the last column adds 0.5 ms to every answer of a keeper,
+`SECANTUS_CLOUD_KEEPER_DELAY_US`):
+
+| commits a second (median, 99th percentile in ms) | without keepers | with | with, 0.5 ms away |
+| --- | --- | --- | --- |
+| MongoDB, 1 connection | 31 (32, 34) | 695 (1.4, 3.1) | 440 (2.1, 5.4) |
+| MongoDB, 16 | 124 (124, 283) | 2047 (7.2, 20) | 1564 (9.5, 24) |
+| PostgreSQL, 1 | 30 (32, 62) | 816 (1.1, 3.8) | 541 (1.8, 3.6) |
+| PostgreSQL, 16 | 143 (63, 430) | 3843 (3.4, 13) | 2504 (4.7, 23) |
+
+Requests that write, for 1,000 commits: 1,000 to 1,060 on one connection and 230 to 260
+on 16 without keepers; 4 and 1 with them.
+
 ## Decisions for Joe
 
 - CLAUDE.md says one session works on one Rust server. This plan touches both
