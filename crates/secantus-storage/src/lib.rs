@@ -6730,6 +6730,13 @@ pub struct Held {
     /// where that differs from what they hold
     /// ([`Storage::note_rows_seen`]).
     rows_seen: HashMap<(String, String), Arc<TableOverlay>>,
+    /// Those of them another transaction altered
+    /// ([`Storage::note_rows_altered`]).
+    rows_altered: HashSet<(String, String)>,
+    /// The tables it has unlisted, to be dropped when it commits.
+    leaving: new_table::Leaving,
+    /// What the SQL layer has compared with the transaction's snapshot.
+    pub compared: new_table::Compared,
 }
 
 /// The rows a statement's reads see of the transaction's own writes made by
@@ -6874,8 +6881,8 @@ pub struct UndoFrame {
     /// Each collection first created or dropped since the savepoint.
     pub collections: Vec<UndoCollection>,
     /// The tables of each collection given new ones since the savepoint
-    /// ([`Storage::start_new_table`]), as they were at the first time. No row
-    /// written to it after that is recorded: listing the old tables again
+    /// ([`Storage::start_new_table`]) or dropped since, as they were at the
+    /// first time. No row written to it after that is recorded: listing the old tables again
     /// takes them all away.
     pub tables: Vec<new_table::UndoTable>,
 }
@@ -7161,6 +7168,10 @@ impl Held {
         self.collections.clear();
         self.key_rows.clear();
         self.rows_seen.clear();
+        self.rows_altered.clear();
+        // What runs at the transaction's end has the old one.
+        self.leaving = Default::default();
+        self.compared = new_table::Compared::default();
     }
 
     /// This set's identity in the shared-lock table.
@@ -11850,14 +11861,7 @@ impl Storage {
         mdb_catalog::remove_placement(session, db, coll)?;
         let s = self.sizes.get(db, coll);
         self.sizes.adjust(session, db, coll, Delta::drop_all(&s));
-        let pending = self.drop_pending.clone();
-        session.on_transaction_end(Box::new(move |committed| {
-            if committed {
-                let mut pending = pending.lock();
-                pending.push(p.ident);
-                pending.extend(p.indexes.into_values());
-            }
-        }));
+        self.drop_on_commit(session, p.idents().cloned().collect());
         Ok(())
     }
 
@@ -17633,7 +17637,9 @@ impl Storage {
                         None
                     };
                     let records = self.count_records(&session, db, coll)?;
+                    self.note_table_dropped(&session, db, coll)?;
                     self.purge_collection_tables(&session, db, coll)?;
+                    new_table::forget_rows_seen(db, coll);
                     let c = session.open_cursor(COLL_TABLE, None)?;
                     c.set_key_ss(db, coll);
                     match c.search() {

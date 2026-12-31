@@ -23024,6 +23024,184 @@ def test_an_alter_that_is_no_rewrite_keeps_the_blocks_snapshot(home: Path, ddl: 
         ]
 
 
+_ALTERED_SINCE = {
+    "add primary key": ("alter table z add primary key (id)", [(1, 10, "a"), (2, 20, "b")]),
+    "add two-column primary key": (
+        "alter table z add primary key (n, id)",
+        [(1, 10, "a"), (2, 20, "b")],
+    ),
+    "drop primary key": (
+        "alter table z add primary key (id); alter table z drop constraint z_pkey",
+        [(1, 10, "a"), (2, 20, "b")],
+    ),
+    "rename column": ("alter table z rename n to m", [(1, 10, "a"), (2, 20, "b")]),
+    "swap names": (
+        "alter table z rename n to m; alter table z rename id to n",
+        [(1, 10, "a"), (2, 20, "b")],
+    ),
+    "drop and add a name": (
+        "alter table z drop n; alter table z add n int default 9",
+        [(1, "a", 9), (2, "b", 9)],
+    ),
+    "add column with a default": (
+        "alter table z add q int default 7; alter table z alter q set default 8",
+        [(1, 10, "a", 7), (2, 20, "b", 7)],
+    ),
+    "add serial column": ("alter table z add q serial", []),
+    "change type": ("alter table z alter n type bigint", []),
+    "shorten text": ("alter table z alter s type varchar(9)", []),
+    "lengthen nothing": ("alter table z alter s type varchar", [(1, 10, "a"), (2, 20, "b")]),
+    "truncate": ("truncate z", []),
+    "cluster": ("cluster z using iz", [(1, 10, "a"), (2, 20, "b")]),
+    "another table of the name": (
+        "drop table z cascade; create table z (id int, n int); insert into z values (4, 40)",
+        [],
+    ),
+    "renamed table": (
+        "alter table z rename to y; create view z as select * from y",
+        [(1, 10, "a"), (2, 20, "b")],
+    ),
+}
+
+
+@pytest.mark.parametrize(("ddl", "rows"), _ALTERED_SINCE.values(), ids=list(_ALTERED_SINCE))
+def test_an_older_snapshot_reads_a_table_altered_since_as_postgres_does(
+    home: Path, ddl: str, rows: list[tuple]
+) -> None:
+    """The latest definition over the snapshot's rows, which a rewrite by
+    another transaction hides. The renamed and key columns read as NULL here,
+    and a new table of the same name showed the old one's rows. Expected rows
+    are PostgreSQL 16's."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table z (id int not null, n int, s text)")
+        a.execute("insert into z values (1, 10, 'a'), (2, 20, 'b')")
+        a.execute("create index iz on z (n)")
+        a.execute(
+            "create function f() returns bigint language plpgsql as "
+            "$$ begin return (select count(*) from z); end $$"
+        )
+        a.execute("begin isolation level repeatable read")
+        a.execute("select count(*) from pg_class")
+        b.execute("update z set n = 21 where id = 2")
+        for q in ddl.split("; "):
+            b.execute(q)
+        # The function first: its own statements open the table too.
+        assert a.execute("select f()").fetchall() == [(len(rows),)]
+        got = a.execute("select * from z order by 1").fetchall()
+        assert got == sorted(rows)
+        assert a.execute("select count(*) from z").fetchall() == [(len(rows),)]
+        a.execute("set enable_seqscan = off")
+        first = b.execute("select * from z limit 0").description
+        assert first is not None
+        name = first[0].name
+        for row in rows:
+            found = a.execute(f"select * from z where {name} = {row[0]}").fetchall()
+            assert found == [row]
+        a.execute("commit")
+
+
+def test_an_older_snapshot_reads_partitions_altered_since(home: Path) -> None:
+    """Expected rows are PostgreSQL 16's."""
+    want = {
+        "truncate p1": [(11, 11)],
+        "alter table p detach partition p1": [(11, 11)],
+        "drop table p1": [(11, 11)],
+        "create table p3 partition of p for values from (20) to (30)": [(1, 1), (11, 11)],
+        "alter table p rename n to m": [(1, 1), (11, 11)],
+        "alter table p add primary key (id)": [(1, 1), (11, 11)],
+        "alter table p alter n type bigint": [],
+    }
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.prepare_threshold = None
+        for ddl, rows in want.items():
+            b.execute("drop table if exists p, p1 cascade")
+            b.execute("create table p (id int not null, n int) partition by range (id)")
+            b.execute("create table p1 partition of p for values from (0) to (10)")
+            b.execute("create table p2 partition of p for values from (10) to (20)")
+            b.execute("insert into p values (1, 1), (11, 11)")
+            a.execute("begin isolation level repeatable read")
+            a.execute("select count(*) from pg_class")
+            b.execute(ddl)
+            assert a.execute("select * from p order by 1").fetchall() == rows, ddl
+            if "detach" in ddl:
+                assert a.execute("select * from p1").fetchall() == [(1, 1)]
+            a.execute("commit")
+
+
+def test_an_older_snapshot_reads_through_an_expression_index_built_since(home: Path) -> None:
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table z (id int, n int)")
+        a.execute("insert into z values (1, 10), (2, 20)")
+        a.execute("begin isolation level repeatable read")
+        a.execute("select count(*) from pg_class")
+        b.execute("create index iz on z ((id + 1))")
+        a.execute("set enable_seqscan = off")
+        assert a.execute("select id from z where id + 1 = 3").fetchall() == [(2,)]
+        a.execute("commit")
+
+
+def test_a_varchar_change_rewrites_the_table_only_to_apply_a_length(home: Path) -> None:
+    """`ATColumnChangeRequiresRewrite`, measured on PostgreSQL 16."""
+    kept = {
+        "text": {"text", "varchar", "bpchar"},
+        "varchar": {"text", "varchar", "bpchar"},
+        "varchar(5)": {"text", "varchar", "varchar(5)", "varchar(9)", "bpchar"},
+        "varchar(9)": {"text", "varchar", "varchar(9)", "bpchar"},
+        "char(5)": {"char(5)", "bpchar"},
+        "bpchar": {"bpchar"},
+    }
+    with _Server(home) as server, server.connect() as c:
+        c.autocommit = True
+        for old, same in kept.items():
+            for new in kept:
+                c.execute("drop table if exists t")
+                c.execute(f"create table t (a {old})")
+                was = c.execute("select pg_relation_filenode('t')").fetchone()
+                c.execute(f"alter table t alter a type {new}")
+                now = c.execute("select pg_relation_filenode('t')").fetchone()
+                assert (now == was) == (new in same), (old, new)
+
+
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("drop", ["drop table z", "drop schema public cascade"])
+def test_rolling_back_a_drop_keeps_rows_committed_since_the_snapshot(
+    home: Path, drop: str, own: bool
+) -> None:
+    """The table came back with the snapshot's rows, and the commit lost the
+    ones other transactions had committed since."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        b.execute("create table z (id int not null, n int)")
+        b.execute("create unique index iz on z (id)")
+        b.execute("insert into z values (1, 1), (2, 2)")
+        a.execute("begin isolation level repeatable read")
+        a.execute("select count(*) from pg_class")
+        b.execute("insert into z values (3, 3)")
+        b.execute("update z set n = 9 where id = 1")
+        mine = [(6, 6)] if own else []
+        if own:
+            a.execute("insert into z values (6, 6)")
+        a.execute("savepoint s")
+        for _ in range(2):
+            a.execute(drop)
+            a.execute("rollback to s")
+            assert a.execute("select * from z order by 1").fetchall() == [(1, 1), (2, 2), *mine]
+        a.execute("insert into z values (8, 8)")
+        a.execute("commit")
+        want = [(1, 9), (2, 2), (3, 3), *mine, (8, 8)]
+        assert b.execute("select * from z order by 1").fetchall() == want
+        b.execute("set enable_seqscan = off")
+        for row in want:
+            assert b.execute(f"select * from z where id = {row[0]}").fetchall() == [row]
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            b.execute("insert into z values (3, 3)")
+    with _Server(home) as server, server.connect() as c:
+        assert c.execute("select * from z order by 1").fetchall() == want
+
+
 def test_a_rewrite_with_a_volatile_default_shows_the_block_every_row(home: Path) -> None:
     """A value of its own for each row makes PostgreSQL write a new heap, whose
     rows are the block's own."""
