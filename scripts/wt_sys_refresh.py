@@ -17,7 +17,9 @@ Only the patches a Python-free static build needs are applied:
 - ``patch_wt_config_scan.py`` -- a configuration string is read once, not once
   a setting, each time a table is opened: speed, and nothing else;
 - ``patch_wt_zstd_contexts.py`` -- a zstd context is made when first wanted,
-  not fifty of each kind at every open: speed and memory.
+  not fifty of each kind at every open: speed and memory;
+- ``patch_wt_evict_stop.py`` -- eviction threads told to end do not spin until
+  the closing thread has cleared each one's flag: speed, and nothing else.
 
 WiredTiger 12.0 (mongod 8.2's) keeps the session statistic ``txn_updates``
 itself, so the patch that added it to 11.2 is gone (RM-611).
@@ -85,6 +87,7 @@ PATCHES = (
     ("patch_wt_config_scan.py", "src/config/config.c"),
     ("patch_wt_config_scan.py", "src/config/config_collapse.c"),
     ("patch_wt_zstd_contexts.py", "ext/compressors/zstd/zstd_compress.c"),
+    ("patch_wt_evict_stop.py", "src/evict/evict_lru.c"),
 )
 
 

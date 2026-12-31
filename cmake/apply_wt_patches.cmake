@@ -66,6 +66,9 @@ set(_patches
     # Speed and memory: a zstd context is made when first wanted, not fifty
     # of each kind as every connection opens.
     "patch_wt_zstd_contexts.py|${WT_SOURCE_DIR}/ext/compressors/zstd/zstd_compress.c"
+    # Speed: eviction threads told to end do not spin until each one's flag
+    # is cleared.
+    "patch_wt_evict_stop.py|${WT_SOURCE_DIR}/src/evict/evict_lru.c"
 )
 
 foreach(_entry IN LISTS _patches)
