@@ -103,12 +103,25 @@ impl Storage {
         // A table of the transaction's own making holds every row, and what
         // the snapshot sees of it is recorded.
         if let Some(seen) = new_table::rows_seen(db, coll) {
-            let rows = self.scan_docs(session, db, coll)?;
+            // One another transaction altered holds what it did for any
+            // transaction; only the rows this one wrote are seen as held.
+            let latest = match new_table::altered_by_another(db, coll) {
+                true => new_table::as_held(|| self.latest_rows_on(session, db, coll))?,
+                false => None,
+            };
+            let unseen: HashSet<RecordId> = latest
+                .iter()
+                .flat_map(|(rows, l)| l.hidden.iter().map(|&at| rows[at].0.clone()))
+                .collect();
+            let rows = match latest {
+                Some((rows, _)) => rows,
+                None => new_table::as_held(|| self.scan_docs(session, db, coll))?,
+            };
             let mut held = HashSet::new();
             let mut hidden = HashSet::new();
             for (recordid, blob) in &rows {
                 let key = id_key_of_blob(blob)?;
-                if seen.rows.contains_key(&key) {
+                if seen.rows.contains_key(&key) || unseen.contains(recordid) {
                     hidden.insert(recordid.clone());
                 }
                 held.insert(key);
@@ -178,7 +191,7 @@ impl Storage {
 
     /// May a commit to `(db, coll)` have followed the snapshot of the
     /// running transaction, whose session is `session`?
-    fn behind_commits(session: &Session, db: &str, coll: &str) -> bool {
+    pub(crate) fn behind_commits(session: &Session, db: &str, coll: &str) -> bool {
         let hp = ACTIVE_HANDLE.with(|c| c.get());
         let own = std::ptr::eq(ACTIVE_TXN_SESSION.with(|c| c.get()), session);
         if !own || hp.is_null() {

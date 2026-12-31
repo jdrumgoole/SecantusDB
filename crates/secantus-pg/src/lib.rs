@@ -36,6 +36,7 @@ mod advisory;
 mod agg_state;
 mod aggregates;
 mod alter_system;
+mod altered_since;
 mod am_ssi;
 mod array_selfuncs;
 mod autovacuum;
@@ -17420,8 +17421,13 @@ impl PgHandler {
             return Ok(pending.clone().map(Arc::new));
         }
         let raw = self
-            .storage
-            .find_matching(self.db(), CATALOG_COLLECTION, &bson::doc! { "_id": name })
+            .read_latest_catalog(|| {
+                self.storage.find_matching(
+                    self.db(),
+                    CATALOG_COLLECTION,
+                    &bson::doc! { "_id": name },
+                )
+            })
             .map_err(|e| Self::storage_err("could not read the catalog", e))?;
         Ok(raw
             .iter()
@@ -21147,10 +21153,11 @@ impl PgHandler {
     fn wait_for_table_locks(&self, sql: &str) -> PgWireResult<()> {
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         let (locks, truncates) = self.statement_lock_modes(sql)?;
-        for (table, mode) in locks {
-            self.log_access_exclusive_lock(&table, mode);
+        for (table, mode) in &locks {
+            let mode = *mode;
+            self.log_access_exclusive_lock(table, mode);
             table_locks::acquire(
-                &self.lock_tag(&table),
+                &self.lock_tag(table),
                 pid,
                 mode,
                 true,
@@ -21160,9 +21167,9 @@ impl PgHandler {
             )?;
             // PostgreSQL's TRUNCATE holds ShareLock on the table beside its
             // AccessExclusiveLock (RP-047's measured shape).
-            if mode == table_locks::ACCESS_EXCLUSIVE && truncates.iter().any(|t| t == &table) {
+            if mode == table_locks::ACCESS_EXCLUSIVE && truncates.iter().any(|t| t == table) {
                 table_locks::acquire(
-                    &self.lock_tag(&table),
+                    &self.lock_tag(table),
                     pid,
                     table_locks::SHARE,
                     true,
@@ -21172,7 +21179,7 @@ impl PgHandler {
                 )?;
             }
         }
-        Ok(())
+        self.read_tables_as_altered(&locks)
     }
 
     /// The locks a statement a function runs takes as it is parsed and
@@ -21288,7 +21295,7 @@ impl PgHandler {
             || Ok(()),
             Self::deadlock_error,
         )? {
-            return Ok(());
+            return self.read_tables_as_altered(&[(table.to_string(), mode)]);
         }
         table_locks::acquire(
             &self.lock_tag(table),
@@ -21299,7 +21306,8 @@ impl PgHandler {
             self.lock_wait_poll(),
             Self::deadlock_error,
         )?;
-        self.take_in_catalog_after_wait()
+        self.take_in_catalog_after_wait()?;
+        self.read_tables_as_altered(&[(table.to_string(), mode)])
     }
 
     /// PostgreSQL takes in the catalog changes other sessions committed as
@@ -21424,6 +21432,14 @@ impl PgHandler {
             let mut out = Vec::new();
             for (field, dir) in key {
                 if !def.columns.iter().any(|c| c.field() == *field) {
+                    // The snapshot's index, over a column another
+                    // transaction renamed or made the key since.
+                    if self.storage.has_rows_seen(self.db(), table) {
+                        return Err(Self::user_error(
+                            "40001",
+                            "could not serialize access due to concurrent update".into(),
+                        ));
+                    }
                     return Err(Self::user_error(
                         "0A000",
                         "CLUSTER on an expression index is not supported yet".into(),
@@ -21461,7 +21477,7 @@ impl PgHandler {
         }
         let keys = self.cluster_keys(table, index)?;
         // `cluster_rel` -> `finish_heap_swap`.
-        self.new_heap_relfilenodes(table)?;
+        self.copied_heap_relfilenodes(table)?;
         let mut docs = self.rows_to_rewrite(table)?.tagged();
         let expressions = self
             .storage
@@ -27923,6 +27939,45 @@ impl PgHandler {
         self.new_relfilenode_of(oid, false)
     }
 
+    /// Which rewrite wrote the tuples in each rewritten relation's file, by
+    /// oid. CLUSTER and VACUUM FULL copy them with the transactions that
+    /// wrote them (`rewrite_heap_tuple`), so any snapshot goes on seeing
+    /// them; the rows any other rewrite wrote are its own transaction's.
+    pub(crate) fn tuples_written(&self) -> PgWireResult<HashMap<i64, i64>> {
+        let docs = self
+            .storage
+            .find_matching(self.db(), Self::RELFILENODE_COLLECTION, &Document::new())
+            .map_err(|e| Self::storage_err("could not read the filenodes", e))?;
+        let mut out = HashMap::new();
+        for raw in &docs {
+            let d = decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))?;
+            let oid = d.get_str("_id").ok().and_then(|id| id.parse::<i64>().ok());
+            let written = d.get("tuples").or_else(|| d.get("filenode"));
+            if let (Some(oid), Some(written)) = (oid, written.and_then(bson_i64)) {
+                out.insert(oid, written);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::new_heap_relfilenodes`] for CLUSTER and VACUUM FULL, which
+    /// copy the tuples as they are ([`Self::tuples_written`]).
+    fn copied_heap_relfilenodes(&self, table: &str) -> PgWireResult<()> {
+        let oid = self.relation_oid(table);
+        let was = match oid {
+            Some(oid) => self.tuples_written()?.get(&oid).copied().unwrap_or(oid),
+            None => 0,
+        };
+        self.new_heap_relfilenodes(table)?;
+        let Some(oid) = oid else { return Ok(()) };
+        let Some(filenode) = self.relfilenodes().get(&oid).copied() else {
+            return Ok(());
+        };
+        let id = oid.to_string();
+        let doc = bson::doc! {"_id": id.as_str(), "filenode": filenode, "tuples": was};
+        self.put_comment_doc(Self::RELFILENODE_COLLECTION, &id, Some(doc))
+    }
+
     /// [`Self::new_relfilenode`] for a relation that may be a shared
     /// catalog (or its index), whose filenode, as its relation-map entry
     /// (`global/pg_filenode.map`), every database sees: kept with the
@@ -34129,8 +34184,10 @@ impl PgHandler {
         let filter = bson::doc! { "_id": name };
         // A storage error is a transient `None`, not a recorded absence.
         let rows = self
-            .storage
-            .find_matching(self.db(), CATALOG_COLLECTION, &filter)
+            .read_latest_catalog(|| {
+                self.storage
+                    .find_matching(self.db(), CATALOG_COLLECTION, &filter)
+            })
             .ok()?;
         let def = rows.first().and_then(|raw| {
             let d: Document = decode_doc(raw).ok()?;
@@ -39685,8 +39742,10 @@ impl PgHandler {
     /// written since the savepoint, as a subtransaction's abort does; the
     /// tables' size does not come into it.
     ///
-    /// A collection created since is dropped. One dropped since is made
-    /// again and given its rows, all of which the drop recorded. Otherwise
+    /// A collection created since is dropped. One dropped since has its table
+    /// listed again; one the transaction itself created before the savepoint
+    /// may have none yet, and is made again and given its rows, all of which
+    /// the drop recorded. Otherwise
     /// each row is put back as it was, or deleted when it did not exist --
     /// except a sequence's: `nextval` is not transactional, so an advance is
     /// kept, and only a sequence created or dropped since is undone.
@@ -39724,16 +39783,13 @@ impl PgHandler {
                     .drop_collection(db, coll)
                     .map_err(|e| Self::storage_err("could not drop the table", e))?;
             }
-            if !c.existed {
+            // One whose old table is known comes back below, with its rows.
+            if !c.existed || swapped(db, coll).is_some() {
                 continue;
             }
             self.storage
                 .create_collection(db, coll)
                 .map_err(|e| Self::storage_err("could not create the table", e))?;
-            // Its old table comes back below, with its rows.
-            if swapped(db, coll).is_some() {
-                continue;
-            }
             let docs: Vec<Vec<u8>> = rows
                 .get(&(db, coll))
                 .into_iter()
@@ -39742,8 +39798,9 @@ impl PgHandler {
                 .collect();
             self.insert_restored(db, coll, docs)?;
         }
-        // A table written to a new file since: the old one, which holds its
-        // rows as they were at that time.
+        // A table written to a new file since, or dropped: the old one, which
+        // holds its rows as they were at that time, another transaction's
+        // that this one's snapshot does not see among them.
         for t in &frame.tables {
             if existed.get(&(t.db.as_str(), t.coll.as_str())) == Some(&false) {
                 continue;
@@ -40233,6 +40290,26 @@ impl PgHandler {
                             column.name
                         ),
                     ))));
+                }
+                // `StoreAttrMissingVal`: a constant value is what the rows
+                // there read as; any other is written into each.
+                let missing = match column.default_expr() {
+                    _ if column.extra.get_str("generated").is_ok() => None,
+                    Some(expr) if secantus_pgplan::correlated::default_sql_is_volatile(expr) => {
+                        None
+                    }
+                    Some(expr) => Some(
+                        self.eval_constant_sql(&format!("SELECT ({expr})::{}", column.pg_type))?,
+                    ),
+                    None => typed_default(column)?,
+                };
+                if let Some(missing) = missing.filter(|v| *v != Bson::Null) {
+                    let mut column = column.clone();
+                    column.extra.insert(altered_since::MISSING_KEY, missing);
+                    return Ok(Some(A::AddColumn {
+                        column,
+                        if_not_exists: *if_not_exists,
+                    }));
                 }
             }
             A::DropColumn {
@@ -40727,16 +40804,11 @@ impl PgHandler {
                     .unwrap_or_else(|| column.clone());
                 let ty = Self::alter_type_target(pg_type, domain.as_deref());
                 let tz = self.session_timezone();
-                // A change between binary-coercible types (`varchar` and
-                // `text`) is a catalog change only; any other rewrites the
-                // table (`ATColumnChangeRequiresRewrite`, RP-069).
-                let old_ty = before
-                    .user_column(column)
-                    .map(|c| c.pg_type.clone())
-                    .unwrap_or_default();
-                let stringy = |t: &str| matches!(t, "text" | "varchar");
-                let rewrite = !(stringy(&old_ty) && stringy(&ty));
                 let old = before.user_column(column).cloned();
+                let rewrite = old.as_ref().is_none_or(|c| {
+                    let typmod = def.column(column).map_or(-1, |c| c.typmod);
+                    type_change_rewrites((&c.pg_type, c.typmod), (&ty, typmod))
+                });
                 let from = old.as_ref().map_or_else(|| field.clone(), Column::field);
                 let as_written = def
                     .column(column)
@@ -40902,6 +40974,10 @@ impl PgHandler {
         table: &str,
         mut f: impl FnMut(&mut Document) -> PgWireResult<()>,
     ) -> PgWireResult<()> {
+        self.new_heap_relfilenodes(table)?;
+        for leaf in self.leaf_partitions(table)? {
+            self.new_heap_relfilenodes(&leaf)?;
+        }
         let mut docs = self.docs_to_index(table)?;
         if docs.is_empty() && !self.behind_rows(table)? {
             return Ok(());
@@ -40942,7 +41018,7 @@ impl PgHandler {
         };
         // `cluster_rel` -> `finish_heap_swap`: new files for the table and
         // its indexes.
-        self.new_heap_relfilenodes(table)?;
+        self.copied_heap_relfilenodes(table)?;
         let mut docs = self.table_docs(table)?;
         if docs.is_empty() {
             return self.reset_heap(table);
@@ -65732,6 +65808,22 @@ impl PgHandler {
 /// type and modifier on the way in, as PostgreSQL coerces it when the INSERT
 /// runs it: a numeric(4,1) stores `1.3`, and a `varchar(2)` default `'abc'`
 /// is 22001, as an inserted literal would be.
+/// `ATColumnChangeRequiresRewrite` for a column of one type and typmod given
+/// another: a change between binary-coercible types is a catalog change only
+/// (RP-069), but where the new type's length has to be applied to the values.
+/// `varchar_support` leaves that out for a `varchar` no shorter than the old.
+fn type_change_rewrites(old: (&str, i32), new: (&str, i32)) -> bool {
+    match (old.0, new.0) {
+        ("text" | "varchar", "varchar") => {
+            new.1 >= 0 && !(old.0 == "varchar" && old.1 >= 0 && new.1 >= old.1)
+        }
+        ("text" | "varchar", "text") => false,
+        ("text" | "varchar", "bpchar") => new.1 >= 0,
+        ("bpchar", "bpchar") => new.1 >= 0 && new.1 != old.1,
+        _ => true,
+    }
+}
+
 fn typed_default(column: &Column) -> PgWireResult<Option<Bson>> {
     let Some(default) = column.default.as_ref() else {
         return Ok(None);
