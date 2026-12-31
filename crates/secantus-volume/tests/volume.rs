@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use secantus_volume::{
-    branch, clean, create, delete, head, segment_at_time, serve, Created, DelayedStore, Error,
-    FileStore, ObjectStore, Options, Result, SocketStore, Volume,
+    branch, clean, create, delete, head, join, segment_at_time, serve, Created, DelayedStore,
+    Error, FileStore, ObjectStore, Options, Result, SocketStore, Volume,
 };
 
 /// A small generator: the seed of a failing run is all it takes to repeat it.
@@ -438,8 +438,18 @@ fn a_served_volume_is_all_its_process_can_reach() {
     }
     assert!(through.list("other/seg/", None, 10).is_err());
     assert!(through.list("", None, 10).is_err());
-    for key in ["a/seg/ffffffffffffffff", "c/meta", "b/seg/00000000000000ff"] {
+    // Its own volume's too, but for a segment and an index: what is joined of
+    // several segments, and the marks, are the host's.
+    let hosts = [
+        join("c", 1, &[Arc::new(b"!".to_vec()), Arc::default()]).0,
+        format!("c/seg/z{:016x}d", 1),
+        format!("c/seg/z{:016x}-{:016x}-{:032x}", 1, last, 7),
+    ];
+    let more = ["c/seg/z", "c/idx/1", "c/seg/00000000000000FF"].map(String::from);
+    let theirs = ["a/seg/ffffffffffffffff", "c/meta", "b/seg/00000000000000ff"];
+    for key in hosts.iter().chain(&more).map(String::as_str).chain(theirs) {
         assert!(through.put(key, b"!").is_err(), "wrote {key}");
+        assert!(through.create(key, b"!").is_err(), "wrote {key}");
     }
     drop(serving);
 

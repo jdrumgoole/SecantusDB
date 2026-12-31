@@ -202,7 +202,18 @@ impl ObjectStore for FileStore {
                 removed.map_err(|e| store_error(key, e))?;
                 Ok(Created::Yes)
             }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(Created::Exists),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                // Whoever made it may have ended before its name was durable,
+                // and whoever is told that it exists relies on it.
+                let path = self.path(key);
+                match File::open(path.parent().unwrap_or(&self.root)) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    dir => dir
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(|e| store_error(key, e))?,
+                }
+                Ok(Created::Exists)
+            }
             Err(e) => Err(store_error(key, e)),
         }
     }

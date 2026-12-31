@@ -89,7 +89,14 @@ impl Scope {
             .strip_prefix(self.volume.as_str())
             .and_then(|k| k.strip_prefix('/'))
         {
-            Some(rest) if (rest.starts_with("seg/") || rest.starts_with("idx/")) && plain(rest) => {
+            // A number and nothing else: what is put together of several
+            // segments, and what marks a volume, is the host's to write.
+            Some(rest)
+                if rest
+                    .strip_prefix("seg/")
+                    .or_else(|| rest.strip_prefix("idx/"))
+                    .is_some_and(numbered) =>
+            {
                 Ok(())
             }
             _ => Err(self.refused(key)),
@@ -251,6 +258,11 @@ fn parent(meta: &[u8]) -> Option<(String, u64)> {
             .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
     };
     Some((field("parent")?.to_string(), field("at")?.parse().ok()?))
+}
+
+/// A number as this crate writes one in a key.
+fn numbered(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A key this crate could have made: no part that a file system reads as

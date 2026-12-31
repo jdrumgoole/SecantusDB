@@ -177,12 +177,14 @@ impl Gateway {
             .check()
             .await
             .map_err(|e| named("the store", &config.store, e))?;
-        let claim = volumes
-            .claim()
-            .await
-            .map_err(|e| named("the store", &config.store, e))?;
+        // First whether this one can serve it at all: whoever does stops once
+        // it is claimed.
         let volumes = volumes
             .ready(config.log.clone())
+            .await
+            .map_err(|e| named("the store", &config.store, e))?;
+        let claim = volumes
+            .claim()
             .await
             .map_err(|e| named("the store", &config.store, e))?;
         let secret = catalogue

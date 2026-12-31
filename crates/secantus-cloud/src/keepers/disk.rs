@@ -5,9 +5,13 @@
 //! keeper        who this is; written last, when the directory is first used
 //! wal/<n>       records, in files of 64 MB
 //!
-//! file          magic(8) keeper(16) number(8) ballot(24) crc32(4), records
+//! file          magic(8) keeper(16) number(8) ballot(24) store(16) crc32(4), records
 //! record        magic(4) length(4) crc32(4) synced(8) kind(1) body
 //! ```
+//!
+//! A record's magic is how the keeper's name begins, and its checksum is of
+//! the name and what follows. A tenant chooses what is in a segment, and does
+//! not know the name: nothing he writes looks like a record.
 //!
 //! What is held is what the records say, read in order. Each kind but a
 //! promise says enough about its volume to be the first one read of it, so the
@@ -28,12 +32,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::wire::{
-    damaged, hex, Ballot, Extent, KeeperId, Reader, Reply, Request, Segment, Writer,
+    damaged, hex, Ballot, Extent, KeeperId, Reader, Reply, Request, Segment, StoreId, Writer,
+    NO_STORE,
 };
 
-const FILE_MAGIC: &[u8; 8] = b"SVKEEP\x01\n";
-const FILE_HEAD: usize = 60;
-const RECORD: [u8; 4] = *b"SKr\x01";
+const FILE_MAGIC: &[u8; 8] = b"SVKEEP\x02\n";
+const FILE_HEAD: usize = 76;
 const RECORD_HEAD: usize = 12;
 const NAME: &str = "secantus log keeper 1";
 
@@ -48,6 +52,9 @@ const FILE_FULL: u64 = 64 << 20;
 /// The oldest file is emptied by writing again what is needed of it, if that
 /// is no more than this.
 const LITTLE: u64 = 4 << 20;
+/// With more files than this it is emptied whatever is needed of it: what one
+/// volume needs for long must not keep every file after it.
+const MANY: usize = 32;
 
 /// Where a segment lies.
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +91,8 @@ pub struct Disk {
     dir: PathBuf,
     id: KeeperId,
     promised: Ballot,
+    /// The store whose log this is, once a gateway has said so.
+    store: StoreId,
     volumes: HashMap<String, Held>,
     files: BTreeMap<u64, Use>,
     /// The file being written, its number, and how long it is.
@@ -117,14 +126,26 @@ struct Record<'a> {
     next: usize,
 }
 
-fn record(bytes: &[u8], from: usize) -> Option<Record<'_>> {
+/// What a record begins with.
+fn magic(id: &KeeperId) -> &[u8] {
+    &id[..4]
+}
+
+fn seal(id: &KeeperId, sealed: &[u8]) -> u32 {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(id);
+    crc.update(sealed);
+    crc.finalize()
+}
+
+fn record<'a>(bytes: &'a [u8], id: &KeeperId, from: usize) -> Option<Record<'a>> {
     let mut r = Reader::new(bytes.get(from..)?);
-    if r.take(4).ok()? != RECORD {
+    if r.take(4).ok()? != magic(id) {
         return None;
     }
     let (len, crc) = (r.u32().ok()? as usize, r.u32().ok()?);
     let sealed = r.take(len).ok()?;
-    if crc32fast::hash(sealed) != crc {
+    if seal(id, sealed) != crc {
         return None;
     }
     let mut r = Reader::new(sealed);
@@ -141,26 +162,29 @@ fn record(bytes: &[u8], from: usize) -> Option<Record<'_>> {
 
 /// Any whole record after `from`, up to which nothing can be read, that was
 /// written once more than `from` was on the disk.
-fn vouched_for(bytes: &[u8], from: usize) -> bool {
+fn vouched_for(bytes: &[u8], id: &KeeperId, from: usize) -> bool {
     let rest = &bytes[from..];
     rest.windows(4).enumerate().any(|(i, w)| {
-        w == RECORD && record(bytes, from + i).is_some_and(|r| r.synced > from as u64)
+        w == magic(id) && record(bytes, id, from + i).is_some_and(|r| r.synced > from as u64)
     })
 }
 
-fn file_head(id: &KeeperId, number: u64, promised: &Ballot) -> Vec<u8> {
+fn file_head(id: &KeeperId, number: u64, promised: &Ballot, store: &StoreId) -> Vec<u8> {
     let mut w = Writer(FILE_MAGIC.to_vec());
     w.0.extend_from_slice(id);
     w.u64(number).ballot(promised);
+    w.0.extend_from_slice(store);
     let crc = crc32fast::hash(&w.0);
     w.u32(crc);
     w.0
 }
 
-/// The promise a file begins with, if its head is whole.
-fn read_head(bytes: &[u8], id: &KeeperId, number: u64) -> Option<Ballot> {
-    let ballot = Reader::new(bytes.get(32..FILE_HEAD)?).ballot().ok()?;
-    (bytes[..FILE_HEAD] == file_head(id, number, &ballot)[..]).then_some(ballot)
+/// The promise a file begins with, and to whom, if its head is whole.
+fn read_head(bytes: &[u8], id: &KeeperId, number: u64) -> Option<(Ballot, StoreId)> {
+    let mut r = Reader::new(bytes.get(32..FILE_HEAD)?);
+    let (ballot, store) = (r.ballot().ok()?, r.array().ok()?);
+    let head = file_head(id, number, &ballot, &store);
+    (bytes[..FILE_HEAD] == head[..]).then_some((ballot, store))
 }
 
 impl Disk {
@@ -173,7 +197,16 @@ impl Disk {
     /// With files of another length.
     pub fn open_with(dir: &Path, full: u64) -> io::Result<Disk> {
         let wal = dir.join("wal");
+        // A directory that is new is a name in the one above it.
+        let new: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
         fs::create_dir_all(&wal).map_err(|e| at(&wal, e))?;
+        for above in new.iter().filter_map(|d| d.parent()) {
+            let above = match above.as_os_str().is_empty() {
+                true => Path::new("."),
+                false => above,
+            };
+            sync_dir(above).map_err(|e| at(above, e))?;
+        }
         let lock = File::create(dir.join("lock")).map_err(|e| at(dir, e))?;
         // SAFETY: the descriptor is open for the length of the call.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -224,7 +257,7 @@ impl Disk {
         // One whose making a crash interrupted holds nothing.
         let bytes = fs::read(path(last))?;
         if last > first && read_head(&bytes, &id, last).is_none() {
-            if vouched_for(&bytes, 0) {
+            if vouched_for(&bytes, &id, 0) {
                 return Err(lost(last, "its beginning is damaged"));
             }
             fs::remove_file(path(last))?;
@@ -237,6 +270,7 @@ impl Disk {
             dir: dir.to_owned(),
             id,
             promised: Ballot::default(),
+            store: NO_STORE,
             volumes: HashMap::new(),
             files: BTreeMap::new(),
             file,
@@ -250,18 +284,19 @@ impl Disk {
         };
         for number in numbers {
             let bytes = fs::read(path(number))?;
-            let promised = read_head(&bytes, &id, number)
+            let (promised, store) = read_head(&bytes, &id, number)
                 .ok_or_else(|| lost(number, "its beginning is damaged"))?;
             disk.promised = disk.promised.max(promised);
+            disk.store = store;
             disk.files.insert(number, Use::default());
             let mut from = FILE_HEAD;
-            while let Some(found) = record(&bytes, from) {
+            while let Some(found) = record(&bytes, &id, from) {
                 disk.replay(number, &found)
                     .map_err(|e| lost(number, &e.to_string()))?;
                 from = found.next;
             }
             if from < bytes.len() {
-                if number != last || vouched_for(&bytes, from) {
+                if number != last || vouched_for(&bytes, &id, from) {
                     return Err(lost(number, &format!("a record at {from} is damaged")));
                 }
                 log::warn!(
@@ -272,9 +307,15 @@ impl Disk {
                 disk.file.set_len(from as u64)?;
             }
             disk.len = from as u64;
+            // What was read may never have reached the disk, and is about to
+            // be said to be there. Syncing is not enough: after a sync that
+            // failed the system holds the bytes, does not write them, and
+            // says that the next one succeeded. So they are written again.
+            // Each file before the last was synced before the next was made.
+            if number == last {
+                disk.file.write_all_at(&bytes[..from], 0)?;
+            }
         }
-        // What was read may never have reached the disk, and is about to be
-        // said to be there.
         disk.file.sync_all()?;
         disk.synced = disk.len;
         Ok(disk)
@@ -286,6 +327,11 @@ impl Disk {
 
     pub fn promised(&self) -> Ballot {
         self.promised
+    }
+
+    /// The store whose log this is, or [`NO_STORE`].
+    pub fn store(&self) -> StoreId {
+        self.store
     }
 
     /// The file being written, and how much of it is on the disk.
@@ -315,7 +361,10 @@ impl Disk {
             })
         };
         match found.kind {
-            PROMISE => self.promised = self.promised.max(r.ballot()?),
+            PROMISE => {
+                self.promised = self.promised.max(r.ballot()?);
+                self.store = r.array()?;
+            }
             START => {
                 let (volume, ballot, base) = (r.str()?, r.ballot()?, r.u64()?);
                 let segments = (0..r.u32()?)
@@ -423,12 +472,12 @@ impl Disk {
     fn write_record(&mut self, kind: u8, body: impl FnOnce(&mut Writer)) -> u64 {
         let from = self.waiting.len();
         let mut w = Writer(std::mem::take(&mut self.waiting));
-        w.0.extend_from_slice(&RECORD);
+        w.0.extend_from_slice(magic(&self.id));
         w.u32(0).u32(0).u64(self.synced).u8(kind);
         body(&mut w);
         let sealed = from + RECORD_HEAD;
         let len = (w.0.len() - sealed) as u32;
-        let crc = crc32fast::hash(&w.0[sealed..]);
+        let crc = seal(&self.id, &w.0[sealed..]);
         w.0[from + 4..from + 8].copy_from_slice(&len.to_le_bytes());
         w.0[from + 8..from + 12].copy_from_slice(&crc.to_le_bytes());
         self.waiting = w.0;
@@ -464,9 +513,13 @@ impl Disk {
             Request::Look => {
                 return Ok(Reply::Seen {
                     ballot: self.promised,
+                    store: self.store,
                 })
             }
-            Request::Promise { ballot }
+            Request::Promise { store, .. } if self.store != NO_STORE && self.store != *store => {
+                return Ok(Reply::Other { store: self.store })
+            }
+            Request::Promise { ballot, .. }
             | Request::Fetch { ballot, .. }
             | Request::Start { ballot, .. }
             | Request::Append { ballot, .. }
@@ -478,11 +531,16 @@ impl Disk {
                 ballot: self.promised,
             });
         }
-        if ballot > self.promised {
+        let store = match request {
+            Request::Promise { store, .. } => *store,
+            _ => self.store,
+        };
+        if ballot > self.promised || store != self.store {
             self.write_record(PROMISE, |w| {
-                w.ballot(&ballot);
+                w.ballot(&ballot).0.extend_from_slice(&store);
             });
             self.promised = ballot;
+            self.store = store;
             self.must_sync = true;
         }
         let holds = |disk: &Disk, volume: &str| match disk.volumes.get(volume) {
@@ -657,7 +715,13 @@ impl Disk {
     fn next_file(&mut self) -> io::Result<()> {
         self.sync()?;
         let number = self.number + 1;
-        self.file = new_file(&self.dir.join("wal"), &self.id, number, &self.promised)?;
+        self.file = new_file(
+            &self.dir.join("wal"),
+            &self.id,
+            number,
+            &self.promised,
+            &self.store,
+        )?;
         self.number = number;
         self.files.insert(number, Use::default());
         self.len = FILE_HEAD as u64;
@@ -669,7 +733,8 @@ impl Disk {
     /// can go.
     fn empty_the_oldest(&mut self) -> io::Result<()> {
         while let Some((&oldest, used)) = self.files.first_key_value() {
-            if oldest + 1 >= self.number || used.bytes > LITTLE.min(self.full / 4) {
+            let little = used.bytes <= LITTLE.min(self.full / 4);
+            if oldest + 1 >= self.number || !(little || self.files.len() > MANY) {
                 break;
             }
             let needed: Vec<String> = self
@@ -710,7 +775,13 @@ impl Disk {
     }
 }
 
-fn new_file(wal: &Path, id: &KeeperId, number: u64, promised: &Ballot) -> io::Result<File> {
+fn new_file(
+    wal: &Path,
+    id: &KeeperId,
+    number: u64,
+    promised: &Ballot,
+    store: &StoreId,
+) -> io::Result<File> {
     let path = wal.join(format!("{number:016x}"));
     let file = OpenOptions::new()
         .read(true)
@@ -719,7 +790,7 @@ fn new_file(wal: &Path, id: &KeeperId, number: u64, promised: &Ballot) -> io::Re
         .truncate(true)
         .open(&path)
         .map_err(|e| at(&path, e))?;
-    file.write_all_at(&file_head(id, number, promised), 0)?;
+    file.write_all_at(&file_head(id, number, promised, store), 0)?;
     file.sync_all()?;
     sync_dir(wal)?;
     Ok(file)
@@ -750,7 +821,7 @@ fn make(dir: &Path, wal: &Path, there: &[u64]) -> io::Result<()> {
         _ => return Err(at(dir, "there is a log and nothing that says whose")),
     }
     let id: KeeperId = rand::random();
-    new_file(wal, &id, 1, &Ballot::default())?;
+    new_file(wal, &id, 1, &Ballot::default(), &NO_STORE)?;
     sync_dir(dir)?;
     let tmp = dir.join("keeper.new");
     let mut file = File::create(&tmp)?;

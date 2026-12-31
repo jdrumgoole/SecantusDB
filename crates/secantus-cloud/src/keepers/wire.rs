@@ -26,6 +26,12 @@ pub fn hex(bytes: &[u8]) -> String {
 /// Drawn when a keeper's disk is first used.
 pub type KeeperId = [u8; 16];
 
+/// Drawn when a store is first used with keepers. A keeper has the log of one
+/// store: two whose gateways used the same keepers would give up each other's
+/// writes.
+pub type StoreId = [u8; 16];
+pub const NO_STORE: StoreId = [0; 16];
+
 pub type Segment = Arc<Vec<u8>>;
 
 /// What a keeper holds of one volume: the segments `base+1..=end`, as `ballot`
@@ -41,10 +47,11 @@ pub struct Extent {
 /// keeper has seen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    /// The highest ballot seen.
+    /// The highest ballot seen, and whose log it is.
     Look,
     Promise {
         ballot: Ballot,
+        store: StoreId,
     },
     Fetch {
         ballot: Ballot,
@@ -80,6 +87,7 @@ pub enum Request {
 pub enum Reply {
     Seen {
         ballot: Ballot,
+        store: StoreId,
     },
     Promised {
         volumes: Vec<(String, Extent)>,
@@ -103,6 +111,10 @@ pub enum Reply {
     },
     Refused {
         ballot: Ballot,
+    },
+    /// A promise that was not given: it has the log of another store.
+    Other {
+        store: StoreId,
     },
 }
 
@@ -171,7 +183,7 @@ impl<'a> Reader<'a> {
         self.rest = rest;
         Ok(head)
     }
-    fn array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+    pub fn array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
         let mut out = [0; N];
         out.copy_from_slice(self.take(N)?);
         Ok(out)
@@ -251,8 +263,8 @@ impl Request {
             Request::Look => {
                 w.u8(0);
             }
-            Request::Promise { ballot } => {
-                w.u8(1).ballot(ballot);
+            Request::Promise { ballot, store } => {
+                w.u8(1).ballot(ballot).0.extend_from_slice(store);
             }
             Request::Fetch { ballot, volume } => {
                 w.u8(2).ballot(ballot).str(volume);
@@ -296,6 +308,7 @@ impl Request {
             0 => Request::Look,
             1 => Request::Promise {
                 ballot: r.ballot()?,
+                store: r.array()?,
             },
             2 => Request::Fetch {
                 ballot: r.ballot()?,
@@ -343,8 +356,8 @@ impl Reply {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer(vec![0; HEAD]);
         match self {
-            Reply::Seen { ballot } => {
-                w.u8(0).ballot(ballot);
+            Reply::Seen { ballot, store } => {
+                w.u8(0).ballot(ballot).0.extend_from_slice(store);
             }
             Reply::Promised { volumes } => {
                 w.u8(1).u32(volumes.len() as u32);
@@ -370,6 +383,9 @@ impl Reply {
             Reply::Refused { ballot } => {
                 w.u8(6).ballot(ballot);
             }
+            Reply::Other { store } => {
+                w.u8(7).0.extend_from_slice(store);
+            }
         }
         frame(w)
     }
@@ -379,6 +395,7 @@ impl Reply {
         let out = match r.u8()? {
             0 => Reply::Seen {
                 ballot: r.ballot()?,
+                store: r.array()?,
             },
             1 => Reply::Promised {
                 volumes: (0..r.u32()?)
@@ -406,6 +423,7 @@ impl Reply {
             6 => Reply::Refused {
                 ballot: r.ballot()?,
             },
+            7 => Reply::Other { store: r.array()? },
             _ => return Err(damaged("an unknown reply")),
         };
         r.end()?;
@@ -427,7 +445,10 @@ mod tests {
         let segment = Arc::new(vec![1, 2, 3]);
         let requests = [
             Request::Look,
-            Request::Promise { ballot },
+            Request::Promise {
+                ballot,
+                store: [3; 16],
+            },
             Request::Fetch {
                 ballot,
                 volume: volume(),
@@ -475,7 +496,11 @@ mod tests {
             end: 2,
         };
         let replies = [
-            Reply::Seen { ballot },
+            Reply::Seen {
+                ballot,
+                store: [3; 16],
+            },
+            Reply::Other { store: [3; 16] },
             Reply::Promised {
                 volumes: vec![(volume(), extent), (volume(), extent)],
             },

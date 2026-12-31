@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rand::rngs::StdRng;
-use rand::seq::IndexedRandom;
+use rand::seq::{IndexedRandom, SliceRandom};
 use rand::{Rng, SeedableRng};
 
 use secantus_cloud::keepers::disk::Disk;
 use secantus_cloud::keepers::quorum::{Propose, Quorum, Settle};
-use secantus_cloud::keepers::wire::{Ballot, KeeperId, Reply, Request, Segment};
+use secantus_cloud::keepers::wire::{Ballot, KeeperId, Reply, Request, Segment, NO_STORE};
 
 /// Log files in these tests are this long, so that there are many.
 const FULL: u64 = 3000;
@@ -53,6 +53,12 @@ enum Phase {
     Gone,
 }
 
+impl Gateway {
+    fn link(&self, k: usize) -> Option<usize> {
+        self.given.iter().position(|given| *given == k)
+    }
+}
+
 struct Upload {
     volume: String,
     first: u64,
@@ -61,6 +67,8 @@ struct Upload {
 
 struct Gateway {
     quorum: Quorum,
+    /// The keepers it was given, in the order of its links.
+    given: Vec<usize>,
     /// Which keeper's disk each of its links is for.
     members: Vec<KeeperId>,
     next_members: Vec<KeeperId>,
@@ -93,14 +101,16 @@ struct World {
     keepers: Vec<Keeper>,
     gateways: Vec<Gateway>,
     volumes: BTreeMap<String, Volume>,
-    /// The members each `log/` object in the store names.
-    log: Vec<Vec<KeeperId>>,
+    /// The members each `log/` object in the store names, and since which
+    /// round.
+    log: Vec<(Vec<KeeperId>, u64)>,
+    /// Each gateway is given some of the keepers, others than the one before.
+    swaps: bool,
     /// How many keepers there are.
     n: usize,
     /// What was sent on connections that are gone, and may still arrive: at
     /// which life of which keeper.
     late: Vec<(usize, u64, VecDeque<Request>)>,
-    round: u64,
     /// Of ten mishaps, how many do not happen.
     peace: u32,
     counter: u64,
@@ -125,7 +135,8 @@ impl World {
             .collect();
         let ids = keepers.iter().map(|k| k.disk.as_ref().unwrap().id());
         let mut world = World {
-            log: vec![ids.take(first).collect()],
+            log: vec![(ids.take(first).collect(), 0)],
+            swaps: false,
             _dir: dir,
             rng: StdRng::seed_from_u64(seed),
             keepers,
@@ -135,12 +146,11 @@ impl World {
                 .collect(),
             n,
             late: Vec::new(),
-            round: 0,
             peace: [0, 5, 9][seed as usize % 3],
             counter: 0,
             done: BTreeMap::new(),
         };
-        world.start_gateway(false);
+        world.start_gateway();
         world
     }
 
@@ -157,13 +167,15 @@ impl World {
     fn connect(&mut self, g: usize, k: usize) {
         let keeper = &self.keepers[k];
         let gateway = &mut self.gateways[g];
-        let Some(disk) = &keeper.disk else { return };
+        let (Some(disk), Some(link)) = (&keeper.disk, gateway.link(k)) else {
+            return;
+        };
         if !gateway.members.contains(&disk.id()) || gateway.phase == Phase::Gone {
             return;
         }
         self.cut(g, k);
         let gateway = &mut self.gateways[g];
-        let epoch = gateway.quorum.connected(k);
+        let epoch = gateway.quorum.connected(link);
         gateway.wires[k].up = Some((epoch, self.keepers[k].life));
         self.post(g);
     }
@@ -173,7 +185,8 @@ impl World {
     fn cut(&mut self, g: usize, k: usize) {
         let wire = std::mem::take(&mut self.gateways[g].wires[k]);
         if let Some((epoch, life)) = wire.up {
-            self.gateways[g].quorum.disconnected(k, epoch);
+            let link = self.gateways[g].link(k).unwrap();
+            self.gateways[g].quorum.disconnected(link, epoch);
             self.late.push((k, life, wire.there));
         }
     }
@@ -200,7 +213,8 @@ impl World {
 
     fn post(&mut self, g: usize) {
         let gateway = &mut self.gateways[g];
-        for (k, request) in gateway.quorum.take_out() {
+        for (link, request) in gateway.quorum.take_out() {
+            let k = gateway.given[link];
             if gateway.wires[k].up.is_some() {
                 // As it is on the wire.
                 let bytes = request.encode();
@@ -255,7 +269,8 @@ impl World {
         let Some(reply) = gateway.wires[k].back.pop_front() else {
             return false;
         };
-        gateway.quorum.reply(k, epoch, reply);
+        let link = gateway.link(k).unwrap();
+        gateway.quorum.reply(link, epoch, reply);
         self.post(g);
         self.look(g);
         true
@@ -316,7 +331,7 @@ impl World {
 
     /// Whether one more keeper can be lost, of those the store's log is on.
     fn spare(&self) -> bool {
-        let members = self.log.last().unwrap();
+        let (members, _) = self.log.last().unwrap();
         let there = self.keepers.iter().filter_map(|k| k.disk.as_ref());
         let there = there.filter(|d| members.contains(&d.id()));
         there.count() > members.len() / 2 + 1
@@ -324,16 +339,22 @@ impl World {
 
     // The gateways: what `store::try_start` does, one step at a time.
 
-    fn start_gateway(&mut self, racing: bool) {
-        let members = self.log.last().unwrap().clone();
-        let there = self.keepers.iter().map(|k| k.disk.as_ref());
+    fn start_gateway(&mut self) {
+        let (members, from) = self.log.last().unwrap().clone();
+        let mut given: Vec<usize> = (0..self.n).collect();
+        if self.swaps {
+            given.shuffle(&mut self.rng);
+            given.truncate(self.rng.random_range(3..=self.n));
+        }
+        let there = given.iter().map(|k| self.keepers[*k].disk.as_ref());
         let found: Vec<_> = there.map(|d| d.map(|d| (d.id(), d.promised()))).collect();
         let answers = found.iter().flatten();
         let majority = answers.clone().filter(|(id, _)| members.contains(id));
         if majority.count() <= members.len() / 2 {
             return;
         }
-        let changed = answers.clone().any(|(id, _)| !members.contains(id));
+        let changed = answers.clone().any(|(id, _)| !members.contains(id))
+            || (self.swaps && given.len() != members.len());
         if changed && found.iter().any(Option::is_none) {
             // One is new: all must be there.
             return;
@@ -342,17 +363,14 @@ impl World {
             true => found.iter().map(|f| f.unwrap().0).collect(),
             false => members.clone(),
         };
-        self.round = answers.map(|(_, b)| b.round).max().unwrap().max(self.round);
-        // Two may take the same round at the same time.
-        if !(racing && self.rng.random_bool(0.3)) {
-            self.round += 1;
-        }
+        // Two that look at the same time take the same round.
         let ballot = Ballot {
-            round: self.round.max(1),
+            round: answers.map(|(_, b)| b.round).max().unwrap().max(from) + 1,
             id: self.rng.random(),
         };
         self.gateways.push(Gateway {
-            quorum: Quorum::new(ballot, self.n, members.len()),
+            quorum: Quorum::new(ballot, given.len(), members.len()).of(NO_STORE, from),
+            given,
             members,
             next_members,
             phase: Phase::Promise,
@@ -414,11 +432,15 @@ impl World {
     /// Make the next `log/` object, unless somebody has.
     fn take(&mut self, g: usize, members: Vec<KeeperId>, next: Phase) -> bool {
         let gateway = &mut self.gateways[g];
+        let from = match next {
+            Phase::Changed => gateway.quorum.ballot().round,
+            _ => self.log.last().unwrap().1,
+        };
         let free = gateway.knew == self.log.len();
         gateway.phase = if free { next } else { Phase::Gone };
         if free {
             gateway.knew += 1;
-            self.log.push(members);
+            self.log.push((members, from));
         }
         free
     }
@@ -430,7 +452,9 @@ impl World {
         }
         let gateway = &mut self.gateways[g];
         gateway.members = gateway.next_members.clone();
-        gateway.quorum = Quorum::new(gateway.quorum.ballot(), self.n, gateway.members.len());
+        let (ballot, links) = (gateway.quorum.ballot(), gateway.given.len());
+        gateway.quorum =
+            Quorum::new(ballot, links, gateway.members.len()).of(NO_STORE, ballot.round);
         gateway.settled.clear();
         gateway.stored.clear();
         gateway.uploads.clear();
@@ -507,6 +531,10 @@ impl World {
     /// A client writes.
     fn write(&mut self, g: usize, volume: &str) -> Option<u64> {
         if self.gateways[g].phase != Phase::Serve || !self.settle(g, volume) {
+            return None;
+        }
+        // `LogStore` lets nobody write once it has heard of another.
+        if self.gateways[g].quorum.refused().is_some() {
             return None;
         }
         self.counter += 1;
@@ -627,13 +655,15 @@ impl World {
         }
         for tries in 0.. {
             assert!(
-                tries < 20,
+                tries < 200,
                 "no gateway starts: {:?}",
                 self.gateways[self.last()].phase
             );
             let g = self.last();
-            if self.gateways[g].phase == Phase::Gone {
-                self.start_gateway(false);
+            // One may wait for a keeper that was replaced since it began, and
+            // gives up after a while.
+            if self.gateways[g].phase == Phase::Gone || tries % 5 == 4 {
+                self.start_gateway();
             }
             let g = self.last();
             for k in 0..self.n {
@@ -710,7 +740,12 @@ impl World {
             }
             968..976 => self.crash(k),
             976..994 => self.restart(k),
-            994..997 => self.start_gateway(true),
+            994..997 => {
+                self.start_gateway();
+                if self.rng.random_bool(0.3) {
+                    self.start_gateway();
+                }
+            }
             997 if self.spare() => self.replace(k),
             _ => {
                 self.settle(g, &volume);
@@ -732,6 +767,8 @@ fn nothing_acknowledged_is_lost_and_nothing_is_invented() {
         println!("seed {seed}");
         let (n, first) = [(3, 3), (3, 3), (5, 5), (5, 3)][seed as usize % 4];
         let mut world = World::new(seed, 3, n, first);
+        // Those that are left out and taken in again have what was once so.
+        world.swaps = n > first && seed % 8 > 3;
         for _ in 0..4000 {
             world.anything();
         }
@@ -798,7 +835,7 @@ fn a_segment_of_one_keeper_does_not_come_back() {
     for k in 1..w.n {
         w.gateways[0].wires[k].there.clear();
     }
-    w.start_gateway(false);
+    w.start_gateway();
     w.quiet();
     open(&mut w, 1);
     assert_eq!(w.volumes["v0"].known.len(), 1);
@@ -816,7 +853,7 @@ fn a_segment_of_one_keeper_does_not_come_back() {
     }
     // Back, as the only one with something later. A third gateway sees it.
     w.restart(0);
-    w.start_gateway(false);
+    w.start_gateway();
     w.quiet();
     assert_eq!(w.gateways[2].phase, Phase::Serve);
     open(&mut w, 2);
@@ -839,11 +876,8 @@ fn two_gateways_take_in_keepers_at_once() {
     w.write(0, "v0").unwrap();
     assert!(w.arrive(0, 0));
     w.commit(0);
-    for g in 1..=2 {
-        for k in 0..3 {
-            w.cut(g - 1, k);
-        }
-        w.start_gateway(false);
+    for k in 0..3 {
+        w.cut(0, k);
     }
     w.late.clear();
     // Keepers 1 and 2 promise the first of them; 0 and 1 the second, later,
@@ -854,8 +888,10 @@ fn two_gateways_take_in_keepers_at_once() {
         w.commit(k);
         assert!(w.hear(g, k));
     };
+    w.start_gateway();
     promise(&mut w, 1, 1);
     promise(&mut w, 1, 2);
+    w.start_gateway();
     promise(&mut w, 2, 1);
     promise(&mut w, 2, 0);
     // The second is as good as done when the first carries on.
@@ -878,7 +914,7 @@ fn a_segment_a_majority_has_is_there() {
         w.gateways[0].wires[k].back.clear();
     }
     w.crash(2);
-    w.start_gateway(false);
+    w.start_gateway();
     w.quiet();
     open(&mut w, 1);
     assert_eq!(w.volumes["v0"].known.len(), 2);
@@ -888,7 +924,7 @@ fn a_segment_a_majority_has_is_there() {
 #[test]
 fn a_replaced_gateway_acknowledges_nothing() {
     let mut w = serving(1);
-    w.start_gateway(false);
+    w.start_gateway();
     // The new one is promised by two; the old one still has the third.
     for k in 0..2 {
         assert!(w.arrive(1, k));
@@ -925,7 +961,7 @@ fn a_keeper_that_was_away_counts_once_it_has_everything() {
     w.quiet();
     // Now it and one other are all there is.
     w.crash(1);
-    w.start_gateway(false);
+    w.start_gateway();
     w.quiet();
     open(&mut w, 1);
     assert_eq!(w.volumes["v0"].known.len(), 5);
@@ -940,7 +976,7 @@ fn a_keeper_that_was_away_counts_once_it_has_everything() {
 fn an_upload_of_a_replaced_gateway_arrives_late() {
     let mut w = serving(6);
     w.upload(0, "v0");
-    w.start_gateway(false);
+    w.start_gateway();
     w.quiet();
     open(&mut w, 1);
     while w.volumes["v0"].store.len() < 6 {
@@ -1084,4 +1120,211 @@ fn a_keeper_keeps_only_what_is_needed() {
     let mut disk = Disk::open_with(dir.path(), 10_000).unwrap();
     assert_eq!(held(&mut disk, "busy"), None);
     assert!(held(&mut disk, "still").is_some());
+}
+
+/// A keeper that was away as the store took a volume's last segments gives
+/// them up once it is back, though the volume is not written again: what it
+/// keeps for ever keeps every file after it too.
+#[test]
+fn a_keeper_that_was_away_gives_up_what_the_store_has() {
+    let mut w = serving(3);
+    w.cut(0, 0);
+    while !w.gateways[0].quorum.tail("v0").unwrap().is_empty() {
+        w.upload(0, "v0");
+        w.stored(0);
+    }
+    w.quiet();
+    // The upload it was not told of.
+    w.gateways[0].quorum.uploaded("v0", 3);
+    w.post(0);
+    w.connect(0, 0);
+    w.quiet();
+    let disk = w.keepers[0].disk.as_mut().unwrap();
+    assert_eq!(held(disk, "v0"), Some((3, Vec::new())));
+    for _ in 0..5 {
+        w.gateways[0].quorum.forget_idle();
+        w.post(0);
+        w.quiet();
+    }
+    for keeper in &mut w.keepers {
+        assert_eq!(held(keeper.disk.as_mut().unwrap(), "v0"), None);
+    }
+}
+
+/// What the store never takes of one volume does not have a keeper keep
+/// every other's for ever.
+#[test]
+fn one_volume_that_stays_keeps_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = Disk::open_with(dir.path(), 10_000).unwrap();
+    disk.handle(&append("still", 1, 9000)).unwrap();
+    for seq in 1..=4000 {
+        disk.handle(&append("busy", seq, 500)).unwrap();
+        let trim = Request::Trim {
+            ballot: ballot(1),
+            volume: "busy".into(),
+            upto: seq,
+        };
+        disk.handle(&trim).unwrap();
+        disk.commit().unwrap();
+        assert!(disk.held().0 <= 40, "{:?} files at {seq}", disk.held());
+    }
+    drop(disk);
+    let mut disk = Disk::open_with(dir.path(), 10_000).unwrap();
+    assert_eq!(held(&mut disk, "still").unwrap().1[0].len(), 9000);
+}
+
+/// A segment holds what a tenant wrote. Torn as the power went, one that looks
+/// like this keeper's own records must not have it believe that it lost
+/// something.
+#[test]
+fn a_torn_segment_that_looks_like_a_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("k");
+    let mut disk = Disk::open(&at).unwrap();
+    disk.handle(&append("v", 1, 20)).unwrap();
+    disk.commit().unwrap();
+    // As `disk.rs` writes them, of a promise, once much was on the disk.
+    let mut sealed = u64::MAX.to_le_bytes().to_vec();
+    sealed.push(1);
+    sealed.extend_from_slice(&[0; 24]);
+    let mut forged = b"SKr\x01".to_vec();
+    forged.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+    forged.extend_from_slice(&crc32fast::hash(&sealed).to_le_bytes());
+    forged.extend_from_slice(&sealed);
+    forged.extend_from_slice(&[0; 5000]);
+    let request = Request::Append {
+        ballot: ballot(1),
+        volume: "v".into(),
+        base: 0,
+        seq: 2,
+        segment: Arc::new(forged),
+    };
+    disk.handle(&request).unwrap();
+    disk.write().unwrap();
+    drop(disk);
+    let file = newest_file(&at);
+    let len = file.metadata().unwrap().len();
+    let torn = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    torn.set_len(len - 1000).unwrap();
+    let mut disk = Disk::open(&at).unwrap();
+    assert_eq!(held(&mut disk, "v").unwrap().1.len(), 1);
+}
+
+/// A gateway that nobody writes to learns from any answer of a keeper that
+/// another has taken over: until it does, it answers reads from what was.
+#[test]
+fn an_idle_gateway_learns_that_it_was_replaced() {
+    let mut w = serving(1);
+    w.start_gateway();
+    w.quiet();
+    assert_eq!(w.gateways[1].phase, Phase::Serve);
+    assert!(w.gateways[0].quorum.refused().is_none());
+    let (epoch, _) = w.gateways[0].wires[0].up.unwrap();
+    let disk = w.keepers[0].disk.as_mut().unwrap();
+    let seen = disk.handle(&Request::Look).unwrap();
+    w.gateways[0].quorum.reply(0, epoch, seen);
+    assert!(w.gateways[0].quorum.refused().is_some());
+}
+
+/// Where the store's copy ends, looked up late, takes nothing back.
+#[test]
+fn what_is_learned_late_takes_nothing_back() {
+    let mut w = serving(3);
+    let quorum = &mut w.gateways[0].quorum;
+    quorum.uploaded("v0", 3);
+    quorum.doubt("v0");
+    quorum.learned("v0", 1);
+    assert_eq!(quorum.tail("v0").unwrap().last(), 3);
+}
+
+/// After a sync that failed the system may hold a file's bytes, never write
+/// them, and say that the next sync succeeded. A keeper that starts again, and
+/// is about to say that it has them, writes them anew.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_keeper_reads_as_it_starts_it_writes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = Disk::open(dir.path()).unwrap();
+    for seq in 1..=5 {
+        disk.handle(&append("v", seq, 1 << 20)).unwrap();
+    }
+    disk.write().unwrap();
+    drop(disk);
+    // What this thread has given to `write`.
+    let written = || -> u64 {
+        let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+        let line = io.lines().find_map(|l| l.strip_prefix("wchar: "));
+        line.unwrap().parse().unwrap()
+    };
+    let before = written();
+    let mut disk = Disk::open(dir.path()).unwrap();
+    assert!(written() - before >= 5 << 20);
+    assert_eq!(held(&mut disk, "v").unwrap().1.len(), 5);
+}
+
+/// A keeper has the log of one store, also once every record that says so is
+/// gone, and answers no gateway of another.
+#[test]
+fn a_keeper_is_of_one_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = Disk::open_with(dir.path(), 1000).unwrap();
+    let promise = |round, store: u8| Request::Promise {
+        ballot: ballot(round),
+        store: [store; 16],
+    };
+    let other = Reply::Other { store: [7; 16] };
+    disk.handle(&promise(1, 7)).unwrap();
+    for seq in 1..=50 {
+        disk.handle(&append("v", seq, 100)).unwrap();
+        let trim = Request::Trim {
+            ballot: ballot(1),
+            volume: "v".into(),
+            upto: seq,
+        };
+        disk.handle(&trim).unwrap();
+        disk.commit().unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(disk.handle(&promise(2, 8)).unwrap(), other);
+        assert_eq!(disk.promised(), ballot(1));
+        drop(disk);
+        disk = Disk::open_with(dir.path(), 1000).unwrap();
+    }
+    let seen = Reply::Seen {
+        ballot: ballot(1),
+        store: [7; 16],
+    };
+    assert_eq!(disk.handle(&Request::Look).unwrap(), seen);
+    let promised = disk.handle(&promise(2, 7)).unwrap();
+    assert!(matches!(promised, Reply::Promised { .. }));
+}
+
+/// A gateway that has some of the log's keepers only, as one that is about to
+/// change them may, does not have those forget a volume: one it has not might
+/// be left as the only one to have something, which nobody ever saw.
+#[test]
+fn nothing_is_forgotten_behind_the_back_of_a_keeper() {
+    let forgets = |links: usize| {
+        let mut quorum = Quorum::new(ballot(1), links, 5);
+        for k in 0..links {
+            let epoch = quorum.connected(k);
+            quorum.reply(k, epoch, Reply::Promised { volumes: vec![] });
+        }
+        assert_eq!(quorum.settle("v", Some(3)), Settle::Wait);
+        for k in 0..links {
+            let holds = Reply::Holds {
+                volume: "v".into(),
+                base: 3,
+                end: 3,
+            };
+            quorum.reply(k, 1, holds);
+        }
+        assert_eq!(quorum.settle("v", Some(3)), Settle::Ready);
+        quorum.take_out();
+        (0..100).for_each(|_| quorum.forget_idle());
+        !quorum.take_out().is_empty()
+    };
+    assert!(forgets(5));
+    assert!(!forgets(3));
 }
