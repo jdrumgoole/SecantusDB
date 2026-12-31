@@ -503,6 +503,15 @@ impl PgHandler {
         // for as any other is, where a write outside a transaction would be
         // tried again for as long as the row is held.
         let failed = |e| Self::storage_err("could not write the index's keys", e);
+        // Those of a table this transaction gave a new file are its own.
+        if self.storage.has_rows_seen(self.db(), &def.name) {
+            return secantus_storage::new_table::as_held(|| {
+                for raw in &rows.unseen {
+                    unseen.extend(self.write_expr_fields(&def.name, indexes, raw)?);
+                }
+                Ok(unseen)
+            });
+        }
         self.storage.outside_user_transaction(|| {
             let mut apart = self.storage.begin_user_transaction().map_err(failed)?;
             let written = self

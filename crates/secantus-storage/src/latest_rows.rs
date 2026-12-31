@@ -31,6 +31,34 @@ pub struct LatestRows {
     pub unseen: Vec<Vec<u8>>,
     /// The rows the snapshot sees that are deleted since.
     pub deleted: Vec<Vec<u8>>,
+    /// Where in `all` the rows of `unseen` are, in order.
+    pub hidden: Vec<usize>,
+    /// Every row the snapshot sees and `all` does not hold in that version,
+    /// with the place in `all` it comes before, in natural order.
+    pub past: Vec<(usize, Vec<u8>)>,
+}
+
+impl LatestRows {
+    /// Fill `unseen`, `hidden` and `past` for `rows`, of which the snapshot
+    /// does not see those `unseen` accepts and sees `past` beside the rest.
+    fn place(
+        &mut self,
+        rows: &[ScannedDoc],
+        unseen: impl Fn(&RecordId) -> bool,
+        mut past: Vec<ScannedDoc>,
+    ) {
+        for (at, (recordid, blob)) in rows.iter().enumerate() {
+            if unseen(recordid) {
+                self.hidden.push(at);
+                self.unseen.push(blob.clone());
+            }
+        }
+        past.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        self.past = past
+            .into_iter()
+            .map(|(recordid, blob)| (rows.partition_point(|(r, _)| *r < recordid), blob))
+            .collect();
+    }
 }
 
 impl Storage {
@@ -72,8 +100,35 @@ impl Storage {
         if !Self::behind_commits(session, db, coll) {
             return Ok(None);
         }
-        let mut seen: HashMap<RecordId, Vec<u8>> =
-            self.scan_docs(session, db, coll)?.into_iter().collect();
+        // A table of the transaction's own making holds every row, and what
+        // the snapshot sees of it is recorded.
+        if let Some(seen) = new_table::rows_seen(db, coll) {
+            let rows = self.scan_docs(session, db, coll)?;
+            let mut held = HashSet::new();
+            let mut hidden = HashSet::new();
+            for (recordid, blob) in &rows {
+                let key = id_key_of_blob(blob)?;
+                if seen.rows.contains_key(&key) {
+                    hidden.insert(recordid.clone());
+                }
+                held.insert(key);
+            }
+            let mut latest = LatestRows::default();
+            let mut past = Vec::new();
+            for (key, row) in &seen.rows {
+                let Some((recordid, blob)) = row else {
+                    continue;
+                };
+                if !held.contains(key) {
+                    latest.deleted.push(blob.clone());
+                }
+                past.push((recordid.clone(), blob.clone()));
+            }
+            latest.place(&rows, |recordid| hidden.contains(recordid), past);
+            return Ok(Some((rows, latest)));
+        }
+        let snapshot: Vec<ScannedDoc> = self.scan_docs(session, db, coll)?;
+        let mut seen: HashMap<RecordId, Vec<u8>> = snapshot.iter().cloned().collect();
         // A row the snapshot sees at its newest version is unchanged since,
         // or this transaction's own write.
         let mut rows: Vec<ScannedDoc> = Vec::new();
@@ -90,24 +145,34 @@ impl Storage {
         })?;
         // Every other row is as it was last committed.
         let mut latest = LatestRows::default();
+        let mut changed = false;
         let committed = self.pooled_session()?;
         self.visit_docs(&committed, db, coll, |recordid, blob| {
             let held = seen.get(recordid).map(Vec::as_slice);
             if held.is_none() && !others.contains(recordid) {
                 return Ok(());
             }
-            if held != Some(blob) {
-                latest.unseen.push(blob.to_vec());
-            }
+            changed |= held != Some(blob);
             seen.remove(recordid);
             rows.push((recordid.clone(), blob.to_vec()));
             Ok(())
         })?;
         latest.deleted = seen.into_values().collect();
-        if latest.unseen.is_empty() && latest.deleted.is_empty() {
+        if !changed && latest.deleted.is_empty() {
             return Ok(None);
         }
         rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut past = Vec::new();
+        let mut same = HashSet::new();
+        for (recordid, blob) in snapshot {
+            match rows.binary_search_by(|(r, _)| r.cmp(&recordid)) {
+                Ok(at) if rows[at].1 == blob => {
+                    same.insert(recordid);
+                }
+                _ => past.push((recordid, blob)),
+            }
+        }
+        latest.place(&rows, |recordid| !same.contains(recordid), past);
         Ok(Some((rows, latest)))
     }
 

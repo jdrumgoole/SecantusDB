@@ -21462,7 +21462,7 @@ impl PgHandler {
         let keys = self.cluster_keys(table, index)?;
         // `cluster_rel` -> `finish_heap_swap`.
         self.new_heap_relfilenodes(table)?;
-        let mut docs = self.table_docs(table)?;
+        let mut docs = self.rows_to_rewrite(table)?.tagged();
         let expressions = self
             .storage
             .list_indexes(self.db(), table)
@@ -21476,14 +21476,14 @@ impl PgHandler {
                 .iter()
                 .map(|e| secantus_pgplan::plan_check_expression(e, &def).map_err(|e| Self::err(&e)))
                 .collect::<PgWireResult<Vec<_>>>()?;
-            for d in &mut docs {
+            for (d, _) in &mut docs {
                 for (i, expr) in planned.iter().enumerate() {
                     let v = secantus_pgplan::apply_row_expr(expr, d).map_err(|e| Self::err(&e))?;
                     d.insert(format!("__cluster{i}"), v);
                 }
             }
         }
-        docs.sort_by(|a, b| {
+        docs.sort_by(|(a, _), (b, _)| {
             for (field, desc) in &keys {
                 let (x, y) = (
                     a.get(field).cloned().unwrap_or(Bson::Null),
@@ -21506,22 +21506,19 @@ impl PgHandler {
             std::cmp::Ordering::Equal
         });
         if let Some(exprs) = &expressions {
-            for d in &mut docs {
+            for (d, _) in &mut docs {
                 for i in 0..exprs.len() {
                     d.remove(format!("__cluster{i}"));
                 }
             }
         }
-        if !docs.is_empty() {
+        let mut rows = RowsToRewrite::of_tagged(docs);
+        if !(rows.docs.is_empty() && rows.past.is_empty()) {
             // A new heap, in the index's order (RP-069).
             if let Some(def) = self.lookup(table) {
-                self.rewrite_heap(table, &def, &mut docs)?;
+                self.rewrite_heap(table, &def, &mut rows.docs)?;
             }
-            let out = docs
-                .iter()
-                .map(|d| encode_doc(d).map_err(|e| Self::storage_err("could not encode a row", e)))
-                .collect::<PgWireResult<Vec<_>>>()?;
-            self.replace_table_rows(table, out)?;
+            self.replace_rows_in_place(table, rows)?;
         }
         let record = self.plan_internal(&format!(
             "ALTER TABLE {} CLUSTER ON {}",
@@ -39716,6 +39713,10 @@ impl PgHandler {
                 .collection_exists(db, coll)
                 .map_err(|e| Self::storage_err("could not check a table", e))
         };
+        let swapped = |db: &str, coll: &str| {
+            let mut tables = frame.tables.iter();
+            tables.find(|t| t.db == db && t.coll == coll)
+        };
         for c in &frame.collections {
             let (db, coll) = (c.db.as_str(), c.coll.as_str());
             if exists(db, coll)? {
@@ -39729,6 +39730,10 @@ impl PgHandler {
             self.storage
                 .create_collection(db, coll)
                 .map_err(|e| Self::storage_err("could not create the table", e))?;
+            // Its old table comes back below, with its rows.
+            if swapped(db, coll).is_some() {
+                continue;
+            }
             let docs: Vec<Vec<u8>> = rows
                 .get(&(db, coll))
                 .into_iter()
@@ -39737,8 +39742,18 @@ impl PgHandler {
                 .collect();
             self.insert_restored(db, coll, docs)?;
         }
+        // A table written to a new file since: the old one, which holds its
+        // rows as they were at that time.
+        for t in &frame.tables {
+            if existed.get(&(t.db.as_str(), t.coll.as_str())) == Some(&false) {
+                continue;
+            }
+            self.storage
+                .restore_table(t)
+                .map_err(|e| Self::storage_err("could not restore the table", e))?;
+        }
         for key in order {
-            if existed.contains_key(&key) {
+            if existed.contains_key(&key) && (swapped(key.0, key.1).is_none() || !existed[&key]) {
                 continue;
             }
             let (db, coll) = key;
@@ -40595,13 +40610,21 @@ impl PgHandler {
                 if let Some(expr) = column.default_expr() {
                     let sql = format!("SELECT ({expr})::{}", column.pg_type);
                     let field = column.field();
-                    return self.rewrite_rows(table, |d| {
+                    let set = |d: &mut Document| {
                         let value = self.eval_constant_sql(&sql)?;
                         check(&value)?;
                         let stored = secantus_pgplan::carry_subms(d, &field, value);
                         d.insert(field.clone(), stored);
                         Ok(())
-                    });
+                    };
+                    // `contain_volatile_functions`: a value of its own for
+                    // each row is a rewrite (`tab->rewrite`), whose rows the
+                    // transaction then sees.
+                    return if secantus_pgplan::correlated::default_sql_is_volatile(expr) {
+                        self.rewrite_rows_seen(table, set)
+                    } else {
+                        self.rewrite_rows(table, set)
+                    };
                 }
                 let value = typed_default(column)?.unwrap_or(Bson::Null);
                 if value == Bson::Null {
@@ -40612,10 +40635,11 @@ impl PgHandler {
                             return Err(e);
                         }
                     }
-                    return self.rewrite_docs(table, self.table_docs(table)?, |d| {
-                        d.insert(column.field(), Bson::Null);
-                        Ok(())
-                    });
+                    // No row has to be written for it, and one committed
+                    // since the snapshot cannot be.
+                    if self.behind_rows(table)? {
+                        return Ok(());
+                    }
                 }
                 self.rewrite_rows(table, |d| {
                     check(&value)?;
@@ -40871,35 +40895,24 @@ impl PgHandler {
             .to_string()
     }
 
-    /// The rows of `table`, for a statement that writes every one of them
-    /// again. A transaction cannot write a row committed since its snapshot,
-    /// and one left as it was would keep the shape the statement does away
-    /// with: a row without its key, or with a dropped column's value. So it
-    /// is 40001, as a row updated or deleted since the snapshot is.
-    /// PostgreSQL writes the table to a new file, which takes those rows too.
-    pub(crate) fn docs_to_rewrite(&self, table: &str) -> PgWireResult<Vec<Document>> {
-        self.refuse_unseen_rows(table, |_| Ok(true))?;
-        self.table_docs(table)
-    }
-
-    /// 40001 when a row of `table` that `writes` accepts was committed since
-    /// the transaction's snapshot.
-    pub(crate) fn refuse_unseen_rows(
+    /// [`Self::rewrite_rows`] for an ALTER that rewrites the table on
+    /// PostgreSQL: its transaction sees every row from then on.
+    fn rewrite_rows_seen(
         &self,
         table: &str,
-        writes: impl Fn(&Document) -> PgWireResult<bool>,
+        mut f: impl FnMut(&mut Document) -> PgWireResult<()>,
     ) -> PgWireResult<()> {
-        let rows = self
-            .storage
-            .latest_rows(self.db(), table)
-            .map_err(|e| Self::storage_err("could not read", e))?;
-        for raw in rows.iter().flat_map(|r| &r.unseen) {
-            let row = decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))?;
-            if writes(&row)? {
-                return Err(Self::serialization_failure());
-            }
+        let mut docs = self.docs_to_index(table)?;
+        if docs.is_empty() && !self.behind_rows(table)? {
+            return Ok(());
         }
-        Ok(())
+        docs.iter_mut().try_for_each(&mut f)?;
+        let out = docs
+            .iter()
+            .map(encode_doc)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Self::storage_err("could not encode a row", e))?;
+        self.replace_table_rows(table, out)
     }
 
     /// Read every row of a table, transform it, and write the table back.
@@ -40911,27 +40924,14 @@ impl PgHandler {
     fn rewrite_rows(
         &self,
         table: &str,
-        f: impl FnMut(&mut Document) -> PgWireResult<()>,
-    ) -> PgWireResult<()> {
-        self.rewrite_docs(table, self.docs_to_rewrite(table)?, f)
-    }
-
-    /// [`Self::rewrite_rows`] over `docs`, the table's rows.
-    fn rewrite_docs(
-        &self,
-        table: &str,
-        docs: Vec<Document>,
         mut f: impl FnMut(&mut Document) -> PgWireResult<()>,
     ) -> PgWireResult<()> {
-        if docs.is_empty() {
+        let mut rows = self.rows_to_rewrite(table)?;
+        if rows.docs.is_empty() && rows.past.is_empty() {
             return Ok(());
         }
-        let mut out = Vec::with_capacity(docs.len());
-        for mut d in docs {
-            f(&mut d)?;
-            out.push(encode_doc(&d).map_err(|e| Self::storage_err("could not encode a row", e))?);
-        }
-        self.replace_table_rows(table, out)
+        rows.each(&mut f)?;
+        self.replace_rows_in_place(table, rows)
     }
 
     /// `VACUUM FULL table`: its rows copied, in scan (ctid) order, to a new
@@ -40975,8 +40975,8 @@ impl PgHandler {
                 self.new_heap_relfilenodes(&p.name)?;
             }
         }
-        let mut docs = self.docs_to_rewrite(table)?;
-        if docs.is_empty() {
+        let mut docs = self.docs_to_index(table)?;
+        if docs.is_empty() && !self.behind_rows(table)? {
             return Ok(());
         }
         docs.sort_by_key(|d| heap::ctid_of(d).unwrap_or(i64::MAX));
@@ -40999,16 +40999,22 @@ impl PgHandler {
         self.btree_rebuild_models(table)
     }
 
-    /// Replace every row of `table` with `rows`, ATOMICALLY: the rewrite is a
-    /// delete of everything and an insert of the new rows, and outside a
-    /// transaction a failing insert (a key the new rows repeat) used to leave
-    /// the table EMPTIED -- the old rows deleted and committed, the new ones
-    /// never written. Inside a block the block's transaction already covers it.
-    fn replace_table_rows(&self, table: &str, rows: Vec<Vec<u8>>) -> PgWireResult<()> {
-        let run = || -> PgWireResult<()> {
-            // The old heap's rows, not dead tuples of the new one.
-            heap::without_dead_tuples(|| {
-                self.storage.delete_matching(
+    /// Leave `table` with no row, in a new file: what it held are not dead
+    /// tuples. A transaction whose snapshot sees every row deletes them,
+    /// which comes to the same; one that cannot write some of them, because
+    /// they were committed since its snapshot, gives the table a new file as
+    /// PostgreSQL always does (`Storage::start_new_table`).
+    pub(crate) fn clear_table(&self, table: &str, failure: &'static str) -> PgWireResult<()> {
+        let failed = |e: StorageError| Self::storage_err(failure, e);
+        heap::without_dead_tuples(|| {
+            if self.behind_rows(table)? {
+                return self
+                    .storage
+                    .start_new_table(self.db(), table)
+                    .map_err(failed);
+            }
+            self.storage
+                .delete_matching(
                     self.db(),
                     table,
                     &Document::new(),
@@ -41016,8 +41022,113 @@ impl PgHandler {
                     &secantus_core::vars::Vars::new(),
                     None,
                 )
-            })
-            .map_err(|e| Self::storage_err("could not clear the table", e))?;
+                .map(|_| ())
+                .map_err(failed)
+        })
+    }
+
+    /// Does the running transaction's snapshot see other rows of `table`
+    /// than it holds now?
+    pub(crate) fn behind_rows(&self, table: &str) -> PgWireResult<bool> {
+        self.storage
+            .latest_rows(self.db(), table)
+            .map(|rows| rows.is_some())
+            .map_err(|e| Self::storage_err("could not read", e))
+    }
+
+    /// The rows of `table`, for an ALTER that writes them all again where
+    /// PostgreSQL leaves the table's file as it is.
+    fn rows_to_rewrite(&self, table: &str) -> PgWireResult<RowsToRewrite> {
+        let decode = |raw: &Vec<u8>| {
+            decode_doc(raw).map_err(|e| Self::storage_err("could not read a row", e))
+        };
+        let latest = self
+            .storage
+            .latest_rows(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read", e))?;
+        let Some(rows) = latest else {
+            return Ok(RowsToRewrite {
+                docs: self.table_docs(table)?,
+                ..RowsToRewrite::default()
+            });
+        };
+        let mut past = Vec::with_capacity(rows.past.len());
+        for (at, raw) in &rows.past {
+            past.push((*at, decode(raw)?));
+        }
+        Ok(RowsToRewrite {
+            docs: rows.all.iter().map(decode).collect::<PgWireResult<_>>()?,
+            hidden: rows.hidden,
+            past,
+        })
+    }
+
+    /// Replace every row of `table` with `rows`, whose transaction goes on
+    /// seeing the ones its snapshot sees: PostgreSQL has not written them.
+    /// Under READ COMMITTED the next statement sees them all.
+    fn replace_rows_in_place(&self, table: &str, rows: RowsToRewrite) -> PgWireResult<()> {
+        let encode = |d: &Document| {
+            encode_doc(d).map_err(|e| Self::storage_err("could not encode a row", e))
+        };
+        let RowsToRewrite {
+            mut docs,
+            hidden,
+            mut past,
+        } = rows;
+        if (hidden.is_empty() && past.is_empty()) || self.read_committed_now() {
+            let out = docs.iter().map(encode).collect::<PgWireResult<_>>()?;
+            return self.replace_table_rows(table, out);
+        }
+        // The storage gives a row without a key one of its own; these are
+        // told apart by it.
+        for d in docs.iter_mut().chain(past.iter_mut().map(|(_, d)| d)) {
+            if !d.contains_key("_id") {
+                let mut keyed = bson::doc! {"_id": bson::oid::ObjectId::new()};
+                keyed.extend(std::mem::take(d));
+                *d = keyed;
+            }
+        }
+        let failed = |e| Self::storage_err("could not rewrite the table", e);
+        self.atomically(|| {
+            self.clear_table(table, "could not clear the table")?;
+            let mut done = 0;
+            let mut seen = Vec::with_capacity(past.len());
+            for (at, d) in &past {
+                self.insert_rewritten(table, docs[done..*at].iter().map(encode).collect())?;
+                done = *at;
+                let recordid = self
+                    .storage
+                    .reserve_record_id(self.db(), table)
+                    .map_err(failed)?;
+                seen.push((recordid, encode(d)?));
+            }
+            self.insert_rewritten(table, docs[done..].iter().map(encode).collect())?;
+            let hidden: Vec<Bson> = hidden
+                .iter()
+                .filter_map(|at| docs[*at].get("_id").cloned())
+                .collect();
+            self.storage
+                .note_rows_seen(self.db(), table, &hidden, seen)
+                .map_err(failed)
+        })
+    }
+
+    fn insert_rewritten(&self, table: &str, rows: PgWireResult<Vec<Vec<u8>>>) -> PgWireResult<()> {
+        let rows = rows?;
+        if !rows.is_empty() {
+            self.insert_checked(table, rows, "could not rewrite the table")?;
+        }
+        Ok(())
+    }
+
+    /// Replace every row of `table` with `rows`, ATOMICALLY: the rewrite is a
+    /// delete of everything and an insert of the new rows, and outside a
+    /// transaction a failing insert (a key the new rows repeat) used to leave
+    /// the table EMPTIED -- the old rows deleted and committed, the new ones
+    /// never written. Inside a block the block's transaction already covers it.
+    pub(crate) fn replace_table_rows(&self, table: &str, rows: Vec<Vec<u8>>) -> PgWireResult<()> {
+        let run = || -> PgWireResult<()> {
+            self.clear_table(table, "could not clear the table")?;
             if !rows.is_empty() {
                 self.insert_checked(table, rows.clone(), "could not rewrite the table")?;
             }
@@ -41159,7 +41270,7 @@ impl PgHandler {
         columns: &[String],
         deferrable: bool,
     ) -> PgWireResult<()> {
-        let docs = self.docs_to_index(table)?;
+        let mut rows = self.rows_to_rewrite(table)?;
         // Each key column's field BEFORE it became the key -- in table-column
         // order, which a composite key's subdocument follows. A column this
         // same statement added is at its ordinary (non-key) field.
@@ -41176,7 +41287,8 @@ impl PgHandler {
             })
             .collect();
         for (col, field) in &old {
-            if docs
+            if rows
+                .docs
                 .iter()
                 .any(|d| d.get(field).is_none_or(|v| *v == Bson::Null))
             {
@@ -41191,17 +41303,13 @@ impl PgHandler {
         if deferrable {
             return Ok(());
         }
-        // One deleted since the snapshot is not in `docs`, and removing it
-        // below is the write conflict it should be.
-        self.refuse_unseen_rows(table, |_| Ok(true))?;
         // A key of one column is `_id` itself, but for a timestamp's, a
         // member with its microseconds (`Column::set_key_field`).
         let composite = old.len() > 1
             || old
                 .iter()
                 .any(|(c, _)| def.column(c).is_some_and(Column::is_timestamp));
-        let mut out = Vec::with_capacity(docs.len());
-        for mut d in docs {
+        rows.each(|d| {
             let mut key = Document::new();
             let mut single = Bson::Null;
             for (col, field) in &old {
@@ -41251,9 +41359,9 @@ impl PgHandler {
                     single
                 },
             );
-            out.push(encode_doc(&d).map_err(|e| Self::storage_err("could not encode a row", e))?);
-        }
-        self.replace_table_rows(table, out)
+            Ok(())
+        })?;
+        self.replace_rows_in_place(table, rows)
             .map_err(|e| Self::unique_rebuild_error(e, def))?;
         // Indexes over a key column now read the column at its new field.
         let moved: Vec<(String, String)> = old
@@ -41424,9 +41532,8 @@ impl PgHandler {
                 )
             })
             .collect();
-        let docs = self.docs_to_rewrite(table)?;
-        let mut out = Vec::with_capacity(docs.len());
-        for mut d in docs {
+        let mut rows = self.rows_to_rewrite(table)?;
+        rows.each(|d| {
             // A composite key's columns come back as `_id.<column>` fields
             // (`table_docs` flattens the key), a single key's as `_id`.
             let mut values = Vec::with_capacity(keyed.len());
@@ -41437,7 +41544,7 @@ impl PgHandler {
                         Some(Bson::Document(k)) => k.get(sub).cloned(),
                         _ => None,
                     });
-                values.push(match secantus_pgplan::field_value(&d, from) {
+                values.push(match secantus_pgplan::field_value(d, from) {
                     Bson::Null => nested.unwrap_or(Bson::Null),
                     v => v,
                 });
@@ -41454,12 +41561,12 @@ impl PgHandler {
                 d.remove(&k);
             }
             for ((_, to), v) in keyed.iter().zip(values) {
-                let v = secantus_pgplan::carry_subms(&mut d, to, v);
+                let v = secantus_pgplan::carry_subms(d, to, v);
                 d.insert(to.clone(), v);
             }
-            out.push(encode_doc(&d).map_err(|e| Self::storage_err("could not encode a row", e))?);
-        }
-        self.replace_table_rows(table, out)?;
+            Ok(())
+        })?;
+        self.replace_rows_in_place(table, rows)?;
         // Indexes over a key column read it at its own field now.
         let moved: Vec<(String, String)> = keyed;
         for ix in self
@@ -48395,7 +48502,11 @@ impl PgHandler {
                     match (held, frame) {
                         (Some(held), Some(frame)) => {
                             let _paused = secantus_storage::UndoPause::new(&held);
-                            self.in_open_transaction(|| self.apply_undo(&frame))?;
+                            // Every row the transaction wrote, its snapshot's or
+                            // not.
+                            self.in_open_transaction(|| {
+                                secantus_storage::new_table::as_held(|| self.apply_undo(&frame))
+                            })?;
                         }
                         // Nothing written since the savepoint: nothing to undo.
                         _ if matches!(
@@ -63466,18 +63577,7 @@ impl PgHandler {
                         heap::without_dead_tuples(|| self.delete_partition_rows(&def))?;
                         continue;
                     }
-                    self.refuse_unseen_rows(table, |_| Ok(true))?;
-                    heap::without_dead_tuples(|| {
-                        self.storage.delete_matching(
-                            self.db(),
-                            table,
-                            &Document::new(),
-                            0,
-                            &secantus_core::vars::Vars::new(),
-                            None,
-                        )
-                    })
-                    .map_err(|e| Self::storage_err("could not truncate", e))?;
+                    self.clear_table(table, "could not truncate")?;
                 }
                 for (table, in_place) in tables.iter().zip(&in_place) {
                     let Some(def) = self.lookup(table) else {
@@ -63841,6 +63941,73 @@ impl PgHandler {
                 .map_err(|e| Self::storage_err("could not lock the updated rows", e))?;
         }
         Ok(outcome.matched)
+    }
+}
+
+/// Which holds a row of [`RowsToRewrite`]: the table, the transaction's
+/// snapshot, or both.
+#[derive(Clone, Copy)]
+enum RowSeen {
+    Both,
+    Hidden,
+    Past,
+}
+
+/// A table's rows, for an ALTER that writes them all again
+/// (`PgHandler::rows_to_rewrite`).
+#[derive(Default)]
+struct RowsToRewrite {
+    /// Every row the table holds.
+    docs: Vec<Document>,
+    /// Where in `docs` the ones committed since the snapshot are.
+    hidden: Vec<usize>,
+    /// The rows the snapshot sees that the table does not hold, each with
+    /// the place in `docs` it comes before.
+    past: Vec<(usize, Document)>,
+}
+
+impl RowsToRewrite {
+    /// Give every row its new shape.
+    fn each(&mut self, mut f: impl FnMut(&mut Document) -> PgWireResult<()>) -> PgWireResult<()> {
+        self.docs.iter_mut().try_for_each(&mut f)?;
+        self.past.iter_mut().try_for_each(|(_, d)| f(d))
+    }
+
+    /// The rows as one list in natural order, each with what it is, to be
+    /// put in another order.
+    fn tagged(self) -> Vec<(Document, RowSeen)> {
+        let mut hidden = self.hidden.into_iter().peekable();
+        let mut past = self.past.into_iter().peekable();
+        let mut out = Vec::with_capacity(self.docs.len());
+        for (at, d) in self.docs.into_iter().enumerate() {
+            while let Some((_, p)) = past.next_if(|(before, _)| *before <= at) {
+                out.push((p, RowSeen::Past));
+            }
+            let seen = if hidden.next_if_eq(&at).is_some() {
+                RowSeen::Hidden
+            } else {
+                RowSeen::Both
+            };
+            out.push((d, seen));
+        }
+        out.extend(past.map(|(_, p)| (p, RowSeen::Past)));
+        out
+    }
+
+    /// [`Self::tagged`]'s list, in the order it is now in.
+    fn of_tagged(rows: Vec<(Document, RowSeen)>) -> Self {
+        let mut out = RowsToRewrite::default();
+        for (d, seen) in rows {
+            match seen {
+                RowSeen::Past => out.past.push((out.docs.len(), d)),
+                RowSeen::Hidden => {
+                    out.hidden.push(out.docs.len());
+                    out.docs.push(d);
+                }
+                RowSeen::Both => out.docs.push(d),
+            }
+        }
+        out
     }
 }
 
