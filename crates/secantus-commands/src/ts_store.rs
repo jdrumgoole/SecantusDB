@@ -7,12 +7,12 @@
 //! Reads unpack the buckets in their `_id` order (the bucket collection is
 //! clustered by `_id`, whose timestamp is the window's start), skipping the
 //! buckets the bucket-level filter rules out; writes go through the bucket
-//! catalog (`bucket_catalog`).
+//! catalog (`ts_insert`).
 
 use bson::spec::BinarySubtype;
 use bson::{doc, Bson, Document};
-use secantus_core::bsoncolumn::DecodeError;
 use secantus_core::collation::Collation;
+use secantus_core::column::{Error as ColumnError, Reader, Value};
 use secantus_core::vars::Vars;
 
 use crate::storage::Storage;
@@ -83,7 +83,7 @@ pub(crate) fn extended_range(
     let uuid = storage
         .collection_uuid(db, &ns)
         .map_err(crate::util::command_error)?;
-    let catalog = storage.bucket_catalog();
+    let catalog = storage.open_buckets();
     if catalog.is_some_and(|c| c.is_extended(&uuid)) {
         return Ok(true);
     }
@@ -213,7 +213,7 @@ pub(crate) fn unpack(
         )),
         (_, Bson::Binary(b)) if b.subtype == BinarySubtype::Column => Ahead::new(b.bytes.clone())
             .map(|v| Column::Compressed(Box::new(v)))
-            .map_err(|e| why.of(e.code, e.message)),
+            .map_err(|e| why.of(e.code, &e.message)),
         _ => Err(why.of(364, "Invalid BSON type for column")),
     };
     let none = match time {
@@ -267,19 +267,19 @@ enum Column {
 /// value, so that taking it decodes the one after and reports what is wrong
 /// with that one.
 struct Ahead {
-    values: secantus_core::bsoncolumn::Values<Vec<u8>>,
-    at: Option<Option<secantus_core::bsoncolumn::Value>>,
+    values: Reader<Vec<u8>>,
+    at: Option<Option<Value>>,
 }
 
 impl Ahead {
-    fn new(bytes: Vec<u8>) -> Result<Self, DecodeError> {
-        let mut values = secantus_core::bsoncolumn::Values::new(bytes)?;
+    fn new(bytes: Vec<u8>) -> Result<Self, ColumnError> {
+        let mut values = Reader::new(bytes)?;
         let at = values.next().transpose()?;
         Ok(Ahead { values, at })
     }
 
     /// The value it stands on, or `None` at the end.
-    fn take(&mut self) -> Result<Option<Option<secantus_core::bsoncolumn::Value>>, DecodeError> {
+    fn take(&mut self) -> Result<Option<Option<Value>>, ColumnError> {
         let next = self.values.next().transpose()?;
         Ok(std::mem::replace(&mut self.at, next))
     }
@@ -307,7 +307,7 @@ impl Unpacked {
             secantus_core::deadline::check_now()?;
         }
         let taken = |why: &UnpackError, column: &mut Ahead| {
-            column.take().map_err(|e| why.of(e.code, e.message))
+            column.take().map_err(|e| why.of(e.code, &e.message))
         };
         let (row, time) = match &mut self.time {
             Column::Rows(rows) => match rows.next() {
@@ -365,7 +365,7 @@ impl Iterator for Unpacked {
 }
 
 /// A decoded column value as BSON.
-fn value_of(v: &secantus_core::bsoncolumn::Value) -> Result<Bson, CommandError> {
+fn value_of(v: &Value) -> Result<Bson, CommandError> {
     v.to_bson()
         .ok_or_else(|| CommandError::new(8, "UnknownError", "an empty column value"))
 }
@@ -443,9 +443,8 @@ pub(crate) fn forget_buckets(
     {
         return Ok(false);
     }
-    if let (Some(catalog), Ok(uuid)) = (storage.bucket_catalog(), storage.collection_uuid(db, &ns))
-    {
-        catalog.clear(&uuid);
+    if let (Some(catalog), Ok(uuid)) = (storage.open_buckets(), storage.collection_uuid(db, &ns)) {
+        catalog.forget(&uuid);
     }
     Ok(true)
 }
@@ -466,17 +465,17 @@ pub(crate) fn drop_buckets(
     Ok(())
 }
 
-/// Insert `batches` of measurements into time-series collection `db.coll`
-/// through the server's bucket catalog (a catalog of its own when the
-/// store keeps none). The outcome of each measurement, by its index.
+/// Insert measurements into time-series collection `db.coll`, each with its
+/// index in the command. What was refused, by index.
 pub(crate) fn insert(
     storage: &dyn Storage,
     db: &str,
     coll: &str,
-    batches: Vec<Vec<crate::bucket_catalog::Measurement>>,
-    expiry: crate::bucket_catalog::Expiry,
+    rows: Vec<(usize, Document)>,
+    manner: crate::ts_insert::Manner,
+    expiry: crate::ts_insert::Expiry,
     lax: bool,
-) -> Result<std::collections::HashMap<usize, crate::bucket_catalog::Outcome>, CommandError> {
+) -> Result<Vec<secantus_core::tsbuckets::RowError>, CommandError> {
     let Some(layout) = layout_of(storage, db, coll) else {
         return Err(CommandError::new(
             26,
@@ -490,23 +489,33 @@ pub(crate) fn insert(
     {
         create_buckets(storage, db, coll)?;
     }
-    let target = crate::bucket_catalog::Target {
+    let target = crate::ts_insert::Target {
         storage,
         db,
         coll,
         layout: &layout,
         expiry,
-        lax,
     };
     let own;
-    let catalog = match storage.bucket_catalog() {
-        Some(c) => c,
+    let open = match storage.open_buckets() {
+        Some(open) => open,
         None => {
-            own = crate::bucket_catalog::BucketCatalog::new();
+            own = crate::OpenBuckets::new();
             &own
         }
     };
-    crate::bucket_catalog::insert(catalog, &target, batches)
+    // What a bucket this insert reopens is held to: the collection's strict
+    // bucket validator, or the schema-only one when the strict validator is off.
+    let validator = crate::ts_buckets::validator_of(storage, lax, db, &buckets_ns(coll));
+    // The collection's collation orders a bucket's string min/max, as `mongod`
+    // computes them, so the collation is active while the insert builds buckets.
+    let collation = storage
+        .get_collection_options(db, coll)
+        .ok()
+        .and_then(|o| o.get_document("collation").ok().cloned())
+        .and_then(|c| secantus_core::collation::parse(&c));
+    let _active = secantus_core::collation::activate(collation.as_ref());
+    crate::ts_insert::insert(open, &target, rows, manner, validator.as_ref())
 }
 
 /// Insert `docs` as one batch, failing on the first measurement that fails
@@ -539,36 +548,42 @@ pub(crate) fn insert_or_fail(
             ));
         }
     }
-    let batch = docs
-        .into_iter()
-        .enumerate()
-        .map(|(index, doc)| crate::bucket_catalog::Measurement { index, doc })
-        .collect();
-    let outcomes = insert(
+    let meta = layout_of(storage, db, coll).and_then(|l| l.meta);
+    if docs
+        .iter()
+        .any(|d| crate::ts_insert::has_code_with_scope(d, meta.as_deref()))
+    {
+        return Err(CommandError::new(
+            364,
+            "InvalidBSONColumn",
+            format!(
+                "{}{db}.{} :: caused by :: {}",
+                crate::crud::TS_INSERT_FAILED,
+                buckets_ns(coll),
+                crate::ts_insert::NO_CODE_WITH_SCOPE
+            ),
+        ));
+    }
+    let rows = docs.into_iter().enumerate().collect();
+    let manner = crate::ts_insert::Manner {
+        ordered: true,
+        one_by_one: false,
+    };
+    let refused = insert(
         storage,
         db,
         coll,
-        vec![batch],
-        crate::bucket_catalog::Expiry::default(),
+        rows,
+        manner,
+        crate::ts_insert::Expiry::default(),
         false,
     )?;
-    let mut failed: Vec<(usize, CommandError)> = outcomes
-        .into_iter()
-        .filter_map(|(i, o)| o.err().map(|e| (i, e)))
-        .collect();
-    failed.sort_by_key(|(i, _)| *i);
-    match failed.into_iter().next() {
-        Some((_, mut e)) => {
-            if e.code == 364 {
-                e.errmsg = format!(
-                    "{}{db}.{} :: caused by :: {}",
-                    crate::crud::TS_INSERT_FAILED,
-                    buckets_ns(coll),
-                    e.errmsg
-                );
-            }
-            Err(e)
-        }
+    match refused.into_iter().next() {
+        Some(e) => Err(CommandError::new(
+            e.code,
+            crate::util::error_code_name(e.code),
+            e.message,
+        )),
         None => Ok(()),
     }
 }
@@ -832,13 +847,13 @@ pub(crate) fn stats_section(
         "avgBucketSize": int(if buckets > 0 { size / buckets } else { 0 }),
     };
     let stats = match (
-        storage.bucket_catalog(),
+        storage.open_buckets(),
         storage.collection_uuid(db, &buckets_ns(coll)),
     ) {
-        (Some(catalog), Ok(uuid)) => catalog.collection_stats(&uuid),
-        _ => crate::bucket_catalog::ExecutionStats::default(),
+        (Some(open), Ok(uuid)) => open.counters(&uuid),
+        _ => crate::OpenBuckets::new().counters(&[]),
     };
-    stats.append_to(&mut out);
+    out.extend(stats.iter().map(|(name, n)| (name.to_string(), int(n))));
     Ok(out)
 }
 
@@ -936,8 +951,8 @@ pub(crate) fn update_meta(
             .and_then(|c| c.get("count"))
             .and_then(crate::util::as_i64)
             .unwrap_or(0) as i32;
-        if let (Some(catalog), Some(uuid)) = (storage.bucket_catalog(), &uuid) {
-            catalog.clear_bucket(uuid, id);
+        if let (Some(catalog), Some(uuid)) = (storage.open_buckets(), &uuid) {
+            catalog.changed(uuid, id);
         }
         let outcome = storage
             .update_matching_array_filters(
@@ -959,83 +974,6 @@ pub(crate) fn update_meta(
         modified += count * outcome.modified as i32;
     }
     Ok((n, modified))
-}
-
-/// The bucket document mongod writes for `measurements` (in time order)
-/// when it rewrites a bucket (`makeNewDocumentForWrite`, then
-/// `compressBucket`): the summaries and columns of what is left, the
-/// window's start kept as `control.min.<time>`.
-fn rewritten_bucket(
-    id: bson::oid::ObjectId,
-    meta: Option<&Bson>,
-    measurements: &[Document],
-    layout: &Layout,
-    min_time: &Bson,
-) -> Result<Document, CommandError> {
-    let mut min = Document::new();
-    let mut max = Document::new();
-    let mut fields: Vec<String> = Vec::new();
-    for m in measurements {
-        for (name, v) in m {
-            if layout.meta.as_deref() == Some(name.as_str()) {
-                continue;
-            }
-            if !fields.contains(name) {
-                fields.push(name.clone());
-            }
-            for (acc, want_max) in [(&mut min, false), (&mut max, true)] {
-                match acc.get_mut(name) {
-                    Some(slot) => {
-                        let held = std::mem::replace(slot, Bson::Null);
-                        *slot = crate::ts_buckets::fold(Some(held), v, want_max);
-                    }
-                    None => {
-                        acc.insert(name.clone(), crate::ts_buckets::fold(None, v, want_max));
-                    }
-                }
-            }
-        }
-    }
-    if let Some(slot) = min.get_mut(&layout.time) {
-        *slot = min_time.clone();
-    }
-    let mut data = Document::new();
-    for field in &fields {
-        let mut builder = secantus_core::bsoncolumn::ColumnBuilder::new();
-        for m in measurements {
-            match m.get(field) {
-                Some(v) => {
-                    let bytes = encode(&doc! {"": v.clone()})?;
-                    builder.append(Some(secantus_core::bsoncolumn::Element {
-                        ty: bytes[4],
-                        value: &bytes[6..bytes.len() - 1],
-                    }));
-                }
-                None => builder.skip(),
-            }
-        }
-        data.insert(
-            field.clone(),
-            Bson::Binary(bson::Binary {
-                subtype: BinarySubtype::Column,
-                bytes: builder.finalize(),
-            }),
-        );
-    }
-    let mut doc = doc! {
-        "_id": id,
-        "control": {
-            "version": crate::bucket_catalog::SORTED_VERSION,
-            "min": min,
-            "max": max,
-            "count": measurements.len() as i32,
-        },
-    };
-    if let Some(meta) = meta {
-        doc.insert("meta", meta.clone());
-    }
-    doc.insert("data", data);
-    Ok(doc)
 }
 
 /// Delete the measurements of `db.coll` that `filter` matches, at most one
@@ -1092,23 +1030,24 @@ pub(crate) fn delete(
         if gone.is_empty() {
             continue;
         }
-        if let (Some(catalog), Some(uuid)) = (storage.bucket_catalog(), &uuid) {
-            catalog.clear_bucket(uuid, &id);
+        if let (Some(catalog), Some(uuid)) = (storage.open_buckets(), &uuid) {
+            catalog.changed(uuid, &id);
         }
         if kept.is_empty() {
             storage
                 .delete_matching(db, &ns, &doc! { "_id": id }, 1)
                 .map_err(crate::util::command_error)?;
         } else {
-            kept.sort_by_key(|m| layout.time_of(m));
-            let min_time = bucket
+            let lowest = bucket
                 .get_document("control")
-                .ok()
-                .and_then(|c| c.get_document("min").ok())
-                .and_then(|m| m.get(&layout.time))
-                .cloned()
-                .unwrap_or(Bson::Null);
-            let doc = rewritten_bucket(id, bucket.get("meta"), &kept, &layout, &min_time)?;
+                .and_then(|c| c.get_document("min"))
+                .and_then(|m| m.get_datetime(&layout.time))
+                .map_or_else(|_| layout.time_of(&kept[0]), |t| t.timestamp_millis());
+            let names = secantus_core::tsbuckets::document::Names {
+                time: &layout.time,
+                meta: layout.meta.as_deref(),
+            };
+            let doc = secantus_core::tsbuckets::document::from_rows(id, lowest, names, kept);
             storage
                 .update_matching(db, &ns, &doc! { "_id": id }, &doc, false, false)
                 .map_err(crate::util::command_error)?;

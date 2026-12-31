@@ -893,6 +893,16 @@ pub fn set_unticketed(run: Option<RunWithout>) -> Option<RunWithout> {
     UNTICKETED.with(|u| u.replace(run))
 }
 
+/// Run `wait` with the operation's execution ticket returned, and take one
+/// again after. A wait for another operation needs this: that one may be
+/// waiting for a ticket.
+pub fn unticketed(wait: &mut dyn FnMut()) {
+    match UNTICKETED.with(Cell::get) {
+        Some(run) => run(wait),
+        None => wait(),
+    }
+}
+
 /// Called by a yield between letting its locks and ticket go and taking them
 /// again: sleep there, if the yield is a write conflict's backoff.
 pub fn yield_pause() {
@@ -976,10 +986,7 @@ pub fn conflict_backoff(attempt: u64, counted: bool) -> Result<(), MaxTimeMsExpi
             yield_pause();
             return taken;
         }
-        match UNTICKETED.with(Cell::get) {
-            Some(run) => run(&mut || std::thread::sleep(pause)),
-            None => std::thread::sleep(pause),
-        }
+        unticketed(&mut || std::thread::sleep(pause));
         Ok(())
     })();
     BACKOFF_INTERRUPTED.with(|b| b.set(waited.is_err()));

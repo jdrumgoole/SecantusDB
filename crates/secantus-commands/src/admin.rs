@@ -5734,15 +5734,17 @@ pub fn drop_database(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
             );
         }
     }
-    // The bucket catalog forgets the database's time-series buckets.
-    if let Some(catalog) = storage.bucket_catalog() {
-        for coll in storage.list_collections(&ctx.db_name).unwrap_or_default() {
-            if coll.starts_with(crate::ts_buckets::BUCKETS_PREFIX) {
-                if let Ok(uuid) = storage.collection_uuid(&ctx.db_name, &coll) {
-                    catalog.clear(&uuid);
-                }
-            }
-        }
+    // The bucket catalog forgets the database's time-series buckets, in one
+    // clear so its state counters move as mongod's do.
+    if let Some(catalog) = storage.open_buckets() {
+        let uuids: Vec<Vec<u8>> = storage
+            .list_collections(&ctx.db_name)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|coll| coll.starts_with(crate::ts_buckets::BUCKETS_PREFIX))
+            .filter_map(|coll| storage.collection_uuid(&ctx.db_name, &coll).ok())
+            .collect();
+        catalog.forget_database(&uuids);
     }
     let collections: Vec<String> = storage
         .list_collections(&ctx.db_name)
@@ -6032,8 +6034,8 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if let Some(section) = ctx
         .storage()
         .ok()
-        .and_then(|s| s.bucket_catalog())
-        .and_then(|c| c.server_status())
+        .and_then(|s| s.open_buckets())
+        .and_then(|c| c.server_section())
     {
         reply.insert("bucketCatalog", section);
     }

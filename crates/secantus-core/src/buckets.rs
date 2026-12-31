@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use bson::spec::{BinarySubtype, ElementType};
 use bson::{doc, Bson, Document};
 
-use crate::bsoncolumn;
+use crate::column;
 
 /// What keeps mongod from storing `doc` as a bucket: it keys one by
 /// `control.min.<time>` as well as its `_id` (measured 8.2.11, 2026-12-29).
@@ -289,7 +289,7 @@ impl Bounds {
         out
     }
 
-    /// `bsoncolumn::minmax`: every value compared whole.
+    /// Every value compared whole.
     fn whole(values: &[Bson]) -> Bounds {
         let pick = |wanted: Ordering| {
             values
@@ -605,14 +605,14 @@ impl Rules<'_> {
 /// values themselves. A few bytes can stand for millions of repeats, so a
 /// value equal to the one before it is counted and not kept.
 fn column_values(bytes: &[u8]) -> Result<(usize, Vec<Bson>), Refusal> {
-    let undecodable = |e: bsoncolumn::DecodeError| match e.code {
-        364 => ("InvalidBSONColumn".to_string(), e.message.to_string()),
-        code => (format!("Location{code}"), e.message.to_string()),
+    let undecodable = |e: column::Error| match e.code {
+        364 => ("InvalidBSONColumn".to_string(), e.message),
+        code => (format!("Location{code}"), e.message),
     };
     let mut found = 0;
     let mut values = Vec::new();
-    let mut last: Option<bsoncolumn::Value> = None;
-    for v in bsoncolumn::Values::new(bytes).map_err(undecodable)? {
+    let mut last: Option<column::Value> = None;
+    for v in column::Reader::new(bytes).map_err(undecodable)? {
         found += 1;
         let Some(v) = v.map_err(undecodable)? else {
             continue;

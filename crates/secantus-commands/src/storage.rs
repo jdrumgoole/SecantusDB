@@ -1646,11 +1646,10 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// The server's time-series bucket catalog: one per server, kept in
-    /// memory (`mongod`'s `GlobalBucketCatalog`). `None` (the default) gives
-    /// each insert a catalog of its own, which reopens every bucket from
-    /// what is stored.
-    fn bucket_catalog(&self) -> Option<&crate::bucket_catalog::BucketCatalog> {
+    /// The time-series buckets the server holds in memory, one for the
+    /// server. `None` (the default) gives each insert one of its own, which
+    /// reopens every bucket from what is stored.
+    fn open_buckets(&self) -> Option<&crate::OpenBuckets> {
         None
     }
 
