@@ -1128,6 +1128,12 @@ pub struct OperationStats {
     pub write_micros: i64,
     /// `time waiting for cache (usecs)`.
     pub cache_wait_micros: i64,
+    /// `time waiting for cache interruptible eviction (usecs)`: the waits
+    /// WiredTiger would let the application break off, which mongod 8.2.11 does
+    /// for neither a `maxTimeMS` nor a `killOp` (2026-12-30).
+    pub cache_interruptible_micros: i64,
+    /// `time waiting for mandatory cache eviction (usecs)`.
+    pub cache_mandatory_micros: i64,
     /// `schema lock wait time (usecs)`.
     pub schema_lock_wait_micros: i64,
     /// `dhandle lock wait time (usecs)`.
@@ -1150,6 +1156,8 @@ impl OperationStats {
         self.read_micros += o.read_micros;
         self.write_micros += o.write_micros;
         self.cache_wait_micros += o.cache_wait_micros;
+        self.cache_interruptible_micros += o.cache_interruptible_micros;
+        self.cache_mandatory_micros += o.cache_mandatory_micros;
         self.schema_lock_wait_micros += o.schema_lock_wait_micros;
         self.handle_lock_wait_micros += o.handle_lock_wait_micros;
         self.txn_bytes_dirty += o.txn_bytes_dirty;
@@ -1281,6 +1289,10 @@ impl Session {
                 sys::WT_STAT_SESSION_READ_TIME => out.read_micros = value,
                 sys::WT_STAT_SESSION_WRITE_TIME => out.write_micros = value,
                 sys::WT_STAT_SESSION_CACHE_TIME => out.cache_wait_micros = value,
+                sys::WT_STAT_SESSION_CACHE_TIME_INTERRUPTIBLE => {
+                    out.cache_interruptible_micros = value
+                }
+                sys::WT_STAT_SESSION_CACHE_TIME_MANDATORY => out.cache_mandatory_micros = value,
                 sys::WT_STAT_SESSION_LOCK_SCHEMA_WAIT => out.schema_lock_wait_micros = value,
                 sys::WT_STAT_SESSION_LOCK_DHANDLE_WAIT => out.handle_lock_wait_micros = value,
                 sys::WT_STAT_SESSION_TXN_BYTES_DIRTY => out.txn_bytes_dirty = value,

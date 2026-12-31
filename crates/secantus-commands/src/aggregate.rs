@@ -911,7 +911,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                             ..crate::notablescan::Shown::aggregate(collation.as_ref())
                         },
                     };
-                    read.check_hint(storage, &ctx.db_name)?;
+                    // A leading `$geoNear`'s hint is checked below, against
+                    // the query the stage makes.
+                    if !first_stage_has(&pipeline, "$geoNear") {
+                        read.check_hint(storage, &ctx.db_name)?;
+                    }
                     crate::notablescan::check(ctx, &read)?;
                 }
                 // Lift a leading $match into the fetch filter (dropping it from
@@ -6976,9 +6980,12 @@ fn geo_near_unplannable(
         Some(m) => crate::crud::fmt_g(m),
         None => "1.79769e+308".to_string(),
     };
+    let collation = secantus_core::collation::active()
+        .map_or_else(|| doc! {"locale": "simple"}, |c| c.spec().clone());
+    let collation = crate::explain::printed_value(&Bson::Document(collation));
     format!(
         "error processing query: ns={db}.{coll}Tree: {}\nSort: {{}}\nProj: {{}}\nCollation: \
-         {{ locale: \"simple\" }}\n planner returned error :: caused by :: {reason}",
+         {collation}\n planner returned error :: caused by :: {reason}",
         crate::near::tree(
             stage.query,
             &format!(
@@ -7201,7 +7208,7 @@ fn check_hinted_whole_index_scan(
     ))
 }
 
-fn check_geo_near_hint(
+pub(crate) fn check_geo_near_hint(
     spec: &Bson,
     hint: &Bson,
     db: &str,
@@ -7229,9 +7236,18 @@ fn check_geo_near_hint(
     let specs = storage.list_indexes(db, coll).map_err(command_error)?;
     let named = specs.iter().find(|s| match hint {
         Bson::String(name) => s.get_str("name") == Ok(name),
-        Bson::Document(k) => s.get_document("key").is_ok_and(|key| key == k),
+        Bson::Document(k) => s
+            .get_document("key")
+            .is_ok_and(|key| secantus_core::order::same_key_pattern(key, k)),
         _ => false,
     });
+    if let Some(refused @ crate::util::HintRefusal::Ambiguous(..)) =
+        crate::util::hint_refusal(storage, db, coll, Some(hint))
+    {
+        return Err(
+            refused.error(|reason| geo_near_unplannable(&stage, spec, &key, db, coll, reason))
+        );
+    }
     let Some(named) = named else {
         return Err(CommandError::new(
             2,

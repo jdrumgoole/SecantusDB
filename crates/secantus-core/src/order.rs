@@ -178,6 +178,16 @@ pub fn is_comparable(v: &Bson) -> bool {
     }
 }
 
+/// Whether two index key patterns are one, as a hint is matched: the same
+/// fields in the same order, a direction equal whichever number type each is
+/// written in (`{a: 1}` hints an index made with `{a: 1.0}`).
+pub fn same_key_pattern(a: &bson::Document, b: &bson::Document) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((ak, av), (bk, bv))| ak == bk && cmp(av, bv) == Ordering::Equal)
+}
+
 /// Total BSON sort comparison. Assumes both operands passed `is_sortable`.
 pub fn cmp(a: &Bson, b: &Bson) -> Ordering {
     let (ra, rb) = (type_rank(a), type_rank(b));

@@ -479,3 +479,88 @@ fn an_in_under_a_collation_walks_its_values_in_collation_order() {
         assert_eq!(keys, sorted);
     });
 }
+
+/// The ids `find_matching_with` returns for a hinted read, as it orders them.
+fn hinted(st: &Storage, index: &str, sort: Option<&Document>, c: Option<&Collation>) -> Vec<i32> {
+    st.find_matching_with(
+        "app",
+        "c",
+        &doc! {},
+        sort,
+        Some(&secantus_storage::Hint::Name(index.into())),
+        c,
+        &Vars::new(),
+    )
+    .unwrap()
+    .iter()
+    .map(|b| {
+        bson::from_slice::<Document>(b)
+            .unwrap()
+            .get_i32("_id")
+            .unwrap()
+    })
+    .collect()
+}
+
+#[test]
+fn a_hinted_index_is_walked_whatever_collation_either_has() {
+    for (keys, asked) in [(true, true), (true, false), (false, true), (false, false)] {
+        with_db(|st| {
+            let options = if keys {
+                doc! {"sparse": true, "collation": {"locale": "en", "strength": 2}}
+            } else {
+                doc! {"sparse": true}
+            };
+            st.create_index("app", "c", "name_1", &doc! {"name": 1}, &options)
+                .unwrap();
+            for (i, name) in ["b", "C", "B", "a"].iter().enumerate() {
+                let d = doc! {"_id": i as i32, "name": *name};
+                st.insert_one("app", "c", &bson::to_vec(&d).unwrap())
+                    .unwrap();
+            }
+            st.insert_one("app", "c", &bson::to_vec(&doc! {"_id": 9}).unwrap())
+                .unwrap();
+            let en = en(2);
+            let c = asked.then_some(&en);
+            // The index's own order, without the document it does not hold.
+            let walked = if keys {
+                vec![3, 0, 2, 1]
+            } else {
+                vec![2, 1, 3, 0]
+            };
+            assert_eq!(hinted(st, "name_1", None, c), walked, "{keys} {asked}");
+            // A sort is the query's collation's, whichever index is read.
+            // Names it calls equal stay in the order the index gave them.
+            let sorted = match (keys, asked) {
+                (true, true) => vec![3, 0, 2, 1],
+                (false, true) => vec![3, 2, 0, 1],
+                (_, false) => vec![2, 1, 3, 0],
+            };
+            assert_eq!(
+                hinted(st, "name_1", Some(&doc! {"name": 1}), c),
+                sorted,
+                "{keys} {asked}"
+            );
+        });
+    }
+}
+
+#[test]
+fn a_descending_collated_index_is_walked_in_its_collations_order() {
+    with_db(|st| {
+        st.create_index(
+            "app",
+            "c",
+            "name_-1",
+            &doc! {"name": -1},
+            &doc! {"collation": {"locale": "en", "strength": 2}},
+        )
+        .unwrap();
+        for (i, name) in ["b", "Ba", "B", "a", "C"].iter().enumerate() {
+            let d = doc! {"_id": i as i32, "name": *name};
+            st.insert_one("app", "c", &bson::to_vec(&d).unwrap())
+                .unwrap();
+        }
+        assert_eq!(hinted(st, "name_-1", None, None), vec![4, 1, 0, 2, 3]);
+    });
+}

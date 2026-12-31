@@ -2720,6 +2720,10 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                 }
             }
         }
+        if let Some(e) = plugin_collation_problem(s, &spec) {
+            undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
+            return Ok(e.into_reply());
+        }
         if let Some(e) = storage_engine_problem(storage, &spec) {
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
@@ -3645,6 +3649,55 @@ const LISTED_SPEC_ORDER: &[&str] = &[
     "clustered",
     "prepareUnique",
 ];
+
+/// mongod's refusal of a `2d` or `text` index under a collation, its own or
+/// the collection's: `asked` is the spec as given, `stored` the one that would
+/// be stored (measured 8.2.11, 2026-12-30).
+fn plugin_collation_problem(asked: &Document, stored: &Document) -> Option<CommandError> {
+    let plugin = stored
+        .get_document("key")
+        .ok()?
+        .values()
+        .find_map(|v| v.as_str().filter(|k| matches!(*k, "2d" | "text")))?;
+    let collation = stored.get("collation")?;
+    let mut shown = asked.clone();
+    shown.remove("collation");
+    if !shown.contains_key("v") {
+        shown.insert("v", 2i32);
+    }
+    shown.insert("collation", collation.clone());
+    Some(CommandError::new(
+        67,
+        "CannotCreateIndex",
+        format!(
+            "Error in specification {} :: caused by :: Index type '{plugin}' does not support \
+             collation: {}",
+            argtypes::render_stage_value(&Bson::Document(shown)),
+            argtypes::render_stage_value(collation),
+        ),
+    ))
+}
+
+/// An index's spec in the order mongod's catalog keeps it, which its planner
+/// prints: `unique` and `prepareUnique` behind `v`, then the key, the name and
+/// the options as they were given, the collation and the `2dsphere` version
+/// last. `listed` is the spec with its values as `listIndexes` gives them,
+/// `stored` the catalog's (measured 8.2.11, 2026-12-30).
+pub(crate) fn catalog_spec(stored: &Document, listed: &Document) -> Document {
+    const FIRST: [&str; 5] = ["v", "unique", "prepareUnique", "key", "name"];
+    const LAST: [&str; 2] = ["collation", "2dsphereIndexVersion"];
+    let given = stored
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !FIRST.contains(k) && !LAST.contains(k));
+    let mut out = Document::new();
+    for field in FIRST.into_iter().chain(given).chain(LAST) {
+        if let Some(v) = listed.get(field) {
+            out.insert(field, v.clone());
+        }
+    }
+    out
+}
 
 /// An index spec as `listIndexes` gives it (measured 8.2.11, 2026-10-15):
 /// in [`LISTED_SPEC_ORDER`], without the options of another kind of index

@@ -1638,18 +1638,6 @@ These are explicit non-goals. Don't add them without a reason.
       Measured 2026-11-30.
       Backlog-ID: RM-363
       Verify: none -- the skip and limit shape is closed (2026-12-16); what is left is a `$text` read, out of scope with text search
-- [ ] **WiredTiger 11's interruptible cache wait is not on the line.**
-      mongod 8.2.11's WiredTiger splits a cache wait into the share spent
-      in interruptible eviction (`timeWaitingMicros.cacheInterruptibleMicros`)
-      and the mandatory rest; the one vendored here (mongodb-7.0.33) has no
-      interruptible eviction, and this engine counts the whole wait in
-      `cacheMicros`. Porting it means WiredTiger 11's `interruptible` path
-      through application eviction (`__wt_evict_app_assist_worker`,
-      `__evict_check_user_ok_with_eviction`) and mongod's interrupt
-      callback, not a counter. Measured 2026-10-27 (eviction under a 256 MB
-      cache). (Its other half, `txnNumUpdates`, closed 2026-11-07.)
-      Backlog-ID: RM-364
-      Verify: none -- no test drives mongod's eviction into an interruptible wait on demand
 - [ ] **mongod's startup lines this server does not write.** Since RM-302
   the log is mongod's structured log, and since 2026-11-13 this server
   starts it as mongod 8.2.11 does on `initandlisten`: `MongoDB starting`,
@@ -2892,21 +2880,6 @@ compares through the ICU
 57.1 mongod links, built from its release (`crates/secantus-icu`,
 `vendor/icu4c-57.1`), so locales, per-locale defaults, order and sort-key
 bytes are ICU's. What is left, there and beside it:
-
-- [ ] **RUST MongoDB server: a HINTED query under a collation scans.** Since
-      2026-12-28 an unhinted query, count, update or delete under a
-      collation reads an index keyed by exactly that collation, as mongod's
-      planner does (`route_under`, `crates/secantus-storage/tests/collated_routing.rs`).
-      A query that also carries a `hint` is still answered by a collection
-      scan in `find_matching_with` (`force_collscan` when both are given):
-      the hinted walk (`candidates_from_hint`) reorders nested keys with
-      plain sort keys, which a collated index's order is not. Results are
-      right; the cost is a full scan.
-      **Decided 2026-10-16 (Joe):** where the router reads differently from
-      the plan explain reports, the router is brought to the plan.
-      Backlog-ID: RM-094
-      Verify: none -- explain already reports the hinted IXSCAN; the gap is the router scanning, a cost no reply shows
-
 
 ### 7.069 A WiredTiger panic opening a store, in CI on macOS -- 2026-10-10
 

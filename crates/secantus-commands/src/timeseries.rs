@@ -1263,9 +1263,14 @@ pub(crate) fn check_hint(
         return Ok(());
     };
     let id_spec = matches!(hint, Some(Bson::Document(d)) if d.len() == 1 && d.contains_key("_id"));
-    if !id_spec && crate::util::hint_is_known(storage, db, coll, hint) {
-        return Ok(());
-    }
+    let refused = if id_spec {
+        crate::util::HintRefusal::Unknown
+    } else {
+        match crate::util::hint_refusal(storage, db, coll, hint) {
+            Some(refused) => refused,
+            None => return Ok(()),
+        }
+    };
     let buckets = bucket_filter(
         filter,
         ts.get_str("timeField").unwrap_or_default(),
@@ -1279,11 +1284,7 @@ pub(crate) fn check_hint(
         collation: Some(&simple),
         ..crate::explain::CanonicalQuery::plain(db, &format!("system.buckets.{coll}"), &buckets)
     };
-    Err(CommandError::new(
-        2,
-        "BadValue",
-        query.planner_error("hint provided does not correspond to an existing index"),
-    ))
+    Err(refused.error(|reason| query.planner_error(reason)))
 }
 
 #[cfg(test)]

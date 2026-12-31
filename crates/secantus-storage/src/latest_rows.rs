@@ -350,6 +350,11 @@ mod tests {
             st.create_index("db", "c", "a_1", &bson::doc! {"a": 1}, &unique)
                 .unwrap();
             assert!(!index_within_snapshot("db", "c", "a_1"));
+            // Nor when a hint names it.
+            let hintable = st
+                .hintable_indexes(&st.op_session().unwrap(), "db", "c")
+                .unwrap();
+            assert!(!hintable.iter().any(|(name, _, _)| name == "a_1"));
             assert_eq!((find(1), find(5), find(3)), (vec![1], vec![], vec![]));
             assert_eq!(st.correct_index("db", "c", "a_1").unwrap(), 0);
         })
