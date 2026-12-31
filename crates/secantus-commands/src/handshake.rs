@@ -12,7 +12,7 @@
 
 use std::sync::OnceLock;
 
-use bson::{doc, oid::ObjectId, Bson, DateTime, Document};
+use bson::{doc, oid::ObjectId, Bson, DateTime, Document, Timestamp};
 
 use crate::{
     CommandContext, CommandError, HandlerResult, MAX_BSON_OBJECT_SIZE, MAX_MESSAGE_SIZE,
@@ -58,19 +58,7 @@ pub(crate) fn member_fields(ctx: &CommandContext, primary_flag: &str) -> Option<
     let topology = topology_version(ctx.step_down.as_ref().map_or(0, |s| s.topology_counter()));
     let mut response = Document::new();
     let addr = format!("{host}:{port}");
-    // `lastWrite.opTime.ts` mirrors `commands.py`'s
-    // `ctx.storage.current_cluster_time()` — mint the next monotonic cluster
-    // time (strictly greater than the last write) so `startAtOperationTime`
-    // resumes land just past it. Fall back to the supplied `ctx.cluster_time`
-    // when no storage backend is wired (handshake-only fakes).
-    let stamp = match ctx.storage.as_ref() {
-        Some(s) => s.current_cluster_time(),
-        None => ctx.cluster_time,
-    };
-    let ts = Bson::Timestamp(stamp);
-    // mongod reports the write dates to the second: they are the
-    // timestamp's own seconds.
-    let written = DateTime::from_millis(i64::from(stamp.time) * 1000);
+    let (applied, committed) = optimes(ctx);
     let term = ctx.storage.as_ref().map_or(1, |s| s.current_term());
     let election = election_id(term);
     response.insert("topologyVersion", topology);
@@ -94,10 +82,10 @@ pub(crate) fn member_fields(ctx: &CommandContext, primary_flag: &str) -> Option<
     response.insert(
         "lastWrite",
         doc! {
-            "opTime": {"ts": ts.clone(), "t": term},
-            "lastWriteDate": written,
-            "majorityOpTime": {"ts": ts, "t": term},
-            "majorityWriteDate": written,
+            "opTime": {"ts": applied, "t": term},
+            "lastWriteDate": written_at(applied),
+            "majorityOpTime": {"ts": committed, "t": term},
+            "majorityWriteDate": written_at(committed),
         },
     );
     Some(response)
@@ -565,13 +553,17 @@ pub fn repl_set_get_status(_doc: &Document, ctx: &mut CommandContext) -> Handler
         });
     };
     let addr = format!("{host}:{port}");
-    let ts = Bson::Timestamp(match ctx.storage.as_ref() {
-        Some(s) => s.current_cluster_time(),
-        None => ctx.cluster_time,
-    });
+    let (applied, committed) = optimes(ctx);
+    let stable = ctx
+        .storage
+        .as_ref()
+        .map(|s| s.stable_checkpoint_seq())
+        .filter(|seq| *seq > 0)
+        .map_or(committed, crate::storage::position_ts);
     let now = bson::DateTime::now();
     let term = ctx.storage.as_ref().map_or(1, |s| s.current_term());
-    let optime = doc! { "ts": ts.clone(), "t": term };
+    let optime = doc! { "ts": applied, "t": term };
+    let committed_optime = doc! { "ts": committed, "t": term };
     // A one-member set elects itself as it starts: this server's election
     // is its start, the term it began is 1, and the opTime it had then is
     // the start's, in no term yet (`t: -1`). mongod's keys, types and order
@@ -610,15 +602,15 @@ pub fn repl_set_get_status(_doc: &Document, ctx: &mut CommandContext) -> Handler
         "votingMembersCount": 1_i32,
         "writableVotingMembersCount": 1_i32,
         "optimes": {
-            "lastCommittedOpTime": optime.clone(),
-            "lastCommittedWallTime": now,
-            "readConcernMajorityOpTime": optime.clone(),
+            "lastCommittedOpTime": committed_optime.clone(),
+            "lastCommittedWallTime": written_at(committed),
+            "readConcernMajorityOpTime": committed_optime.clone(),
             "appliedOpTime": optime.clone(),
-            "durableOpTime": optime.clone(),
-            "lastAppliedWallTime": now,
-            "lastDurableWallTime": now,
+            "durableOpTime": committed_optime,
+            "lastAppliedWallTime": written_at(applied),
+            "lastDurableWallTime": written_at(committed),
         },
-        "lastStableRecoveryTimestamp": ts,
+        "lastStableRecoveryTimestamp": stable,
         "electionCandidateMetrics": election_metrics,
         "members": [
             {
@@ -629,9 +621,9 @@ pub fn repl_set_get_status(_doc: &Document, ctx: &mut CommandContext) -> Handler
                 "stateStr": "PRIMARY",
                 "uptime": 0_i32,
                 "optime": optime.clone(),
-                "optimeDate": now,
-                "lastAppliedWallTime": now,
-                "lastDurableWallTime": now,
+                "optimeDate": written_at(applied),
+                "lastAppliedWallTime": written_at(applied),
+                "lastDurableWallTime": written_at(committed),
                 "syncSourceHost": "",
                 "syncSourceId": -1_i32,
                 "infoMessage": "",
@@ -877,6 +869,32 @@ fn user_scram_mechanisms(ctx: &CommandContext, db: &str, user: &str) -> Option<V
             .map(|m| Bson::String(m.to_string()))
             .collect(),
     )
+}
+
+/// The last applied optime and the last majority-committed one: the newest
+/// oplog entry, and the newest the journal holds. A handshake with no store,
+/// or a store with no oplog, has the cluster's time for both.
+fn optimes(ctx: &CommandContext) -> (Timestamp, Timestamp) {
+    let Some(storage) = ctx.storage.as_ref() else {
+        return (ctx.cluster_time, ctx.cluster_time);
+    };
+    // Read first, so that it is never the later of the two.
+    let committed = storage.majority_tail_seq();
+    let applied = i64::try_from(storage.latest_oplog_entry()).unwrap_or(0);
+    if applied == 0 {
+        let now = storage.current_cluster_time();
+        return (now, now);
+    }
+    (
+        crate::storage::position_ts(applied.max(committed)),
+        crate::storage::position_ts(committed),
+    )
+}
+
+/// When the write at `at` was made, to the second: the timestamp's own
+/// seconds, as mongod reports its write dates.
+fn written_at(at: Timestamp) -> DateTime {
+    DateTime::from_millis(i64::from(at.time) * 1000)
 }
 
 /// The `electionId` mongod reports for `term`: `OID::fromTerm`, the

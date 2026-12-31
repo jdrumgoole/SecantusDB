@@ -153,6 +153,98 @@ fn within(store: &std::path::Path, path: &std::path::Path) -> bool {
 }
 
 impl StorageAdapter {
+    /// The events of `scope` in the oplog entries `rows`, which follow
+    /// `after_seq`.
+    fn project_entries(
+        &self,
+        scope: &ChangeStreamScope,
+        opts: &ChangeStreamOptions,
+        after_seq: i64,
+        rows: Vec<(i64, Vec<u8>)>,
+    ) -> Result<ChangeStreamBatch, StorageError> {
+        let wt_scope = to_wt_scope(scope);
+        let mut events: Vec<Vec<u8>> = Vec::new();
+        let mut new_position = after_seq;
+        let mut invalidated = false;
+        let mut fatal: Option<(i32, String)> = None;
+        for (seq, blob) in rows {
+            // Always advance the position past a scanned entry, even when it
+            // projects to nothing (noop heartbeats / other-scope writes) — that
+            // keeps the resume token moving and the next poll cheap.
+            new_position = seq;
+            let stored = secantus_commands::bsondoc::from_bytes(blob.as_slice())
+                .map_err(|e| StorageError::Internal(format!("oplog decode: {e}")))?;
+            // An `applyOps` entry (a transaction's writes, a batch's) is
+            // several events, each told apart by its place in the entry
+            // (`txnOpIndex`).
+            for entry in wt_oplog_entry::unwind(&stored) {
+                // `startAtOperationTime`: nothing before it is an event.
+                if let Some(start) = opts.start_ts {
+                    if matches!(entry.get("ts"), Some(bson::Bson::Timestamp(t)) if *t < start) {
+                        continue;
+                    }
+                }
+                // Resuming from an event inside an entry: the ones before it
+                // were delivered.
+                if let Some((at, index)) = opts.resume_skip {
+                    if at == seq
+                        && entry.get_i64(wt_oplog_entry::APPLY_OPS_INDEX).unwrap_or(0) < index
+                    {
+                        continue;
+                    }
+                }
+                let projected = changestreams::project(
+                    seq,
+                    &entry,
+                    &self.inner,
+                    &opts.full_document,
+                    &opts.full_document_before_change,
+                    &wt_scope,
+                    opts.show_expanded_events,
+                );
+                // A fatal projection error (e.g. fullDocument: required with
+                // changeStreamPreAndPostImages disabled) ends the stream with an
+                // ok: 0 reply rather than tearing down the poll — surface it via the
+                // batch so the producer/getMore can report it. mongod 6.0.16 answers
+                // a missing required pre-/post-image with 47 `NoMatchingDocument`
+                // (measured 2026-08-29), NOT the 280 it uses when a pipeline strips
+                // the resume token — every storage-side fatal here is the former.
+                let (event, invalidates) = match projected {
+                    Ok(v) => v,
+                    Err(WtError::ChangeStreamFatal(m)) => {
+                        fatal = Some((47, m));
+                        break;
+                    }
+                    Err(e) => return Err(map_err(e)),
+                };
+                if let Some(ev) = event {
+                    let trigger = invalidates.then(|| ev.clone());
+                    push_event(&mut events, ev, opts.split_large_events)?;
+                    if let Some(trigger) = trigger {
+                        // An invalidating event (drop / rename / dropDatabase on the
+                        // watched scope) is followed by a synthesized terminal
+                        // `invalidate` event, then the cursor closes — mirroring
+                        // `commands.py`'s producer (project → invalidate_event → break).
+                        let inv =
+                            changestreams::invalidate_event(&trigger, &entry).map_err(map_err)?;
+                        push_event(&mut events, inv, opts.split_large_events)?;
+                        invalidated = true;
+                        break;
+                    }
+                }
+            }
+            if fatal.is_some() || invalidated {
+                break;
+            }
+        }
+        Ok(ChangeStreamBatch {
+            events,
+            new_position,
+            invalidated,
+            fatal,
+        })
+    }
+
     /// Refuse a path an archive command would write that is this server's
     /// own data directory or inside it: an archive written there can
     /// replace a file of the open store, and one extracted there does.
@@ -377,6 +469,34 @@ impl CmdStorage for StorageAdapter {
         self.inner.read_at(at, f).map_err(map_err)
     }
 
+    fn outside_read_at(&self, f: &mut dyn FnMut()) {
+        self.inner.outside_read_at(f);
+    }
+
+    fn majority_point(&self) -> Result<Option<bson::Timestamp>, StorageError> {
+        self.inner.majority_point().map_err(map_err)
+    }
+
+    fn wait_for_majority(
+        &self,
+        at: bson::Timestamp,
+        timeout: std::time::Duration,
+    ) -> Result<bool, StorageError> {
+        self.inner.wait_for_majority(at, timeout).map_err(map_err)
+    }
+
+    fn majority_tail_seq(&self) -> i64 {
+        self.inner.majority_tail_seq()
+    }
+
+    fn wait_for_majority_oplog(&self, after_seq: i64, timeout_ms: u64) -> i64 {
+        self.inner.wait_for_majority_oplog(after_seq, timeout_ms)
+    }
+
+    fn stable_checkpoint_seq(&self) -> i64 {
+        self.inner.stable_checkpoint_seq()
+    }
+
     fn begin_user_transaction(&self) -> Result<Box<dyn std::any::Any + Send>, StorageError> {
         let mut h = self.inner.begin_user_transaction().map_err(map_err)?;
         // A collection a MongoDB transaction creates is registered when it
@@ -452,92 +572,27 @@ impl CmdStorage for StorageAdapter {
         after_seq: i64,
         limit: usize,
     ) -> Result<ChangeStreamBatch, StorageError> {
-        let wt_scope = to_wt_scope(scope);
-        // read_oplog's start_seq is inclusive; after_seq is the last consumed.
+        // The start is inclusive; after_seq is the last consumed. A stream
+        // delivers only what a crash cannot take back.
         let rows = self
             .inner
-            .read_oplog(after_seq + 1, limit)
+            .read_majority_oplog(after_seq + 1, limit)
             .map_err(map_err)?;
-        let mut events: Vec<Vec<u8>> = Vec::new();
-        let mut new_position = after_seq;
-        let mut invalidated = false;
-        let mut fatal: Option<(i32, String)> = None;
-        for (seq, blob) in rows {
-            // Always advance the position past a scanned entry, even when it
-            // projects to nothing (noop heartbeats / other-scope writes) — that
-            // keeps the resume token moving and the next poll cheap.
-            new_position = seq;
-            let stored = secantus_commands::bsondoc::from_bytes(blob.as_slice())
-                .map_err(|e| StorageError::Internal(format!("oplog decode: {e}")))?;
-            // An `applyOps` entry (a transaction's writes, a batch's) is
-            // several events, each told apart by its place in the entry
-            // (`txnOpIndex`).
-            for entry in wt_oplog_entry::unwind(&stored) {
-                // `startAtOperationTime`: nothing before it is an event.
-                if let Some(start) = opts.start_ts {
-                    if matches!(entry.get("ts"), Some(bson::Bson::Timestamp(t)) if *t < start) {
-                        continue;
-                    }
-                }
-                // Resuming from an event inside an entry: the ones before it
-                // were delivered.
-                if let Some((at, index)) = opts.resume_skip {
-                    if at == seq
-                        && entry.get_i64(wt_oplog_entry::APPLY_OPS_INDEX).unwrap_or(0) < index
-                    {
-                        continue;
-                    }
-                }
-                let projected = changestreams::project(
-                    seq,
-                    &entry,
-                    &self.inner,
-                    &opts.full_document,
-                    &opts.full_document_before_change,
-                    &wt_scope,
-                    opts.show_expanded_events,
-                );
-                // A fatal projection error (e.g. fullDocument: required with
-                // changeStreamPreAndPostImages disabled) ends the stream with an
-                // ok: 0 reply rather than tearing down the poll — surface it via the
-                // batch so the producer/getMore can report it. mongod 6.0.16 answers
-                // a missing required pre-/post-image with 47 `NoMatchingDocument`
-                // (measured 2026-08-29), NOT the 280 it uses when a pipeline strips
-                // the resume token — every storage-side fatal here is the former.
-                let (event, invalidates) = match projected {
-                    Ok(v) => v,
-                    Err(WtError::ChangeStreamFatal(m)) => {
-                        fatal = Some((47, m));
-                        break;
-                    }
-                    Err(e) => return Err(map_err(e)),
-                };
-                if let Some(ev) = event {
-                    let trigger = invalidates.then(|| ev.clone());
-                    push_event(&mut events, ev, opts.split_large_events)?;
-                    if let Some(trigger) = trigger {
-                        // An invalidating event (drop / rename / dropDatabase on the
-                        // watched scope) is followed by a synthesized terminal
-                        // `invalidate` event, then the cursor closes — mirroring
-                        // `commands.py`'s producer (project → invalidate_event → break).
-                        let inv =
-                            changestreams::invalidate_event(&trigger, &entry).map_err(map_err)?;
-                        push_event(&mut events, inv, opts.split_large_events)?;
-                        invalidated = true;
-                        break;
-                    }
-                }
-            }
-            if fatal.is_some() || invalidated {
-                break;
-            }
+        // `updateLookup` reads the document as majority-committed: at a
+        // point no older than the entries just read.
+        let looks_up =
+            !rows.is_empty() && opts.full_document == changestreams::FULL_DOC_UPDATE_LOOKUP;
+        let at = match looks_up && self.inner.is_timestamped() {
+            true => self.inner.majority_point().map_err(map_err)?,
+            false => None,
+        };
+        match at {
+            Some(at) => self
+                .inner
+                .read_at(at, || self.project_entries(scope, opts, after_seq, rows))
+                .map_err(map_err)?,
+            None => self.project_entries(scope, opts, after_seq, rows),
         }
-        Ok(ChangeStreamBatch {
-            events,
-            new_position,
-            invalidated,
-            fatal,
-        })
     }
 
     fn wait_for_oplog(&self, after_seq: i64, timeout_ms: u64) -> i64 {

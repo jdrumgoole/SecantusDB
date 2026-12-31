@@ -529,6 +529,7 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
     // A start far back in the oplog scans forward until something is found
     // or the tail is reached, as mongod's first batch does.
     let mut polls = 0;
+    let tail = tail.min(storage.majority_tail_seq());
     while initial.is_empty()
         && !producer.invalidated()
         && producer.fatal_error().is_none()
