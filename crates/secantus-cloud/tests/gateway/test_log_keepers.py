@@ -1,9 +1,11 @@
 """Commits that log keepers hold until the store has them."""
 
 import datetime
+import random
 import shutil
 import signal
 import subprocess
+import threading
 import time
 
 import psycopg
@@ -43,6 +45,16 @@ def create(gateway):
     return [gateway.create("mongodb"), gateway.create("postgresql")]
 
 
+def lose_disk(gateway):
+    """Its database servers see that it is gone, and may be writing still."""
+
+    def gone():
+        shutil.rmtree(gateway.home / "data", ignore_errors=True)
+        return not (gateway.home / "data").exists()
+
+    wait_for(gone)
+
+
 def test_a_new_host_has_what_was_not_uploaded(keepers, start):
     keepers = keepers()
     gateway = start("--idle-seconds", "3600", *keepers.flags(upload_after=NEVER))
@@ -60,7 +72,7 @@ def test_a_new_host_has_what_was_not_uploaded(keepers, start):
     write(gateway, databases, 6)
     keepers.all[1].stop()
     gateway.stop(signal.SIGKILL)
-    shutil.rmtree(gateway.home / "data")
+    lose_disk(gateway)
     gateway.start()
     databases = moved(gateway, databases)
     assert read(gateway, databases) == list(range(7))
@@ -107,15 +119,75 @@ def test_without_a_majority_writes_wait(keepers, start):
         # Read, but not written.
         assert client.t.c.find_one() == {"_id": 0}
         assert pg.execute("select a from t").fetchone() == (0,)
-        with pytest.raises(pymongo.errors.PyMongoError):
-            with pymongo.timeout(3):
-                client.t.c.insert_one({"_id": 1})
+        with pytest.raises(pymongo.errors.PyMongoError), pymongo.timeout(3):
+            client.t.c.insert_one({"_id": 1})
         assert time.monotonic() - began >= 2.5
         keepers.all[0].start()
         # The one that was only waiting is there now.
         pg.execute("insert into t values (1)")
         wait_for(lambda: client.t.c.count_documents({}) == 2)
     assert read(gateway, databases) == [0, 1]
+
+
+def test_nothing_acknowledged_is_lost_under_random_kills(keepers, start):
+    keepers = keepers()
+    gateway = start("--idle-seconds", "0.3", *keepers.flags(upload_after=0.3))
+    databases = create(gateway)
+    with gateway.pg(databases[1]) as client:
+        client.execute("create table t (a int primary key)")
+    acknowledged, tried = ([], []), [0, 0]
+    until = time.monotonic() + 25
+
+    def writer(i):
+        while time.monotonic() < until:
+            database = moved(gateway, databases)[i]
+            try:
+                if i == 0:
+                    options = {"retryWrites": False, "serverSelectionTimeoutMS": 2000}
+                    client = gateway.mongo(database, **options)
+                else:
+                    client = gateway.pg(database, connect_timeout=2)
+                with client:
+                    while time.monotonic() < until:
+                        tried[i] += 1
+                        if i == 0:
+                            client.t.c.insert_one({"_id": tried[i]})
+                        else:
+                            client.execute("insert into t values (%s)", (tried[i],))
+                        acknowledged[i].append(tried[i])
+                        time.sleep(random.choice((0, 0, 0.01, 0.5)))
+            except (pymongo.errors.PyMongoError, psycopg.Error):
+                time.sleep(0.05)
+
+    writers = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+    [t.start() for t in writers]
+    kills = 0
+    while time.monotonic() < until:
+        time.sleep(random.uniform(0.1, 1))
+        if random.random() < 0.6:
+            keeper = random.choice(keepers.all)
+            keeper.stop()
+            if random.random() < 0.5:
+                # What it was writing got there in part.
+                with max((keeper.home / "data" / "wal").iterdir()).open("ab") as last:
+                    last.write(b"SKr\x01" + random.randbytes(random.randrange(1, 3000)))
+            time.sleep(random.uniform(0, 1))
+            keeper.start()
+        else:
+            gateway.stop(signal.SIGKILL)
+            if random.random() < 0.5:
+                lose_disk(gateway)
+            gateway.start()
+        kills += 1
+    [t.join() for t in writers]
+    databases = moved(gateway, databases)
+    with gateway.mongo(databases[0]) as client:
+        there = [{r["_id"] for r in client.t.c.find()}]
+    with gateway.pg(databases[1]) as client:
+        there.append({r[0] for r in client.execute("select a from t")})
+    for i in range(2):
+        assert acknowledged[i] and set(acknowledged[i]) <= there[i], (kills, tried)
+        assert there[i] <= set(range(1, tried[i] + 1))
 
 
 def test_branches_and_sleep_while_the_upload_is_behind(keepers, start):
