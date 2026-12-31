@@ -28,7 +28,6 @@ concern, `local`, are as they were.
   the document up as it is committed.
 - `hello`, `replSetGetStatus` and a majority read's `operationTime` report the
   committed optimes, and not the newest write's, as committed.
-- Tests: `crates/secantusdb/tests/majority_reads.rs` and
-  `crates/secantus-cloud-worker/tests/majority_reads.rs` (a server killed while
+- Tests: `crates/secantusdb/tests/majority_reads.rs` (a server killed while
   clients write and read), `crates/secantus-storage/tests/majority_point.rs`, and
   `tests/mongod_live/test_majority_commit_point.py`.
