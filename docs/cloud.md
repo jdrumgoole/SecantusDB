@@ -87,7 +87,9 @@ network round trip and a disk write instead of a request to object storage. The
 store gets the commits a little later, many in one object, so a busy database also
 makes far fewer requests there.
 
-Run each keeper on a host of its own, with the same secret:
+Run each keeper on a host of its own, with the same secret. A keeper serves one
+store: three keepers for each server, not three for several. A server refuses
+keepers that have the log of another store.
 
 ```sh
 openssl rand -hex 32 > keeper-token

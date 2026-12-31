@@ -169,8 +169,10 @@ def test_nothing_acknowledged_is_lost_under_random_kills(keepers, start):
             keeper.stop()
             if random.random() < 0.5:
                 # What it was writing got there in part.
-                with max((keeper.home / "data" / "wal").iterdir()).open("ab") as last:
-                    last.write(b"SKr\x01" + random.randbytes(random.randrange(1, 3000)))
+                newest = max((keeper.home / "data" / "wal").iterdir())
+                magic = newest.read_bytes()[8:12]
+                with newest.open("ab") as last:
+                    last.write(magic + random.randbytes(random.randrange(1, 3000)))
             time.sleep(random.uniform(0, 1))
             keeper.start()
         else:
@@ -254,6 +256,41 @@ def test_with_keepers_and_without(keepers, start):
     assert read(gateway, databases) == [0, 1, 2]
     write(gateway, databases, 3)
     assert read(gateway, databases) == [0, 1, 2, 3]
+
+
+def test_one_that_cannot_serve_the_store_stops_nobody(keepers, start):
+    keepers = keepers()
+    gateway = start("--idle-seconds", "3600", *keepers.flags(upload_after=NEVER))
+    databases = create(gateway)
+    write(gateway, databases, 0)
+    store = f"file://{gateway.home / 'store'}"
+    with pytest.raises(AssertionError, match="Start this one with --log-keeper"):
+        start("--store", store)
+    # Another than those the log is on, and the others do not answer.
+    with pytest.raises(AssertionError, match="log keeper"):
+        elsewhere = [f for f in keepers.flags() if ":" not in f and f != "--log-keeper"]
+        nobody = [f for port in (1, 2, 3) for f in ("--log-keeper", f"127.0.0.1:{port}")]
+        start("--store", store, *nobody, *elsewhere)
+    # It looks every few seconds whether it was replaced.
+    time.sleep(12)
+    assert gateway.process.poll() is None
+    write(gateway, databases, 1)
+    assert read(gateway, databases) == [0, 1]
+
+
+def test_keepers_of_another_store(keepers, start):
+    keepers = keepers()
+    flags = ["--idle-seconds", "3600", *keepers.flags(upload_after=NEVER)]
+    gateway = start(*flags)
+    databases = create(gateway)
+    write(gateway, databases, 0)
+    with pytest.raises(AssertionError, match="has the log of another store"):
+        start(*flags)
+    write(gateway, databases, 1)
+    gateway.stop(signal.SIGKILL)
+    lose_disk(gateway)
+    gateway.start()
+    assert read(gateway, moved(gateway, databases)) == [0, 1]
 
 
 def test_a_keeper_on_a_new_disk(keepers, start):

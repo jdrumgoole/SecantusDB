@@ -16,7 +16,8 @@ changes.
 - `secantusd-cloud keeper`: a log keeper. `--log-keeper HOST:PORT`, given three
   times or more, with `--log-keeper-token-file`, `--log-keeper-ca` and
   `--log-upload-seconds`, has a server use them. `docs/cloud.md` says how to run
-  them; `tasks/plan-agent-cloud.md`, "Log keepers", has the protocol.
+  them; `tasks/plan-agent-cloud.md`, "Log keepers", has the protocol. A keeper
+  serves one store, and refuses the server of another.
 - `GET /v1/stats` has a `log` section with it: keepers connected, databases and
   bytes that wait for the store.
 
@@ -24,5 +25,11 @@ changes.
 
 - `secantus-volume`: the index a volume saves now and then goes to the store
   beside the commits. One commit in 512 waited for it.
+- A database's process can write segments and indexes of its own volume to the
+  store and nothing else. It could also write names that only the server writes,
+  and so make its own volume unreadable.
+- A `secantusd-cloud` that is started for a store and then refuses to serve it, as
+  one without `--log-keeper` where they are needed, no longer stops the one that
+  does.
 - A volume whose parent ends before the moment it branched at is refused by name
   instead of opened on less than it began with.
