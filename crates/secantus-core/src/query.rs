@@ -157,6 +157,17 @@ fn match_clause_raw(
         // it to the generic "construct the Rust server does not support"
         // BadValue, which is our implementation leaking onto the wire.
         "$where" => Err(where_refusal(cond)),
+        // Each names a field wherever a query may name one, and what it is given
+        // is a value whatever it looks like: `{$ref: {$in: ["x"]}}` compares
+        // with that document (measured 8.2.11, 2026-12-30).
+        _ if is_reference_field(key) => {
+            let reached = resolve_path_raw(raw, key)?;
+            let refs: Vec<Cand> = reached
+                .iter()
+                .map(|(o, expandable)| Cand::new(o.as_ref(), *expandable))
+                .collect();
+            eq_with_array(&refs, cond, coll, true)
+        }
         // A top-level name mongod does not know is its own error (measured
         // 8.2.11, 2026-10-01); `$text` and the other known ones still defer.
         _ if key.starts_with('$') && !KNOWN_TOP_LEVEL_OPERATORS.contains(&key) => {
@@ -427,6 +438,10 @@ fn match_clause(
         // it to the generic "construct the Rust server does not support"
         // BadValue, which is our implementation leaking onto the wire.
         "$where" => Err(where_refusal(cond)),
+        // Each names a field wherever a query may name one, and what it is given
+        // is a value whatever it looks like: `{$ref: {$in: ["x"]}}` compares
+        // with that document (measured 8.2.11, 2026-12-30).
+        _ if is_reference_field(key) => eq_with_array(&resolve_path(doc, key), cond, coll, true),
         // A top-level name mongod does not know is its own error (measured
         // 8.2.11, 2026-10-01); `$text` and the other known ones still defer.
         _ if key.starts_with('$') && !KNOWN_TOP_LEVEL_OPERATORS.contains(&key) => {
@@ -560,7 +575,10 @@ fn where_refusal(cond: &Bson) -> Fallback {
 fn elem_match_object_check(cond: &Document) -> Result<(), Fallback> {
     for (key, value) in cond {
         match key.as_str() {
-            "$expr" | "$where" | "$text" => {
+            "$where" if SCHEMAS_BARRED.with(std::cell::Cell::get) => {
+                return Err(Fallback::mongo(2, "$where is not allowed in this context"))
+            }
+            "$expr" | "$where" | "$text" | "$sampleRate" => {
                 return Err(Fallback::mongo(
                     2,
                     format!("{key} can only be applied to the top-level document"),
@@ -607,7 +625,10 @@ pub fn unknown_top_level_refusal(filter: &Document) -> Option<Fallback> {
                     }
                 }
             }
-        } else if key.starts_with('$') && !KNOWN_TOP_LEVEL_OPERATORS.contains(&key.as_str()) {
+        } else if key.starts_with('$')
+            && !KNOWN_TOP_LEVEL_OPERATORS.contains(&key.as_str())
+            && !is_reference_field(key)
+        {
             return Some(unknown_top_level_operator(key));
         }
     }
@@ -615,6 +636,13 @@ pub fn unknown_top_level_refusal(filter: &Document) -> Option<Fallback> {
 }
 
 fn unknown_top_level_operator(key: &str) -> Fallback {
+    if key == "$not" {
+        return Fallback::mongo(
+            2,
+            "unknown top level operator: $not. If you are trying to negate an entire \
+             expression, use $nor.",
+        );
+    }
     Fallback::mongo(
         2,
         format!(
@@ -738,15 +766,25 @@ pub(crate) fn resolve_path<'a>(doc: &'a Document, path: &str) -> Vec<Cand<'a>> {
 }
 
 /// Whether a condition document is operators rather than a value: mongod
-/// decides by its FIRST key alone (`isExpressionDocument`). `{$gt: 1, b: 2}`
-/// is operators -- and `b` an unknown one -- while `{x: 1, $b: 2}` is a value,
-/// as is a DBRef (`{$ref, $id}`). Measured 8.2.11, 2026-10-22; requiring every
-/// key to start with `$` read the first as a document to compare and the
-/// DBRef as unknown operators.
-fn is_operator_dict(d: &Document) -> bool {
-    d.keys()
-        .next()
-        .is_some_and(|k| k.starts_with('$') && !matches!(k.as_str(), "$ref" | "$id" | "$db"))
+/// decides by its FIRST key. `{$gt: 1, b: 2}` is operators -- and `b` an
+/// unknown one -- while `{x: 1, $b: 2}` is a value, as is a DBRef. Measured
+/// 8.2.11, 2026-10-22; requiring every key to start with `$` read the first as
+/// a document to compare and the DBRef as unknown operators.
+pub fn is_operator_dict(d: &Document) -> bool {
+    d.keys().next().is_some_and(|k| k.starts_with('$')) && !is_dbref(d)
+}
+
+/// A field a DBRef has, which a query may name as any other field.
+pub fn is_reference_field(key: &str) -> bool {
+    matches!(key, "$ref" | "$id" | "$db")
+}
+
+/// A DBRef, which a query compares with as a value: it holds `$ref` and `$id`,
+/// wherever they stand and whatever stands beside them. With one of the two it
+/// is a condition, of an operator mongod does not know (measured 8.2.11,
+/// 2026-12-30).
+pub fn is_dbref(d: &Document) -> bool {
+    d.contains_key("$ref") && d.contains_key("$id")
 }
 
 /// Field-level query operators this engine recognises (incl. the geo/regex
@@ -1493,6 +1531,12 @@ pub fn filter_parses(filter: &Document, expr: ExprCheck) -> Result<(), Fallback>
                     filter_parses(as_doc_entry(key, entry)?, expr)?;
                 }
             }
+            "$jsonSchema" if SCHEMAS_BARRED.with(std::cell::Cell::get) => {
+                return Err(Fallback::mongo(
+                    224,
+                    "$jsonSchema is not allowed in this context",
+                ));
+            }
             "$jsonSchema" => {
                 if let Some((code, _, msg)) = json_schema_keyword_error(cond) {
                     return Err(Fallback::mongo(code, msg));
@@ -1519,6 +1563,67 @@ pub fn filter_parses(filter: &Document, expr: ExprCheck) -> Result<(), Fallback>
         }
     }
     Ok(())
+}
+
+/// [`filter_parses`] of a filter that is no query of a collection: one a
+/// stage or an update holds, where `$text`, `$where` and, unless `expr` is
+/// given, `$expr` do not belong (measured 8.2.11, 2026-12-29).
+pub fn inner_filter_parses(filter: &Document, expr: Option<ExprCheck>) -> Result<(), Fallback> {
+    for (key, cond) in filter {
+        match key.as_str() {
+            "$and" | "$or" | "$nor" => {
+                for entry in doc_op_array(key, cond)? {
+                    inner_filter_parses(as_doc_entry(key, entry)?, expr)?;
+                }
+            }
+            "$text" | "$where" | "$expr" if key != "$expr" || expr.is_none() => {
+                let code = if key == "$expr" { 224 } else { 2 };
+                return Err(Fallback::mongo(
+                    code,
+                    format!("{key} is not allowed in this context"),
+                ));
+            }
+            _ => filter_parses(
+                &bson::doc! { key.clone(): cond.clone() },
+                expr.unwrap_or(&|_| Ok(())),
+            )?,
+        }
+    }
+    Ok(())
+}
+
+thread_local! {
+    static SCHEMAS_BARRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `parse`, of a filter that may hold no `$jsonSchema` at any depth: one is
+/// refused as it is met, before its own argument is read (measured 8.2.11,
+/// 2026-12-30).
+pub fn without_schemas<T>(parse: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCHEMAS_BARRED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SCHEMAS_BARRED.with(|c| c.replace(true)));
+    parse()
+}
+
+/// mongod's refusal of a `$elemMatch` projection's condition as it parses
+/// it (measured 8.2.11, 2026-12-29).
+pub fn elem_match_projection_refusal(cond: &Document) -> Option<(i32, String)> {
+    // `$where` is refused before its place is.
+    let refused = match cond.keys().next().map(String::as_str) {
+        Some("$where") => inner_filter_parses(cond, None),
+        _ => {
+            let cond = Bson::Document(bson::doc! { "$elemMatch": cond.clone() });
+            without_schemas(|| condition_parses(&cond, ""))
+        }
+    };
+    refused
+        .err()
+        .and_then(|fault| fault.as_mongo().map(|(code, msg)| (code, msg.to_string())))
 }
 
 /// [`filter_parses`] over one field's condition.
@@ -2589,9 +2694,11 @@ fn op_size(values: &[Cand], size: &Bson) -> R {
 
 /// `$elemMatch`'s VALUE form: the first key is an operator that is not a
 /// top-level one. `{$and: [...]}` / `{$or: ...}` / `{$nor: ...}` take the
-/// element as a document (measured 8.2.11, 2026-10-22).
-fn elem_match_value_form(cond: &Document) -> bool {
+/// element as a document (measured 8.2.11, 2026-10-22), and so does a
+/// condition that names a field of a DBRef anywhere in it (2026-12-30).
+pub fn elem_match_value_form(cond: &Document) -> bool {
     is_operator_dict(cond)
+        && !cond.keys().any(|k| is_reference_field(k))
         && !cond
             .keys()
             .next()
@@ -2608,46 +2715,54 @@ fn op_elem_match(values: &[Cand], cond: &Bson, field: &str) -> R {
     }
     // The element comparisons follow the collation the command runs under.
     let active = collation::active();
-    let coll = active.as_ref();
     for c in values {
         let Some(Bson::Array(arr)) = c.value else {
             continue;
         };
         for elem in arr {
-            if scalar_form {
-                // `descend = false`: the element is a TERMINAL value here.
-                // mongod traverses an array once per path step and `$elemMatch`
-                // already spent it, so `{$elemMatch: {$gt: 1}}` must not look
-                // inside an element that is itself an array. It did, and matched
-                // `[[5]]` and `[1, [2, [3]]]`, which mongod matches neither
-                // (probed 8.2.11, 2026-09-06). No collation, as on the Python side.
-                if field_matches_descend(&[Cand::plain(Some(elem))], cond, coll, field, false)? {
-                    return Ok(true);
-                }
-            } else if let Bson::Document(ed) = elem {
-                // Python's $elemMatch recurses with no vars and no collation.
-                if matches(ed, condd, &Vars::new(), coll)? {
-                    return Ok(true);
-                }
-            } else if let Bson::Array(ea) = elem {
-                // An ARRAY element is matched as the document mongod stores it
-                // as, keyed "0", "1", ...: `{$elemMatch: {"0": 1}}` matches
-                // `[[1, 2]]`, `{x: null}` and `{$nor: [{x: 1}]}` match any
-                // array element, and `{x: 1}` does not reach into
-                // `[[{x: 1}]]`, which `{"0.x": 1}` does (measured 8.2.11,
-                // 2026-10-22).
-                let as_doc: Document = ea
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| (i.to_string(), e.clone()))
-                    .collect();
-                if matches(&as_doc, condd, &Vars::new(), coll)? {
-                    return Ok(true);
-                }
+            let hit = if scalar_form {
+                element_value_matches(elem, cond, active.as_ref(), field)
+            } else {
+                element_document_matches(elem, condd, active.as_ref())
+            };
+            if hit? {
+                return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Whether an array's `elem` passes the value form of an `$elemMatch`.
+///
+/// `descend = false`: the element is a TERMINAL value here. mongod traverses an
+/// array once per path step and `$elemMatch` already spent it, so
+/// `{$elemMatch: {$gt: 1}}` must not look inside an element that is itself an
+/// array. It did, and matched `[[5]]` and `[1, [2, [3]]]`, which mongod matches
+/// neither (probed 8.2.11, 2026-09-06).
+pub fn element_value_matches(elem: &Bson, cond: &Bson, coll: Option<&Collation>, field: &str) -> R {
+    field_matches_descend(&[Cand::plain(Some(elem))], cond, coll, field, false)
+}
+
+/// Whether an array's `elem` passes the object form of an `$elemMatch`.
+pub fn element_document_matches(elem: &Bson, condd: &Document, coll: Option<&Collation>) -> R {
+    match elem {
+        Bson::Document(ed) => matches(ed, condd, &Vars::new(), coll),
+        // An ARRAY element is matched as the document mongod stores it as,
+        // keyed "0", "1", ...: `{$elemMatch: {"0": 1}}` matches `[[1, 2]]`,
+        // `{x: null}` and `{$nor: [{x: 1}]}` match any array element, and
+        // `{x: 1}` does not reach into `[[{x: 1}]]`, which `{"0.x": 1}` does
+        // (measured 8.2.11, 2026-10-22).
+        Bson::Array(ea) => {
+            let as_doc: Document = ea
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (i.to_string(), e.clone()))
+                .collect();
+            matches(&as_doc, condd, &Vars::new(), coll)
+        }
+        _ => Ok(false),
+    }
 }
 
 // --- $mod ---------------------------------------------------------------

@@ -16,6 +16,7 @@
 //! the input passes through unchanged, deliberately — a half-right normaliser
 //! reads as authoritative while being wrong.
 
+use crate::query::{is_dbref, is_reference_field};
 use bson::{doc, Bson, Document};
 
 /// The order `$and`'s children come back in: mongod's `MatchExpression` type
@@ -122,13 +123,22 @@ fn is_operator_doc(value: &Bson) -> bool {
     matches!(value, Bson::Document(d) if d.keys().any(|k| k.starts_with('$')) && !is_dbref(d))
 }
 
-/// A DBRef (`{$ref, $id}`): mongod's parser reads an object whose first
-/// field is `$ref`, `$id` or `$db` as a value to compare, not operators.
-pub fn is_dbref(d: &Document) -> bool {
-    matches!(
-        d.keys().next().map(String::as_str),
-        Some("$ref" | "$id" | "$db")
-    )
+/// `pred` on `path`, which mongod wraps where a name that starts with a `$`
+/// would read as an operator (measured 8.2.11, 2026-12-30).
+pub fn on_path(path: &str, pred: Bson) -> Document {
+    if is_reference_field(path) {
+        one("$_internalPath", Bson::Document(one(path, pred)))
+    } else {
+        one(path, pred)
+    }
+}
+
+/// A clause as its path and its predicate, out of [`on_path`]'s wrapping.
+pub fn path_and_pred(clause: &Document) -> Option<(&String, &Bson)> {
+    match clause.get("$_internalPath") {
+        Some(Bson::Document(inner)) => inner.iter().next(),
+        _ => clause.iter().next(),
+    }
 }
 
 /// A bitwise operator's argument as mongod echoes it: set-bit positions. So
@@ -209,10 +219,10 @@ pub fn clause_rank(clause: &Document) -> (i32, String, u8) {
 }
 
 fn rank(clause: &Document) -> (i32, String, u8) {
-    let Some((key, value)) = clause.iter().next() else {
+    let Some((key, value)) = path_and_pred(clause) else {
         return (match_type_rank(""), String::new(), 0);
     };
-    if key.starts_with('$') {
+    if key.starts_with('$') && !is_reference_field(key) {
         // Two `$expr`s: one whose argument is not a document (`"$q"`) sorts
         // before one whose argument is, whatever order they were written in
         // (measured 8.2.11, 2026-10-16).
@@ -369,7 +379,7 @@ fn canonical_elem_match(path: &str, arg: &Bson) -> Document {
     match arg {
         Bson::Document(d) if !elem_match_is_value(d) => one(
             path,
-            wrap("$elemMatch", Bson::Document(canonical_match(arg))),
+            wrap("$elemMatch", Bson::Document(canonical_query(arg))),
         ),
         // The VALUE form (`{$elemMatch: {$gt: 1}}`) applies the operators to
         // the elements themselves, so it is not a sub-document query.
@@ -422,30 +432,6 @@ fn is_nor_of_one(clause: &Document) -> bool {
 /// its own argument as (`BSONElement::trueValue`). Only where `$exists` is
 /// an operator: in `{$eq: {$exists: 1}}` it is a field of a value.
 fn exists_as_bool(op: &str, arg: &Bson) -> Bson {
-    fn filter(d: &Document) -> Document {
-        d.iter()
-            .map(|(key, value)| {
-                let value = match (key.as_str(), value) {
-                    ("$and" | "$or" | "$nor", Bson::Array(items)) => Bson::Array(
-                        items
-                            .iter()
-                            .map(|item| match item {
-                                Bson::Document(d) => Bson::Document(filter(d)),
-                                other => other.clone(),
-                            })
-                            .collect(),
-                    ),
-                    (path, Bson::Document(ops))
-                        if !path.starts_with('$') && is_operator_doc(value) =>
-                    {
-                        Bson::Document(operators(ops))
-                    }
-                    _ => value.clone(),
-                };
-                (key.clone(), value)
-            })
-            .collect()
-    }
     fn operators(d: &Document) -> Document {
         d.iter()
             .map(|(op, arg)| (op.clone(), exists_as_bool(op, arg)))
@@ -453,7 +439,9 @@ fn exists_as_bool(op: &str, arg: &Bson) -> Bson {
     }
     match (op, arg) {
         ("$exists", _) => Bson::Boolean(crate::query::true_value(arg)),
-        ("$elemMatch", Bson::Document(d)) if !elem_match_is_value(d) => Bson::Document(filter(d)),
+        ("$elemMatch", Bson::Document(d)) if !elem_match_is_value(d) => {
+            Bson::Document(match_as_written(arg))
+        }
         // Inside a value `$elemMatch` the `$not` of a `$ne` / `$nin` nests
         // the `$not` of its `$eq` / `$in` (measured 8.2.11).
         ("$not", Bson::Document(d))
@@ -477,6 +465,16 @@ fn exists_as_bool(op: &str, arg: &Bson) -> Bson {
         ),
         _ => arg.clone(),
     }
+}
+
+/// The query an `$elemMatch` holds: optimised as an `$and`'s child is, an
+/// `$or`'s equalities gathered (measured 8.2.11, 2026-12-30), and sorted.
+fn canonical_query(arg: &Bson) -> Document {
+    let mut query = match_as_written(arg);
+    if let (1, Ok(children)) = (query.len(), query.get_array_mut("$and")) {
+        children.sort_by_key(|c| c.as_document().map(clause_rank));
+    }
+    query
 }
 
 /// What `{a: {$nin: []}}` parses to: the `$not` of an `$alwaysFalse`.
@@ -589,6 +587,9 @@ fn clauses(filter: &Document) -> Vec<Document> {
                 Some(parsed) => out.extend(clauses(&parsed)),
                 None => out.push(one("$sampleRate", value.clone())),
             },
+            field if is_reference_field(field) => {
+                out.push(on_path(field, wrap("$eq", value.clone())))
+            }
             other if other.starts_with('$') => out.push(one(other, value.clone())),
             other => out.extend(field_clauses(other, value)),
         }
@@ -741,6 +742,9 @@ fn written(doc: &Document) -> Document {
                     });
                 }
             },
+            field if is_reference_field(field) => {
+                children.push(on_path(field, wrap("$eq", value.clone())))
+            }
             other if other.starts_with('$') => children.push(one(other, value.clone())),
             path => children.extend(field_written(path, value)),
         }
@@ -774,7 +778,7 @@ fn elem_match_is_value(arg: &Document) -> bool {
                     | "$alwaysFalse"
             )
             && !k.starts_with("$_internal")
-    })
+    }) && !arg.keys().any(|k| is_reference_field(k))
 }
 
 /// Whether a field's condition is a near query.
@@ -949,10 +953,10 @@ fn not_of(clause: Document) -> Document {
 /// The value an `$or` branch may give an `$in` on its path: an equality to
 /// anything but a regex, or a regex.
 fn in_member(branch: &Document) -> Option<(String, Bson)> {
-    let [(path, Bson::Document(pred))] = branch.iter().collect::<Vec<_>>()[..] else {
+    let (path, Bson::Document(pred)) = path_and_pred(branch).filter(|_| branch.len() == 1)? else {
         return None;
     };
-    if path.starts_with('$') {
+    if path.starts_with('$') && !is_reference_field(path) {
         return None;
     }
     if let (1, Some(v)) = (pred.len(), pred.get("$eq")) {
@@ -990,7 +994,8 @@ fn in_member(branch: &Document) -> Option<(String, Bson)> {
 /// equality. Beside other children the `$in` is not optimised again, and
 /// stays an `$in` of one value (measured 8.2.11, 2026-11-24).
 fn lone_in(clause: Document) -> Document {
-    let [(path, Bson::Document(pred))] = clause.iter().collect::<Vec<_>>()[..] else {
+    let Some((path, Bson::Document(pred))) = path_and_pred(&clause).filter(|_| clause.len() == 1)
+    else {
         return clause;
     };
     let Ok(values) = pred.get_array("$in") else {
@@ -1002,7 +1007,9 @@ fn lone_in(clause: Document) -> Document {
             .all(|v| crate::order::cmp(one, v) == std::cmp::Ordering::Equal)
     };
     match values.first() {
-        Some(one) if !matches!(one, Bson::RegularExpression(_)) && same(one) => equal_to(path, one),
+        Some(one) if !matches!(one, Bson::RegularExpression(_)) && same(one) => {
+            on_path(path, wrap("$eq", one.clone()))
+        }
         _ => clause,
     }
 }
@@ -1031,7 +1038,7 @@ fn or_as_in(children: Vec<Document>) -> Document {
             alone.push(members.pop().expect("one").0);
         } else {
             let values = members.into_iter().map(|(_, v)| v).collect();
-            ins.push(one(&path, wrap("$in", Bson::Array(values))));
+            ins.push(on_path(&path, wrap("$in", Bson::Array(values))));
         }
     }
     others.extend(alone);

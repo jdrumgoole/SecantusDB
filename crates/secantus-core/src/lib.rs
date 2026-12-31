@@ -107,8 +107,8 @@ pub use paths::{all_values_at_path, get_path, get_path_values, has_path, sort_pa
 // echo as well as by this crate's value messages. The module stays
 // private; only the two formatters are public.
 pub use explain::{
-    build_stage_tree, canonical_match, clause_rank, is_dbref, match_as_written, residual_key,
-    type_codes,
+    build_stage_tree, canonical_match, clause_rank, match_as_written, on_path, path_and_pred,
+    residual_key, type_codes,
 };
 pub use numeric::{format_double_g, format_double_spec};
 

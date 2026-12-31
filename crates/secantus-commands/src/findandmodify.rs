@@ -341,10 +341,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             )
             .into_reply());
         }
-        if let Err(f) = secantus_core::expr_parse::projection_spec(
-            spec,
-            secantus_core::expr_parse::ProjectionKind::Find,
-        ) {
+        if let Err(f) = crate::find::projection_parse(spec) {
             return Ok(crate::aggregate::parse_error(None, &f).into_reply());
         }
         if let Some(problem) = crate::find::projection_name_error(spec)

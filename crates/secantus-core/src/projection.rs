@@ -473,16 +473,15 @@ fn first_match(doc: &Document, path: &str, sub_filter: &Document) -> R<Option<Bs
     let Some(Bson::Array(arr)) = paths::get_path(doc, path) else {
         return Ok(None);
     };
-    let empty = Vars::new();
-    let value_predicate = !sub_filter.is_empty() && sub_filter.keys().all(|k| k.starts_with('$'));
+    let value_predicate = query::elem_match_value_form(sub_filter);
+    let active = crate::collation::active();
+    let coll = active.as_ref();
     let cond = Bson::Document(sub_filter.clone());
     for elem in arr {
-        let hit = match elem {
-            Bson::Document(ed) if !value_predicate => query::matches(ed, sub_filter, &empty, None)?,
-            other => {
-                let cands = [query::Cand::new(Some(other), false)];
-                query::field_matches(&cands, &cond, crate::collation::active().as_ref(), "_")?
-            }
+        let hit = if value_predicate {
+            query::element_value_matches(elem, &cond, coll, "_")?
+        } else {
+            query::element_document_matches(elem, sub_filter, coll)?
         };
         if hit {
             return Ok(Some(elem.clone()));

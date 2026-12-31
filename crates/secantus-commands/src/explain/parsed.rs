@@ -3,6 +3,8 @@
 
 use super::bounds::{cmp, sort_key};
 use bson::{doc, Bson, Document};
+use secantus_core::query::is_reference_field;
+use secantus_core::{on_path, path_and_pred};
 
 /// Where mongod sorts an operator among its siblings (the comparison part
 /// of `secantus_core`'s match-type ranks).
@@ -30,10 +32,10 @@ fn rank(op: &str) -> i32 {
 
 /// A branch's place among its siblings: its operator's rank, then its path.
 fn branch_rank(branch: &Bson) -> (i32, String) {
-    let Some((key, value)) = branch.as_document().and_then(|d| d.iter().next()) else {
+    let Some((key, value)) = branch.as_document().and_then(path_and_pred) else {
         return (99, String::new());
     };
-    if key.starts_with('$') {
+    if key.starts_with('$') && !is_reference_field(key) {
         return (rank(key), String::new());
     }
     let op = value
@@ -123,6 +125,8 @@ fn operator(mut d: Document, style: Style) -> Document {
                     })
                     .collect(),
             ),
+            // What a comparison is given is a value, whatever it looks like.
+            ("$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte", value) => value,
             // `$type`'s codes, under a `$not` as at the top.
             ("$type", spec) => secantus_core::type_codes(&spec),
             // `$size` is an int32, however it was written.
@@ -144,6 +148,23 @@ fn operator(mut d: Document, style: Style) -> Document {
                     })
                     .collect(),
             ),
+            // The query an `$elemMatch` holds sorts as any other does.
+            ("$elemMatch", Bson::Document(inner))
+                if style.sorted
+                    && inner.len() == 1
+                    && matches!(inner.get("$and"), Some(Bson::Array(_))) =>
+            {
+                let mut children: Vec<Document> = match tidy(inner["$and"].clone(), style) {
+                    Bson::Array(items) => items
+                        .iter()
+                        .filter_map(Bson::as_document)
+                        .cloned()
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                children.sort_by_key(secantus_core::clause_rank);
+                Bson::Document(doc! { "$and": children })
+            }
             // The value form of `$elemMatch` sorts its operators.
             ("$elemMatch", Bson::Document(inner)) if inner.keys().all(|x| x.starts_with('$')) => {
                 let mut pairs: Vec<(String, Bson)> = operator(inner, style).into_iter().collect();
@@ -208,7 +229,7 @@ fn tidy(value: Bson, style: Style) -> Bson {
     match value {
         Bson::Document(d)
             if d.keys().next().is_some_and(|k| k.starts_with('$'))
-                && !secantus_core::is_dbref(&d) =>
+                && !d.keys().any(|k| is_reference_field(k)) =>
         {
             Bson::Document(operator(d, style))
         }
@@ -594,10 +615,10 @@ fn compare_children(a: &Document, b: &Document) -> std::cmp::Ordering {
 /// The value an `$or` branch tests its path for equality with, if it is
 /// one: `{p: {$eq: v}}`, or `{p: {$regex: ...}}` as a regex value.
 fn equality(branch: &Document) -> Option<(String, Bson)> {
-    let [(path, Bson::Document(pred))] = branch.iter().collect::<Vec<_>>()[..] else {
+    let (path, Bson::Document(pred)) = path_and_pred(branch).filter(|_| branch.len() == 1)? else {
         return None;
     };
-    if path.starts_with('$') {
+    if path.starts_with('$') && !is_reference_field(path) {
         return None;
     }
     if let (1, Some(v)) = (pred.len(), pred.get("$eq")) {
@@ -632,6 +653,8 @@ fn group_equalities(branches: Vec<Document>, sorted_in: bool) -> Vec<Document> {
         }
     }
     let mut out: Vec<Document> = Vec::new();
+    // Each `$in`'s place in `out`, its path and its values.
+    let mut ins: Vec<(usize, String, Vec<Bson>)> = Vec::new();
     let mut slot: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for b in branches {
         let Some((path, value)) = equality(&b).filter(|(p, _)| counts[p] > 1) else {
@@ -640,35 +663,28 @@ fn group_equalities(branches: Vec<Document>, sorted_in: bool) -> Vec<Document> {
         };
         match slot.get(&path) {
             Some(&i) => {
-                if let Ok(items) = out[i]
-                    .get_document_mut(&path)
-                    .and_then(|p| p.get_array_mut("$in"))
-                {
-                    items.push(value);
-                }
+                ins[i].2.push(value);
             }
             None => {
-                slot.insert(path.clone(), out.len());
-                out.push(doc! { path: { "$in": [value] } });
+                slot.insert(path.clone(), ins.len());
+                ins.push((out.len(), path, vec![value]));
+                out.push(Document::new());
             }
         }
     }
-    if sorted_in {
-        for (path, &i) in &slot {
-            if let Ok(items) = out[i]
-                .get_document_mut(path)
-                .and_then(|p| p.get_array_mut("$in"))
-            {
-                sort_in_list(items);
-            }
+    for (at, path, mut items) in ins {
+        if sorted_in {
+            sort_in_list(&mut items);
         }
+        out[at] = on_path(&path, Bson::Document(doc! { "$in": items }));
     }
     out
 }
 
 /// A clause standing alone that is an `$in` of one value: that equality.
 fn single_in(clause: Document) -> Document {
-    let [(path, Bson::Document(pred))] = clause.iter().collect::<Vec<_>>()[..] else {
+    let Some((path, Bson::Document(pred))) = path_and_pred(&clause).filter(|_| clause.len() == 1)
+    else {
         return clause;
     };
     match pred.get_array("$in").map(Vec::as_slice) {
@@ -678,9 +694,9 @@ fn single_in(clause: Document) -> Document {
                 if !re.options.is_empty() {
                     r.insert("$options", re.options.clone());
                 }
-                doc! { path.clone(): r }
+                on_path(path, Bson::Document(r))
             }
-            v => doc! { path.clone(): { "$eq": v.clone() } },
+            v => on_path(path, Bson::Document(doc! { "$eq": v.clone() })),
         },
         _ => clause,
     }

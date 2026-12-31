@@ -127,22 +127,65 @@ fn validator_problem(v: &Document) -> Option<CommandError> {
     if let Some(e) = operator_not_allowed_in_validator(v) {
         return Some(e);
     }
-    if let Some((code, name, msg)) = crate::find::json_schema_error_in_filter(v) {
-        return Some(CommandError::new(code, name, msg));
-    }
-    if let Some(op) = secantus_core::query::first_unknown_operator(v) {
-        return Some(CommandError::new(
-            2,
-            "BadValue",
-            format!("unknown operator: {op}"),
-        ));
-    }
-    let (code, why) = secantus_core::query::parse_refusal(v)?;
+    let (code, why) = secantus_core::query::parse_refusal_with(v, &expression_in_validator)
+        .or_else(|| samples(v).then(|| (3040500, RAND_IN_VALIDATOR.to_string())))?;
     Some(CommandError::new(
         code,
         crate::util::error_code_name(code),
         why,
     ))
+}
+
+const RAND_IN_VALIDATOR: &str = "$rand not allowed inside collection validators";
+
+/// An `$expr` of a validator, parsed as mongod parses it: `$rand` and
+/// `$function` have no place there (measured 8.2.11, 2026-12-30).
+fn expression_in_validator(expr: &Bson) -> Result<(), secantus_core::fallback::Fallback> {
+    use secantus_core::fallback::Fallback;
+    fn barred(expr: &Bson) -> Option<(i32, &'static str)> {
+        match expr {
+            Bson::Document(d) => d.iter().find_map(|(op, arg)| match op.as_str() {
+                "$literal" | "$const" => None,
+                "$rand" => Some((3040500, RAND_IN_VALIDATOR)),
+                "$function" => Some((4660800, "$function cannot be used inside a validator.")),
+                _ => barred(arg),
+            }),
+            Bson::Array(items) => items.iter().find_map(barred),
+            _ => None,
+        }
+    }
+    let refused = barred(expr).map(|(code, why)| (code, why.to_string()));
+    // Of the operators only a server with JavaScript has, mongod names the
+    // place before it says it does not know one.
+    if let Some((4660800, why)) = &refused {
+        return Err(Fallback::mongo(4660800, why.clone()));
+    }
+    secantus_core::expr_parse::operand(expr)?;
+    match refused.or_else(|| argtypes::expression_problem(expr, &[])) {
+        Some((code, why)) => Err(Fallback::mongo(code, why)),
+        None => Ok(()),
+    }
+}
+
+/// Whether a `$sampleRate` in `filter` draws a number: one that keeps all, or
+/// none, is a constant.
+fn samples(filter: &Document) -> bool {
+    filter
+        .iter()
+        .any(|(key, value)| match (key.as_str(), value) {
+            ("$sampleRate", rate) => !matches!(sampled(rate), Some(0.0 | 1.0)),
+            ("$and" | "$or" | "$nor", Bson::Array(clauses)) => {
+                clauses.iter().filter_map(Bson::as_document).any(samples)
+            }
+            _ => false,
+        })
+}
+
+fn sampled(rate: &Bson) -> Option<f64> {
+    match rate {
+        Bson::Double(d) => Some(*d),
+        other => as_i64(other).map(|n| n as f64),
+    }
 }
 
 /// The operators a validator may not hold, anywhere in it: `$where`, `$text`
@@ -2147,90 +2190,6 @@ pub(crate) fn listed_indexes(
     Ok(Some(indexes))
 }
 
-/// `createIndexes` — create one or more indexes (auto-creating the collection).
-/// Field-level query operators a `partialFilterExpression` may use. A `$`-key in
-/// a field clause outside this set is an unknown operator (rejected).
-const KNOWN_FIELD_OPS: &[&str] = &[
-    "$eq",
-    "$ne",
-    "$gt",
-    "$gte",
-    "$lt",
-    "$lte",
-    "$in",
-    "$nin",
-    "$exists",
-    "$type",
-    "$regex",
-    "$options",
-    "$mod",
-    "$size",
-    "$all",
-    "$elemMatch",
-    "$not",
-    "$bitsAllSet",
-    "$bitsAnySet",
-    "$bitsAllClear",
-    "$bitsAnyClear",
-    "$geoWithin",
-    "$within",
-    "$geoIntersects",
-    "$near",
-    "$nearSphere",
-    "$comment",
-    "$maxDistance",
-    "$minDistance",
-    "$geometry",
-    "$center",
-    "$centerSphere",
-    "$box",
-    "$polygon",
-];
-
-/// Document-level query operators accepted in a `partialFilterExpression` (the
-/// logical / expression operators; `$and`/`$or`/`$nor` are recursed below).
-const KNOWN_DOC_OPS: &[&str] = &["$expr", "$comment", "$text", "$where", "$jsonSchema"];
-
-/// A conservative filter-validity check for `partialFilterExpression`:
-/// `Some(reason)` for a clearly-invalid construct (a malformed `$and`/`$or`/`$nor`
-/// or an unknown operator), else `None`. Deliberately lenient — it only rejects
-/// operators outside the known sets, so a valid filter is never wrongly refused.
-fn invalid_partial_filter(filter: &Document) -> Option<String> {
-    for (k, v) in filter {
-        if let Some(stripped) = k.strip_prefix('$') {
-            match k.as_str() {
-                "$and" | "$or" | "$nor" => match v {
-                    Bson::Array(arr) => {
-                        for elem in arr {
-                            match elem {
-                                Bson::Document(sub) => {
-                                    if let Some(r) = invalid_partial_filter(sub) {
-                                        return Some(r);
-                                    }
-                                }
-                                _ => return Some(format!("{k} elements must be documents")),
-                            }
-                        }
-                    }
-                    _ => return Some(format!("{k} must be an array")),
-                },
-                _ if KNOWN_DOC_OPS.contains(&k.as_str()) => {}
-                _ => return Some(format!("unknown top-level operator ${stripped}")),
-            }
-        } else if let Bson::Document(opd) = v {
-            // A field clause whose value is an operator document: every `$`-key
-            // must be a known field operator.
-            if let Some(bad) = opd
-                .keys()
-                .find(|kk| kk.starts_with('$') && !KNOWN_FIELD_OPS.contains(&kk.as_str()))
-            {
-                return Some(format!("unknown operator {bad}"));
-            }
-        }
-    }
-    None
-}
-
 /// Whether a BSON value is "falsy" the way mongod treats default index options
 /// (`hidden` / `sparse` / `unique`): `false`, `0`, `0.0`, or null.
 fn is_falsy(v: &Bson) -> bool {
@@ -2255,6 +2214,7 @@ fn waits_for_commit_point(ctx: &CommandContext, doc: &Document) -> bool {
         })
 }
 
+/// `createIndexes` — create one or more indexes (auto-creating the collection).
 pub fn create_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let reply = create_indexes_inner(doc, ctx)?;
     sync_bucket_indexes_after(doc, "createIndexes", ctx, &reply)?;
@@ -2586,32 +2546,6 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         // WT key encoder (see crate::nul_in_namespace / #139).
         if let Some(e) = crate::nul_in_namespace("index name", &name) {
             return Ok(e.into_reply());
-        }
-        // `partialFilterExpression` must be a document and a parseable filter —
-        // mongod rejects a non-document, unknown operators (`{x: {$asdasd: 3}}`),
-        // and malformed logical operators (`{$and: 5}`). (pymongo's
-        // `test_index_filter` pins these.)
-        if let Some(pfe) = s.get("partialFilterExpression") {
-            match pfe {
-                Bson::Document(f) => {
-                    if let Some(reason) = invalid_partial_filter(f) {
-                        return Ok(CommandError::new(
-                            2,
-                            "BadValue",
-                            format!("Error in specification, partialFilterExpression is invalid: {reason}"),
-                        )
-                        .into_reply());
-                    }
-                }
-                _ => {
-                    return Ok(CommandError::new(
-                        2,
-                        "BadValue",
-                        "partialFilterExpression must be a document",
-                    )
-                    .into_reply())
-                }
-            }
         }
         // mongod stores only the non-default form of hidden / sparse / unique: a
         // falsy value is dropped so it doesn't come back from listIndexes
@@ -3467,10 +3401,14 @@ const MAX_PARTIAL_FILTER_DEPTH: usize = 4;
 /// mongod parses the whole filter before it judges a node of it.
 fn barred_in_partial_filter(filter: &Document) -> Option<PartialProblem> {
     filter.iter().find_map(|(key, value)| match key.as_str() {
-        "$expr" => Some(PartialProblem::NotAllowed(224, "Location224", "$expr")),
+        "$expr" => Some(PartialProblem::NotAllowed(
+            224,
+            "QueryFeatureNotAllowed",
+            "$expr",
+        )),
         "$jsonSchema" => Some(PartialProblem::NotAllowed(
             224,
-            "Location224",
+            "QueryFeatureNotAllowed",
             "$jsonSchema",
         )),
         "$where" => Some(PartialProblem::NotAllowed(2, "BadValue", "$where")),
@@ -3484,19 +3422,23 @@ fn barred_in_partial_filter(filter: &Document) -> Option<PartialProblem> {
     })
 }
 
+/// What mongod refuses about a partial filter as it parses it.
+fn partial_filter_refusal(filter: &Document) -> Option<(i32, String)> {
+    secantus_core::query::without_schemas(|| secantus_core::query::parse_refusal(filter))
+        .or_else(|| crate::near::misplaced_near(filter))
+}
+
 /// The first expression in `filter` a partial index does not support
 /// (measured 8.2.11, 2026-10-10). Allowed: equality, `$gt` / `$gte` / `$lt` /
 /// `$lte`, `$in`, `$exists: true`, `$type`, `$all`, the geo operators, and
 /// `$and` / `$or` over those. The text after the operator name is mongod's
-/// debug print of the node; it is reproduced for the single-value forms and
-/// approximated beyond them.
+/// print of the node.
 fn partial_filter_problem(filter: &Document) -> Option<PartialProblem> {
     barred_in_partial_filter(filter).or_else(|| unsupported_in_partial_filter(filter, 1))
 }
 
 /// [`partial_filter_problem`]'s walk of the parsed tree, `filter` at `level`.
 fn unsupported_in_partial_filter(filter: &Document, level: usize) -> Option<PartialProblem> {
-    let show = secantus_core::query::bson_value_repr;
     if level > MAX_PARTIAL_FILTER_DEPTH {
         return Some(PartialProblem::TooDeep);
     }
@@ -3504,11 +3446,14 @@ fn unsupported_in_partial_filter(filter: &Document, level: usize) -> Option<Part
     let conditions: usize = filter
         .iter()
         .map(|(key, value)| match value {
-            Bson::Document(d) if !key.starts_with('$') => d
-                .keys()
-                .filter(|k| k.starts_with('$') && *k != "$options")
-                .count()
-                .max(1),
+            Bson::Document(d)
+                if !key.starts_with('$') && secantus_core::query::is_operator_dict(d) =>
+            {
+                d.keys()
+                    .filter(|k| k.starts_with('$') && *k != "$options")
+                    .count()
+                    .max(1)
+            }
             _ => 1,
         })
         .sum();
@@ -3527,93 +3472,182 @@ fn unsupported_in_partial_filter(filter: &Document, level: usize) -> Option<Part
                     return Some(p);
                 }
             }
-            "$nor" => {
-                let mut tree = String::from("$nor\n");
-                for clause in value.as_array().into_iter().flatten() {
-                    for (f, v) in clause.as_document().into_iter().flatten() {
-                        tree.push_str(&format!("    {f} $eq {}\n", show(v)));
-                    }
-                }
-                return Some(PartialProblem::Unsupported(tree));
+            "$nor" | "$alwaysTrue" | "$alwaysFalse" | "$sampleRate" => {
+                return Some(unsupported(clause_node(key, value)));
             }
             _ if key.starts_with('$') => {}
             field => {
                 let ops = match value {
-                    Bson::RegularExpression(re) => {
-                        return Some(PartialProblem::Unsupported(format!(
-                            "{field} regex /{}/{}\n",
-                            re.pattern, re.options
-                        )))
+                    Bson::RegularExpression(_) => {
+                        return field_nodes(field, value).pop().map(unsupported);
                     }
-                    Bson::Document(d) if d.keys().any(|k| k.starts_with('$')) => d,
+                    Bson::Document(d) if secantus_core::query::is_operator_dict(d) => d,
                     _ => continue,
                 };
                 for (op, arg) in ops {
-                    let tree = match op.as_str() {
-                        "$ne" => format!("$not\n    {field} $eq {}\n", show(arg)),
-                        "$nin" => {
-                            let items: Vec<String> = match arg {
-                                Bson::Array(a) => a.iter().map(&show).collect(),
-                                other => vec![show(other)],
-                            };
-                            format!("$not\n    {field} $in [ {}]\n", items.join(" "))
-                        }
-                        "$not" => {
-                            let mut tree = String::from("$not\n    $and\n");
-                            if let Bson::Document(inner) = arg {
-                                for (iop, iarg) in inner {
-                                    tree.push_str(&format!(
-                                        "        {field} {iop} {}\n",
-                                        show(iarg)
-                                    ));
-                                }
-                            }
-                            tree
-                        }
-                        "$exists" if is_falsy(arg) => format!("$not\n    {field} exists\n"),
-                        "$regex" => format!(
-                            "{field} regex /{}/{}\n",
-                            arg.as_str().unwrap_or_default(),
-                            ops.get_str("$options").unwrap_or_default()
-                        ),
-                        "$mod" => match arg {
-                            Bson::Array(a) if a.len() == 2 => {
-                                format!("{field} mod {} % x == {}\n", show(&a[0]), show(&a[1]))
-                            }
-                            other => format!("{field} mod {}\n", show(other)),
-                        },
-                        "$size" => format!("{field} $size : {}\n", show(arg)),
-                        "$elemMatch" => {
-                            let mut tree = format!("{field} $elemMatch (value)\n");
-                            if let Bson::Document(inner) = arg {
-                                for (iop, iarg) in inner {
-                                    tree.push_str(&format!("     {iop} {}\n", show(iarg)));
-                                }
-                            }
-                            tree
-                        }
-                        "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => {
-                            // mongod prints the bit POSITIONS a numeric mask sets.
-                            let positions: Vec<String> = match arg {
-                                Bson::Array(a) => a.iter().map(&show).collect(),
-                                other => {
-                                    let mask = as_i64(other).unwrap_or(0);
-                                    (0..63)
-                                        .filter(|bit| mask >> bit & 1 == 1)
-                                        .map(|bit| bit.to_string())
-                                        .collect()
-                                }
-                            };
-                            format!("{field} {op}: [{}]\n", positions.join(", "))
-                        }
-                        _ => continue,
+                    let refused = match op.as_str() {
+                        "$exists" => is_falsy(arg),
+                        "$ne" | "$nin" | "$not" | "$regex" | "$mod" | "$size" | "$elemMatch"
+                        | "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => true,
+                        _ => false,
                     };
-                    return Some(PartialProblem::Unsupported(tree));
+                    if refused {
+                        return Some(unsupported(operator_node(field, op, arg, ops)));
+                    }
                 }
             }
         }
     }
     None
+}
+
+/// A node of a parsed filter as mongod prints one in the message that refuses
+/// it: its own line, then its children's, each four spaces in (measured 8.2.11,
+/// 2026-12-30).
+struct Printed(String, Vec<Printed>);
+
+fn unsupported(node: Printed) -> PartialProblem {
+    fn print(node: &Printed, depth: usize, out: &mut String) {
+        out.push_str(&format!("{}{}\n", "    ".repeat(depth), node.0));
+        for child in &node.1 {
+            print(child, depth + 1, out);
+        }
+    }
+    let mut tree = String::new();
+    print(&node, 0, &mut tree);
+    PartialProblem::Unsupported(tree)
+}
+
+/// A filter's node: its one clause, or an `$and` of its several.
+fn filter_node(filter: &Document) -> Printed {
+    let mut clauses: Vec<Printed> = filter
+        .iter()
+        .flat_map(|(key, value)| {
+            if key.starts_with('$') && !secantus_core::query::is_reference_field(key) {
+                vec![clause_node(key, value)]
+            } else {
+                field_nodes(key, value)
+            }
+        })
+        .collect();
+    match clauses.len() {
+        1 => clauses.remove(0),
+        _ => Printed("$and".to_string(), clauses),
+    }
+}
+
+/// The node of a clause that names no field.
+fn clause_node(op: &str, arg: &Bson) -> Printed {
+    let show = secantus_core::query::bson_value_repr;
+    match (op, arg) {
+        ("$and" | "$or" | "$nor", Bson::Array(clauses)) => Printed(
+            op.to_string(),
+            clauses
+                .iter()
+                .filter_map(Bson::as_document)
+                .map(filter_node)
+                .collect(),
+        ),
+        ("$sampleRate", rate) => Printed(
+            match sampled(rate) {
+                Some(0.0) => "$expr {$const: false}".to_string(),
+                Some(1.0) => "$expr {$const: true}".to_string(),
+                _ => format!(
+                    "$expr {{$lt: [{{$rand: {{}}}}, {{$const: {}}}]}}",
+                    show(rate)
+                ),
+            },
+            Vec::new(),
+        ),
+        _ => Printed(format!("{op}: {}", show(arg)), Vec::new()),
+    }
+}
+
+/// The nodes of the conditions `value` puts on `field`, which is empty where
+/// they are on an array's elements themselves.
+fn field_nodes(field: &str, value: &Bson) -> Vec<Printed> {
+    match value {
+        Bson::Document(ops) if secantus_core::query::is_operator_dict(ops) => ops
+            .iter()
+            .filter(|(op, _)| *op != "$options")
+            .map(|(op, arg)| operator_node(field, op, arg, ops))
+            .collect(),
+        Bson::RegularExpression(re) => vec![Printed(
+            format!("{field} regex /{}/{}", re.pattern, re.options),
+            Vec::new(),
+        )],
+        _ => vec![Printed(
+            format!(
+                "{field} $eq {}",
+                secantus_core::query::bson_value_repr(value)
+            ),
+            Vec::new(),
+        )],
+    }
+}
+
+/// The node of `field: {op: arg}`, one of the operators `ops`.
+fn operator_node(field: &str, op: &str, arg: &Bson, ops: &Document) -> Printed {
+    let show = secantus_core::query::bson_value_repr;
+    let leaf = |text: String| Printed(format!("{field} {text}"), Vec::new());
+    let not = |children: Vec<Printed>| Printed("$not".to_string(), children);
+    let list = |arg: &Bson| -> String {
+        let items: Vec<String> = match arg {
+            Bson::Array(a) => a.iter().map(show).collect(),
+            other => vec![show(other)],
+        };
+        items.join(" ")
+    };
+    match op {
+        "$ne" => not(vec![leaf(format!("$eq {}", show(arg)))]),
+        "$in" => leaf(format!("$in [ {}]", list(arg))),
+        "$nin" => not(vec![leaf(format!("$in [ {}]", list(arg)))]),
+        "$not" => not(match arg {
+            Bson::Document(_) => vec![Printed("$and".to_string(), field_nodes(field, arg))],
+            _ => field_nodes(field, arg),
+        }),
+        "$exists" if is_falsy(arg) => not(vec![leaf("exists".to_string())]),
+        "$exists" => leaf("exists".to_string()),
+        "$regex" => match arg {
+            Bson::RegularExpression(re) => leaf(format!("regex /{}/{}", re.pattern, re.options)),
+            _ => leaf(format!(
+                "regex /{}/{}",
+                arg.as_str().unwrap_or_default(),
+                ops.get_str("$options").unwrap_or_default()
+            )),
+        },
+        "$mod" => match arg {
+            Bson::Array(a) if a.len() == 2 => {
+                leaf(format!("mod {} % x == {}", show(&a[0]), show(&a[1])))
+            }
+            other => leaf(format!("mod {}", show(other))),
+        },
+        "$size" => leaf(format!("$size : {}", show(arg))),
+        "$elemMatch" => match arg {
+            Bson::Document(inner) if !secantus_core::query::elem_match_value_form(inner) => {
+                Printed(
+                    format!("{field} $elemMatch (obj)"),
+                    vec![filter_node(inner)],
+                )
+            }
+            _ => Printed(format!("{field} $elemMatch (value)"), field_nodes("", arg)),
+        },
+        "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => {
+            // mongod prints the bit POSITIONS a numeric mask sets.
+            let positions: Vec<String> = match arg {
+                Bson::Array(a) => a.iter().map(show).collect(),
+                other => {
+                    let mask = as_i64(other).unwrap_or(0);
+                    (0..63)
+                        .filter(|bit| mask >> bit & 1 == 1)
+                        .map(|bit| bit.to_string())
+                        .collect()
+                }
+            };
+            leaf(format!("{op}: [{}]", positions.join(", ")))
+        }
+        _ => leaf(format!("{op} {}", show(arg))),
+    }
 }
 
 /// The fields of an index spec in the order `listIndexes` gives them:
@@ -5060,8 +5094,8 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
                 ))
             }
             // Parsed whole before what it holds is judged.
-            _ if secantus_core::query::parse_refusal(filter).is_some() => {
-                let (code, why) = secantus_core::query::parse_refusal(filter)?;
+            _ if partial_filter_refusal(filter).is_some() => {
+                let (code, why) = partial_filter_refusal(filter)?;
                 return Some(in_spec(
                     code,
                     &crate::util::error_code_name(code),

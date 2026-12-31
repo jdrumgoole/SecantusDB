@@ -5591,7 +5591,8 @@ fn id_point_lookup_keys(spec: &Bson) -> Result<Option<Vec<Bson>>> {
 /// True if `v` is a non-empty operator document (every key starts with `$`),
 /// e.g. `{$lte: 1.5}`. Mirrors Python's `all(k.startswith("$") for k in v)`.
 fn is_op_doc(v: &Bson) -> bool {
-    matches!(v, Bson::Document(d) if !d.is_empty() && d.keys().all(|k| k.starts_with('$')))
+    matches!(v, Bson::Document(d) if !d.is_empty() && d.keys().all(|k| k.starts_with('$'))
+        && !secantus_core::query::is_dbref(d))
 }
 
 /// Whether an index partial on `partial` holds every document `query` can match,
@@ -31980,6 +31981,14 @@ fn collect_upsert_seed(
                     collect_upsert_seed(d, into, seen)?;
                 }
             }
+            continue;
+        }
+        // `$ref` / `$id` / `$db` name fields, compared by value alone.
+        if secantus_core::query::is_reference_field(key) {
+            if !seen.insert(key.clone()) {
+                return Err(twice(key));
+            }
+            into.push((key.clone(), value.clone()));
             continue;
         }
         if key.starts_with('$') {
