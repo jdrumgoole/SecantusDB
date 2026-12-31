@@ -59,6 +59,16 @@ set(_patches
     # The second behavioural patch: under method=fsync one sync is credited
     # with every commit already written, not only the syncing thread's own.
     "patch_wt_fsync_group.py|${WT_SOURCE_DIR}/src/log/log.c"
+    # Speed only: a configuration string is read once, not once a setting,
+    # each time a table is opened. One script, two files.
+    "patch_wt_config_scan.py|${WT_SOURCE_DIR}/src/config/config.c"
+    "patch_wt_config_scan.py|${WT_SOURCE_DIR}/src/config/config_collapse.c"
+    # Speed and memory: a zstd context is made when first wanted, not fifty
+    # of each kind as every connection opens.
+    "patch_wt_zstd_contexts.py|${WT_SOURCE_DIR}/ext/compressors/zstd/zstd_compress.c"
+    # Speed: eviction threads told to end do not spin until each one's flag
+    # is cleared.
+    "patch_wt_evict_stop.py|${WT_SOURCE_DIR}/src/evict/evict_lru.c"
 )
 
 foreach(_entry IN LISTS _patches)

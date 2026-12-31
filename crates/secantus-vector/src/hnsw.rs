@@ -25,6 +25,12 @@ pub const MAX_EF_SEARCH: usize = 1000;
 pub const DEFAULT_EF_SEARCH: usize = 40;
 /// The most dimensions an indexed vector may have.
 pub const MAX_DIMENSIONS: usize = 2000;
+/// The nodes a walk brings down from each layer above the ones it is for.
+/// `HnswSearchLayer` brings one, which between clusters of vectors is often
+/// in the wrong one: of 100,000 vectors in 200 clusters, a search keeping 10
+/// found 78 % of the nearest from one and 87 % from four, for a tenth more
+/// vectors read, and one keeping 40 found 94.5 % and 98.7 %.
+const DESCENT: usize = 4;
 /// The rows one element stands for, when their vectors are equal.
 pub const ELEMENT_ROWS: usize = 10;
 
@@ -304,6 +310,7 @@ pub struct Scratch {
     neighbors: Vec<NodeId>,
     fresh: Vec<NodeId>,
     distances: Vec<Option<(f32, usize, bool)>>,
+    vectors: Vectors,
 }
 
 /// An index's shape and how its vectors are compared.
@@ -352,6 +359,7 @@ fn search_layer<G: Graph>(
         neighbors,
         fresh,
         distances,
+        ..
     } = scratch;
     visited.start(ef * params.m * 2);
     near.clear();
@@ -441,7 +449,7 @@ pub fn search<G: Graph>(
     for layer in (1..=entry.level).rev() {
         let how = Layer {
             layer,
-            ef: 1,
+            ef: DESCENT.min(ef_search),
             live_only: false,
         };
         at = search_layer(graph, params, q, &at, how, scratch)?;
@@ -558,6 +566,19 @@ impl Hasher for ByNumber {
 }
 
 impl Vectors {
+    /// The most bytes of them kept for another graph's.
+    const KEPT: usize = 1 << 20;
+
+    /// Forget them.
+    fn clear(&mut self) {
+        if self.bytes.capacity() > Self::KEPT {
+            *self = Vectors::default();
+        }
+        self.width = 0;
+        self.bytes.clear();
+        self.at.clear();
+    }
+
     fn load<G: Graph>(&mut self, graph: &mut G, nodes: &[NodeId]) -> Result<(), G::Error> {
         let missing: Vec<NodeId> = nodes
             .iter()
@@ -658,17 +679,13 @@ fn relist<G: Graph>(
                 live: true,
             });
             candidates.sort_unstable_by(Candidate::order);
-            let vector = |i: usize| {
-                let n = candidates[i].node;
-                if n == new.0 {
-                    new.1
-                } else {
-                    vectors.get(n).map_or(new.1, |v| v.0)
-                }
-            };
+            let vector: Vec<&[u8]> = candidates
+                .iter()
+                .map(|c| vectors.get(c.node).map_or(new.1, |v| v.0))
+                .collect();
             let mut closer = vec![false; candidates.len()];
             let selected = select(&candidates, lm, &mut closer, false, None, |a, b| {
-                Ok::<_, G::Error>(params.distance(vector(a), vector(b)))
+                Ok::<_, G::Error>(params.distance(vector[a], vector[b]))
             })?;
             selected.pruned.map(|p| candidates[p].node)
         }
@@ -711,7 +728,8 @@ pub fn link<G: Graph>(
 
 /// `HnswFindElementNeighbors`: the neighbours of a node of this level and
 /// (stored) vector, by layer from 0. With `existing` it is that node of the
-/// graph, which is not its own neighbour.
+/// graph, which is not its own neighbour. `scratch` is left with the vectors
+/// of those it chose from.
 pub(crate) fn choose<G: Graph>(
     graph: &mut G,
     params: &Params,
@@ -722,6 +740,7 @@ pub(crate) fn choose<G: Graph>(
     scratch: &mut Scratch,
 ) -> Result<Vec<Vec<Candidate>>, G::Error> {
     let mut chosen: Vec<Vec<Candidate>> = vec![Vec::new(); level + 1];
+    scratch.vectors.clear();
     let Some(entry) = entry else {
         return Ok(chosen);
     };
@@ -733,15 +752,13 @@ pub(crate) fn choose<G: Graph>(
     for layer in (level + 1..=entry.level).rev() {
         let how = Layer {
             layer,
-            ef: 1,
+            ef: DESCENT,
             live_only,
         };
         at = search_layer(graph, params, vector, &at, how, scratch)?;
     }
     // One more, for the node itself.
     let ef = params.ef_construction + usize::from(live_only);
-    let width = vector.len();
-    let mut vectors: Vec<u8> = Vec::new();
     for layer in (0..=level.min(entry.level)).rev() {
         let how = Layer {
             layer,
@@ -761,17 +778,14 @@ pub(crate) fn choose<G: Graph>(
             continue;
         }
         let nodes: Vec<NodeId> = stay.iter().map(|c| c.node).collect();
-        vectors.clear();
-        vectors.resize(width * nodes.len(), 0);
-        graph.elements(&nodes, |i, e| {
-            if e.vector.len() == width {
-                vectors[i * width..(i + 1) * width].copy_from_slice(e.vector);
-            }
-        })?;
-        let vector_of = |i: usize| &vectors[i * width..(i + 1) * width];
+        scratch.vectors.load(graph, &nodes)?;
+        let vector_of: Vec<&[u8]> = nodes
+            .iter()
+            .map(|n| scratch.vectors.get(*n).map_or(vector, |v| v.0))
+            .collect();
         let mut closer = vec![false; stay.len()];
         let selected = select(&stay, lm, &mut closer, false, None, |a, b| {
-            Ok::<_, G::Error>(params.distance(vector_of(a), vector_of(b)))
+            Ok::<_, G::Error>(params.distance(vector_of[a], vector_of[b]))
         })?;
         chosen[layer] = selected.kept.into_iter().map(|i| stay[i]).collect();
     }
@@ -792,7 +806,7 @@ pub fn place<G: Graph>(
     let own = existing.then_some(node);
     let chosen = choose(graph, params, entry, vector, level, own, scratch)?;
     let mut placed = Placed::default();
-    let mut vectors = Vectors::default();
+    let vectors = &mut scratch.vectors;
     if !existing {
         let nearest: Vec<NodeId> = chosen[0].iter().map(|c| c.node).collect();
         vectors.load(graph, &nearest)?;
@@ -807,7 +821,7 @@ pub fn place<G: Graph>(
             was.clear();
             graph.neighbors(c.node, layer, &mut was)?;
             let to = (c.node, layer);
-            if let Some(list) = relist(graph, params, &mut vectors, to, &was, (node, vector))? {
+            if let Some(list) = relist(graph, params, vectors, to, &was, (node, vector))? {
                 placed.links.push(Link {
                     node: c.node,
                     layer,

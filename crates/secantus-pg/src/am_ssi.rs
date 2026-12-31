@@ -477,6 +477,14 @@ fn models() -> &'static Mutex<HashMap<ModelKey, Model>> {
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A store is opened: one closed before at the same address left its models.
+pub(crate) fn forget_store(store: usize) {
+    models()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(s, _, _), _| *s != store);
+}
+
 /// `jsonb_gin.c`'s key flags.
 const JGINFLAG_KEY: u8 = 0x01;
 const JGINFLAG_NULL: u8 = 0x02;

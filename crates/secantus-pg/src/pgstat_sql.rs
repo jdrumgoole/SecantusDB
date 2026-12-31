@@ -253,13 +253,16 @@ impl PgHandler {
     /// The B-tree levels above the leaves of an index on `table`, from the
     /// heap's tuples, recounted when the heap grows a page.
     fn stat_btree_levels(&self, table: &str) -> i64 {
+        // By table, the blocks it had when its tuples were counted. A count
+        // reads every page with the heaps locked, and stands for a table a
+        // little larger or smaller, whose levels are the same.
         thread_local! {
-            static MEMO: std::cell::RefCell<HashMap<(String, u32), i64>> = std::cell::RefCell::new(HashMap::new());
+            static MEMO: std::cell::RefCell<HashMap<String, (u32, i64)>> = std::cell::RefCell::new(HashMap::new());
         }
         let blocks = self.heap_blocks(table).unwrap_or(0);
-        let key = (table.to_string(), blocks);
-        if let Some(l) = MEMO.with(|m| m.borrow().get(&key).copied()) {
-            return l;
+        let known = MEMO.with(|m| m.borrow().get(table).copied());
+        if let Some((_, levels)) = known.filter(|(b, _)| b.abs_diff(blocks) <= b / 64) {
+            return levels;
         }
         let levels = btree_levels(self.heap_tuple_count(table) as f64);
         MEMO.with(|m| {
@@ -267,9 +270,23 @@ impl PgHandler {
             if m.len() > 4096 {
                 m.clear();
             }
-            m.insert(key, levels);
+            m.insert(table.to_string(), (blocks, levels));
         });
         levels
+    }
+
+    /// The index the storage reads the rows of `table` under `filter` by,
+    /// when it is one: also that of a conjunct (`id = 1 AND n <> 2`), which
+    /// the plan it explains does not look into.
+    fn index_read(&self, table: &str, filter: &bson::Document) -> Option<String> {
+        if let Ok(secantus_storage::ExplainPlan::IxScan { index_name, .. }) =
+            self.storage.explain_plan(self.db(), table, filter)
+        {
+            return Some(index_name);
+        }
+        let conjuncts = filter.get_array("$and").ok()?;
+        let mut parts = conjuncts.iter().filter_map(bson::Bson::as_document);
+        parts.find_map(|part| self.index_read(table, part))
     }
 
     /// A query's scan of `table` under `filter` returned `rows`: a
@@ -280,8 +297,8 @@ impl PgHandler {
         if !self.tracking() || table.starts_with("__") || !self.has_heap(table) {
             return;
         }
-        match self.storage.explain_plan(self.db(), table, filter) {
-            Ok(secantus_storage::ExplainPlan::IxScan { index_name, .. }) => {
+        match self.index_read(table, filter) {
+            Some(index_name) => {
                 let oid = self.stat_index_oid(table, &index_name);
                 let ctids: Vec<i64> = rows.iter().filter_map(|b| raw_ctid(b)).collect();
                 self.stat_index_scan(table, oid, &ctids);
@@ -326,12 +343,9 @@ impl PgHandler {
             return None;
         }
         let rel = self.relation_oid(table).unwrap_or(0);
-        let index = match self.storage.explain_plan(self.db(), table, filter) {
-            Ok(secantus_storage::ExplainPlan::IxScan { index_name, .. }) => {
-                Some(self.stat_index_oid(table, &index_name))
-            }
-            _ => None,
-        };
+        let index = self
+            .index_read(table, filter)
+            .map(|name| self.stat_index_oid(table, &name));
         let total = if index.is_some() {
             Some(0)
         } else if whole && filter.is_empty() {
@@ -365,7 +379,7 @@ impl PgHandler {
         if !self.tracking() || table.starts_with("__") || !self.has_heap(table) {
             return;
         }
-        if self.collection_scan(table, filter) {
+        if self.index_read(table, filter).is_none() && self.collection_scan(table, filter) {
             let total = self
                 .storage
                 .count_matching(self.db(), table, &bson::Document::new(), None)

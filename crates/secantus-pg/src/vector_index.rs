@@ -404,6 +404,22 @@ impl PgHandler {
                 ..same.scan.clone()
             })
         };
+        // An index the transaction built over rows its snapshot does not see
+        // answers none of its queries (PostgreSQL's `indcheckxmin`).
+        let within = |ix: &Document| {
+            ix.get_str("name").is_ok_and(|name| {
+                self.storage
+                    .index_within_snapshot(self.db(), &sel.table, name)
+            })
+        };
+        let past = !stored
+            .iter()
+            .filter(|ix| ix.contains_key(VECTOR_OPT))
+            .all(within);
+        if past {
+            let readable: Vec<Document> = stored.iter().filter(|ix| within(ix)).cloned().collect();
+            return self.price_nearest(sel, order, &readable);
+        }
         // Its own uncommitted changes to the catalog have no version.
         let shared = self.pending.tables_ref().is_empty() && self.pending.types().is_empty();
         if let Some(scan) = shared.then(|| last(&self.nearest_priced)).flatten() {

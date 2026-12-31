@@ -62,6 +62,13 @@ impl LatestRows {
 }
 
 impl Storage {
+    /// May the running transaction read through index `name`? Not through
+    /// one it built over rows its snapshot does not see. Only a reader that
+    /// picks an index itself has to ask: `find_matching` and the like do.
+    pub fn index_within_snapshot(&self, db: &str, coll: &str, name: &str) -> bool {
+        index_within_snapshot(db, coll, name)
+    }
+
     /// The rows `(db, coll)` holds now, when the running transaction's
     /// snapshot sees others; `None` when it sees these, and outside a
     /// transaction. The caller keeps other transactions from writing the

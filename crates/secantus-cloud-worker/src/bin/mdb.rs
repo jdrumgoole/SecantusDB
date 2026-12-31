@@ -24,6 +24,7 @@ fn main() -> ExitCode {
             .files(start.files)
             .unix_listener(start.listener)
             .preallocate_log(false)
+            .spill_at_start(false)
             .cache_size(start.cache_size)
             .journal_every_write(true)
             .test_commands(false)

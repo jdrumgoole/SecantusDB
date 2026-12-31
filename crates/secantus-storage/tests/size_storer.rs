@@ -690,10 +690,12 @@ fn a_clean_closes_note_is_found_once_and_never_after_a_kill() {
         st.flush_journal().unwrap();
         self_kill::kill_self();
     }
+    // Whether it was closed cleanly is known beside what the close noted.
+    let clean = |st: &Storage| st.open_record().clean;
     let note = |st: &Storage| st.open_record().close_note.clone();
     let home = temp_home();
     let st = durable(&home);
-    assert_eq!(note(&st), None);
+    assert_eq!((note(&st), clean(&st)), (None, false));
     st.insert("app", "c", vec![enc(&doc! {"_id": 1})], true)
         .unwrap();
     st.set_close_note("all is well");
@@ -707,6 +709,7 @@ fn a_clean_closes_note_is_found_once_and_never_after_a_kill() {
 
     let st = durable(&home);
     assert_eq!(note(&st), None, "a close that noted nothing left a note");
+    assert!(clean(&st));
     st.set_close_note("all is well");
     st.close().unwrap();
     drop(st);
@@ -726,6 +729,7 @@ fn a_clean_closes_note_is_found_once_and_never_after_a_kill() {
     );
     let st = durable(&home);
     assert_eq!(note(&st), None, "a killed process's store kept the note");
+    assert!(!clean(&st));
     assert_eq!(st.size_recounts(), 1);
     assert_eq!(kept(&st, "app", "c").records, 2);
     drop(st);

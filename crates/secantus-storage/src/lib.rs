@@ -319,6 +319,9 @@ pub struct OpenRecord {
     /// tables, the recovery and the catalog work (mongod's
     /// `createStorageEngineMillis`).
     pub open: Duration,
+    /// The store was closed cleanly, by any server, and nothing has written
+    /// it since.
+    pub clean: bool,
     /// What the server that closed the store cleanly noted as it did
     /// ([`Storage::set_close_note`]), when nothing has written the store
     /// since: `None` after a write that a crash or another server left, or a
@@ -10279,6 +10282,7 @@ impl Storage {
                     None => adopt::LastWriter::Unknown,
                 }
             };
+            let own = matches!(last, adopt::LastWriter::ThisServer);
             // What the replay below drops is judged and adopted as gone, as
             // mongod's restart replays it first (RM-756). Only a store whose
             // data is recovered by replaying the oplog replays it.
@@ -10362,10 +10366,18 @@ impl Storage {
                 truncation,
                 reconciled.unfinished,
                 unbuilt_graphs,
+                own,
             )
         };
-        let (mut state, oplog_table, replay_from, truncation, unfinished_builds, unbuilt_graphs) =
-            state;
+        let (
+            mut state,
+            oplog_table,
+            replay_from,
+            truncation,
+            unfinished_builds,
+            unbuilt_graphs,
+            own,
+        ) = state;
         let oplog_uri = oplog_table.uri.clone();
         // The oplog state as the last close left it: the size storer's
         // counts are trusted only when it is the state they were saved with.
@@ -10546,6 +10558,7 @@ impl Storage {
                 recovery_timestamp,
                 oplog_truncation: truncation,
                 open: Duration::ZERO,
+                clean: false,
                 close_note: None,
             },
             lock_file,
@@ -10556,7 +10569,8 @@ impl Storage {
             storage.timestamped && !storage.member.load(Ordering::Acquire),
             Ordering::Release,
         );
-        storage.open_record.close_note = storage.open_size_storer(&size_fingerprint)?;
+        (storage.open_record.clean, storage.open_record.close_note) =
+            storage.open_size_storer(&size_fingerprint)?;
         // What the store writes as it opens -- its genesis, the catalog and
         // views brought in line, drops a crash interrupted -- logs no
         // entry and is untimestamped, as mongod's startup writes are; a
@@ -10604,15 +10618,20 @@ impl Storage {
         storage.count_unclean_shutdown(oplog_created)?;
         storage.revive_prepared_xacts()?;
         storage.note_existing_timeseries()?;
-        // `_mdb_catalog` from the registry, after everything above that can
-        // rewrite index rows.
-        if !storage.in_memory {
-            storage.resync_catalog()?;
-        }
-        // Each database's `system.views` from the registry, which a crash
-        // between a view's DDL and its document can leave behind.
-        for db in storage.list_databases()? {
-            storage.sync_system_views(&db)?;
+        // What this version left as it closed the store cleanly, with
+        // nothing written since, is as the two steps below would have it.
+        let settled = own && unfinished_builds.is_empty() && !rekey;
+        if !(settled && storage.sizes.closed_by_this_version()) {
+            // `_mdb_catalog` from the registry, after everything above that
+            // can rewrite index rows.
+            if !storage.in_memory {
+                storage.resync_catalog()?;
+            }
+            // Each database's `system.views` from the registry, which a crash
+            // between a view's DDL and its document can leave behind.
+            for db in storage.list_databases()? {
+                storage.sync_system_views(&db)?;
+            }
         }
         storage.load_user_write_block()?;
         // Builds mongod left unfinished are recorded as this server's
@@ -19233,6 +19252,16 @@ impl Storage {
         Ok(self.sizes.get(db, coll))
     }
 
+    /// How many rows a planner takes `(db, coll)` to hold: what is kept of
+    /// its size, so that planning a statement reads no row. Counted only
+    /// where this transaction sees rows the table does not hold.
+    pub fn rows_held(&self, db: &str, coll: &str) -> Result<usize> {
+        if overlay_for(db, coll).is_some() {
+            return self.count_matching(db, coll, &Document::new(), None);
+        }
+        Ok(self.collection_sizes(db, coll)?.records.max(0) as usize)
+    }
+
     /// The `local.oplog.rs` view's entry count and their summed BSON bytes:
     /// its entries live in the oplog tables, not the document tables a
     /// collection's sizes are read from (RM-419: the oplog's size read 0).
@@ -19329,9 +19358,9 @@ impl Storage {
     }
 
     /// Start the size storer at open: the counts a clean close saved, or
-    /// one walk of the store when there are none to trust. Answers the note
-    /// that close left ([`Self::set_close_note`]), if it is to be trusted.
-    fn open_size_storer(&self, fingerprint: &[i64]) -> Result<Option<String>> {
+    /// one walk of the store when there are none to trust. Answers whether
+    /// there were, and the note that close left ([`Self::set_close_note`]).
+    fn open_size_storer(&self, fingerprint: &[i64]) -> Result<(bool, Option<String>)> {
         let session = self.conn.open_session()?;
         // Logged whatever the data tables are, as mongod's `sizeStorer` is:
         // the clean-close marker must not roll back with them.
@@ -19391,7 +19420,7 @@ impl Storage {
         let mut st = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
         st.live_count = records;
         st.live_bytes = bytes;
-        Ok(self.sizes.take_note())
+        Ok((trusted, self.sizes.take_note()))
     }
 
     /// Take the sizes from where they are kept through a crash, unless a
@@ -23587,6 +23616,14 @@ impl Storage {
             .collect();
         let mut expected: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
         let mut keys: HashMap<String, i64> = HashMap::new();
+        // A vector index's table is a graph, whose entries are its nodes'.
+        let mut graphs = Vec::new();
+        for desc in &descs {
+            if let Some(index) = &desc.vector {
+                let held = vector_index::entries_of(session, (db, coll, &desc.name), index)?;
+                graphs.push((desc, index, held, 0i64));
+            }
+        }
         // A unique index's values, to the record that has each, and the
         // first pair of records that share one.
         let mut owners: HashMap<(&str, Vec<u8>), RecordId> = HashMap::new();
@@ -23624,6 +23661,14 @@ impl Storage {
                     != Some(&recordid)
             {
                 id_missing += 1;
+            }
+            for (desc, index, held, missing) in &mut graphs {
+                if let (Some(row), true) = (recordid.as_long(), self.doc_in_partial(&doc, desc)?) {
+                    if let Some(entry) = index.graph_entry(&doc, row) {
+                        *keys.entry(desc.name.clone()).or_default() += 1;
+                        *missing += i64::from(!held.contains(&entry));
+                    }
+                }
             }
             for desc in descs.iter().filter(|d| d.vector.is_none()) {
                 let packed = self.packed_entry_keys(&doc, desc, &recordid)?;
@@ -23712,6 +23757,17 @@ impl Storage {
         for desc in &descs {
             let want = expected.get(&desc.name).unwrap_or(&empty);
             let have = actual.remove(&desc.name).unwrap_or_default();
+            // A graph's entries of rows that are gone are not amiss: they
+            // stay until it is vacuumed, and no search answers with one.
+            if let Some((.., missing)) = graphs.iter().find(|(d, ..)| d.name == desc.name) {
+                indexes.push(Bson::Document(bson::doc! {
+                    "name": desc.name.clone(),
+                    "keys": keys.get(&desc.name).copied().unwrap_or(0),
+                    "missing": *missing,
+                    "extra": 0i64,
+                }));
+                continue;
+            }
             let mut index = bson::doc! {
                 "name": desc.name.clone(),
                 "keys": keys.get(&desc.name).copied().unwrap_or(0),
@@ -28088,7 +28144,7 @@ impl Storage {
         hint: Option<&Hint>,
     ) -> Result<ExplainPlan> {
         // Lock-free read (see the `lock` field's invariants).
-        let session = self.conn.open_session()?;
+        let session = self.pooled_session()?;
         let (sort_field, sort_dir) = single_sort_spec(sort);
 
         if let Some(h) = hint {

@@ -348,6 +348,159 @@ fn a_transaction_sees_its_own_rows_and_a_rollback_leaves_none() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// An index is built over the rows its table holds, those the building
+/// transaction's snapshot does not see among them, and that transaction does
+/// not read through it.
+#[test]
+fn an_index_built_behind_commits_holds_their_rows() {
+    for built_before in [false, true] {
+        let (home, st) = scratch_store();
+        let mut rows = Rows::new();
+        insert(&st, &mut rows, 0..300);
+        if built_before {
+            create(&st, doc! {});
+        }
+        let mut txn = st.begin_user_transaction().unwrap();
+        st.with_user_transaction(&mut txn, || {
+            let seen = st.find_matching("d", "c", &doc! {}).unwrap();
+            assert_eq!(seen.len(), 301);
+        })
+        .unwrap();
+        insert(&st, &mut rows, 300..400);
+        for i in 0..50 {
+            rows.insert(i, vector(i, 1));
+            assert!(update(&st, i, &rows[&i]).unwrap());
+        }
+        for i in 50..60 {
+            rows.remove(&i);
+            assert!(st.delete_by_id("d", "c", &Bson::Int64(i)).unwrap());
+        }
+        rows.insert(200, vector(200, 2));
+        st.with_user_transaction(&mut txn, || {
+            assert!(update(&st, 200, &rows[&200]).unwrap());
+            if built_before {
+                assert!(st.drop_index("d", "c", "v_ix").unwrap());
+            }
+            create(&st, doc! {});
+            assert!(!st.index_within_snapshot("d", "c", "v_ix"));
+        })
+        .unwrap();
+        st.commit_user_transaction(&mut txn).unwrap();
+        assert!(st.index_within_snapshot("d", "c", "v_ix"));
+        assert_eq!(agrees(&st), rows.len() as u64);
+        answers(&st, &rows);
+        drop(st);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}
+
+/// `validate`'s check reads a graph's entries, those of rows that are gone
+/// not amiss, and nothing takes the graph for a list of entries.
+#[test]
+fn a_collections_check_reads_a_graph_as_one() {
+    let (home, st) = scratch_store();
+    let mut rows = Rows::new();
+    insert(&st, &mut rows, 0..200);
+    create(&st, doc! {});
+    for i in 0..20 {
+        rows.insert(i, vector(i, 1));
+        assert!(update(&st, i, &rows[&i]).unwrap());
+    }
+    let of_index = |st: &Storage| {
+        let check = st.check_collection("d", "c").unwrap();
+        let indexes = check.get_array("indexes").unwrap();
+        indexes[1].as_document().unwrap().clone()
+    };
+    let sound = doc! {"name": "v_ix", "keys": 200i64, "missing": 0i64, "extra": 0i64};
+    assert_eq!(of_index(&st), sound);
+    assert!(st.correct_index("d", "c", "v_ix").is_err());
+    assert_eq!(agrees(&st), 220);
+    answers(&st, &rows);
+    st.rebuild_secondary_indexes("d", "c").unwrap();
+    assert_eq!(agrees(&st), 200);
+    assert_eq!(of_index(&st), sound);
+    answers(&st, &rows);
+    drop(st);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// Whatever a vacuum had done when it was stopped, rows entered after it,
+/// also by a store opened since, link to no node on its way out: those the
+/// next vacuum removes leave them whole.
+#[test]
+fn rows_entered_after_a_stopped_vacuum_stay_reachable() {
+    let mut stopped = 0;
+    for asks in [1, 2, 3, 5, 8, 20, 100, 400, 1000] {
+        let (home, st) = scratch_store();
+        let mut rows = Rows::new();
+        insert(&st, &mut rows, 0..500);
+        create(&st, doc! {});
+        for i in 0..200 {
+            rows.remove(&i);
+            assert!(st.delete_by_id("d", "c", &Bson::Int64(i)).unwrap());
+        }
+        let left = std::sync::atomic::AtomicI64::new(asks);
+        let go_on = || left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0;
+        stopped += i32::from(st.vacuum_vector_index("d", "c", "v_ix", &go_on).is_err());
+        answers(&st, &rows);
+        // Each beside a row that is gone.
+        let beside = |st: &Storage, rows: &mut Rows, ids: std::ops::Range<i64>| {
+            for i in ids {
+                let mut v = vector(i, 0);
+                v[0] += 0.001;
+                rows.insert(1000 + i, v);
+                let row = doc! {"_id": 1000 + i, "v": bson_of(&rows[&(1000 + i)])};
+                st.insert_one("d", "c", &enc(&row)).unwrap();
+            }
+        };
+        beside(&st, &mut rows, 0..60);
+        answers(&st, &rows);
+        drop(st);
+        let st = open(&home);
+        beside(&st, &mut rows, 60..120);
+        answers(&st, &rows);
+        assert_eq!(vacuum(&st).entries, 420);
+        assert_eq!(agrees(&st), 420);
+        answers(&st, &rows);
+        drop(st);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    assert!(stopped > 5, "{stopped} were stopped");
+}
+
+/// A new table for the collection has a new graph, for its rows alone.
+#[test]
+fn a_new_tables_rows_are_what_its_graph_holds() {
+    let (home, st) = scratch_store();
+    let mut rows = Rows::new();
+    insert(&st, &mut rows, 0..200);
+    create(&st, doc! {});
+    for commit in [false, true] {
+        let mut txn = st.begin_user_transaction().unwrap();
+        let mut new = Rows::new();
+        st.with_user_transaction(&mut txn, || {
+            st.start_new_table("d", "c").unwrap();
+            insert(&st, &mut new, 100..250);
+            answers(&st, &new);
+        })
+        .unwrap();
+        if commit {
+            st.commit_user_transaction(&mut txn).unwrap();
+            rows = new;
+        } else {
+            st.rollback_user_transaction(&mut txn).unwrap();
+        }
+        assert_eq!(agrees(&st), rows.len() as u64);
+        answers(&st, &rows);
+    }
+    drop(st);
+    let st = open(&home);
+    assert_eq!(agrees(&st), 150);
+    answers(&st, &rows);
+    drop(st);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 /// Writers of their own rows, half of them rolling back, beside vacuums and
 /// searches.
 #[test]

@@ -85,7 +85,7 @@ pub(crate) enum Htsv {
     InsertInProgress,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Page {
     /// `pd_upper - pd_lower`.
     pub free: u32,
@@ -653,6 +653,13 @@ impl Heap {
             }
         }
         false
+    }
+
+    /// No tuple here is dead to all, and none is left to settle
+    /// ([`Self::unsettled`]) before that can be said.
+    pub(crate) fn none_dead(&self, horizon: u64, running: &dyn Fn(u64) -> bool) -> bool {
+        (0..self.nblocks()).all(|b| self.unsettled(b, horizon, running).is_empty())
+            && self.vacuumable_tids(horizon, running).is_empty()
     }
 
     /// The marked tuples on `block` whose deleter ended before `horizon`

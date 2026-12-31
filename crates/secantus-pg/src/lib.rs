@@ -9448,7 +9448,7 @@ impl PgHandler {
         type Verdicts = Mutex<HashMap<(usize, String, i64), (u32, u64, bool)>>;
         static VERDICTS: OnceLock<Verdicts> = OnceLock::new();
         let verdicts = VERDICTS.get_or_init(|| Mutex::new(HashMap::new()));
-        let pages = self.with_heap(table, |h| h.nblocks())?;
+        let pages = self.with_heap_read(table, |h| h.nblocks())?;
         let version = catalog_cache()
             .version
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -11333,8 +11333,9 @@ impl PgHandler {
                 .find(|s| s.key_fields() == ix.columns.as_slice())
             {
                 Some(shape) => self
-                    .with_btree(table, shape, |t| (t.pages(), t.height()))
-                    .ok(),
+                    .btree_extent(table, shape)
+                    .ok()
+                    .map(|e| (e.pages, e.height)),
                 None => None,
             };
             match modelled {
@@ -12064,10 +12065,8 @@ impl PgHandler {
             .iter()
             .find(|s| s.key_fields() == ix.columns.as_slice())
         {
-            if let Ok(Some((pages, height))) =
-                self.with_btree(table, shape, |t| Some((t.pages(), t.height())))
-            {
-                return Some(Some((f64::from(pages), height)));
+            if let Ok(e) = self.btree_extent(table, shape) {
+                return Some(Some((f64::from(e.pages), e.height)));
             }
         }
         const LEAF: usize = 8192 - 24 - 16;
@@ -29160,26 +29159,13 @@ impl PgHandler {
         }
         // `plpgsql`'s description, which initdb gives it, goes the same way.
         head.retain(|(oid, _, _)| !commented.contains(oid));
-        tail.extend(
-            crate::system_catalogs::initdb_proc_descriptions()
-                .iter()
-                .filter(|(oid, _)| !commented.contains(oid))
-                .map(|(oid, c)| (*oid, 0, c.clone())),
-        );
-        // initdb's descriptions of the other built-in objects: `pg_type`,
-        // `pg_operator`, `pg_am`, ... (RP-969).
-        tail.extend(
-            crate::system_catalogs::initdb_other_descriptions()
-                .iter()
-                .filter(|(_, oid, _)| !commented.contains(oid))
-                .map(|(_, oid, c)| (*oid, 0, c.clone())),
-        );
         // COMMENT ON FUNCTION / PROCEDURE, kept on the function's record,
         // under the oid `pg_proc` gives it.
+        let mut functions = Vec::new();
         for d in self.user_function_docs()? {
             if let Ok(c) = d.get_str("comment") {
                 let key = d.get_str("_id").unwrap_or_default();
-                tail.push((self.function_oid(key), 0, c.to_string()));
+                functions.push((self.function_oid(key), 0, c.to_string()));
             }
         }
         // The rest, by relation name: resolved with the tables' oids.
@@ -29274,6 +29260,21 @@ impl PgHandler {
                     .map(|(oid, c)| (oid, 0, c)),
             );
             out.extend(tail);
+            out.extend(
+                crate::system_catalogs::initdb_proc_descriptions()
+                    .iter()
+                    .filter(|(oid, _)| !commented.contains(oid))
+                    .map(|(oid, c)| (*oid, 0, c.clone())),
+            );
+            // initdb's descriptions of the other built-in objects: `pg_type`,
+            // `pg_operator`, `pg_am`, ... (RP-969).
+            out.extend(
+                crate::system_catalogs::initdb_other_descriptions()
+                    .iter()
+                    .filter(|(_, oid, _)| !commented.contains(oid))
+                    .map(|(_, oid, c)| (*oid, 0, c.clone())),
+            );
+            out.extend(functions);
             for (name, c) in named {
                 if let Some(oid) = Self::oid_in(&oids, &name) {
                     out.push((oid, 0, c));
@@ -38460,6 +38461,11 @@ impl PgHandler {
     }
 }
 
+/// A session of this process ended and its temporary objects did not: no
+/// store it closes may tell the next open that there are none.
+pub(crate) static TEMP_OBJECTS_LEFT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl Drop for PgHandler {
     fn drop(&mut self) {
         // Deregister so the map never signals a PID this connection has left
@@ -38474,14 +38480,18 @@ impl Drop for PgHandler {
         drop(self.txn.lock().unwrap_or_else(|e| e.into_inner()).take());
         self.in_transaction
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        if let Err(e) = self.drop_own_temp_tables() {
-            eprintln!("secantusd-pg: dropping session temp tables failed: {e:?}");
-        }
-        if let Err(e) = self.drop_own_temp_functions() {
-            eprintln!("secantusd-pg: dropping session temp functions failed: {e:?}");
-        }
-        if let Err(e) = self.drop_own_temp_types() {
-            eprintln!("secantusd-pg: dropping session temp types failed: {e:?}");
+        // Only a client's session has any.
+        if pid != 0 && pid != logical_launcher::LAUNCHER_PID {
+            for (dropped, what) in [
+                (self.drop_own_temp_tables(), "tables"),
+                (self.drop_own_temp_functions(), "functions"),
+                (self.drop_own_temp_types(), "types"),
+            ] {
+                if let Err(e) = dropped {
+                    TEMP_OBJECTS_LEFT.store(true, std::sync::atomic::Ordering::Release);
+                    eprintln!("secantusd-pg: dropping session temp {what} failed: {e:?}");
+                }
+            }
         }
         // A session's advisory locks die with it, and its table locks.
         advisory::release_session(pid);
@@ -64459,20 +64469,21 @@ impl PgHandler {
         before: &[(Bson, Document)],
     ) -> PgWireResult<()> {
         let ids: Vec<Bson> = before.iter().map(|(id, _)| id.clone()).collect();
-        let rows: Vec<Document> = self
+        let by_id = |id: Bson| bson::to_vec(&bson::doc! {"": id}).unwrap_or_default();
+        let mut rows: HashMap<Vec<u8>, Document> = self
             .storage
             .find_matching(self.db(), table, &ids_filter(ids))
             .map_err(|e| Self::storage_err("could not read", e))?
             .iter()
             .filter_map(|raw| decode_doc(raw).ok())
+            .map(|r| (by_id(row_id(&r)), r))
             .collect();
         // In the order the update met them.
         let mut versions: Vec<(Option<Document>, Document)> = before
             .iter()
             .filter_map(|(id, old)| {
-                rows.iter()
-                    .find(|r| row_id(r) == *id)
-                    .map(|r| (Some(old.clone()), r.clone()))
+                let row = rows.remove(&by_id(id.clone()))?;
+                Some((Some(old.clone()), row))
             })
             .collect();
         self.stamp_updated(table, def, &mut versions)?;

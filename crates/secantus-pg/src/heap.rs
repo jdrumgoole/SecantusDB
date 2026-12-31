@@ -1478,6 +1478,16 @@ impl PgHandler {
         })
     }
 
+    /// Whether [`Self::dead_index_tids`] would find none, told from the heap
+    /// alone.
+    pub(crate) fn heap_none_dead(&self, table: &str) -> PgWireResult<bool> {
+        if !self.has_heap(table) {
+            return Ok(true);
+        }
+        let (running, horizon) = visibility();
+        self.with_heap_read(table, |h| h.none_dead(horizon, &|x| running.contains(&x)))
+    }
+
     /// [`Self::dead_index_tids`] among `roots` only -- the heap TIDs one
     /// index key's entries hold -- settling only their pages: what a
     /// primary-key lookup's index scan learns of the versions it passes,
@@ -1877,9 +1887,9 @@ impl PgHandler {
             )
             .ok()?;
         let d = crate::decode_doc(docs.first()?).ok()?;
-        let of = d.get_i64("run").ok();
+        let of = d.get_i64(crate::heap_store::SAVED_IN).ok();
         let run = crate::heap_store::run(&self.storage, self.db()).ok()?;
-        Some((crate::heap_store::heap_from(&d), of.is_some() && of == run))
+        Some((crate::heap_store::heap_from(&d)?, of.is_some() && of == run))
     }
 
     /// Each stored row of `table`'s place and length, `(block, offset,
@@ -2086,7 +2096,7 @@ fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: boo
                 }
                 let run = crate::heap_store::begin_run(storage, &db)?;
                 if whole {
-                    d.insert("run", run);
+                    d.insert(crate::heap_store::SAVED_IN, run);
                 }
                 let bytes = crate::encode_doc(&d)
                     .map_err(|e| secantus_storage::StorageError::Bson(e.to_string()))?;
@@ -2115,8 +2125,8 @@ fn flush_changed(storage: &std::sync::Arc<secantus_storage::Storage>, force: boo
         }
     }
     // The indexes' pages, on a checkpoint of their own (RP-196).
-    crate::btree::flush_store(storage, force);
-    all_written
+    let indexes_written = crate::btree::flush_store(storage, force);
+    all_written && indexes_written
 }
 
 #[cfg(test)]

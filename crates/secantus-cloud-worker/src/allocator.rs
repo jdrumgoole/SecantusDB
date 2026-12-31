@@ -20,6 +20,11 @@ use secantus_core::process_memory::took;
 /// a system call and fresh pages would cost more.
 const LARGE: usize = 8 << 20;
 
+/// A zeroed block C asks for of this size or more is not written to make it
+/// so. WiredTiger asks for one of 46 KB for each table it opens, and writes one
+/// page in ten of it: the counters of 23 sessions.
+const ZEROED: usize = 32 << 10;
+
 pub struct Allocator;
 
 /// C's allocation functions, for WiredTiger: glibc's keep most of what evicted
@@ -44,10 +49,30 @@ mod c {
         };
     }
 
-    // All that glibc's manual asks of a replacement.
+    /// # Safety
+    /// As C's.
+    #[no_mangle]
+    unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
+        extern "C" {
+            fn mi_calloc(count: usize, size: usize) -> *mut c_void;
+            fn mi_malloc(size: usize) -> *mut c_void;
+        }
+        // SAFETY: the caller's; the block is of that many bytes.
+        unsafe {
+            match count.checked_mul(size) {
+                Some(bytes) if bytes >= super::ZEROED => {
+                    let block = mi_malloc(bytes);
+                    super::zero(block.cast(), bytes);
+                    block
+                }
+                _ => mi_calloc(count, size),
+            }
+        }
+    }
+
+    // All else that glibc's manual asks of a replacement.
     mimalloc_as! {
         mi_malloc malloc(size: usize) -> *mut c_void;
-        mi_calloc calloc(count: usize, size: usize) -> *mut c_void;
         mi_realloc realloc(p: *mut c_void, size: usize) -> *mut c_void;
         mi_free free(p: *mut c_void);
         mi_malloc_usable_size malloc_usable_size(p: *const c_void) -> usize;
@@ -73,6 +98,39 @@ pub(crate) fn give_back_soon() {
     const PURGE_DELAY: std::ffi::c_int = 15;
     // SAFETY: an option may be set at any time.
     unsafe { mi_option_set(PURGE_DELAY, 20) };
+}
+
+/// Make `size` bytes at `block` zero, if it is not null. The whole pages
+/// among them are given up, and are zero, and take memory, when they are next
+/// touched. In a copy of a prepared process most of what the allocator has to
+/// give is memory that process wrote: writing it would first copy it.
+///
+/// # Safety
+/// `block` is null or of `size` bytes, from the allocator, and nobody else's.
+unsafe fn zero(block: *mut u8, size: usize) {
+    if block.is_null() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const PAGE: usize = 4096;
+        let head = block.align_offset(PAGE).min(size);
+        let pages = (size - head) / PAGE * PAGE;
+        // SAFETY: whole pages of this block, private memory with no file
+        // behind it, which reads as zero once given up.
+        let given_up = pages > 0
+            && unsafe { libc::madvise(block.add(head).cast(), pages, libc::MADV_DONTNEED) } == 0;
+        if given_up {
+            // SAFETY: what is left of the block at either end.
+            unsafe {
+                block.write_bytes(0, head);
+                block.add(head + pages).write_bytes(0, size - head - pages);
+            }
+            return;
+        }
+    }
+    // SAFETY: the caller's.
+    unsafe { block.write_bytes(0, size) };
 }
 
 /// Whether a block of this size is one of ours to map. The caller gives the
@@ -220,6 +278,37 @@ mod tests {
             let zero = a.alloc_zeroed(of(LARGE));
             assert!((0..LARGE).all(|i| *zero.add(i) == 0));
             a.dealloc(zero, of(LARGE));
+        }
+    }
+
+    /// Written over and asked for again.
+    #[test]
+    fn a_zeroed_block_is_zero_and_takes_no_memory_until_it_is_written() {
+        let resident = || {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            statm.split(' ').nth(1).unwrap().parse::<usize>().unwrap() * 4096
+        };
+        for size in [ZEROED - 1, ZEROED, ZEROED + 1, 50_000, 300_000, LARGE - 1] {
+            for _ in 0..3 {
+                unsafe {
+                    let blocks: Vec<_> = (0..20)
+                        .map(|_| libc::calloc(size, 1).cast::<u8>())
+                        .collect();
+                    for block in &blocks {
+                        let bytes = std::slice::from_raw_parts_mut(*block, size);
+                        assert!(bytes.iter().all(|b| *b == 0));
+                        bytes.fill(0xff);
+                    }
+                    blocks.into_iter().for_each(|b| libc::free(b.cast()));
+                }
+            }
+        }
+        unsafe {
+            assert!(libc::calloc(usize::MAX / 2, 3).is_null());
+            let before = resident();
+            let blocks: Vec<_> = (0..1000).map(|_| libc::calloc(50_000, 1)).collect();
+            assert!(resident() < before + (25 << 20));
+            blocks.into_iter().for_each(|b| libc::free(b));
         }
     }
 

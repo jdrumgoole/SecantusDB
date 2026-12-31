@@ -11,11 +11,13 @@
 //!
 //! A neighbour list changes, and so do a node's rows. Whoever writes one
 //! holds a [`Change`], under which each list it writes is forgotten before
-//! its commit and none is kept until after it. A search keeps a list it read only when no change
-//! has begun since before its snapshot, so a list kept is the newest there
-//! is. A search takes its rows' snapshot first, and so misses no entry of a
-//! row it sees: the change that made the entry had forgotten its lists.
+//! its commit, and kept as it now is after it. A search keeps a list it read
+//! only when no change that its snapshot may miss has written the list, so a
+//! list kept is the newest there is. A search takes its rows' snapshot first,
+//! and so misses no entry of a row it sees: the change that made the entry
+//! had forgotten its lists.
 
+use std::cell::RefCell;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
@@ -241,6 +243,8 @@ pub(crate) struct Nodes {
     base: NodeId,
     held: AtomicUsize,
     values: AtomicUsize,
+    /// Nodes removed from the index, which take their room still.
+    gone: AtomicUsize,
     /// Each a level, then a vector.
     nodes: [Dense<Box<[u8]>>; 2],
     /// By id and layer; those of the base layer alone by id.
@@ -263,6 +267,7 @@ impl Nodes {
             base,
             held: AtomicUsize::new(0),
             values: AtomicUsize::new(0),
+            gone: AtomicUsize::new(0),
             nodes: [Dense::new(), Dense::new()],
             lists: [Dense::new(), Dense::new()],
             rows: [Dense::new(), Dense::new()],
@@ -461,10 +466,45 @@ pub(crate) struct Kept {
     budget: Arc<Budget>,
     base: NodeId,
     nodes: RwLock<Option<Arc<Nodes>>>,
-    /// Odd while a [`Change`] is held.
-    changes: Mutex<u64>,
+    changes: Mutex<Changes>,
     used_at: AtomicU64,
 }
+
+/// The parts lists are told apart by in [`Changes::last`].
+const PARTS: usize = 4096;
+
+/// Which changes have been made, by number.
+#[derive(Default)]
+struct Changes {
+    /// The last change, twice, and one less while it is under way.
+    now: u64,
+    /// The last change to write a list of each part. Empty before the first.
+    last: Vec<u64>,
+}
+
+impl Changes {
+    fn part(id: NodeId, layer: usize) -> usize {
+        let n = (id << 4 | layer as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (n >> 32) as usize % PARTS
+    }
+
+    fn wrote(&mut self, id: NodeId, layer: usize) {
+        if self.last.is_empty() {
+            self.last = vec![0; PARTS];
+        }
+        self.last[Self::part(id, layer)] = self.now;
+    }
+
+    /// Whether a snapshot taken after `since` has the list as it is now.
+    /// The change under way then may have committed since.
+    fn as_of(&self, since: u64, id: NodeId, layer: usize) -> bool {
+        let last = self.last.get(Self::part(id, layer));
+        last.is_none_or(|last| *last <= since - since % 2)
+    }
+}
+
+/// The layer a node's rows stand at in [`Changes`]: no list is there.
+const ROWS: usize = 255;
 
 impl Kept {
     pub(crate) fn new(budget: &Arc<Budget>, base: NodeId) -> Arc<Kept> {
@@ -508,11 +548,23 @@ impl Kept {
         self.budget.now.store(self.budget.most, Ordering::Relaxed);
     }
 
+    /// `n` nodes are removed from the index. What is kept of them is only
+    /// given back with everything else, which is worth it once they are many.
+    pub(crate) fn removed(&self, n: usize) {
+        let sparse = self.held().is_some_and(|nodes| {
+            let gone = nodes.gone.fetch_add(n, Ordering::Relaxed) + n;
+            // A node, its lists and its rows are three values, or more.
+            gone * 3 * 4 > nodes.values.load(Ordering::Relaxed)
+        });
+        if sparse {
+            self.forget();
+        }
+    }
+
     /// When a search's snapshot of the index is about to be taken, for
-    /// [`Self::keep_list`]: `None` during a change.
-    pub(crate) fn since(&self) -> Option<u64> {
-        let now = *hold(&self.changes);
-        now.is_multiple_of(2).then_some(now)
+    /// [`Self::keep_list`]: an odd number during a change.
+    pub(crate) fn since(&self) -> u64 {
+        hold(&self.changes).now
     }
 
     /// Keep in `nodes` a list read in a snapshot taken after `since`.
@@ -525,7 +577,7 @@ impl Kept {
         room: usize,
     ) {
         let changes = hold(&self.changes);
-        if *changes == since {
+        if changes.as_of(since, id, layer) {
             nodes.keep_list(id, layer, list, room);
         }
     }
@@ -533,48 +585,97 @@ impl Kept {
     /// [`Self::keep_list`] for a node's rows.
     pub(crate) fn keep_rows(&self, nodes: &Nodes, since: u64, id: NodeId, rows: &[i64]) {
         let changes = hold(&self.changes);
-        if *changes == since {
+        if changes.as_of(since, id, ROWS) {
             nodes.keep_rows(id, rows);
         }
     }
 
     /// Begin to change lists. One at a time: under the index's link lock.
     pub(crate) fn change(&self) -> Change<'_> {
-        *hold(&self.changes) += 1;
+        hold(&self.changes).now += 1;
         Change {
             kept: self,
-            nodes: self.held(),
+            wrote: RefCell::default(),
         }
     }
+}
+
+/// What a [`Change`] has written of a node.
+enum Wrote {
+    Node(NodeId, usize, Vec<u8>),
+    /// At a layer, with the most ids it may have.
+    List(NodeId, usize, Vec<NodeId>, usize),
+    Rows(NodeId, Vec<i64>),
 }
 
 /// Lists being written, until it is dropped after their commit.
 pub(crate) struct Change<'a> {
     kept: &'a Kept,
-    nodes: Option<Arc<Nodes>>,
+    wrote: RefCell<Vec<Wrote>>,
 }
 
 impl Change<'_> {
-    /// The list is about to be written.
-    pub(crate) fn forget(&self, id: NodeId, layer: usize) {
-        if let Some(n) = &self.nodes {
+    /// Its writes begin, or begin again after a rollback.
+    pub(crate) fn start(&self) {
+        self.wrote.borrow_mut().clear();
+    }
+
+    /// A new node is written.
+    pub(crate) fn node(&self, id: NodeId, level: usize, vector: &[u8]) {
+        let node = Wrote::Node(id, level, vector.to_vec());
+        self.wrote.borrow_mut().push(node);
+    }
+
+    /// The list is about to be written, or removed when it is `None`.
+    pub(crate) fn list(&self, id: NodeId, layer: usize, to: Option<&[NodeId]>, room: usize) {
+        let mut changes = hold(&self.kept.changes);
+        changes.wrote(id, layer);
+        if let Some(n) = self.kept.held() {
             let at = n.list_at(id, layer);
             forget(at.and_then(|(kind, at)| n.lists[kind].get(at)));
+        }
+        drop(changes);
+        if let Some(to) = to {
+            let list = Wrote::List(id, layer, to.to_vec(), room);
+            self.wrote.borrow_mut().push(list);
         }
     }
 
     /// The node's rows are about to be.
-    pub(crate) fn forget_rows(&self, id: NodeId) {
-        if let Some(n) = &self.nodes {
+    pub(crate) fn rows(&self, id: NodeId, to: &[i64]) {
+        let mut changes = hold(&self.kept.changes);
+        changes.wrote(id, ROWS);
+        if let Some(n) = self.kept.held() {
             let (kind, at) = place(id, n.base);
             forget(n.rows[kind].get(at));
+        }
+        drop(changes);
+        self.wrote.borrow_mut().push(Wrote::Rows(id, to.to_vec()));
+    }
+
+    /// What it wrote is committed: keep it, for the next to read.
+    pub(crate) fn committed(self) {
+        let Some(nodes) = self.kept.held() else {
+            return;
+        };
+        let wrote = self.wrote.take();
+        // No other change writes them meanwhile, and no search keeps one it
+        // read before this.
+        let _changes = hold(&self.kept.changes);
+        // The last write of one is what it is.
+        for w in wrote.into_iter().rev() {
+            match w {
+                Wrote::Node(id, level, vector) => nodes.keep_node(id, level, &vector),
+                Wrote::List(id, layer, list, room) => nodes.keep_list(id, layer, &list, room),
+                Wrote::Rows(id, rows) => nodes.keep_rows(id, &rows),
+            }
         }
     }
 }
 
 impl Drop for Change<'_> {
     fn drop(&mut self) {
-        *hold(&self.kept.changes) += 1;
+        hold(&self.kept.changes).now += 1;
     }
 }
 
@@ -597,7 +698,7 @@ mod tests {
         let kept = Kept::new(&Budget::new(64 << 20), BASE);
         let nodes = kept.nodes();
         let (a, b) = (BASE | 5, 3);
-        let since = kept.since().unwrap();
+        let since = kept.since();
         kept.keep_list(&nodes, since, (a, 0), &[b, BASE | 9], 4);
         kept.keep_list(&nodes, since, (b, 0), &[a], 4);
         kept.keep_list(&nodes, since, (b, 2), &[1, 2], 2);
@@ -607,19 +708,64 @@ mod tests {
         assert_eq!(list(&nodes, b, 2), Some(vec![1, 2]));
 
         let change = kept.change();
-        assert_eq!(kept.since(), None);
-        change.forget(a, 0);
+        change.list(a, 0, Some(&[1]), 4);
         assert_eq!(list(&nodes, a, 0), None);
         assert_eq!(list(&nodes, b, 0), Some(vec![a]));
         // Read before the change, or under it.
         kept.keep_list(&nodes, since, (a, 0), &[b], 4);
         assert_eq!(list(&nodes, a, 0), None);
+        let during = kept.since();
+        // Another list, which it has not written.
+        kept.keep_list(&nodes, since, (4, 0), &[b], 4);
+        assert_eq!(list(&nodes, 4, 0), Some(vec![b]));
         drop(change);
-        kept.keep_list(&nodes, since, (a, 0), &[b], 4);
-        assert_eq!(list(&nodes, a, 0), None);
-        let since = kept.since().unwrap();
+        for since in [since, during] {
+            kept.keep_list(&nodes, since, (a, 0), &[b], 4);
+            assert_eq!(list(&nodes, a, 0), None);
+        }
+        let since = kept.since();
         kept.keep_list(&nodes, since, (a, 0), &[], 4);
         assert_eq!(list(&nodes, a, 0), Some(vec![]));
+    }
+
+    #[test]
+    fn what_a_change_wrote_is_kept_once_it_is_committed() {
+        let kept = Kept::new(&Budget::new(64 << 20), BASE);
+        let nodes = kept.nodes();
+        let (a, b) = (BASE | 5, BASE | 6);
+        let since = kept.since();
+        kept.keep_list(&nodes, since, (a, 0), &[b], 4);
+        let change = kept.change();
+        change.start();
+        change.list(a, 0, Some(&[1]), 4);
+        change.list(b, 0, Some(&[1]), 4);
+        // Rolled back, and run again with another outcome.
+        change.start();
+        change.node(b, 0, &[1, 2]);
+        change.rows(b, &[9]);
+        change.list(a, 0, Some(&[2]), 4);
+        change.list(a, 0, Some(&[2, 3]), 4);
+        assert_eq!(list(&nodes, a, 0), None);
+        change.committed();
+        assert_eq!(list(&nodes, a, 0), Some(vec![2, 3]));
+        assert_eq!(list(&nodes, b, 0), None);
+        assert_eq!(nodes.node(b), Some((0, &[1u8, 2][..])));
+        let mut rows = Vec::new();
+        assert!(nodes.rows(b, &mut rows) && rows == [9]);
+        // Not in place of what it wrote.
+        kept.keep_list(&nodes, since, (a, 0), &[b], 4);
+        kept.keep_list(&nodes, since, (b, 0), &[a], 4);
+        assert_eq!(list(&nodes, a, 0), Some(vec![2, 3]));
+        assert_eq!(list(&nodes, b, 0), None);
+        // Everything was forgotten meanwhile: neither is what is kept since.
+        let change = kept.change();
+        change.list(a, 0, Some(&[7]), 4);
+        kept.forget();
+        let anew = kept.nodes();
+        kept.keep_list(&anew, since, (a, 0), &[b], 4);
+        assert_eq!(list(&anew, a, 0), None);
+        change.committed();
+        assert_eq!(list(&anew, a, 0), Some(vec![7]));
     }
 
     #[test]
@@ -649,14 +795,14 @@ mod tests {
             nodes.rows(BASE | 1, &mut out).then_some(out)
         };
         let given = [1, i64::from(u32::MAX), 1 << 40, i64::MAX, -1, i64::MIN];
-        kept.keep_rows(&nodes, kept.since().unwrap(), BASE | 1, &given);
+        kept.keep_rows(&nodes, kept.since(), BASE | 1, &given);
         assert_eq!(rows(), Some(given.to_vec()));
         for (now, held) in [(&given[..2], true), (&[0; 7], false), (&[], true)] {
             let change = kept.change();
-            change.forget_rows(BASE | 1);
+            change.rows(BASE | 1, now);
             drop(change);
             assert_eq!(rows(), None);
-            kept.keep_rows(&nodes, kept.since().unwrap(), BASE | 1, now);
+            kept.keep_rows(&nodes, kept.since(), BASE | 1, now);
             assert_eq!(rows(), held.then(|| now.to_vec()));
         }
     }
@@ -720,10 +866,14 @@ mod tests {
             while !readers.iter().all(|r| r.is_finished()) {
                 n = (n + 1) % 1_000_000;
                 let change = kept.change();
-                change.forget(1, 0);
-                drop(change);
                 let new = vec![n; 1 + n as usize % 30];
-                kept.keep_list(&nodes, kept.since().unwrap(), (1, 0), &new, 32);
+                change.list(1, 0, Some(&new), 32);
+                if n % 2 == 0 {
+                    change.committed();
+                } else {
+                    drop(change);
+                    kept.keep_list(&nodes, kept.since(), (1, 0), &new, 32);
+                }
             }
         });
     }

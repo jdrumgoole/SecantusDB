@@ -506,6 +506,201 @@ async fn nearest(c: &Client, q: &str) -> [Vec<String>; 2] {
     found
 }
 
+/// `t`'s rows by their distance from a vector, once with the index if it
+/// may be read and once without. Answers whether it was read.
+async fn agrees(c: &Client, what: &str, ix: &Index) -> bool {
+    let Index { order, filter, .. } = ix;
+    let sql = format!("select id, {order} from t where {filter} order by {order} limit 1000");
+    let mut answers = Vec::new();
+    let mut read = false;
+    for on in ["on", "off"] {
+        let sets = ["enable_indexscan", "enable_sort"].map(|s| match (s, on) {
+            ("enable_sort", "on") => format!("set {s} = off"),
+            _ => format!("set {s} = {on}"),
+        });
+        c.batch_execute(&format!("set hnsw.ef_search = 1000; {}", sets.join("; ")))
+            .await
+            .expect("set");
+        let mut rows = Vec::new();
+        for sql in [format!("explain {sql}"), sql.clone()] {
+            for m in c.simple_query(&sql).await.expect(&sql) {
+                let SimpleQueryMessage::Row(r) = m else {
+                    continue;
+                };
+                if r.len() == 1 {
+                    read |= on == "on" && r.get(0).is_some_and(|l| l.contains("Order By"));
+                } else {
+                    rows.push((r.get(1).map(str::to_string), r.get(0).map(str::to_string)));
+                }
+            }
+        }
+        rows.sort();
+        answers.push(rows);
+    }
+    c.batch_execute("reset enable_indexscan; reset enable_sort")
+        .await
+        .expect("reset");
+    assert!(!answers[1].is_empty(), "{what}");
+    assert_eq!(answers[0], answers[1], "{what}");
+    read
+}
+
+struct Index {
+    made: &'static str,
+    order: &'static str,
+    filter: &'static str,
+}
+
+const PLAIN: Index = Index {
+    made: "create index tv on t using hnsw (v vector_l2_ops)",
+    order: "v <-> '[1,2]'",
+    filter: "true",
+};
+
+/// A table made anew, `ix` over it, and `c`'s transaction, whose snapshot
+/// `other` has then committed changes since.
+async fn behind(c: &Client, other: &Client, ix: Option<&Index>) {
+    c.batch_execute(&format!(
+        "drop table if exists t; \
+         create table t (id int primary key, k int, v vector(2)); \
+         insert into t select i, i % 3, array[i * 7 % 31, i * 13 % 37]::vector \
+         from generate_series(1, 60) i; {}",
+        ix.map_or("", |ix| ix.made)
+    ))
+    .await
+    .expect("a table");
+    c.batch_execute("begin isolation level repeatable read; select count(*) from t")
+        .await
+        .expect("a snapshot");
+    other
+        .batch_execute(
+            "insert into t select i, i % 3, array[i * 7 % 31, i * 13 % 37]::vector \
+             from generate_series(61, 90) i; \
+             update t set v = v + '[0.5,0.25]' where id between 1 and 9; \
+             delete from t where id between 20 and 25",
+        )
+        .await
+        .expect("changes");
+}
+
+/// PostgreSQL builds an index over every row the table holds, those the
+/// transaction's snapshot does not see among them, and that transaction
+/// reads it no more than it sees them (`indcheckxmin`).
+#[test]
+fn an_index_built_under_an_older_snapshot_holds_every_row() {
+    let server = PgServer::builder().start().expect("start");
+    Runtime::new().expect("runtime").block_on(async {
+        let (c, other) = (connect(&server.dsn()).await, connect(&server.dsn()).await);
+        c.batch_execute("create extension vector")
+            .await
+            .expect("vector");
+        for ix in [
+            PLAIN,
+            Index {
+                made: "create index tv on t using hnsw (v vector_l2_ops) where k = 1",
+                filter: "k = 1",
+                ..PLAIN
+            },
+            Index {
+                made: "create index tv on t using hnsw (((v + v)::vector(2)) vector_l2_ops)",
+                order: "(v + v)::vector(2) <-> '[1,2]'",
+                ..PLAIN
+            },
+        ] {
+            let what = ix.made;
+            behind(&c, &other, None).await;
+            c.batch_execute(what).await.expect(what);
+            assert!(!agrees(&c, what, &ix).await, "{what}");
+            c.batch_execute("update t set v = '[9,9]' where id = 40; commit")
+                .await
+                .expect("commit");
+            for c in [&c, &other] {
+                assert!(agrees(c, what, &ix).await, "{what}");
+            }
+            for sql in [
+                "update t set v = v + '[0.125,0]' where id % 2 = 0",
+                "vacuum t",
+            ] {
+                other.batch_execute(sql).await.expect(sql);
+            }
+            assert!(agrees(&c, what, &ix).await, "{what}");
+            for again in ["reindex table t", "reindex index tv"] {
+                behind(&c, &other, Some(&ix)).await;
+                c.batch_execute(again).await.expect(again);
+                agrees(&c, again, &ix).await;
+                c.batch_execute("commit").await.expect("commit");
+                assert!(agrees(&other, again, &ix).await, "{again}: {what}");
+            }
+        }
+    });
+}
+
+/// Whatever gives a table or its index new storage leaves an index that
+/// answers as the table does: by itself, rolled back to a savepoint, and
+/// under a snapshot older than the table's rows.
+#[test]
+fn an_index_answers_as_its_table_after_every_rewrite() {
+    let server = PgServer::builder().start().expect("start");
+    Runtime::new().expect("runtime").block_on(async {
+        let (c, other) = (connect(&server.dsn()).await, connect(&server.dsn()).await);
+        c.batch_execute("create extension vector")
+            .await
+            .expect("vector");
+        let fill = "insert into t (id, v) select i, array[i, i]::vector \
+                    from generate_series(300, 320) i";
+        for ddl in [
+            "reindex table t",
+            "reindex index tv",
+            "vacuum full t",
+            "cluster t using t_pkey",
+            "truncate t",
+            "alter table t add column z int default 3",
+            "alter table t add column r float8 default random()",
+            "alter table t alter column id type bigint",
+            "alter table t alter column v type vector(2) using v + '[1,1]'",
+            "alter table t drop column k",
+            "alter table t set unlogged",
+            "alter table t drop constraint t_pkey",
+        ] {
+            behind(&c, &other, Some(&PLAIN)).await;
+            c.batch_execute("commit").await.expect("commit");
+            c.batch_execute(ddl).await.expect(ddl);
+            other.batch_execute(fill).await.expect(fill);
+            assert!(agrees(&other, ddl, &PLAIN).await, "{ddl}");
+            for sql in ["update t set v = '[1,3]' where id = 310", "vacuum t"] {
+                other.batch_execute(sql).await.expect(sql);
+            }
+            assert!(agrees(&c, ddl, &PLAIN).await, "{ddl}");
+            if ddl.starts_with("vacuum") {
+                continue;
+            }
+            behind(&c, &other, Some(&PLAIN)).await;
+            c.batch_execute("commit; begin; savepoint s")
+                .await
+                .expect("a block");
+            c.batch_execute(ddl).await.expect(ddl);
+            c.batch_execute(fill).await.expect(fill);
+            assert!(agrees(&c, ddl, &PLAIN).await, "{ddl} in a block");
+            c.batch_execute("rollback to s").await.expect("rollback");
+            assert!(agrees(&c, ddl, &PLAIN).await, "{ddl} rolled back");
+            c.batch_execute("commit").await.expect("commit");
+            assert!(agrees(&other, ddl, &PLAIN).await, "{ddl} then");
+            behind(&c, &other, Some(&PLAIN)).await;
+            // Some cannot, for the rows changed since.
+            if c.batch_execute(ddl).await.is_ok() {
+                c.batch_execute(fill).await.expect(fill);
+                agrees(&c, ddl, &PLAIN).await;
+                c.batch_execute("commit").await.expect("commit");
+            } else {
+                c.batch_execute("rollback").await.expect("rollback");
+            }
+            for c in [&other, &c] {
+                assert!(agrees(c, ddl, &PLAIN).await, "{ddl} behind");
+            }
+        }
+    });
+}
+
 /// A process killed with SIGKILL while rows come and go: the index opened
 /// again finds what the table holds. The entries of a transaction the kill
 /// cut off stay until VACUUM and take `hnsw.ef_search` places, as after a

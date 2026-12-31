@@ -93,93 +93,173 @@ fn i(v: impl Into<i64>) -> Bson {
     Bson::Int64(v.into())
 }
 
-fn lp_doc(off: u16, lp: &Lp) -> Bson {
-    let mut v = vec![i(off)];
-    match lp {
-        Lp::Unused => v.push(Bson::String("u".into())),
-        Lp::Dead => v.push(Bson::String("d".into())),
-        Lp::Redirect(to) => {
-            v.push(Bson::String("r".into()));
-            v.push(i(*to));
-        }
-        Lp::Normal(t) => {
-            v.push(Bson::String("n".into()));
-            v.push(i(t.len));
-            v.push(Bson::Boolean(t.heap_only));
-            v.push(i(t.hot_next.map_or(-1, i64::from)));
-            v.push(match &t.xmax {
-                Some(x) => Bson::Document(doc! {
-                    "xid": x.xid as i64,
-                    "id": x.id.clone(),
-                    "committed": x.committed,
-                }),
-                None => Bson::Null,
-            });
-            v.push(Bson::Boolean(t.xmin_aborted));
+/// The field of a saved heap that holds its [`pages_image`].
+const PAGES: &str = "image";
+/// The field that names the [`run`] a whole heap was saved in.
+pub(crate) const SAVED_IN: &str = "of_run";
+
+/// Which optional parts of a page, and of a tuple, follow it in an image.
+const FULL: u8 = 1;
+const ALL_VISIBLE: u8 = 2;
+const PRUNE: u8 = 4;
+const HEAP_ONLY: u8 = 1;
+const XMIN_ABORTED: u8 = 2;
+const HOT_NEXT: u8 = 4;
+const DELETED: u8 = 8;
+const COMMITTED: u8 = 16;
+
+/// The pages of a heap, one after another. Every changed heap is written
+/// once a second, and a table's pages are many: as BSON documents of their
+/// own they took a third of a processor to write and read back.
+fn pages_image(pages: &[Page]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + pages.len() * 16);
+    out.extend((pages.len() as u32).to_le_bytes());
+    for p in pages {
+        out.extend(p.free.to_le_bytes());
+        out.extend(p.nlp.to_le_bytes());
+        let flag = |on: bool, f: u8| if on { f } else { 0 };
+        out.push(
+            flag(p.full, FULL)
+                | flag(p.all_visible, ALL_VISIBLE)
+                | flag(p.prune_xid.is_some(), PRUNE),
+        );
+        out.extend(p.prune_xid.iter().flat_map(|x| x.to_le_bytes()));
+        out.extend((p.lps.len() as u16).to_le_bytes());
+        for (off, lp) in &p.lps {
+            out.extend(off.to_le_bytes());
+            match lp {
+                Lp::Unused => out.push(b'u'),
+                Lp::Dead => out.push(b'd'),
+                Lp::Redirect(to) => {
+                    out.push(b'r');
+                    out.extend(to.to_le_bytes());
+                }
+                Lp::Normal(t) => {
+                    out.push(b'n');
+                    let committed = t.xmax.as_ref().is_some_and(|x| x.committed);
+                    out.push(
+                        flag(t.heap_only, HEAP_ONLY)
+                            | flag(t.xmin_aborted, XMIN_ABORTED)
+                            | flag(t.hot_next.is_some(), HOT_NEXT)
+                            | flag(t.xmax.is_some(), DELETED)
+                            | flag(committed, COMMITTED),
+                    );
+                    out.extend(t.len.to_le_bytes());
+                    out.extend(t.hot_next.iter().flat_map(|n| n.to_le_bytes()));
+                    if let Some(x) = &t.xmax {
+                        out.extend(x.xid.to_le_bytes());
+                        // A document's own first bytes are its length.
+                        let id = bson::to_vec(&doc! {"": x.id.clone()});
+                        out.extend(id.unwrap_or_else(|_| vec![5, 0, 0, 0, 0]));
+                    }
+                }
+            }
         }
     }
-    Bson::Array(v)
+    out
 }
 
-fn lp_from(v: &[Bson]) -> Option<(u16, Lp)> {
-    let int = |b: Option<&Bson>| b.and_then(crate::bson_i64);
-    let off = u16::try_from(int(v.first())?).ok()?;
-    let lp = match v.get(1)?.as_str()? {
-        "u" => Lp::Unused,
-        "d" => Lp::Dead,
-        "r" => Lp::Redirect(u16::try_from(int(v.get(2))?).ok()?),
-        "n" => Lp::Normal(Tuple {
-            len: u32::try_from(int(v.get(2))?).ok()?,
-            heap_only: v.get(3)?.as_bool()?,
-            hot_next: u16::try_from(int(v.get(4))?).ok(),
-            xmax: match v.get(5)? {
-                Bson::Document(x) => Some(Xmax {
-                    xid: x.get_i64("xid").ok()? as u64,
-                    id: x.get("id").cloned().unwrap_or(Bson::Null),
-                    committed: x.get_bool("committed").unwrap_or(false),
-                }),
-                _ => None,
-            },
-            xmin_aborted: v.get(6)?.as_bool()?,
-        }),
+/// The next `N` bytes of an image.
+fn take<const N: usize>(b: &mut &[u8]) -> Option<[u8; N]> {
+    let (head, rest) = b.split_first_chunk::<N>()?;
+    *b = rest;
+    Some(*head)
+}
+
+fn lp_from(b: &mut &[u8]) -> Option<(u16, Lp)> {
+    let off = u16::from_le_bytes(take(b)?);
+    let lp = match take::<1>(b)?[0] {
+        b'u' => Lp::Unused,
+        b'd' => Lp::Dead,
+        b'r' => Lp::Redirect(u16::from_le_bytes(take(b)?)),
+        b'n' => {
+            let [flags] = take(b)?;
+            let len = u32::from_le_bytes(take(b)?);
+            let hot_next = match flags & HOT_NEXT {
+                0 => None,
+                _ => Some(u16::from_le_bytes(take(b)?)),
+            };
+            let xmax = if flags & DELETED == 0 {
+                None
+            } else {
+                let xid = u64::from_le_bytes(take(b)?);
+                let len = i32::from_le_bytes(*b.first_chunk()?);
+                let (id, rest) = b.split_at_checked(usize::try_from(len).ok()?)?;
+                *b = rest;
+                let id = bson::from_slice::<Document>(id).ok()?;
+                Some(Xmax {
+                    xid,
+                    id: id.get("").cloned().unwrap_or(Bson::Null),
+                    committed: flags & COMMITTED != 0,
+                })
+            };
+            Lp::Normal(Tuple {
+                len,
+                heap_only: flags & HEAP_ONLY != 0,
+                hot_next,
+                xmax,
+                xmin_aborted: flags & XMIN_ABORTED != 0,
+            })
+        }
         _ => return None,
     };
     Some((off, lp))
+}
+
+/// The pages of an image, `None` for one that is not whole.
+fn pages_from(mut b: &[u8]) -> Option<Vec<Page>> {
+    let b = &mut b;
+    let n = u32::from_le_bytes(take(b)?);
+    let mut pages = Vec::new();
+    for _ in 0..n {
+        let free = u32::from_le_bytes(take(b)?);
+        let nlp = u16::from_le_bytes(take(b)?);
+        let [flags] = take(b)?;
+        let prune_xid = match flags & PRUNE {
+            0 => None,
+            _ => Some(u64::from_le_bytes(take(b)?)),
+        };
+        let mut page = Page {
+            free,
+            nlp,
+            full: flags & FULL != 0,
+            all_visible: flags & ALL_VISIBLE != 0,
+            prune_xid,
+            ..Page::default()
+        };
+        for _ in 0..u16::from_le_bytes(take(b)?) {
+            let (off, lp) = lp_from(b)?;
+            page.lps.insert(off, lp);
+        }
+        pages.push(page);
+    }
+    b.is_empty().then_some(pages)
 }
 
 /// A heap as a document: its pages, the free space map, the pages a prune
 /// may visit. Each backend's target block is not kept: it is PostgreSQL's
 /// relcache, which a restart loses there too.
 pub(crate) fn heap_doc(oid: i64, heap: &Heap) -> Document {
-    let pages: Vec<Bson> = heap
-        .pages
-        .iter()
-        .map(|p| {
-            Bson::Document(doc! {
-                "free": i(p.free),
-                "nlp": i(p.nlp),
-                "full": p.full,
-                "all_visible": p.all_visible,
-                "prune": p.prune_xid.map_or(Bson::Null, |x| Bson::Int64(x as i64)),
-                "lps": p.lps.iter().map(|(o, lp)| lp_doc(*o, lp)).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
     doc! {
         "_id": oid.to_string(),
         "reserve": i(heap.reserve),
         "disordered": heap.disordered,
         "prunable": heap.prunable.iter().map(|b| i(*b)).collect::<Vec<_>>(),
-        "pages": pages,
+        PAGES: bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: pages_image(&heap.pages),
+        },
         "fsm": heap.fsm.to_doc(),
     }
 }
 
-/// The heap [`heap_doc`] wrote.
-pub(crate) fn heap_from(d: &Document) -> Heap {
+/// The heap [`heap_doc`] wrote; `None` for a document of another layout,
+/// whose table's heap is worked out from its rows.
+pub(crate) fn heap_from(d: &Document) -> Option<Heap> {
     let mut heap = Heap {
         reserve: d.get_i64("reserve").unwrap_or(0).try_into().unwrap_or(0),
         disordered: d.get_bool("disordered").unwrap_or(false),
+        pages: pages_from(d.get_binary_generic(PAGES).ok()?)?,
         ..Heap::default()
     };
     for b in d.get_array("prunable").map(|a| a.as_slice()).unwrap_or(&[]) {
@@ -187,27 +267,10 @@ pub(crate) fn heap_from(d: &Document) -> Heap {
             heap.prunable.insert(b);
         }
     }
-    for p in d.get_array("pages").map(|a| a.as_slice()).unwrap_or(&[]) {
-        let Bson::Document(p) = p else { continue };
-        let mut page = Page {
-            free: p.get_i64("free").unwrap_or(0).try_into().unwrap_or(0),
-            nlp: p.get_i64("nlp").unwrap_or(0).try_into().unwrap_or(0),
-            full: p.get_bool("full").unwrap_or(false),
-            all_visible: p.get_bool("all_visible").unwrap_or(false),
-            prune_xid: p.get_i64("prune").ok().map(|x| x as u64),
-            ..Page::default()
-        };
-        for lp in p.get_array("lps").map(|a| a.as_slice()).unwrap_or(&[]) {
-            if let Some((off, lp)) = lp.as_array().and_then(|v| lp_from(v)) {
-                page.lps.insert(off, lp);
-            }
-        }
-        heap.pages.push(page);
-    }
     if let Ok(f) = d.get_document("fsm") {
         heap.fsm = crate::fsm::Fsm::from_doc(f);
     }
-    heap
+    Some(heap)
 }
 
 /// A saved heap made true to the rows, `(block, offset, length)` each live
@@ -336,15 +399,49 @@ mod tests {
     #[test]
     fn a_saved_heap_round_trips() {
         let mut heap = Heap::default();
-        heap.pages.push(page(
-            3,
-            vec![(1, Lp::Dead), (2, Lp::Redirect(3)), (3, deleted(40))],
-        ));
-        heap.prunable.insert(0);
-        let back = heap_from(&heap_doc(16384, &heap));
-        assert_eq!(back.pages[0].lps, heap.pages[0].lps);
-        assert_eq!((back.pages[0].nlp, back.pages[0].free), (3, 8000));
-        assert!(back.prunable.contains(&0));
+        let mut moved = deleted(48);
+        if let Lp::Normal(t) = &mut moved {
+            (t.hot_next, t.heap_only, t.xmin_aborted) = (Some(7), true, true);
+            let x = t.xmax.as_mut().unwrap();
+            (x.id, x.committed) = (Bson::Document(doc! {"a": 1, "b": "x"}), true);
+        }
+        let plain = Lp::Normal(Tuple {
+            len: 32,
+            heap_only: false,
+            hot_next: None,
+            xmax: None,
+            xmin_aborted: false,
+        });
+        let lps = [
+            Lp::Dead,
+            Lp::Redirect(3),
+            deleted(40),
+            moved,
+            plain,
+            Lp::Unused,
+        ];
+        heap.pages.push(page(6, (1..).zip(lps).collect::<Vec<_>>()));
+        heap.pages.push(Page {
+            full: true,
+            prune_xid: Some(u64::MAX - 1),
+            ..page(0, Vec::new())
+        });
+        heap.pages.push(Page {
+            all_visible: true,
+            ..page(291, Vec::new())
+        });
+        heap.prunable.insert(1);
+        let saved = heap_doc(16384, &heap);
+        let back = heap_from(&saved).unwrap();
+        assert_eq!(back.pages, heap.pages);
+        assert_eq!(back.prunable, heap.prunable);
+        // One cut short, or longer, is none.
+        let image = pages_image(&heap.pages);
+        for n in 0..image.len() {
+            assert_eq!(pages_from(&image[..n]), None, "{n}");
+        }
+        assert_eq!(pages_from(&[&image[..], &[0]].concat()), None);
+        assert!(heap_from(&doc! {"_id": "1", "pages": []}).is_none());
     }
 
     #[test]

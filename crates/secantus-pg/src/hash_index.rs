@@ -348,6 +348,14 @@ fn metas() -> &'static Mutex<HashMap<Key, Meta>> {
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A store is opened: one closed before at the same address left its models.
+pub(crate) fn forget_store(store: usize) {
+    metas()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(s, _, _), _| *s != store);
+}
+
 /// The metapage of index `oid` in `(store, db)`, made by `build` when
 /// there is none yet.
 pub(crate) fn with_meta<T>(

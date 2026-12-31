@@ -172,9 +172,8 @@ impl ServerCatalog<'_> {
                 return Err(Decline::UnsupportedIndex(ix.name));
             }
             if let Some(shape) = btrees.iter().find(|s| s.oid == ix.oid) {
-                let (pages, height) = match h.with_btree(table, shape, |t| (t.pages(), t.height()))
-                {
-                    Ok((p, height)) => (f64::from(p), height),
+                let (pages, height) = match h.btree_extent(table, shape) {
+                    Ok(e) => (f64::from(e.pages), e.height),
                     Err(_) => {
                         let rows = count().ok_or_else(|| {
                             Decline::Unmodelled(format!("the size of index {}", ix.name))

@@ -146,5 +146,11 @@ The memory and processor bounds need Linux control groups that the server may
 write to: run it as root, or under systemd with `Delegate=yes`. Without them
 only memory is bounded.
 
+`--max-awake` (256) is how many databases may be awake at once. One that nobody
+is using, with a small database that was just written, holds about 16 MB of the
+host's memory for PostgreSQL and 11 MB for MongoDB, and what it reads and
+writes comes on top, up to its cache. Each also runs 25 to 35 threads: past some
+900 awake, raise `kernel.pid_max`, which many hosts leave at 32768.
+
 There is one user of each database, its owner. Users and roles made inside a
 database do not log in through `secantusd-cloud`.

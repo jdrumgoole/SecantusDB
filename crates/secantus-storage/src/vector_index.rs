@@ -170,6 +170,12 @@ impl VectorIndex {
         (kind == Element::of(self.metric) && v.len() == self.width()).then_some(v)
     }
 
+    /// What [`entries_of`] has for the document `doc` of `row`.
+    pub(crate) fn graph_entry(&self, doc: &Document, row: i64) -> Option<(i64, u64)> {
+        let vector = self.of(doc)?;
+        Some((row, hash_of(&self.metric.stored(&vector)?)))
+    }
+
     /// The bytes of its vectors.
     fn width(&self) -> usize {
         self.metric.width(self.dimensions)
@@ -365,6 +371,8 @@ type Dead = HashSet<(NodeId, i64)>;
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Meta {
     entry: Option<Entry>,
+    /// Some node may stand for no row: a vacuum has begun, and not ended.
+    dying: bool,
     /// The nodes the last vacuum left, and the next ids at that time. No later
     /// node has an id below them.
     nodes: u64,
@@ -375,6 +383,7 @@ impl Default for Meta {
     fn default() -> Meta {
         Meta {
             entry: None,
+            dying: false,
             nodes: 0,
             next: [0, BASE],
         }
@@ -382,10 +391,11 @@ impl Default for Meta {
 }
 
 impl Meta {
-    const VERSION: u8 = 2;
+    /// The first byte, by [`Meta::dying`].
+    const VERSIONS: [u8; 2] = [3, 2];
 
     fn bytes(&self) -> Vec<u8> {
-        let mut out = vec![Self::VERSION];
+        let mut out = vec![Self::VERSIONS[usize::from(self.dying)]];
         out.extend(self.nodes.to_le_bytes());
         self.next.iter().for_each(|id| push_id(&mut out, *id));
         if let Some(e) = self.entry {
@@ -397,8 +407,10 @@ impl Meta {
 
     fn read(bytes: &[u8]) -> Result<Meta> {
         let wrong = || damaged("its first row is not one");
-        let Some((&Self::VERSION, rest)) = bytes.split_first() else {
-            return Err(wrong());
+        let (version, rest) = bytes.split_first().ok_or_else(wrong)?;
+        let dying = match Self::VERSIONS.iter().position(|v| v == version) {
+            Some(at) => at == 1,
+            None => return Err(wrong()),
         };
         let (nodes, rest) = rest.split_first_chunk().ok_or_else(wrong)?;
         let (next, entry) = rest.split_at_checked(2 * ID).ok_or_else(wrong)?;
@@ -412,6 +424,7 @@ impl Meta {
         };
         Ok(Meta {
             entry,
+            dying,
             nodes: u64::from_le_bytes(*nodes),
             next: [read_id(&next[..ID]), read_id(&next[ID..])],
         })
@@ -535,13 +548,20 @@ impl Table {
         Ok(Meta::default())
     }
 
-    fn put_list(&self, change: &Change, id: NodeId, layer: usize, list: &[NodeId]) -> Result<()> {
-        change.forget(id, layer);
+    /// `most` is what [`layer_m`] says of the layer.
+    fn put_list(
+        &self,
+        change: &Change,
+        (id, layer): (NodeId, usize),
+        list: &[NodeId],
+        most: usize,
+    ) -> Result<()> {
+        change.list(id, layer, Some(list), most);
         put(&self.lists, &list_key(id, layer), &list_value(list))
     }
 
     fn remove_list(&self, change: &Change, id: NodeId, layer: usize) -> Result<()> {
-        change.forget(id, layer);
+        change.list(id, layer, None, 0);
         if find(&self.lists, &list_key(id, layer))? {
             self.lists.remove()?;
         }
@@ -553,6 +573,10 @@ impl Table {
             entry,
             ..self.meta()?
         };
+        self.put_meta(&meta)
+    }
+
+    fn put_meta(&self, meta: &Meta) -> Result<()> {
         put(&self.nodes, &[META], &meta.bytes())
     }
 
@@ -684,7 +708,8 @@ struct Walk<'a> {
     nodes: &'a Nodes,
     /// [`Kept::since`], from before the table's snapshot.
     since: Option<u64>,
-    /// It is for an insert, which links to no node that stands for no row.
+    /// Whether a node stands for any row is asked: for a write, which links
+    /// to none that does not, while there may be one ([`Meta::dying`]).
     live: bool,
     found: Vec<(usize, &'a [u8])>,
     missing: Vec<usize>,
@@ -1033,6 +1058,33 @@ impl Entries {
     }
 }
 
+/// Every entry of the vector index `name`, as `session` sees it: a row and
+/// what [`hash_of`] says of its vector as stored. None for one without a
+/// table of its own.
+pub(crate) fn entries_of(
+    session: &Session,
+    (db, coll, name): (&str, &str, &str),
+    index: &VectorIndex,
+) -> Result<HashSet<(i64, u64)>> {
+    let mut out = HashSet::new();
+    let Some(ident) = index_ident(session, db, coll, name)? else {
+        return Ok(out);
+    };
+    let table = Table::open(session, &ident, index.width())?;
+    let mut at = None;
+    loop {
+        let nodes = read_nodes(&table, at, VACUUM_BATCH)?;
+        let Some(last) = nodes.last() else {
+            return Ok(out);
+        };
+        at = Some(last.id);
+        for n in nodes {
+            let hash = hash_of(&n.vector);
+            out.extend(n.rows.iter().map(|row| (*row, hash)));
+        }
+    }
+}
+
 fn hash_of(vector: &[u8]) -> u64 {
     use std::hash::Hasher;
     let mut h = std::hash::DefaultHasher::new();
@@ -1152,21 +1204,21 @@ impl Target<'_> {
     ) -> Result<()> {
         let level = level_of(unit(), self.params.m);
         let shared = self.state.update.read().unwrap_or_else(|e| e.into_inner());
-        let mut entry = reading(session, || table.meta())?.entry;
-        if entry.is_some_and(|e| level <= e.level) {
-            return self.insert_from(session, table, entry, (row, vector, level), scratch);
+        let meta = reading(session, || table.meta())?;
+        if meta.entry.is_some_and(|e| level <= e.level) {
+            return self.insert_from(session, table, meta, (row, vector, level), scratch);
         }
         drop(shared);
         let _alone = self.state.update.write().unwrap_or_else(|e| e.into_inner());
-        entry = reading(session, || table.meta())?.entry;
-        self.insert_from(session, table, entry, (row, vector, level), scratch)
+        let meta = reading(session, || table.meta())?;
+        self.insert_from(session, table, meta, (row, vector, level), scratch)
     }
 
     fn insert_from(
         &self,
         session: &Session,
         table: &mut Table,
-        entry: Option<Entry>,
+        Meta { entry, dying, .. }: Meta,
         (row, vector, level): (i64, &[u8], usize),
         scratch: &mut Scratch,
     ) -> Result<()> {
@@ -1177,14 +1229,17 @@ impl Target<'_> {
         let placed = reading(session, || {
             let nodes = self.state.kept.nodes();
             let mut walked = Walk::new(table, self.params.m, (&self.state.kept, &nodes));
-            (walked.since, walked.live) = (since, true);
+            (walked.since, walked.live) = (Some(since), dying);
             place(&mut walked, &self.params, entry, to, false, scratch)
         })?;
         let mut ids = hold(&self.state.link);
         let change = self.state.kept.change();
         let before = *ids;
-        let written = writing(session, || {
+        // As it is now: what a search goes on with is not kept up to date.
+        let nodes = self.state.kept.nodes();
+        writing(session, || {
             *ids = before;
+            change.start();
             for id in &placed.duplicates {
                 let Some(NodeCopy {
                     level,
@@ -1204,7 +1259,7 @@ impl Target<'_> {
                 // None is a node on its way out, and ten is a full one.
                 if (1..ELEMENT_ROWS).contains(&rows.len()) {
                     rows.push(row);
-                    change.forget_rows(*id);
+                    change.rows(*id, &rows);
                     return put(
                         &table.nodes,
                         &node_key(*id),
@@ -1212,50 +1267,66 @@ impl Target<'_> {
                     );
                 }
             }
+            // Read before the node is there: a table no build wrote (one of
+            // [`Storage::start_new_table`]) has no first row until now.
+            let raised = match entry.is_none_or(|e| level > e.level) {
+                true => Some(table.meta()?),
+                false => None,
+            };
             let id = self.new_id(table, &mut ids, level)?;
             put(
                 &table.nodes,
                 &node_key(id),
                 &node_value(level, &[row], vector),
             )?;
+            change.node(id, level, vector);
+            change.rows(id, &[row]);
             for (layer, list) in placed.neighbors.iter().enumerate() {
-                table.put_list(&change, id, layer, list)?;
+                table.put_list(&change, (id, layer), list, layer_m(self.params.m, layer))?;
             }
-            self.write_links(table, &change, &placed.links, (id, vector))?;
-            if entry.is_none_or(|e| level > e.level) {
+            let mut walked = Walk::new(table, self.params.m, (&self.state.kept, &nodes));
+            walked.live = dying;
+            self.write_links(&mut walked, &change, &placed.links, (id, vector))?;
+            if let Some(meta) = raised {
                 let entry = Some(Entry { node: id, level });
-                table.enter(entry)?;
+                table.put_meta(&Meta { entry, ..meta })?;
             }
             Ok(())
-        });
+        })?;
         // An id is not given out again though the write that took it failed:
         // it may have been read.
-        written
+        change.committed();
+        Ok(())
     }
 
     /// Write what `new`'s neighbours take of it. One whose list is no longer
-    /// what was read is asked again.
+    /// what was read is asked again. What is kept is what the table has: only
+    /// the holder of the link lock writes either.
     fn write_links(
         &self,
-        table: &mut Table,
+        walked: &mut Walk,
         change: &Change,
         links: &[secantus_vector::hnsw::Link],
         new: (NodeId, &[u8]),
     ) -> Result<()> {
+        let mut now = Vec::new();
         for l in links {
-            let now = table.list(l.node, l.layer)?;
+            now.clear();
+            walked.neighbors(l.node, l.layer, &mut now)?;
             let list = if now == l.was {
                 l.list
                     .iter()
                     .map(|n| if *n == NodeId::MAX { new.0 } else { *n })
                     .collect()
             } else {
-                match link(table, &self.params, l.node, l.layer, new)? {
+                match link(walked, &self.params, l.node, l.layer, new)? {
                     Some(again) => again.list,
                     None => continue,
                 }
             };
-            table.put_list(change, l.node, l.layer, &list)?;
+            let most = layer_m(self.params.m, l.layer);
+            let at = (l.node, l.layer);
+            walked.table.put_list(change, at, &list, most)?;
         }
         Ok(())
     }
@@ -1630,7 +1701,7 @@ impl Storage {
             };
             let nodes = state.kept.nodes();
             let mut walked = Walk::new(&table, index.m, (&state.kept, &nodes));
-            walked.since = since;
+            walked.since = Some(since);
             let nearest = SCRATCH.with(|s| {
                 let s = &mut s.borrow_mut();
                 search(&mut walked, &params, entry, &query, ef_search, s)
@@ -1650,7 +1721,8 @@ impl Storage {
     }
 
     /// Build the vector index `index` of `(db, coll)` into the empty table
-    /// `ident`, over the rows `session` sees. Nothing else has the table.
+    /// `ident`, over the rows its table holds ([`crate::latest_rows`]).
+    /// Nothing else has the index's table.
     pub(crate) fn build_vector_index(
         &self,
         session: &Session,
@@ -1679,6 +1751,7 @@ impl Storage {
         let params = index.params();
         let mut scan = BuildScan {
             cur: None,
+            latest: None,
             started: false,
             read: 0,
             db,
@@ -1688,10 +1761,13 @@ impl Storage {
             how: how.as_ref(),
             first: Vec::new(),
         };
-        match open_doc_cursor(session, db, coll, None) {
-            Ok(c) => scan.cur = Some(c),
-            Err(e) if e.is_missing_table() => {}
-            Err(e) => return Err(e.into()),
+        match self.latest_rows_on(session, db, coll)? {
+            Some((rows, _)) => scan.latest = Some(rows.into_iter()),
+            None => match open_doc_cursor(session, db, coll, None) {
+                Ok(c) => scan.cur = Some(c),
+                Err(e) if e.is_missing_table() => {}
+                Err(e) => return Err(e.into()),
+            },
         }
         let mut builder = Builder::new(params, memory);
         loop {
@@ -1829,11 +1905,15 @@ impl Storage {
             deleted: HashSet::new(),
             highest: None,
         };
+        // Inserts ask from now on whether a node stands for any row. One
+        // that did not is waited for before the graph is repaired.
+        v.note_dying(&table, true)?;
         hold(&state.entries).watched = Some(HashSet::new());
         let removed = v.remove_rows(&mut table);
         hold(&state.entries).watched = None;
         removed?;
         if v.done.removed == 0 && v.deleted.is_empty() {
+            v.note_dying(&table, false)?;
             return Ok(v.done);
         }
         v.repair(&mut table)?;
@@ -1925,7 +2005,7 @@ impl Storage {
                 _ => {}
             }
             // It is newer than this snapshot once there is a change.
-            if since.is_some() && kept.since() == since {
+            if since.is_multiple_of(2) && kept.since() == since {
                 check.faults.append(&mut stale);
             }
             let cur = open_doc_cursor(&session, db, coll, None)?;
@@ -1990,6 +2070,8 @@ fn build_file(e: std::io::Error) -> StorageError {
 /// transaction.
 struct BuildScan<'a> {
     cur: Option<DocCursor>,
+    /// The rows themselves, where the transaction's snapshot sees others.
+    latest: Option<std::vec::IntoIter<ScannedDoc>>,
     started: bool,
     read: u64,
     db: &'a str,
@@ -2006,6 +2088,30 @@ impl BuildScan<'_> {
         self.how.is_some_and(|h| !(h.go_on)(self.read)) || deadline::check().is_err()
     }
 
+    /// The next row, `None` after the last.
+    fn row(&mut self) -> Result<Option<ScannedDoc>> {
+        if let Some(rows) = &mut self.latest {
+            return Ok(rows.next());
+        }
+        let Some(cur) = &self.cur else {
+            return Ok(None);
+        };
+        let more = if self.started {
+            cur.next()?
+        } else {
+            self.started = true;
+            cur.first()?
+        };
+        if !more {
+            return Ok(None);
+        }
+        let (d, c, row) = cur.get_key_ssq()?;
+        if d != self.db || c != self.coll {
+            return Ok(None);
+        }
+        Ok(Some((row, cur.get_value_u()?)))
+    }
+
     fn next(&mut self) -> Result<Option<Batch>> {
         if self.stopped() {
             return Err(StorageError::MaxTimeExpired);
@@ -2013,36 +2119,24 @@ impl BuildScan<'_> {
         if let Some(b) = self.first.pop() {
             return Ok(Some(b));
         }
-        let Some(cur) = &self.cur else {
+        if self.cur.is_none() && self.latest.is_none() {
             return Ok(None);
-        };
+        }
         let mut batch = Batch {
             width: self.index.width(),
             ..Batch::default()
         };
         while batch.rows.len() < BUILD_BATCH {
-            let more = if self.started {
-                cur.next()?
-            } else {
-                self.started = true;
-                cur.first()?
+            let Some((row, blob)) = self.row()? else {
+                (self.cur, self.latest) = (None, None);
+                break;
             };
-            if !more {
-                self.cur = None;
-                break;
-            }
-            let (d, c, row) = cur.get_key_ssq()?;
-            if d != self.db || c != self.coll {
-                self.cur = None;
-                break;
-            }
             self.read += 1;
             let Some(row) = row.as_long() else {
                 return Err(StorageError::CreateIndexUnsupported(
                     "a vector index on a clustered collection is not supported".into(),
                 ));
             };
-            let blob = cur.get_value_u()?;
             let raw = bson::RawDocument::from_bytes(&blob).map_err(|_| damaged("a row's BSON"))?;
             let Some(vector) = self.index.of_raw(raw) else {
                 continue;
@@ -2228,6 +2322,22 @@ impl Vacuum<'_> {
         })
     }
 
+    /// Write down whether some node may stand for no row ([`Meta::dying`]).
+    /// Called by the one vacuum there is of the index.
+    fn note_dying(&self, table: &Table, dying: bool) -> Result<()> {
+        if reading(self.session, || table.meta())?.dying == dying {
+            return Ok(());
+        }
+        let _link = hold(&self.target.state.link);
+        writing(self.session, || {
+            let meta = Meta {
+                dying,
+                ..table.meta()?
+            };
+            table.put_meta(&meta)
+        })
+    }
+
     /// `RemoveHeapTids`.
     fn remove_rows(&mut self, table: &mut Table) -> Result<()> {
         let entry = reading(self.session, || table.meta())?.entry;
@@ -2295,6 +2405,7 @@ impl Vacuum<'_> {
         let change = state.kept.change();
         let mut removed = 0;
         let left = writing(self.session, || {
+            change.start();
             removed = 0;
             let mut left = Vec::with_capacity(nodes.len());
             for (id, ..) in nodes {
@@ -2322,7 +2433,7 @@ impl Vacuum<'_> {
                 }
                 removed += (before - rows.len()) as u64;
                 if rows.len() < before {
-                    change.forget_rows(*id);
+                    change.rows(*id, &rows);
                     put(
                         &table.nodes,
                         &node_key(*id),
@@ -2333,6 +2444,7 @@ impl Vacuum<'_> {
             }
             Ok(left)
         })?;
+        change.committed();
         self.done.removed += removed;
         for n in left {
             self.count(entry, n);
@@ -2381,23 +2493,35 @@ impl Vacuum<'_> {
             return Ok(());
         };
         let to = (node.node, &vector[..], node.level);
+        let (kept, params) = (&self.target.state.kept, &self.target.params);
+        let since = kept.since();
         let placed = reading(self.session, || {
-            place(table, &self.target.params, entry, to, true, scratch)
+            let nodes = kept.nodes();
+            let mut walked = Walk::new(table, params.m, (kept, &nodes));
+            (walked.since, walked.live) = (Some(since), true);
+            place(&mut walked, params, entry, to, true, scratch)
         })?;
         let _link = hold(&self.target.state.link);
-        let change = self.target.state.kept.change();
+        let change = kept.change();
+        let nodes = kept.nodes();
         writing(self.session, || {
+            change.start();
             for (layer, list) in placed.neighbors.iter().enumerate() {
-                table.put_list(&change, node.node, layer, list)?;
+                table.put_list(&change, (node.node, layer), list, layer_m(params.m, layer))?;
             }
+            let mut walked = Walk::new(table, params.m, (kept, &nodes));
+            walked.live = true;
+            let new = (node.node, &vector[..]);
             self.target
-                .write_links(table, &change, &placed.links, (node.node, &vector))?;
+                .write_links(&mut walked, &change, &placed.links, new)?;
             if enter {
                 let entry = Some(node);
                 table.enter(entry)?;
             }
             Ok(())
-        })
+        })?;
+        change.committed();
+        Ok(())
     }
 
     fn entry(&self, table: &Table) -> Result<Option<Entry>> {
@@ -2494,6 +2618,7 @@ impl Vacuum<'_> {
             let mut link = hold(&self.target.state.link);
             let change = self.target.state.kept.change();
             writing(self.session, || {
+                change.start();
                 // The highest may go, and their ids must not come back.
                 if link.is_none() {
                     *link = Some(table.next_ids()?);
@@ -2513,17 +2638,16 @@ impl Vacuum<'_> {
             })?;
             self.done.nodes_removed += ids.len() as u64;
         }
-        if !gone.is_empty() {
-            self.target.state.kept.forget();
-        }
+        self.target.state.kept.removed(gone.len());
         let link = hold(&self.target.state.link);
         writing(self.session, || {
             let meta = Meta {
                 nodes: self.done.nodes,
                 next: link.map_or_else(|| table.next_ids(), Ok)?,
+                dying: false,
                 ..table.meta()?
             };
-            put(&table.nodes, &[META], &meta.bytes())
+            table.put_meta(&meta)
         })
     }
 }

@@ -314,6 +314,15 @@ impl Storage {
         if !latest_rows::index_within_snapshot(db, coll, name) {
             return Ok(0);
         }
+        // Its table holds a graph, and not an entry for each document.
+        let vector = |ix: &Document| {
+            ix.get_str("name") == Ok(name) && ix.contains_key(vector_index::VECTOR_OPT)
+        };
+        if self.list_indexes_shared(db, coll)?.iter().any(vector) {
+            return Err(StorageError::Internal(format!(
+                "the vector index {name:?} is dropped and built again, not corrected"
+            )));
+        }
         let _planner = PlannerScope::new();
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let ns_lock = self.coll_lock(db, coll);
@@ -694,7 +703,11 @@ mod correct_index_tests {
                 held.push((cur.get_key_u().unwrap(), cur.get_value_u().unwrap()));
             }
             assert_eq!(held.len(), 3);
+            // The `_id` index of a store of timestamped tables takes a write
+            // with no timestamp only from a transaction that says so.
+            begin_untimestamped(&session, st.timestamped).unwrap();
             f(&st, &session, &cur, held);
+            commit_untimestamped(&session).unwrap();
         }
         st
     }

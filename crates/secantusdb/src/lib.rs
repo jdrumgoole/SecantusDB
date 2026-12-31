@@ -282,6 +282,7 @@ pub struct Builder {
     journal_every_write: bool,
     files: Option<Files>,
     preallocate_log: bool,
+    spill_at_start: bool,
     #[cfg(unix)]
     unix_listener: Option<Arc<std::os::unix::net::UnixListener>>,
 }
@@ -304,6 +305,7 @@ impl Default for Builder {
             journal_every_write: false,
             files: None,
             preallocate_log: true,
+            spill_at_start: true,
             #[cfg(unix)]
             unix_listener: None,
         }
@@ -422,6 +424,15 @@ impl Builder {
         self
     }
 
+    /// Whether to open, as the server starts, the second storage engine that
+    /// large aggregations spill to, as mongod does. Default on. Off, the
+    /// first of them opens it, or the first `serverStatus`: a server that is
+    /// started often and seldom spills starts sooner and takes less memory.
+    pub fn spill_at_start(mut self, on: bool) -> Self {
+        self.spill_at_start = on;
+        self
+    }
+
     /// Serve the connections that reach `listener`, a Unix socket the caller
     /// has bound, instead of a TCP port. Nothing is bound at the host and
     /// port, which are then only what [`Server::address`] and `hello` answer
@@ -525,6 +536,7 @@ impl Builder {
             )],
             #[cfg(unix)]
             unix_listener: self.unix_listener.clone(),
+            spill_at_start: self.spill_at_start,
             ..ServerConfig::default()
         };
         let addr = format!("{}:{}", self.host, self.port);

@@ -168,6 +168,20 @@ impl Awake {
     }
 }
 
+/// No 2 MB pages in this process or its copies. The allocator asks for them,
+/// and one is cleared, and stays, when its first byte is written: WiredTiger's
+/// log buffers alone, of which a commit writes some hundred bytes each, were
+/// 32 MB of every database awake.
+fn small_pages() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: changes a setting of this process; the unused arguments are 0,
+    // as it asks.
+    if unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) } != 0 {
+        let e = std::io::Error::last_os_error();
+        eprintln!("this worker takes more memory than it could: PR_SET_THP_DISABLE: {e}");
+    }
+}
+
 /// Serve the gateway until it says to sleep or goes away.
 ///
 /// `prepare` does what a server does once a process, and must leave no thread
@@ -198,6 +212,7 @@ pub fn run(
         }
     }
     allocator::give_back_soon();
+    small_pages();
     // Everything still works without it, only not as fast.
     //
     // On a thread that ends: what it leaves in its thread-locals, a random
