@@ -2205,6 +2205,9 @@ jobs:
           # An expression over an aggregate computes in the aggregate's
           # type, with PostgreSQL 15.20's answers recorded. Binary only.
           files="$files tests/test_rust_pg_aggregate_expressions.py"
+          # Timestamps, defaults and intervals stored by every write, with
+          # PostgreSQL 15's answers recorded. Binary only.
+          files="$files tests/test_rust_pg_stored_timestamps.py"
           else
           files=""
           # The DIFFERENTIAL suite, whole: 836 cases against the PostgreSQL 14

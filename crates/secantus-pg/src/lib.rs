@@ -2499,7 +2499,11 @@ impl PlHost<'_> {
             .lock_nested_statement(sql)
             .map_err(|e| pl_error(&e))?;
         let run = |stmt: &Statement| self.h.subquery_rows(stmt);
-        let declared: Vec<Option<String>> = types.iter().map(|t| Some(t.clone())).collect();
+        // An empty name is a parameter with no declared type.
+        let declared: Vec<Option<String>> = types
+            .iter()
+            .map(|t| (!t.is_empty()).then(|| t.clone()))
+            .collect();
         // With the executor's hooks, as a top-level statement plans: a body
         // runs while its CALLER executes, after that statement's hooks are
         // gone, and without them `x := nextval('nosuch')` folded to NULL
@@ -40720,7 +40724,9 @@ impl PgHandler {
                 }
                 self.rewrite_rows(table, |d| {
                     check(&value)?;
-                    d.insert(column.field(), value.clone());
+                    let field = column.field();
+                    let stored = secantus_pgplan::carry_subms(d, &field, value.clone());
+                    d.insert(field, stored);
                     Ok(())
                 })
             }
@@ -65849,7 +65855,8 @@ fn apply_column_defaults(def: &TableDef, rows: &mut [Document]) -> PgWireResult<
         let field = column.field();
         for row in rows.iter_mut() {
             if !row.contains_key(&field) {
-                row.insert(field.clone(), default.clone());
+                let value = secantus_pgplan::carry_subms(row, &field, default.clone());
+                row.insert(field.clone(), value);
             }
         }
     }
@@ -73430,7 +73437,10 @@ impl PgHandler {
             }
             let mut doc = Document::new();
             for (field, value) in state.fields.iter().zip(raw) {
-                doc.insert(field.clone(), value.unwrap_or(Bson::Null));
+                // A timestamp's microseconds go beside it, as an INSERT's do.
+                let value = value.unwrap_or(Bson::Null);
+                let value = secantus_pgplan::carry_subms(&mut doc, field, value);
+                doc.insert(field.clone(), value);
             }
             parsed_rows.push(doc);
             lines.push(line);
