@@ -45,7 +45,8 @@ typedef struct __wt_extension_api WT_EXTENSION_API;
 struct __wt_extension_api {
     int (*err_printf)(WT_EXTENSION_API *, WT_SESSION *, const char *, ...);
     const char *(*strerror)(WT_EXTENSION_API *, WT_SESSION *, int);
-    int (*config_get)(WT_EXTENSION_API *, WT_SESSION *, WT_CONFIG_ARG *, const char *, WT_CONFIG_ITEM *);
+    int (*config_get)(
+      WT_EXTENSION_API *, WT_SESSION *, WT_CONFIG_ARG *, const char *, WT_CONFIG_ITEM *);
     int (*config_parser_open)(
       WT_EXTENSION_API *, WT_SESSION *, const char *, size_t, WT_CONFIG_PARSER **);
     int (*spin_init)(WT_EXTENSION_API *, WT_EXTENSION_SPINLOCK *, const char *);
@@ -57,7 +58,8 @@ typedef struct __wt_compressor WT_COMPRESSOR;
 struct __wt_compressor {
     int (*compress)(
       WT_COMPRESSOR *, WT_SESSION *, uint8_t *, size_t, uint8_t *, size_t, size_t *, int *);
-    int (*decompress)(WT_COMPRESSOR *, WT_SESSION *, uint8_t *, size_t, uint8_t *, size_t, size_t *);
+    int (*decompress)(
+      WT_COMPRESSOR *, WT_SESSION *, uint8_t *, size_t, uint8_t *, size_t, size_t *);
     int (*pre_size)(WT_COMPRESSOR *, WT_SESSION *, uint8_t *, size_t, size_t *);
     int (*terminate)(WT_COMPRESSOR *, WT_SESSION *);
 };
@@ -85,7 +87,8 @@ static void s_lock(WT_EXTENSION_API *a, WT_SESSION *s, WT_EXTENSION_SPINLOCK *l)
 { (void)a; (void)s; pthread_mutex_lock(&l->m); }
 static void s_unlock(WT_EXTENSION_API *a, WT_SESSION *s, WT_EXTENSION_SPINLOCK *l)
 { (void)a; (void)s; pthread_mutex_unlock(&l->m); }
-static int s_get(WT_EXTENSION_API *a, WT_SESSION *s, WT_CONFIG_ARG *c, const char *k, WT_CONFIG_ITEM *v)
+static int s_get(
+  WT_EXTENSION_API *a, WT_SESSION *s, WT_CONFIG_ARG *c, const char *k, WT_CONFIG_ITEM *v)
 { (void)a; (void)s; (void)c; (void)k; (void)v; return (WT_NOTFOUND); }
 static int s_err(WT_EXTENSION_API *a, WT_SESSION *s, const char *f, ...)
 { (void)a; (void)s; fprintf(stderr, "%s\n", f); return (0); }
@@ -101,7 +104,8 @@ static void *work(void *arg)
         size_t n = 200 + rand_r(&seed) % 4800, len = 0, got = 0;
         int failed = 0;
         for (size_t k = 0; k < n; k++) in[k] = (uint8_t)(rand_r(&seed) % 4);
-        if (C->compress(C, NULL, in, n, out, sizeof(out), &len, &failed) != 0 || failed) return ("c");
+        if (C->compress(C, NULL, in, n, out, sizeof(out), &len, &failed) != 0) return ("c");
+        if (failed) return ("larger");
         if (C->decompress(C, NULL, out, len, back, sizeof(back), &got) != 0) return ("d");
         if (got != n || memcmp(in, back, n) != 0) return ("differs");
     }
