@@ -6052,14 +6052,16 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if let Some([batches, docs, staged, millis, refetches]) =
         ctx.storage().ok().and_then(|s| s.batched_deletes())
     {
+        // An int while it fits one.
+        let number = |n: i64| i32::try_from(n).map_or(Bson::Int64(n), Bson::Int32);
         reply.insert(
             "batchedDeletes",
             doc! {
-                "batches": Bson::Int64(batches),
-                "docs": Bson::Int64(docs),
-                "stagedSizeBytes": Bson::Int64(staged),
-                "timeInBatchMillis": Bson::Int64(millis),
-                "refetchesDueToYield": Bson::Int64(refetches),
+                "batches": number(batches),
+                "docs": number(docs),
+                "stagedSizeBytes": number(staged),
+                "timeInBatchMillis": number(millis),
+                "refetchesDueToYield": number(refetches),
             },
         );
     }
