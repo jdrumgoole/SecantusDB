@@ -34555,6 +34555,13 @@ impl PgHandler {
     /// position PostgreSQL would point at when the statement names it.
     fn positioned(mut e: PgWireError, sql: &str) -> PgWireError {
         if let PgWireError::UserError(info) = &mut e {
+            // A cancel, a timeout or a termination points nowhere
+            // (`ProcessInterrupts` gives no `errposition`), and is answered
+            // without another walk of the statement: over 200,000 IN values
+            // that walk held the answer back 0.04 s, and 0.2 s on CI.
+            if matches!(info.code.as_str(), "57014" | "57P01") {
+                return e;
+            }
             // The type an ALTER or a DROP of a TYPE / DOMAIN names, a DROP
             // FUNCTION's argument type (`LookupFuncWithArgs`), and the
             // operator an ALTER OPERATOR names, are looked up without a
@@ -34575,16 +34582,17 @@ impl PgHandler {
             );
             // ... but `ALTER TYPE ... ADD ATTRIBUTE a t` looks `t` up with
             // the statement's text (`ATExecAddColumn`), at the type.
-            let adds_attribute = sql
-                .split_whitespace()
-                .map(str::to_ascii_lowercase)
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|w| w[0] == "add" && w[1] == "attribute");
+            let adds_attribute = || {
+                sql.split_whitespace()
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|w| w[0] == "add" && w[1] == "attribute")
+            };
             if names_type
-                && !adds_attribute
                 && info.code == "42704"
                 && info.message.starts_with("type ")
+                && !adds_attribute()
             {
                 return e;
             }
