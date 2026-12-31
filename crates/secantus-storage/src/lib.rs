@@ -11668,6 +11668,12 @@ impl Storage {
     /// record its creation when the write is what creates it: a change
     /// stream sees a `create` event before the first insert (mongod 8.2.11,
     /// with `showExpandedEvents`).
+    ///
+    /// Every creation goes through here or
+    /// [`Self::create_collection_with_options`]: one that logs no entry
+    /// commits without a timestamp, and a crash that takes the store back to
+    /// before a logged drop of the name would keep it beside the collection
+    /// the drop removed.
     fn create_for_write(&self, session: &Session, db: &str, coll: &str) -> Result<()> {
         if ensure_collection(self, session, db, coll)? && self.enable_oplog {
             self.emit_create_oplog(session, db, coll, &Document::new())?;
@@ -14240,7 +14246,7 @@ impl Storage {
         let ns_lock = self.coll_lock(db, coll);
         let _c = ns_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.catalog_write(|session| {
-            ensure_collection(self, session, db, coll)?;
+            self.create_for_write(session, db, coll)?;
             let mut current = coll_options(session, db, coll)?.unwrap_or_default();
             for (k, v) in opts {
                 current.insert(k.clone(), v.clone());
@@ -14347,7 +14353,7 @@ impl Storage {
         let ns_lock = self.coll_lock(db, coll);
         let _c = ns_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.catalog_write(|session| {
-            ensure_collection(self, session, db, coll)?;
+            self.create_for_write(session, db, coll)?;
             let mut current = coll_options(session, db, coll)?.unwrap_or_default();
             // The options BEFORE the merge below: mongod puts these on the `modify`
             // change event as `stateBeforeChange`, and stores them in the oplog
@@ -14461,7 +14467,9 @@ impl Storage {
         // only if still absent.
         let lock = self.coll_lock(db, coll);
         let _c = lock.lock().unwrap_or_else(|e| e.into_inner());
-        ensure_collection(self, &session, db, coll)?;
+        if !collection_registered(&session, db, coll)? {
+            self.catalog_write(|session| self.create_for_write(session, db, coll))?;
+        }
         collection_uuid(&session, db, coll)
     }
 
@@ -19471,7 +19479,20 @@ impl Storage {
         let mut found = kept_sizes::load(session)?;
         let mut complete = found.is_some();
         if let (Some(sizes), false) = (&mut found, trusted) {
+            let placed: HashSet<(&str, &str)> = placements
+                .iter()
+                .map(|(db, coll, _)| (db.as_str(), coll.as_str()))
+                .collect();
             // An index a crash cut short is not listed, and its table goes.
+            // Its entries were counted as they were loaded, without a
+            // timestamp, so the count also outlives a collection the store
+            // has gone back to before the creation of.
+            sizes.retain(|(db, coll), s| {
+                let only_entries = s.records == 0 && s.data_size == 0 && s.id_index_size == 0;
+                let keep = !only_entries || placed.contains(&(db.as_str(), coll.as_str()));
+                complete &= keep;
+                keep
+            });
             for (db, coll, placement) in placements {
                 if let Some(s) = sizes.get_mut(&(db.clone(), coll.clone())) {
                     let had = s.index_sizes.len();
@@ -19480,10 +19501,6 @@ impl Storage {
                     complete &= s.index_sizes.len() == had;
                 }
             }
-            let placed: HashSet<(&str, &str)> = placements
-                .iter()
-                .map(|(db, coll, _)| (db.as_str(), coll.as_str()))
-                .collect();
             if let Some((db, coll)) = sizes
                 .keys()
                 .find(|(db, coll)| !placed.contains(&(db.as_str(), coll.as_str())))
@@ -20234,7 +20251,7 @@ impl Storage {
         note_planner_write_of(db, coll);
         let geo = parse_geo_2d(key_spec, options);
         let geo_sphere = parse_geo_sphere(key_spec, options);
-        ensure_collection(self, session, db, coll)?;
+        self.create_for_write(session, db, coll)?;
 
         let c = session.open_cursor(IDX_TABLE, None)?;
         c.set_key_sss(db, coll, name);

@@ -595,6 +595,67 @@ fn a_store_killed_while_a_table_is_made_or_dropped_opens() {
     }
 }
 
+/// A crash takes the store back to the last checkpoint's replay position,
+/// and the drops and creations after it go together: a collection an index
+/// build made again is not left beside the one its drop removed, and an
+/// index loaded into a collection that is not there yet counts for nothing.
+#[test]
+fn collections_made_after_the_replay_position_go_with_it() {
+    for mode in MODES {
+        let files = Memory::default();
+        let (st, _home) = open(&files, mode);
+        let key = doc! {"k": 1};
+        let new = |n: i32| bson::to_vec(&doc! {"_id": n, "k": n}).unwrap();
+        for coll in ["again", "options"] {
+            st.insert_one("app", coll, &new(1)).unwrap();
+        }
+        st.checkpoint_now().unwrap();
+        // The entry of an operation that has not ended holds the position.
+        let ending = st.op_scope();
+        st.insert_one("app", "held", &new(1)).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                st.drop_collection("app", "again").unwrap();
+                st.create_index("app", "again", "k_1", &key, &Document::new())
+                    .unwrap();
+                st.drop_collection("app", "options").unwrap();
+                st.set_collection_options("app", "options", &doc! {"a": 1})
+                    .unwrap();
+                st.insert("app", "loaded", (0..50).map(new).collect(), true)
+                    .unwrap();
+                st.create_index("app", "loaded", "k_1", &key, &Document::new())
+                    .unwrap();
+            });
+        });
+        st.checkpoint_now().unwrap();
+        drop(ending);
+        // Everything is in the log now, as far as a member's replay reads it.
+        st.flush_journal().unwrap();
+        let copy = files.copy();
+        let what = format!("{mode:?}");
+        let (copied, _home) = open(&copy, mode);
+        assert_eq!(copied.size_recounts(), 0, "{what} was counted");
+        check(&copied, &what);
+        assert_eq!(
+            copied.list_collections("app").unwrap(),
+            st.list_collections("app").unwrap(),
+            "{what}"
+        );
+        for coll in st.list_collections("app").unwrap() {
+            assert_eq!(
+                copied.collection_uuid("app", &coll).unwrap(),
+                st.collection_uuid("app", &coll).unwrap(),
+                "{what}: {coll}"
+            );
+            assert_eq!(
+                copied.scan_collection("app", &coll).unwrap(),
+                st.scan_collection("app", &coll).unwrap(),
+                "{what}: {coll}"
+            );
+        }
+    }
+}
+
 /// A table dropped while the store runs is gone after a crash too, wherever
 /// the last checkpoint and its replay position fall about the drop.
 #[test]
