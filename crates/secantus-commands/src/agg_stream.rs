@@ -5263,11 +5263,13 @@ impl AggStream {
         let spec_key = format!(
             "{}|{}|{}|{}|{}|{}|{}",
             // The join's own query: `$in` for an array, `$eq` for a value.
-            sub.joins.map_or(String::new(), |(_, foreign)| {
+            // Not beside the rest of the filter, where a value equal to one
+            // of its constants would fold into it and read as another shape.
+            sub.joins.map_or(String::new(), |(local, foreign)| {
+                let joined = crate::aggregate::lookup_filter(doc, local, foreign);
                 format!(
                     "joins:{foreign}:{:x}",
-                    crate::explain::plan_cache::joined_shape(&bound.filter, bound.sort.as_ref())
-                        .unwrap_or(0)
+                    crate::explain::plan_cache::joined_shape(&joined, None).unwrap_or(0)
                 )
             }),
             shape,
