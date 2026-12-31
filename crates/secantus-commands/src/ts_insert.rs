@@ -159,7 +159,11 @@ pub(crate) fn insert(
         rounding_ms: layout.rounding_ms,
         validator,
     };
-    let disk = Store { target, ns };
+    let disk = Store {
+        target,
+        ns,
+        index: Default::default(),
+    };
     let refused = open.buckets.insert(
         &series,
         &settings,
@@ -204,6 +208,8 @@ impl Target<'_> {
 struct Store<'a> {
     target: &'a Target<'a>,
     ns: String,
+    /// The index [`Disk::candidates`] reads by ([`Disk::has_query_index`]).
+    index: std::cell::RefCell<Option<String>>,
 }
 
 impl Store<'_> {
@@ -294,7 +300,7 @@ impl Disk for Store<'_> {
         let indexes = storage
             .list_indexes(db, coll)
             .map_err(crate::util::command_error)?;
-        Ok(indexes.iter().any(|spec| {
+        let found = indexes.iter().find(|spec| {
             let partial = spec.get_document("partialFilterExpression");
             let Ok(key) = spec.get_document("key") else {
                 return false;
@@ -302,7 +308,9 @@ impl Disk for Store<'_> {
             let key = crate::ts_buckets::bucket_key(key, layout);
             partial.map_or(true, |filter| filter.is_empty())
                 && key.keys().take(wanted.len()).eq(wanted.iter())
-        }))
+        });
+        *self.index.borrow_mut() = found.and_then(|s| Some(s.get_str("name").ok()?.to_string()));
+        Ok(found.is_some())
     }
 
     fn candidates(
@@ -311,6 +319,13 @@ impl Disk for Store<'_> {
         after: i64,
         up_to: i64,
     ) -> Result<Vec<Stored>, CommandError> {
+        // mongod reads them by the index, which counts a use of it (8.2.11).
+        if let Some(index) = self.index.borrow().clone() {
+            let Target {
+                storage, db, coll, ..
+            } = self.target;
+            crate::explain::order::note_index_use(*storage, db, coll, vec![index]);
+        }
         let time = &self.target.layout.time;
         let meta = match meta {
             Some(meta) => doc! { "$eq": meta.clone() },

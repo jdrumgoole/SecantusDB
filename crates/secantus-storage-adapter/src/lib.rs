@@ -16,9 +16,11 @@
 //!   hints / unsupported query constructs become a `BadValue` (2) write error,
 //!   and engine/IO faults become `Internal`.
 
+use secantus_commands::catalog_stats::{Features, INDEX_FEATURES};
 use secantus_commands::storage::Pull;
 use secantus_commands::vars::Vars;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bson::{Bson, Document};
@@ -42,6 +44,8 @@ pub struct StorageAdapter {
     /// since when (`None`: since this process began). In memory, as mongod
     /// keeps its own, so a restart starts every count again.
     index_use: Mutex<HashMap<(String, String, String), IndexUse>>,
+    /// Those uses by the kind of index (`serverStatus`'s `indexStats`).
+    feature_use: [AtomicI64; INDEX_FEATURES],
     /// The time-series buckets held in memory: a restart starts it empty.
     open_buckets: secantus_commands::OpenBuckets,
     /// The spill engine, opened by the first stage that spills (RM-325).
@@ -114,6 +118,8 @@ enum Stored {
 struct IndexUse {
     ops: i64,
     since: Option<bson::DateTime>,
+    /// The kinds the index is of, read at its first use.
+    features: Option<Features>,
 }
 
 /// `path` as the file system resolves it, whether or not it exists yet:
@@ -219,6 +225,7 @@ impl StorageAdapter {
         StorageAdapter {
             inner,
             index_use: Mutex::new(HashMap::new()),
+            feature_use: Default::default(),
             open_buckets: secantus_commands::OpenBuckets::new(),
             spill,
         }
@@ -237,6 +244,7 @@ impl StorageAdapter {
             IndexUse {
                 ops: 0,
                 since: Some(bson::DateTime::now()),
+                features: None,
             },
         );
     }
@@ -271,6 +279,15 @@ impl StorageAdapter {
             }
         }
         Some(Stored::Collection(coll.to_string()))
+    }
+
+    /// Count a use of an index of these kinds.
+    fn features_used(&self, features: Features) {
+        for (at, uses) in self.feature_use.iter().enumerate() {
+            if features >> at & 1 == 1 {
+                uses.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Forget the counts of the indexes `gone` picks out.
@@ -1444,6 +1461,7 @@ impl CmdStorage for StorageAdapter {
                         .or_insert(IndexUse {
                             ops: 0,
                             since: Some(bson::DateTime::now()),
+                            features: None,
                         });
                 }
             }
@@ -1538,6 +1556,8 @@ impl CmdStorage for StorageAdapter {
             .map_err(map_err)?;
         if changed {
             change.committed();
+            // Its count starts again, as on mongod.
+            self.index_created(db, coll, name);
         }
         Ok(changed)
     }
@@ -2105,15 +2125,47 @@ impl CmdStorage for StorageAdapter {
         if names.is_empty() {
             return;
         }
-        let mut uses = self.index_use_map();
-        for name in names {
-            uses.entry((db.to_string(), coll.to_string(), name.clone()))
-                .or_insert(IndexUse {
-                    ops: 0,
-                    since: None,
-                })
-                .ops += 1;
+        let mut unknown = Vec::new();
+        {
+            let mut uses = self.index_use_map();
+            for name in names {
+                let entry = uses
+                    .entry((db.to_string(), coll.to_string(), name.clone()))
+                    .or_insert(IndexUse {
+                        ops: 0,
+                        since: None,
+                        features: None,
+                    });
+                entry.ops += 1;
+                match entry.features {
+                    Some(features) => self.features_used(features),
+                    None => unknown.push(name),
+                }
+            }
         }
+        if unknown.is_empty() {
+            return;
+        }
+        // An index dropped since the plan read it is of no kind.
+        for name in unknown {
+            let found = secantus_commands::catalog_stats::features_of(self, db, coll, name);
+            let Some(features) = found else {
+                continue;
+            };
+            self.features_used(features);
+            let key = (db.to_string(), coll.to_string(), name.clone());
+            if let Some(entry) = self.index_use_map().get_mut(&key) {
+                entry.features = Some(features);
+            }
+        }
+    }
+
+    fn catalog_generation(&self) -> Option<u64> {
+        secantus_storage::planner_generation()
+    }
+
+    fn index_feature_uses(&self) -> [i64; INDEX_FEATURES] {
+        std::array::from_fn(|at| self.feature_use[at].load(Ordering::Relaxed))
     }
 
     fn index_use(&self, db: &str, coll: &str, name: &str) -> Option<(i64, Option<bson::DateTime>)> {
