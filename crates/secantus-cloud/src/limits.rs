@@ -301,11 +301,16 @@ fn maker(group: &str) -> Option<(u32, u64)> {
     Some((pid.parse().ok()?, n.parse().ok()?))
 }
 
-/// Whether `pid` is a gateway that runs beside this one. A group it has just
-/// made is as empty as one that was left.
+/// The gateway's program, as the kernel names a process that runs it.
+const GATEWAY: &[u8] = b"secantusd-cloud\n";
+
+/// Whether `pid` is a gateway that runs beside this one, by its program's
+/// name: the one it ships with, or this one's if that is another (a test, a
+/// copy under its own name). A group it has just made is as empty as one that
+/// was left.
 fn another_gateway(pid: u32) -> bool {
     let program = |pid: u32| fs::read(format!("/proc/{pid}/comm")).ok();
-    program(pid).is_some_and(|p| Some(p) == program(std::process::id()))
+    program(pid).is_some_and(|p| p == GATEWAY || Some(p) == program(std::process::id()))
 }
 
 impl Entry {
@@ -425,6 +430,29 @@ mod tests {
         other.wait().unwrap();
         drop(Limits::new(128 << 20, None));
         assert!(dirs.iter().all(|d| !d.exists()));
+    }
+
+    /// A program of another name that makes groups, as this test does, leaves
+    /// those of a gateway that is running.
+    #[test]
+    fn a_running_gateway_is_one_under_any_name_of_this_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = dir.path().join("secantusd-cloud");
+        fs::copy("/bin/sleep", &gateway).unwrap();
+        let mut running = std::process::Command::new(&gateway)
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let seen = (another_gateway(running.id()), another_gateway(other.id()));
+        for child in [&mut running, &mut other] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(seen, (true, false));
     }
 
     /// A gateway that has the process id of one before it takes over that
