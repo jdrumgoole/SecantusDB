@@ -13,7 +13,9 @@ Only the patches a Python-free static build needs are applied:
 - ``patch_wt_dsync_group.py`` -- group commit for ``method=dsync``;
 - ``patch_wt_fsync_group.py`` -- under ``method=fsync`` one sync is credited
   with every commit already written. These two change behaviour rather than
-  the build.
+  the build;
+- ``patch_wt_config_scan.py`` -- a configuration string is read once, not once
+  a setting, each time a table is opened: speed, and nothing else.
 
 WiredTiger 12.0 (mongod 8.2's) keeps the session statistic ``txn_updates``
 itself, so the patch that added it to 11.2 is gone (RM-611).
@@ -78,6 +80,8 @@ PATCHES = (
     ("patch_wt_dsync_group.py", "src/log/log.c"),
     ("patch_wt_dsync_group.py", "src/log/log_slot.c"),
     ("patch_wt_fsync_group.py", "src/log/log.c"),
+    ("patch_wt_config_scan.py", "src/config/config.c"),
+    ("patch_wt_config_scan.py", "src/config/config_collapse.c"),
 )
 
 

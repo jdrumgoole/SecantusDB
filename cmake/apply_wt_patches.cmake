@@ -59,6 +59,10 @@ set(_patches
     # The second behavioural patch: under method=fsync one sync is credited
     # with every commit already written, not only the syncing thread's own.
     "patch_wt_fsync_group.py|${WT_SOURCE_DIR}/src/log/log.c"
+    # Speed only: a configuration string is read once, not once a setting,
+    # each time a table is opened. One script, two files.
+    "patch_wt_config_scan.py|${WT_SOURCE_DIR}/src/config/config.c"
+    "patch_wt_config_scan.py|${WT_SOURCE_DIR}/src/config/config_collapse.c"
 )
 
 foreach(_entry IN LISTS _patches)
