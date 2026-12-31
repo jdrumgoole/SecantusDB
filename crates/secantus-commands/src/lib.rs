@@ -1185,6 +1185,10 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     if let Some(stats) = &stats {
         let pending = ctx.pending_batch.as_ref().map_or(0, |b| b.batch.len());
         stats.status.record(doc, &reply, pending, started.elapsed());
+        // A transaction's statement is counted with its transaction.
+        if !matches!(doc.get("autocommit"), Some(Bson::Boolean(false))) {
+            rwconcern::count_read(doc, &reply, ctx, None);
+        }
         status_authentication(&stats.status, name, doc, &reply, ctx, started);
     }
     // A user or role may have changed: every connection's effective

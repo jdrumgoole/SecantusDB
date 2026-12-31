@@ -546,6 +546,7 @@ fn run_checked(
     let reply = statement(name, handler, doc, ctx, env, &registry, &txn);
     let mut t = txn.lock().unwrap_or_else(|e| e.into_inner());
     t.active_micros += began.elapsed().as_micros() as i64;
+    crate::rwconcern::count_read(doc, &reply, ctx, Some(t.read_concern.as_ref()));
     reply
 }
 

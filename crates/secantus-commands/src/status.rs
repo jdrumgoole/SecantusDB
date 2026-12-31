@@ -128,7 +128,26 @@ pub struct StatusCounters {
     /// Per mechanism: authentications received, and succeeded.
     auth: [[AtomicI64; 2]; 3],
     auth_micros: AtomicI64,
+    /// The reads outside a transaction, and those in one, by read concern.
+    read_concerns: [ReadConcerns; 2],
 }
+
+/// One half of `readConcernCounters`: reads by the read concern they named,
+/// and the ones that named none by the default they took.
+#[derive(Default)]
+struct ReadConcerns {
+    none: AtomicI64,
+    /// The stored default (`CWRC`): local, available, majority.
+    stored: [AtomicI64; 3],
+    /// mongod's own: local.
+    implicit: AtomicI64,
+    /// local, available, majority, linearizable.
+    named: [AtomicI64; 4],
+    /// With an `atClusterTime`, and without.
+    snapshot: [AtomicI64; 2],
+}
+
+const READ_LEVELS: [&str; 4] = ["local", "available", "majority", "linearizable"];
 
 impl std::fmt::Debug for StatusCounters {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -152,6 +171,7 @@ impl Default for StatusCounters {
             sasl_supported_mechs: AtomicI64::new(0),
             auth: Default::default(),
             auth_micros: AtomicI64::new(0),
+            read_concerns: Default::default(),
         }
     }
 }
@@ -565,6 +585,72 @@ impl StatusCounters {
         keys.into_iter()
             .filter_map(|k| out.remove(&k).map(|v| (k, v)))
             .collect()
+    }
+
+    /// Count a read by its read concern: `given` is the one it, or its
+    /// transaction, named, and `default` the level stored for one that names
+    /// none (measured 8.2.11, 2026-12-31).
+    pub fn read_concern(&self, in_txn: bool, given: Option<&Document>, default: Option<&str>) {
+        let counts = &self.read_concerns[usize::from(in_txn)];
+        let at = |level: &str| READ_LEVELS.iter().position(|l| *l == level);
+        let level = given.and_then(|rc| rc.get_str("level").ok());
+        let slot = match (level, default) {
+            (Some("snapshot"), _) => {
+                let timed = given.is_some_and(|rc| rc.contains_key("atClusterTime"));
+                Some(&counts.snapshot[usize::from(!timed)])
+            }
+            (Some(level), _) => at(level).map(|i| &counts.named[i]),
+            (None, default) => {
+                counts.none.fetch_add(1, Relaxed);
+                match default {
+                    None => Some(&counts.implicit),
+                    Some(level) => at(level).and_then(|i| counts.stored.get(i)),
+                }
+            }
+        };
+        if let Some(slot) = slot {
+            slot.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// `readConcernCounters`.
+    pub fn read_concern_counters(&self) -> Document {
+        let n = |v: &AtomicI64| Bson::Int64(v.load(Relaxed));
+        let [reads, txns] = &self.read_concerns;
+        let snapshot = |c: &ReadConcerns| {
+            doc! {
+                "withClusterTime": n(&c.snapshot[0]),
+                "withoutClusterTime": n(&c.snapshot[1]),
+            }
+        };
+        doc! {
+            "nonTransactionOps": {
+                "none": n(&reads.none),
+                "noneInfo": {
+                    "CWRC": {
+                        "local": n(&reads.stored[0]),
+                        "available": n(&reads.stored[1]),
+                        "majority": n(&reads.stored[2]),
+                    },
+                    "implicitDefault": { "local": n(&reads.implicit), "available": 0_i64 },
+                },
+                "local": n(&reads.named[0]),
+                "available": n(&reads.named[1]),
+                "majority": n(&reads.named[2]),
+                "snapshot": snapshot(reads),
+                "linearizable": n(&reads.named[3]),
+            },
+            "transactionOps": {
+                "none": n(&txns.none),
+                "noneInfo": {
+                    "CWRC": { "local": n(&txns.stored[0]), "majority": n(&txns.stored[2]) },
+                    "implicitDefault": { "local": n(&txns.implicit) },
+                },
+                "local": n(&txns.named[0]),
+                "majority": n(&txns.named[2]),
+                "snapshot": snapshot(txns),
+            },
+        }
     }
 
     /// `transactions.retriedCommandsCount` / `retriedStatementsCount`.

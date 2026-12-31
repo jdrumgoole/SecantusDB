@@ -18,7 +18,8 @@
 
 use crate::util::ReplyOk;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bson::{doc, Bson, Document};
@@ -31,8 +32,6 @@ use crate::{
 
 /// Idle TTL for ordinary cursors — MongoDB's 10-minute default.
 pub const DEFAULT_IDLE_TTL_SECONDS: f64 = 600.0;
-/// Idle TTL for tailable / change-stream cursors (legitimately idle longer).
-pub const TAILABLE_IDLE_TTL_SECONDS: f64 = 1800.0;
 
 /// A cursor-registry failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +216,64 @@ struct Entry {
     on_close: Option<OnClose>,
     /// What `$currentOp` lists of it (RM-216).
     listing: CursorListing,
+    /// Its part in `metrics.cursor`, from when a reply first named it: a
+    /// cursor no client was given is not one of those counted.
+    opened: Option<Opened>,
+}
+
+/// `serverStatus`'s `metrics.cursor`, the counts that only grow (measured
+/// mongod 8.2.11, 2026-12-31).
+#[derive(Default)]
+struct CursorMetrics {
+    opened: AtomicI64,
+    timed_out: AtomicI64,
+    more_than_one_batch: AtomicI64,
+    /// How long the closed cursors were open, by [`LIFESPANS`].
+    lifespan: [AtomicI64; 7],
+}
+
+/// The bounds of `metrics.cursor.lifespan`, in seconds.
+const LIFESPANS: [(f64, &str); 7] = [
+    (1.0, "lessThan1Second"),
+    (5.0, "lessThan5Seconds"),
+    (15.0, "lessThan15Seconds"),
+    (30.0, "lessThan30Seconds"),
+    (60.0, "lessThan1Minute"),
+    (600.0, "lessThan10Minutes"),
+    (f64::INFINITY, "greaterThanOrEqual10Minutes"),
+];
+
+/// An open cursor's count, made when it closes, however it closes. One that
+/// timed out is counted as that and has no lifespan.
+struct Opened {
+    metrics: Arc<CursorMetrics>,
+    at: Instant,
+    read_on: bool,
+    timed_out: bool,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        if self.read_on {
+            self.metrics.more_than_one_batch.fetch_add(1, Relaxed);
+        }
+        if self.timed_out {
+            self.metrics.timed_out.fetch_add(1, Relaxed);
+            return;
+        }
+        let open = self.at.elapsed().as_secs_f64();
+        let slot = LIFESPANS.iter().position(|(bound, _)| open < *bound);
+        self.metrics.lifespan[slot.unwrap_or(LIFESPANS.len() - 1)].fetch_add(1, Relaxed);
+    }
+}
+
+impl Entry {
+    /// A `getMore` read the cursor.
+    fn read_on(&mut self) {
+        if let Some(opened) = &mut self.opened {
+            opened.read_on = true;
+        }
+    }
 }
 
 /// What an idle cursor's `$currentOp` row reports (RM-216): mongod's
@@ -737,8 +794,8 @@ pub struct CursorRegistry {
     /// The idle timeout, as `f64` bits: `cursorTimeoutMillis` changes it
     /// while the server runs.
     idle_ttl_seconds: std::sync::atomic::AtomicU64,
-    tailable_idle_ttl_seconds: f64,
     clock: Box<dyn Fn() -> f64 + Send + Sync>,
+    metrics: Arc<CursorMetrics>,
 }
 
 impl Default for CursorRegistry {
@@ -754,24 +811,19 @@ impl CursorRegistry {
         Self::with_clock(
             Box::new(move || base.elapsed().as_secs_f64()),
             DEFAULT_IDLE_TTL_SECONDS,
-            TAILABLE_IDLE_TTL_SECONDS,
         )
     }
 
     /// A registry with an injected clock (for deterministic TTL tests).
-    pub fn with_clock(
-        clock: Box<dyn Fn() -> f64 + Send + Sync>,
-        idle_ttl_seconds: f64,
-        tailable_idle_ttl_seconds: f64,
-    ) -> Self {
+    pub fn with_clock(clock: Box<dyn Fn() -> f64 + Send + Sync>, idle_ttl_seconds: f64) -> Self {
         CursorRegistry {
             inner: Mutex::new(Inner {
                 cursors: HashMap::new(),
                 last_prune: f64::NEG_INFINITY,
             }),
             idle_ttl_seconds: std::sync::atomic::AtomicU64::new(idle_ttl_seconds.to_bits()),
-            tailable_idle_ttl_seconds,
             clock,
+            metrics: Arc::default(),
         }
     }
 
@@ -825,6 +877,7 @@ impl CursorRegistry {
                 counts: CursorCounts::default(),
                 on_close: None,
                 listing: CursorListing::new(),
+                opened: None,
             },
         );
         Ok(id)
@@ -875,6 +928,7 @@ impl CursorRegistry {
                 counts: CursorCounts::default(),
                 on_close: None,
                 listing: CursorListing::new(),
+                opened: None,
             },
         );
         Ok(id)
@@ -978,7 +1032,7 @@ impl CursorRegistry {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = (self.clock)();
         if exhausted {
-            inner.cursors.remove(&cursor_id);
+            self.finish(&mut inner, cursor_id);
             return;
         }
         if let Some(e) = inner.cursors.get_mut(&cursor_id) {
@@ -1014,7 +1068,23 @@ impl CursorRegistry {
             listing.last_access = bson::DateTime::now();
             listing.docs_returned += docs;
             listing.batches_returned += 1;
+            if listing.batches_returned > 1 {
+                e.read_on();
+            }
+            let listing = &mut e.listing;
             if let Some((origin, lsid)) = opened {
+                if e.opened.is_none() {
+                    self.metrics.opened.fetch_add(1, Relaxed);
+                    e.opened = Some(Opened {
+                        metrics: self.metrics.clone(),
+                        at: Instant::now(),
+                        read_on: false,
+                        timed_out: false,
+                    });
+                    e.no_cursor_timeout |= origin
+                        .get("noCursorTimeout")
+                        .is_some_and(crate::util::true_value);
+                }
                 if listing.origin.is_none() {
                     listing.origin = Some(origin);
                     listing.lsid = lsid;
@@ -1050,6 +1120,8 @@ impl CursorRegistry {
         e.write_concern = old.write_concern;
         // The client's cursor, opened by its command, reads on.
         e.listing = old.listing.clone();
+        e.opened = old.opened.take();
+        e.no_cursor_timeout = old.no_cursor_timeout;
         // The client's cursor reads on: what closing it runs is not run yet.
         e.on_close = old.on_close.take().or(e.on_close.take());
         inner.cursors.insert(into, e);
@@ -1127,7 +1199,7 @@ impl CursorRegistry {
             return Ok((batch, false));
         }
         if exhausted {
-            inner.cursors.remove(&cursor_id);
+            self.finish(&mut inner, cursor_id);
         }
         Ok((batch, exhausted))
     }
@@ -1194,9 +1266,16 @@ impl CursorRegistry {
         };
         let closed = (e.invalidated || fatal.is_some()) && e.remaining.is_empty();
         if closed {
-            inner.cursors.remove(&cursor_id);
+            self.finish(&mut inner, cursor_id);
         }
         Ok((batch, position, closed, fatal))
+    }
+
+    /// Close a cursor whose `getMore` read the last of it.
+    fn finish(&self, inner: &mut Inner, cursor_id: i64) {
+        if let Some(mut e) = inner.cursors.remove(&cursor_id) {
+            e.read_on();
+        }
     }
 
     /// Kill the given cursors, returning `(killed, not_found)`.
@@ -1426,6 +1505,46 @@ impl CursorRegistry {
         self.len() == 0
     }
 
+    /// `serverStatus`'s `metrics.cursor`. `open.total` is live so drivers can
+    /// track cursor lifecycle (mongo-php-driver `cursor-destruct-001`).
+    pub fn server_status(&self) -> Document {
+        let (mut no_timeout, mut pinned, mut total) = (0_i64, 0_i64, 0_i64);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.prune_locked(&mut inner);
+            for e in inner.cursors.values() {
+                total += 1;
+                no_timeout += i64::from(e.no_cursor_timeout);
+                pinned += i64::from(e.stream_busy);
+            }
+        }
+        let m = &self.metrics;
+        let mut lifespan: Vec<(&str, i64)> = LIFESPANS
+            .iter()
+            .zip(&m.lifespan)
+            .map(|((_, name), n)| (*name, n.load(Relaxed)))
+            .collect();
+        lifespan.sort_unstable();
+        // The three a mongos counts are zero on a mongod.
+        doc! {
+            "moreThanOneBatch": m.more_than_one_batch.load(Relaxed),
+            "timedOut": m.timed_out.load(Relaxed),
+            "totalOpened": m.opened.load(Relaxed),
+            "lifespan": lifespan
+                .into_iter()
+                .map(|(name, n)| (name.to_string(), Bson::Int64(n)))
+                .collect::<Document>(),
+            "open": {
+                "multiTarget": 0_i64,
+                "noTimeout": no_timeout,
+                "pinned": pinned,
+                "queuedData": 0_i64,
+                "singleTarget": 0_i64,
+                "total": total,
+            },
+        }
+    }
+
     /// One live cursor as [`CursorRegistry::snapshot`] describes it.
     pub fn snapshot_of(&self, cursor_id: i64) -> Option<CursorSnapshot> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1508,16 +1627,17 @@ impl CursorRegistry {
             return;
         }
         let idle = self.idle_ttl_seconds();
-        let tailable_idle = self.tailable_idle_ttl_seconds;
         inner.cursors.retain(|_cid, e| {
-            if e.no_cursor_timeout {
+            // A session's cursor lives as long as its session: the logical
+            // session cache closes it when that ends or expires.
+            if e.no_cursor_timeout || e.owner.is_some() || idle <= 0.0 {
                 return true;
             }
-            let ttl = if e.tailable { tailable_idle } else { idle };
-            if ttl <= 0.0 {
-                return true;
+            let keep = e.last_access >= now - idle;
+            if let Some(opened) = e.opened.as_mut().filter(|_| !keep) {
+                opened.timed_out = true;
             }
-            e.last_access >= now - ttl
+            keep
         });
         inner.last_prune = now;
     }
@@ -2521,7 +2641,7 @@ mod tests {
     #[test]
     fn idle_cursors_pruned_after_ttl() {
         let (clock, f) = manual_clock();
-        let reg = CursorRegistry::with_clock(f, 100.0, 200.0);
+        let reg = CursorRegistry::with_clock(f, 100.0);
         let id = reg.register("t.c", vec![enc(&doc! {"_id": 1})]).unwrap();
         // Advance past the TTL; the next operation prunes it.
         *clock.lock().unwrap_or_else(|e| e.into_inner()) = 1000.0;

@@ -37,6 +37,72 @@ pub(crate) fn process_started() -> DateTime {
     *STARTED.get_or_init(DateTime::now)
 }
 
+/// The counter moves when the TOPOLOGY moves, which for a single-node
+/// surrogate means a `replSetStepDown`. A driver ignores a "not primary"
+/// error whose topologyVersion is not NEWER than the one it already has,
+/// so a counter frozen at 0 would make the step-down error look stale.
+fn topology_version(counter: i64) -> Document {
+    doc! {
+        "processId": hello_process_id(),
+        "counter": Bson::Int64(counter),
+    }
+}
+
+/// What a replica-set member says of itself and its set, in `hello` and in
+/// `serverStatus`'s `repl`; `None` on a standalone. `primary_flag` is the
+/// name the caller gives the flag that says it is the primary.
+pub(crate) fn member_fields(ctx: &CommandContext, primary_flag: &str) -> Option<Document> {
+    let set_name = ctx.replica_set_name.as_ref()?;
+    let (host, port) = ctx.server_address.as_ref()?;
+    let stepped_down = ctx.step_down.as_ref().is_some_and(|s| s.is_stepped_down());
+    let topology = topology_version(ctx.step_down.as_ref().map_or(0, |s| s.topology_counter()));
+    let mut response = Document::new();
+    let addr = format!("{host}:{port}");
+    // `lastWrite.opTime.ts` mirrors `commands.py`'s
+    // `ctx.storage.current_cluster_time()` — mint the next monotonic cluster
+    // time (strictly greater than the last write) so `startAtOperationTime`
+    // resumes land just past it. Fall back to the supplied `ctx.cluster_time`
+    // when no storage backend is wired (handshake-only fakes).
+    let stamp = match ctx.storage.as_ref() {
+        Some(s) => s.current_cluster_time(),
+        None => ctx.cluster_time,
+    };
+    let ts = Bson::Timestamp(stamp);
+    // mongod reports the write dates to the second: they are the
+    // timestamp's own seconds.
+    let written = DateTime::from_millis(i64::from(stamp.time) * 1000);
+    let term = ctx.storage.as_ref().map_or(1, |s| s.current_term());
+    let election = election_id(term);
+    response.insert("topologyVersion", topology);
+    response.insert("hosts", vec![Bson::String(addr.clone())]);
+    response.insert("setName", set_name.clone());
+    response.insert("setVersion", 1_i32);
+    response.insert(primary_flag, !stepped_down);
+    // Measured on a single-node replica set (mongod 8.2.11, 2026-09-29):
+    // while a node is stepped down it reports `secondary: true` and DROPS
+    // both `primary` and `electionId` -- there is no known primary and no
+    // election it won. Reporting a primary that is not writable is the
+    // combination SDAM cannot make sense of.
+    response.insert("secondary", stepped_down);
+    if !stepped_down {
+        response.insert("primary", addr.clone());
+    }
+    response.insert("me", addr);
+    if !stepped_down {
+        response.insert("electionId", election);
+    }
+    response.insert(
+        "lastWrite",
+        doc! {
+            "opTime": {"ts": ts.clone(), "t": term},
+            "lastWriteDate": written,
+            "majorityOpTime": {"ts": ts, "t": term},
+            "majorityWriteDate": written,
+        },
+    );
+    Some(response)
+}
+
 /// `hello` / `isMaster` / `ismaster`. Advertises a single-node `secantus`
 /// replica-set primary when a set name is configured (so pymongo's topology
 /// machinery accepts change streams), else a plain standalone primary.
@@ -126,14 +192,6 @@ pub fn hello(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     } else {
         "isWritablePrimary"
     };
-    // The counter moves when the TOPOLOGY moves, which for a single-node
-    // surrogate means a `replSetStepDown`. A driver ignores a "not primary"
-    // error whose topologyVersion is not NEWER than the one it already has,
-    // so a counter frozen at 0 would make the step-down error look stale.
-    let topology = doc! {
-        "processId": hello_process_id(),
-        "counter": Bson::Int64(topology_counter),
-    };
 
     let mut response = Document::new();
     // mongod answers `compression` before anything else, `helloOk` included.
@@ -156,55 +214,11 @@ pub fn hello(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         response.insert("helloOk", true);
     }
 
-    if let (Some(set_name), Some((host, port))) =
-        (ctx.replica_set_name.as_ref(), ctx.server_address.as_ref())
-    {
-        let addr = format!("{host}:{port}");
-        // `lastWrite.opTime.ts` mirrors `commands.py`'s
-        // `ctx.storage.current_cluster_time()` — mint the next monotonic cluster
-        // time (strictly greater than the last write) so `startAtOperationTime`
-        // resumes land just past it. Fall back to the supplied `ctx.cluster_time`
-        // when no storage backend is wired (handshake-only fakes).
-        let stamp = match ctx.storage.as_ref() {
-            Some(s) => s.current_cluster_time(),
-            None => ctx.cluster_time,
-        };
-        let ts = Bson::Timestamp(stamp);
-        // mongod reports the write dates to the second: they are the
-        // timestamp's own seconds.
-        let written = DateTime::from_millis(i64::from(stamp.time) * 1000);
-        let term = ctx.storage.as_ref().map_or(1, |s| s.current_term());
-        let election = election_id(term);
-        response.insert("topologyVersion", topology);
-        response.insert("hosts", vec![Bson::String(addr.clone())]);
-        response.insert("setName", set_name.clone());
-        response.insert("setVersion", 1_i32);
-        response.insert(primary_flag, !stepped_down);
-        // Measured on a single-node replica set (mongod 8.2.11, 2026-09-29):
-        // while a node is stepped down it reports `secondary: true` and DROPS
-        // both `primary` and `electionId` -- there is no known primary and no
-        // election it won. Reporting a primary that is not writable is the
-        // combination SDAM cannot make sense of.
-        response.insert("secondary", stepped_down);
-        if !stepped_down {
-            response.insert("primary", addr.clone());
-        }
-        response.insert("me", addr);
-        if !stepped_down {
-            response.insert("electionId", election);
-        }
-        response.insert(
-            "lastWrite",
-            doc! {
-                "opTime": {"ts": ts.clone(), "t": term},
-                "lastWriteDate": written,
-                "majorityOpTime": {"ts": ts, "t": term},
-                "majorityWriteDate": written,
-            },
-        );
+    if let Some(member) = member_fields(ctx, primary_flag) {
+        response.extend(member);
     } else {
         response.insert(primary_flag, !stepped_down);
-        response.insert("topologyVersion", topology);
+        response.insert("topologyVersion", topology_version(topology_counter));
     }
     response.insert("maxBsonObjectSize", MAX_BSON_OBJECT_SIZE);
     response.insert("maxMessageSizeBytes", MAX_MESSAGE_SIZE);
