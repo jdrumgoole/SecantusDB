@@ -162,11 +162,20 @@ def _untimed(stage: dict) -> None:
 
 
 def test_the_entry_of_an_and_of_ors(rust_mongo: Any, mongod_rs: Any):
-    """What the trial did, for every candidate, as mongod keeps it."""
+    """What the trial did, for every candidate, as mongod keeps it.
+
+    With time-based yields off: on a busy machine either server can yield
+    once during the trial, and every stage's `saveState` / `restoreState`
+    counts it (seen of mongod, 2026-12-31)."""
     answers = []
     for client in (rust_mongo, mongod_rs):
         db = _fresh(client, "long_entry")
-        list(db.c.find(_ors(6)))
+        _with(
+            client,
+            "internalQueryExecYieldPeriodMS",
+            86_400_000,
+            lambda db=db: list(db.c.find(_ors(6))),
+        )
         answers.append(_entries(db))
     ours, theirs = answers
     same(ours, theirs)

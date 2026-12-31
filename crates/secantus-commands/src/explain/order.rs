@@ -37,6 +37,7 @@ use super::{catalog, parsed, resolve_hint};
 use crate::storage::{Pulled, RawHint, RecordId, Storage, StorageError};
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
+use secantus_core::deadline::Pull;
 use secantus_core::vars::Vars;
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -2825,13 +2826,22 @@ fn streamed<T>(
         let stream = &mut read.stream;
         let (plan, upsert, profiled) = (write_read(&read.plan), read.upsert, read.profiled);
         let batched = matches!(read.plan, Node::Delete { batched: true, .. });
-        let mut source = |want: usize, max_bytes: usize, boundaries: bool| {
+        let mut source = |want: usize, max_bytes: usize, pull: Pull| {
             if failed.is_some() {
                 return Pulled {
                     rows: Vec::new(),
                     yields: Vec::new(),
                     exhausted: true,
                     stopped: true,
+                };
+            }
+            if pull == Pull::Yield {
+                failed = stream.yield_for_write(storage).err();
+                return Pulled {
+                    rows: Vec::new(),
+                    yields: Vec::new(),
+                    exhausted: false,
+                    stopped: failed.is_some(),
                 };
             }
             // The trial ran before the write took its first document: one
@@ -2848,7 +2858,8 @@ fn streamed<T>(
                 }
                 tried_at = profiled.then(|| stream.works(plan));
             }
-            let (batch, error) = stream.pull_for_write(storage, want, max_bytes, boundaries);
+            let (batch, error) =
+                stream.pull_for_write(storage, want, max_bytes, pull == Pull::RowsAtBoundaries);
             let (rows, yields, exhausted) = match batch {
                 Ok(batch) => {
                     keys_examined += batch.keys_examined;

@@ -3626,6 +3626,30 @@ impl Stream {
         (batch, self.failed.take().flatten())
     }
 
+    /// The executor's yield point between two pulls of a write
+    /// ([`Self::pull_for_write`]), which holds no document it has yet to
+    /// write. Every stage yielded as the last pull ended, so nothing read
+    /// ahead is left to drop.
+    pub(crate) fn yield_for_write(&mut self, storage: &dyn Storage) -> Result<(), StorageError> {
+        let mut cx = Cx {
+            storage,
+            db: &self.db,
+            coll: &self.coll,
+            vars: &self.vars,
+            keys: 0,
+            docs: 0,
+            want: 0,
+            write: self.write,
+            pace: std::mem::take(&mut self.pace),
+            indexes: &self.indexes,
+            holding: false,
+            paused: false,
+        };
+        let yielded = cx.yielded();
+        self.pace = cx.pace;
+        yielded.map(|_| ())
+    }
+
     /// What an aggregate's cursor stage buffers: up to `want` results, and
     /// no more once they hold `max_bytes` (the document that reaches it is
     /// kept, where a batch stops short of it: measured 8.2.11).
