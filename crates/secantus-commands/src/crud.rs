@@ -114,7 +114,7 @@ impl InsertChecks {
         // A bucket with no such date, stored unvalidated, says nothing.
         if start.is_some_and(|s| !(0..=0x7FFF_FFFF).contains(&s)) {
             if let (Some(catalog), Ok(uuid)) =
-                (storage.bucket_catalog(), storage.collection_uuid(db, coll))
+                (storage.open_buckets(), storage.collection_uuid(db, coll))
             {
                 catalog.set_extended(&uuid);
             }
@@ -921,7 +921,7 @@ fn insert_raw_path(
     let batch = surviving.len();
     let inserted = storage.insert(db, coll, surviving, ordered);
     storage.set_insert_positions(None);
-    let (inserted, errors) = insert_outcome(storage, batch, inserted)?;
+    let (inserted, errors) = insert_outcome(storage, (db, coll), batch, ordered, inserted)?;
     retry_rounds(db, coll, batch, (inserted, &errors), ordered);
     insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
 }
@@ -1538,8 +1538,8 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
 
     // A time-series collection's measurements go into its buckets, through
-    // the bucket catalog, which splits the batch by meta value and sorts
-    // each part by time (mongod 8.2.11). An ordered batch that stopped at a
+    // `ts_insert`, which splits the batch by meta value and sorts each part by
+    // time (mongod 8.2.11). An ordered batch that stopped at a
     // bad measurement is placed one measurement at a time, as written
     // (measured): mongod retries such a batch one by one.
     if ts_fields.is_some() {
@@ -1547,24 +1547,21 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         for (index, raw) in surviving.iter().enumerate() {
             let doc = secantus_core::bsondoc::from_bytes(&raw[..])
                 .map_err(|e| CommandError::new(8, "UnknownError", e.to_string()))?;
-            measurements.push(crate::bucket_catalog::Measurement { index, doc });
+            measurements.push((index, doc));
         }
         // Code with scope has no place in a column, and mongod fails the whole
         // command over one: an ordered insert stores nothing, an unordered
         // one what it had already placed (measured 8.2.12, 2026-12-29).
-        let unstorable = measurements.iter().position(|m| {
-            m.doc.iter().any(|(k, v)| {
-                matches!(v, Bson::JavaScriptCodeWithScope(_))
-                    && ts_fields.as_ref().and_then(|f| f.meta.as_ref()) != Some(k)
-            })
-        });
+        let meta = ts_fields.as_ref().and_then(|f| f.meta.as_deref());
+        let unstorable = measurements
+            .iter()
+            .position(|(_, m)| crate::ts_insert::has_code_with_scope(m, meta));
         if let Some(at) = unstorable {
             measurements.truncate(if ordered { 0 } else { at });
         }
-        let batches = if ordered && !pre_errors.is_empty() {
-            measurements.into_iter().map(|m| vec![m]).collect()
-        } else {
-            vec![measurements]
+        let manner = crate::ts_insert::Manner {
+            ordered,
+            one_by_one: ordered && !pre_errors.is_empty(),
         };
         // The idle bucket expiry's parameters, as the server holds them now.
         let expiry = {
@@ -1573,42 +1570,33 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     .as_ref()
                     .map_or(default, |p| p.number(name, default))
             };
-            crate::bucket_catalog::Expiry {
+            crate::ts_insert::Expiry {
                 threshold: held("timeseriesIdleBucketExpiryMemoryUsageThreshold", 5),
                 max_count: held("timeseriesIdleBucketExpiryMaxCountPerAttempt", 3),
             }
         };
-        let outcomes = crate::ts_store::insert(
-            storage,
-            &db,
-            &coll,
-            batches,
-            expiry,
-            crate::ts_buckets::lax(ctx),
-        )?;
+        let lax = crate::ts_buckets::lax(ctx);
+        let refused =
+            crate::ts_store::insert(storage, &db, &coll, measurements, manner, expiry, lax)?;
         if unstorable.is_some() {
             return Err(CommandError::new(
                 364,
                 "InvalidBSONColumn",
                 format!(
                     "{TS_INSERT_FAILED}{db}.{coll} :: caused by :: {}",
-                    secantus_core::bsoncolumn::NO_CODE_WITH_SCOPE
+                    crate::ts_insert::NO_CODE_WITH_SCOPE
                 ),
             ));
         }
-        let mut inserted = 0usize;
-        let mut errors: Vec<Document> = Vec::new();
-        for index in 0..surviving.len() {
-            match outcomes.get(&index) {
-                Some(Ok(())) => inserted += 1,
-                Some(Err(e)) => errors.push(doc! {
-                    "index": index as i32,
-                    "code": e.code,
-                    "errmsg": e.errmsg.clone(),
-                }),
-                None => {}
-            }
-        }
+        // An ordered insert ends at its first error.
+        let inserted = match refused.first() {
+            Some(first) if ordered => first.index,
+            _ => surviving.len() - refused.len(),
+        };
+        let errors = refused
+            .into_iter()
+            .map(|e| doc! { "index": e.index as i32, "code": e.code, "errmsg": e.message })
+            .collect();
         return insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered);
     }
     // A retryable write's inserts name their statements (RM-224).
@@ -1616,7 +1604,7 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let batch = surviving.len();
     let inserted = storage.insert(&db, &coll, surviving, ordered);
     storage.set_insert_positions(None);
-    let (inserted, errors) = insert_outcome(storage, batch, inserted)?;
+    let (inserted, errors) = insert_outcome(storage, (&db, &coll), batch, ordered, inserted)?;
     retry_rounds(&db, &coll, batch, (inserted, &errors), ordered);
     insert_reply(inserted, errors, pre_errors, &survivor_to_orig, ordered)
 }
@@ -1629,11 +1617,27 @@ fn insert_batch(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 /// command's.
 fn insert_outcome(
     storage: &dyn crate::storage::Storage,
+    (db, coll): (&str, &str),
     batch: usize,
+    ordered: bool,
     inserted: Result<(usize, Vec<Document>), StorageError>,
 ) -> Result<(usize, Vec<Document>), CommandError> {
     match inserted {
         Ok(done) => Ok(done),
+        // Another client made a time-series collection of this name since the
+        // insert looked: each document meets a view (measured 8.2.11,
+        // 2026-12-30).
+        Err(_) if crate::ts_store::layout_of(storage, db, coll).is_some() => {
+            let problem = |index: usize| {
+                doc! {
+                    "index": index as i32,
+                    "code": 166,
+                    "errmsg": format!("Namespace {db}.{coll} is a view, not a collection"),
+                }
+            };
+            let failed = if ordered { batch.min(1) } else { batch };
+            Ok((0, (0..failed).map(problem).collect()))
+        }
         Err(e @ StorageError::WriteError { code: 388, .. }) => {
             let at = storage
                 .insert_reached()

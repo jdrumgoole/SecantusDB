@@ -3,16 +3,14 @@
 //!
 //! `mongod` stores a time-series collection as bucket documents in
 //! `system.buckets.<name>` and presents the collection as a view that unpacks
-//! them; so does this server (`ts_store`, `bucket_catalog`). This module
+//! them; so does this server (`ts_store`, `ts_insert`). This module
 //! holds the pieces both sides of that use: the collection's layout (its
 //! time and meta fields, its bucket span and rounding), the schema a bucket
-//! keeps (`Schema`), the running minimum and maximum (`fold`), the
+//! keeps, the
 //! bucket-level filter's comparisons (`bucket_matches`), the streaming
 //! bucket scan (`BucketScan`), `system.views`' definitions, the bucket
 //! validator, and the translation of index keys between the collection and
 //! its buckets. Shapes were read from `mongod` 8.2.11.
-
-use std::collections::HashMap;
 
 use std::cmp::Ordering;
 
@@ -71,129 +69,6 @@ impl Layout {
             Some(Bson::DateTime(t)) => t.timestamp_millis(),
             _ => 0,
         }
-    }
-
-    pub(crate) fn meta_of(&self, doc: &Document) -> Option<Bson> {
-        let field = self.meta.as_ref()?;
-        doc.get(field).map(sorted_keys)
-    }
-}
-
-/// What a bucket's measurements have held at each path, as `mongod`'s
-/// bucket catalog tracks it (`timeseries::bucket_catalog::Schema`, 8.2): a
-/// scalar by its canonical type (every number is one type, so is every
-/// string), a document by its fields, an array by position. A measurement
-/// that holds another kind at a path the bucket has seen -- an int where a
-/// string was, a scalar where a document was -- closes the bucket for good
-/// (`RolloverReason::kSchemaChange`, a hard close). The meta field is left
-/// out; a path a measurement leaves out changes nothing.
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub(crate) enum Schema {
-    #[default]
-    Unset,
-    Value(i32),
-    Object(HashMap<String, Schema>),
-    Array(Vec<Schema>),
-}
-
-/// `canonicalizeBSONType`: the types `mongod` orders as one.
-pub(crate) fn canonical_type(v: &Bson) -> i32 {
-    match v {
-        Bson::MinKey => -1,
-        Bson::Undefined => 0,
-        Bson::Null => 5,
-        Bson::Double(_) | Bson::Int32(_) | Bson::Int64(_) | Bson::Decimal128(_) => 10,
-        Bson::String(_) | Bson::Symbol(_) => 15,
-        Bson::Document(_) => 20,
-        Bson::Array(_) => 25,
-        Bson::Binary(_) => 30,
-        Bson::ObjectId(_) => 35,
-        Bson::Boolean(_) => 40,
-        Bson::DateTime(_) => 45,
-        Bson::Timestamp(_) => 47,
-        Bson::RegularExpression(_) => 50,
-        Bson::DbPointer(_) => 55,
-        Bson::JavaScriptCode(_) => 60,
-        Bson::JavaScriptCodeWithScope(_) => 65,
-        Bson::MaxKey => 127,
-    }
-}
-
-impl Schema {
-    /// Take `v` in; `false` when its kind conflicts with what is held (the
-    /// schema is then part-updated: the caller restores it).
-    fn update(&mut self, v: &Bson) -> bool {
-        match v {
-            Bson::Document(d) => {
-                if matches!(self, Schema::Unset) {
-                    *self = Schema::Object(HashMap::new());
-                }
-                let Schema::Object(fields) = self else {
-                    return false;
-                };
-                d.iter().all(|(k, v)| Self::field(fields, k).update(v))
-            }
-            Bson::Array(a) => {
-                if matches!(self, Schema::Unset) {
-                    *self = Schema::Array(Vec::new());
-                }
-                let Schema::Array(items) = self else {
-                    return false;
-                };
-                a.iter().enumerate().all(|(i, v)| {
-                    if items.len() <= i {
-                        items.push(Schema::Unset);
-                    }
-                    items[i].update(v)
-                })
-            }
-            scalar => {
-                let t = canonical_type(scalar);
-                match self {
-                    Schema::Unset => {
-                        *self = Schema::Value(t);
-                        true
-                    }
-                    Schema::Value(held) => *held == t,
-                    _ => false,
-                }
-            }
-        }
-    }
-
-    /// (By name, so that a document of many fields costs in step with them:
-    /// issue #3117.)
-    fn field<'a>(fields: &'a mut HashMap<String, Schema>, name: &str) -> &'a mut Schema {
-        if !fields.contains_key(name) {
-            fields.insert(name.to_string(), Schema::Unset);
-        }
-        fields.get_mut(name).expect("just put there")
-    }
-
-    /// Take a document in whole: `Schema::parseFromBSON` takes a bucket's
-    /// `control.min` and `control.max` this way.
-    pub(crate) fn take_all(&mut self, doc: &Document) -> bool {
-        if matches!(self, Schema::Unset) {
-            *self = Schema::Object(HashMap::new());
-        }
-        let Schema::Object(fields) = self else {
-            return false;
-        };
-        doc.iter().all(|(k, v)| Self::field(fields, k).update(v))
-    }
-
-    /// Take a measurement in, its meta field left out.
-    pub(crate) fn take(&mut self, doc: &Document, layout: &Layout) -> bool {
-        if matches!(self, Schema::Unset) {
-            *self = Schema::Object(HashMap::new());
-        }
-        let Schema::Object(fields) = self else {
-            return false;
-        };
-        doc.iter()
-            .filter(|(k, _)| layout.meta.as_deref() != Some(k.as_str()))
-            .all(|(k, v)| Self::field(fields, k).update(v))
     }
 }
 
@@ -1226,8 +1101,6 @@ pub(crate) fn view_definitions(
 pub(crate) fn unpack_stage(ts: &Document) -> Document {
     secantus_core::viewdefs::unpack_stage(ts)
 }
-
-pub(crate) use secantus_core::buckets::{fold, sorted_keys};
 
 /// Turns [`strict_validator`] off, for the schema alone ([`validator`]).
 pub(crate) const LAX_VALIDATOR: &str = "timeseriesDisableStrictBucketValidator";

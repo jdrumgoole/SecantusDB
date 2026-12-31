@@ -41,9 +41,8 @@ pub struct StorageAdapter {
     /// since when (`None`: since this process began). In memory, as mongod
     /// keeps its own, so a restart starts every count again.
     index_use: Mutex<HashMap<(String, String, String), IndexUse>>,
-    /// The server's time-series bucket catalog, in memory as `mongod`
-    /// keeps it: a restart starts it empty.
-    bucket_catalog: secantus_commands::BucketCatalog,
+    /// The time-series buckets held in memory: a restart starts it empty.
+    open_buckets: secantus_commands::OpenBuckets,
     /// The spill engine, opened by the first stage that spills (RM-325).
     spill: Arc<secantus_storage::spill::SpillEngine>,
 }
@@ -219,7 +218,7 @@ impl StorageAdapter {
         StorageAdapter {
             inner,
             index_use: Mutex::new(HashMap::new()),
-            bucket_catalog: secantus_commands::BucketCatalog::new(),
+            open_buckets: secantus_commands::OpenBuckets::new(),
             spill,
         }
     }
@@ -297,8 +296,8 @@ impl CmdStorage for StorageAdapter {
         }))
     }
 
-    fn bucket_catalog(&self) -> Option<&secantus_commands::BucketCatalog> {
-        Some(&self.bucket_catalog)
+    fn open_buckets(&self) -> Option<&secantus_commands::OpenBuckets> {
+        Some(&self.open_buckets)
     }
 
     fn storage_cache_bytes(&self) -> u64 {
