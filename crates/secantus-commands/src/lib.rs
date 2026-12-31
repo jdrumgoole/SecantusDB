@@ -52,6 +52,7 @@ mod authz_pipeline;
 mod builtin_roles;
 mod bulkwrite;
 mod capped_admin;
+pub mod catalog_stats;
 pub mod changestream;
 pub mod cluster_admin;
 pub mod cluster_params;

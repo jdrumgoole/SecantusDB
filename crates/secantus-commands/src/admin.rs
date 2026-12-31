@@ -6066,6 +6066,16 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     {
         reply.insert("bucketCatalog", section);
     }
+    let mut index_stats = None;
+    if section_wanted(doc, "catalogStats") || section_wanted(doc, "indexStats") {
+        if let Ok(storage) = ctx.storage() {
+            let member = ctx.replica_set_name.is_some();
+            let (catalog, indexes) =
+                crate::catalog_stats::sections(storage, member).map_err(command_error)?;
+            reply.insert("catalogStats", catalog);
+            index_stats = Some(indexes);
+        }
+    }
     // mongo-c-driver's `/Client/exhaust_cursor/{single,pool}` read
     // `connections.totalCreated` off serverStatus to check the connection
     // pool wasn't cleared. Omitting the section made those fail with
@@ -6107,6 +6117,9 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     }
     if let Some(status) = status {
         reply.insert("globalLock", global_lock(status, up_millis, ctx));
+    }
+    if let Some(indexes) = index_stats {
+        reply.insert("indexStats", indexes);
     }
     reply.insert(
         "logicalSessionRecordCache",

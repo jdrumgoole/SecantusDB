@@ -1141,12 +1141,17 @@ pub(crate) fn validator(time: &str) -> Document {
 
 /// An index key on the collection as `mongod` keeps it on the buckets: the
 /// meta field is `meta`, and a measurement field is the pair of bounds it
-/// lies between.
+/// lies between -- or, for a 2dsphere key, the bucket's own column, which
+/// mongod indexes by the cells of its points (`2dsphere_bucket`, 8.2.11).
 pub(crate) fn bucket_key(key: &Document, layout: &Layout) -> Document {
     let mut out = Document::new();
     for (field, direction) in key {
         if let Some(rest) = meta_path(field, layout) {
             out.insert(format!("meta{rest}"), direction.clone());
+            continue;
+        }
+        if direction.as_str() == Some("2dsphere") {
+            out.insert(format!("data.{field}"), "2dsphere_bucket");
             continue;
         }
         let descending = crate::util::as_i64(direction).is_some_and(|d| d < 0);
@@ -1183,6 +1188,10 @@ pub(crate) fn measurement_key(key: &Document, layout: &Layout) -> Option<Documen
                 );
                 continue;
             }
+        }
+        if direction.as_str() == Some("2dsphere_bucket") {
+            out.insert(field.strip_prefix("data.")?, "2dsphere");
+            continue;
         }
         // A bound pair, `control.min.f` then `control.max.f` (or reversed
         // for a descending key), is the one field `f`.
