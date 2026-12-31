@@ -59,6 +59,25 @@ def _cases() -> list[tuple[str, SON]]:
         if query is not None:
             command["query"] = query
         out.append((f"distinct {key} {query}", command))
+    # A write concern is recorded as mongod parsed it, and only with a `w`.
+    for wc in (
+        {},
+        {"w": 1},
+        {"w": 0},
+        {"w": 1.0},
+        {"w": "majority", "wtimeout": 5000.0},
+        {"w": 1, "j": True},
+        {"w": 1, "wtimeout": Int64(9), "j": False},
+        {"w": {"a": 1}},
+        {"w": 1, "fsync": False},
+        {"w": 1, "provenance": "customDefault"},
+        {"j": True},
+        {"wtimeout": 5},
+    ):
+        for stages in ([{"$match": {"x": 1}}], [{"$match": {"x": 1}}, {"$out": "wc_out"}]):
+            command = SON([("aggregate", "c"), ("pipeline", stages), ("cursor", {})])
+            command["writeConcern"] = wc
+            out.append((f"write concern {wc} {len(stages)}", command))
     # The key's own components.
     extra = [
         SON([("count", "c")]),

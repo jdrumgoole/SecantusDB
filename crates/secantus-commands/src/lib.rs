@@ -1399,6 +1399,26 @@ fn attach_write_concern_error(wc: &Document, provenance: &str, reply: &mut Docum
     if reply.ok_number().unwrap_or(0.0) != 1.0 || reply.contains_key("writeConcernError") {
         return;
     }
+    let echoed = parsed_write_concern(wc, provenance);
+    let Some((code, code_name, errmsg)) = unsatisfied_write_concern(echoed.get("w")) else {
+        return;
+    };
+    let mut wce = Document::new();
+    wce.insert("code", code);
+    wce.insert("codeName", code_name);
+    wce.insert("errmsg", errmsg);
+    wce.insert("errInfo", doc! {"writeConcern": echoed});
+    // Before `ok`: take `ok` out, add the error, put `ok` back last.
+    let ok = reply.remove("ok");
+    reply.insert("writeConcernError", wce);
+    if let Some(ok) = ok {
+        reply.insert("ok", ok);
+    }
+}
+
+/// A write concern as mongod holds it once parsed: `w`, `j` if given,
+/// `wtimeout` (0 when absent) and where it came from, in that order.
+pub(crate) fn parsed_write_concern(wc: &Document, provenance: &str) -> Document {
     // A null `w` is the empty tag; a tag set echoes its counts as longs.
     let w = match wc.get("w") {
         Some(bson::Bson::Null) => Some(bson::Bson::String(String::new())),
@@ -1418,9 +1438,6 @@ fn attach_write_concern_error(wc: &Document, provenance: &str, reply: &mut Docum
             Some(i32::try_from(v).map_or(bson::Bson::Int64(v), bson::Bson::Int32))
         }
         other => other.cloned(),
-    };
-    let Some((code, code_name, errmsg)) = unsatisfied_write_concern(w.as_ref()) else {
-        return;
     };
     let mut echoed = Document::new();
     if let Some(w) = w {
@@ -1442,17 +1459,7 @@ fn attach_write_concern_error(wc: &Document, provenance: &str, reply: &mut Docum
             }),
     );
     echoed.insert("provenance", provenance);
-    let mut wce = Document::new();
-    wce.insert("code", code);
-    wce.insert("codeName", code_name);
-    wce.insert("errmsg", errmsg);
-    wce.insert("errInfo", doc! {"writeConcern": echoed});
-    // Before `ok`: take `ok` out, add the error, put `ok` back last.
-    let ok = reply.remove("ok");
-    reply.insert("writeConcernError", wce);
-    if let Some(ok) = ok {
-        reply.insert("ok", ok);
-    }
+    echoed
 }
 
 /// The commands a stored default write concern applies to when the client

@@ -658,10 +658,12 @@ def test_writes_go_on_while_an_index_is_built(rust_fp: Any) -> None:
                 "createIndexes", "c", indexes=[{"key": {"s": 1, "a": 1}, "name": "s_a"}]
             )
         finally:
+            out["took"] = time.perf_counter() - began
             own.close()
             done.set()
 
     t = threading.Thread(target=build)
+    began = time.perf_counter()
     t.start()
     latencies = []
     i = 0
@@ -679,8 +681,12 @@ def test_writes_go_on_while_an_index_is_built(rust_fp: Any) -> None:
         i += 1
     t.join()
     assert out.get("r", {}).get("ok") == 1.0, out
-    assert len(latencies) >= 20, f"only {len(latencies)} writes finished during the build"
-    assert statistics.median(latencies) < 0.25, statistics.median(latencies)
+    # Against the build's own time, not a count: how many writes fit in it is
+    # the machine's speed (19 of 14 ms in a build of 0.3 s, 2026-12-31).
+    said = f"{len(latencies)} writes in a build of {out['took']:.2f} s"
+    assert latencies, said
+    median = statistics.median(latencies)
+    assert median < 0.25 and median < out["took"] / 8, f"{said}, median {median:.3f} s"
     v = db.command("validate", "c", full=True)
     assert v["valid"], v
     assert v["keysPerIndex"] == {"_id_": v["nrecords"], "s_a": v["nrecords"]}, v
