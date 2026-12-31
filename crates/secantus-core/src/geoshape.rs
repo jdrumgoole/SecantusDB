@@ -18,8 +18,13 @@
 //! (`tools/probes/geo_queries.py`).
 
 use crate::fallback::Fallback;
-use crate::query::{bson_object_repr, bson_type_name, bson_value_repr, format_g};
+use crate::query::{bson_object_repr, bson_type_name, bson_value_repr};
 use bson::{Bson, Document};
+
+/// Geo-index value refusal and legacy `$near` parsing, matched to a running
+/// `mongod` 8.2. The four public value / centre functions below delegate to
+/// it; the query-side code in this file does not.
+mod refuse;
 
 /// `(x, y)`: longitude and latitude in degrees for a shape on the sphere.
 pub type P = (f64, f64);
@@ -659,120 +664,42 @@ pub fn stored_boxes(v: &Bson) -> Vec<(f64, f64, f64, f64)> {
 // ------------------------------------------------------- what an index holds
 
 /// Why a `2dsphere` index cannot hold `v`, the value of its field in a
-/// document being written: mongod's reason, or `None` when it can (or has
-/// nothing to index: null, a missing field, an empty array or document).
-pub fn sphere_key_problem(field: &str, v: Option<&Bson>) -> Option<String> {
-    let reason = |f: Fallback| match f {
-        Fallback::Mongo { message, .. } => message,
-        Fallback::Defer => "unknown GeoJSON type".to_string(),
-    };
-    let legacy = |v: &Bson| -> Option<String> {
-        match flat_point(Some(v)) {
-            Err(f) => Some(reason(f)),
-            Ok(p) if in_bounds(p).is_err() => Some(format!(
-                "can't project geometry into spherical CRS: {}",
-                bson_value_repr(v)
-            )),
-            Ok(_) => None,
-        }
-    };
-    match v? {
-        Bson::Null | Bson::Undefined => None,
-        Bson::Array(list) if list.is_empty() => None,
-        Bson::Document(d) if d.is_empty() => None,
-        v @ Bson::Array(_) => legacy(v),
-        v @ Bson::Document(d) => {
-            let numbers = d.values().take(2).filter(|x| num(x).is_some()).count();
-            if d.contains_key("type") {
-                match geojson(d) {
-                    Err(f) => Some(reason(f)),
-                    Ok(Geom::BigPolygon(_)) => {
-                        Some("can't index geometry with strict winding order".to_string())
-                    }
-                    Ok(_) => None,
-                }
-            } else if numbers == 2 {
-                legacy(v)
-            } else {
-                Some(format!("unknown GeoJSON type: {}", bson_value_repr(v)))
-            }
-        }
-        other => Some(format!(
-            "geo element must be an array or object: {field}: {}",
-            bson_value_repr(other)
-        )),
+/// document being written: mongod's `(code, reason)`, or `None` when it can
+/// (or has nothing to index: null, a missing field, an empty array or
+/// document). The code is `16755` for the usual refusal, whose `reason` the
+/// caller frames as `Can't extract geo keys: <doc>  <reason>`; the leading
+/// finite-pair `Polygon` cases give `16756` (framed
+/// `Unable to generate keys for (likely malformed) geometry: <doc>`) or
+/// `9911928` (an empty message), for which the `reason` is empty and the
+/// caller supplies the whole message by code.
+pub fn sphere_key_problem(field: &str, v: Option<&Bson>) -> Option<(i32, String)> {
+    use refuse::sphere::SphereVerdict;
+    match refuse::sphere::sphere_key_problem_v(field, v, 3) {
+        SphereVerdict::Accept => None,
+        SphereVerdict::Keys16755 { reason } => Some((16755, reason)),
+        SphereVerdict::Malformed16756 => Some((16756, String::new())),
+        SphereVerdict::Empty9911928 => Some((9911928, String::new())),
     }
 }
 
 /// Why a `2d` index over `[lo, hi]` cannot hold `v`: mongod's code and
 /// reason, and whether it names the document after it.
 pub fn flat_key_problem(v: Option<&Bson>, lo: f64, hi: f64) -> Option<(i32, String, bool)> {
-    const SHAPE: (i32, &str, bool) = (
-        16804,
-        "location object expected, location array not in correct format",
-        false,
-    );
-    const PAIRS: (i32, &str, bool) = (
-        13026,
-        "geo values must be 'legacy coordinate pairs' for 2d indexes",
-        true,
-    );
-    let own = |(code, text, names): (i32, &str, bool)| Some((code, text.to_string(), names));
-    let pair = |v: &Bson, in_array: bool| -> Option<(i32, String, bool)> {
-        let parts = members(v)?;
-        let first = parts.first().copied()?;
-        if num(first).is_none() {
-            return own(if in_array { PAIRS } else { SHAPE });
-        }
-        let Some(second) = parts.get(1).copied() else {
-            return Some((13068, "geo field only has 1 element".to_string(), true));
-        };
-        let (Some(x), Some(y)) = (num(first), num(second)) else {
-            return own(PAIRS);
-        };
-        if [x, y].iter().any(|c| *c < lo || *c > hi) {
-            return Some((
-                13027,
-                format!(
-                    "point not in interval of [ {}, {} ]",
-                    format_g(lo),
-                    format_g(hi)
-                ),
-                true,
-            ));
-        }
-        None
-    };
-    let v = v?;
-    let parts = members(v)?;
-    match parts.first().copied() {
-        None => None,
-        // Locations inside the value, each a pair of its own: an array of
-        // them, or a document whose members are.
-        Some(Bson::Array(_) | Bson::Document(_)) => parts.iter().find_map(|p| match p {
-            Bson::Array(_) | Bson::Document(_) => pair(p, true),
-            _ => own(PAIRS),
-        }),
-        Some(_) => pair(v, matches!(v, Bson::Array(_))),
+    use refuse::flat::FlatVerdict;
+    match refuse::flat::flat_key_problem(v, lo, hi) {
+        FlatVerdict::Accept => None,
+        FlatVerdict::Refuse {
+            code,
+            head,
+            with_doc,
+        } => Some((code, head, with_doc)),
     }
 }
 
 /// mongod's refusal of a `$near` or `$geoNear` centre a `2d` index cannot
 /// hash: one outside its range (16433, measured 8.2.11).
 pub fn flat_centre_problem(index: &crate::geoindex::Grid, centre: P) -> Option<String> {
-    let (x, y) = centre;
-    if (index.min..=index.max).contains(&x) && (index.min..=index.max).contains(&y) {
-        return None;
-    }
-    let mut at = Document::new();
-    at.insert("0", x);
-    at.insert("1", y);
-    Some(format!(
-        "point not in interval of [ {}, {} ] :: caused by :: {}",
-        format_g(index.min),
-        format_g(index.max),
-        bson_object_repr(&at)
-    ))
+    refuse::flat::flat_centre_problem(index.min, index.max, centre)
 }
 
 // ----------------------------------------------------------------- $near
@@ -793,200 +720,39 @@ pub struct Near {
     pub max: Option<f64>,
 }
 
-fn bound(v: &Bson, name: &str, codes: (i32, i32)) -> Parsed<f64> {
-    match num(v) {
-        None => Err(Fallback::mongo(codes.0, format!("{name} must be a number"))),
-        Some(n) if n < 0.0 => Err(Fallback::mongo(
-            codes.1,
-            format!("{name} must be non-negative"),
-        )),
-        Some(n) => Ok(n),
-    }
-}
-
-/// A `$geometry`-less GeoJSON point, as mongod's `parseGeoJSONPoint` reads
-/// one: its `type` may be absent.
-fn geojson_point(d: &Document) -> Parsed<P> {
-    match d.get("type") {
-        None => {}
-        Some(Bson::String(t)) if t == "Point" => {}
-        Some(other) => {
-            let shown = other.as_str().unwrap_or_default();
-            return bad(format!(
-                "Expected geojson geometry with type Point, but got type {shown}"
-            ));
-        }
-    }
-    if let Some(why) = point_crs_problem(d) {
-        return bad(why);
-    }
-    in_bounds(flat_point(d.get("coordinates"))?)
-}
-
-/// A near query's point and whether it is GeoJSON, as mongod's
-/// `GeoParser::parseQueryPoint` tells the two apart: an array, or a document
-/// whose first member is a number, is a legacy point; any other document is
-/// GeoJSON.
-fn query_point(v: &Bson) -> Parsed<(P, bool)> {
-    match v {
-        Bson::Document(d) if d.values().next().and_then(num).is_none() => {
-            Ok((geojson_point(d)?, true))
-        }
-        _ => Ok((flat_point(Some(v))?, false)),
-    }
-}
-
 /// The `$near` query a condition document holds (`{$near: ..., $maxDistance:
 /// ...}`), or `None` when it holds none. Nothing else may share the document.
 ///
-/// Read in the two passes of mongod's `GeoNearExpression`: the operand as a
-/// point with its distances beside it (`parseLegacyQuery`, where the point is
-/// legacy or GeoJSON), and when it is not one, as `{$geometry: ...}` with its
-/// distances inside (`parseNewQuery`). Measured on 8.2.11 (2026-12-01).
+/// The parse is delegated to the [`refuse::near`] parser; it gives the
+/// centre, whether it is GeoJSON, and the raw distance bounds.
+/// This adapter then supplies mongod's two "running it" steps the parser
+/// leaves to the host: a legacy centre under `$nearSphere` must lie in range,
+/// and its bounds are radians, which the host measures in metres. A GeoJSON
+/// centre is spherical whatever the operator.
 pub fn near_condition(cond: &Document) -> Parsed<Option<Near>> {
-    let is_near = |k: &str| matches!(k, "$near" | "$nearSphere" | "$geoNear");
-    if !cond.keys().any(|k| is_near(k)) {
-        return Ok(None);
-    }
-    let whole = || bson_object_repr(cond);
-    let Some((_, first)) = cond.iter().next().filter(|(k, _)| is_near(k)) else {
-        // mongod reads a condition's operators in order, and the distance
-        // operators are no operators of their own: one ahead of the near
-        // operator is unknown (2), before the near is read (8.2.11, RM-1036).
-        if let Some(k) = cond
-            .keys()
-            .next()
-            .filter(|k| matches!(k.as_str(), "$maxDistance" | "$minDistance" | "$uniqueDocs"))
-        {
-            return Err(Fallback::mongo(2, format!("unknown operator: {k}")));
-        }
-        return bad(format!("near must be first in: {}", whole()));
-    };
-    if members(first).is_none() {
-        return bad(format!("near must be first in: {}", whole()));
-    }
-    let (mut min, mut max) = (None, None);
-    let mut point = None;
-    for (k, v) in cond {
-        match k.as_str() {
-            "$near" | "$nearSphere" | "$geoNear" => {
-                let Ok((centre, geojson)) = query_point(v) else {
-                    continue;
-                };
-                // A legacy point's third number is its greatest distance.
-                if !geojson {
-                    let third = members(v).and_then(|m| m.get(2).copied());
-                    if let Some(third) = third {
-                        let Some(third) = num(third) else {
-                            continue;
-                        };
-                        if third < 0.0 {
-                            return Err(Fallback::mongo(
-                                18522,
-                                "max distance must be non-negative",
-                            ));
-                        }
-                        max = Some(third);
-                    }
+    use refuse::near::NearResult;
+    match refuse::near::near_condition(cond) {
+        NearResult::NotNear => Ok(None),
+        NearResult::Refuse { code, msg } => Err(Fallback::mongo(code, msg)),
+        NearResult::Near(n) => {
+            let (mut min, mut max) = (n.min, n.max);
+            if n.spherical && !n.geojson {
+                if in_bounds(n.centre).is_err() {
+                    return bad("Legacy point is out of bounds for spherical query");
                 }
-                point = Some((centre, geojson, k == "$nearSphere"));
+                // A legacy point on the sphere measures in radians.
+                min = min.map(|r| r * EARTH_RADIUS_METERS);
+                max = max.map(|r| r * EARTH_RADIUS_METERS);
             }
-            "$maxDistance" => max = Some(bound(v, "$maxDistance", (16895, 16896))?),
-            "$minDistance" => min = Some(bound(v, "$minDistance", (16893, 16894))?),
-            "$uniqueDocs" => {}
-            other => {
-                return Err(Fallback::mongo(
-                    34413,
-                    format!("invalid argument in geo near query: {other}"),
-                ))
-            }
+            Ok(Some(Near {
+                centre: n.centre,
+                spherical: n.spherical || n.geojson,
+                geojson: n.geojson,
+                min,
+                max,
+            }))
         }
     }
-    let Some((centre, geojson, sphere_op)) = point else {
-        return near_geometry(cond, first).map(Some);
-    };
-    if sphere_op && !geojson {
-        if in_bounds(centre).is_err() {
-            return bad("Legacy point is out of bounds for spherical query");
-        }
-        // A legacy point on the sphere measures in radians.
-        min = min.map(|r| r * EARTH_RADIUS_METERS);
-        max = max.map(|r| r * EARTH_RADIUS_METERS);
-    }
-    Ok(Some(Near {
-        centre,
-        spherical: sphere_op || geojson,
-        geojson,
-        min,
-        max,
-    }))
-}
-
-/// `{$near: {$geometry: ..., $maxDistance: ..., $minDistance: ...}}`:
-/// mongod's `parseNewQuery`.
-fn near_geometry(cond: &Document, arg: &Bson) -> Parsed<Near> {
-    if let Some((k, v)) = cond.iter().nth(1) {
-        return bad(format!(
-            "geo near accepts just one argument when querying for a GeoJSON point. \
-             Extra field found: {k}: {}",
-            bson_value_repr(v)
-        ));
-    }
-    let (mut min, mut max) = (None, None);
-    let mut centre = None;
-    let empty = Document::new();
-    let args = match arg {
-        Bson::Document(d) => d,
-        Bson::Array(a) if !a.is_empty() => {
-            return bad("invalid argument in geo near query: 0");
-        }
-        _ => &empty,
-    };
-    for (k, v) in args {
-        match k.as_str() {
-            // Anything but an object is passed over.
-            "$geometry" if members(v).is_none() => {}
-            "$geometry" => {
-                let shown = match v {
-                    Bson::Array(a) => Bson::Document(
-                        a.iter()
-                            .enumerate()
-                            .map(|(i, x)| (i.to_string(), x.clone()))
-                            .collect(),
-                    ),
-                    other => other.clone(),
-                };
-                let shown = bson_value_repr(&shown);
-                let (p, geojson) = query_point(v).map_err(|f| match f {
-                    Fallback::Mongo { message, .. } => Fallback::mongo(
-                        2,
-                        format!(
-                            "invalid point in geo near query $geometry argument: \
-                             {shown}  {message}"
-                        ),
-                    ),
-                    other => other,
-                })?;
-                if !geojson {
-                    return bad(format!("$near requires geojson point, given {shown}"));
-                }
-                centre = Some(p);
-            }
-            "$maxDistance" => max = Some(bound(v, "$maxDistance", (2, 2))?),
-            "$minDistance" => min = Some(bound(v, "$minDistance", (2, 2))?),
-            other => return bad(format!("invalid argument in geo near query: {other}")),
-        }
-    }
-    let Some(centre) = centre else {
-        return bad("$geometry is required for geo near query");
-    };
-    Ok(Near {
-        centre,
-        spherical: true,
-        geojson: true,
-        min,
-        max,
-    })
 }
 
 impl Near {

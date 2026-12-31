@@ -1231,11 +1231,15 @@ impl Storage {
                         }
                     }
                     if let Some(gs) = &ix.desc.geo_sphere {
-                        if let Some(why) = secantus_core::geoshape::sphere_key_problem(
+                        if let Some((code, why)) = secantus_core::geoshape::sphere_key_problem(
                             &gs.field,
                             get_path(&d, &gs.field),
                         ) {
-                            return Err(scan_stopped(scanned, 16755, &no_geo_keys(&d, &why)));
+                            return Err(scan_stopped(
+                                scanned,
+                                code,
+                                &geo_sphere_message(code, &why, &d),
+                            ));
                         }
                         if let Some(why) = gs.too_many_keys(&d) {
                             return Err(scan_stopped(scanned, 201, &why));

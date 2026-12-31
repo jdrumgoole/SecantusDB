@@ -4561,6 +4561,22 @@ fn no_geo_keys(doc: &Document, why: &str) -> String {
     )
 }
 
+/// The full error message for a `2dsphere` key-extraction refusal, framed by
+/// the code `sphere_key_problem` returns: `16755` keeps the
+/// "Can't extract geo keys: <doc>  <reason>" wrapper; the leading finite-pair
+/// `Polygon` cases name the document on their own (`16756`) or carry an empty
+/// message (`9911928`, as mongod emits).
+fn geo_sphere_message(code: i32, reason: &str, doc: &Document) -> String {
+    match code {
+        16756 => format!(
+            "Unable to generate keys for (likely malformed) geometry: {}",
+            secantus_core::query::bson_object_repr(doc)
+        ),
+        9911928 => String::new(),
+        _ => no_geo_keys(doc, reason),
+    }
+}
+
 fn named(why: String, names: bool, doc: &Document) -> String {
     if names {
         format!(
@@ -4607,10 +4623,10 @@ fn geo_key_problem(doc: &Document, descs: &[IndexDesc], walk: bool) -> Option<(i
             return Some(found);
         }
         if let Some(gs) = &desc.geo_sphere {
-            let why =
-                secantus_core::geoshape::sphere_key_problem(&gs.field, get_path(doc, &gs.field));
-            if let Some(why) = why {
-                return Some((16755, no_geo_keys(doc, &why)));
+            if let Some((code, why)) =
+                secantus_core::geoshape::sphere_key_problem(&gs.field, get_path(doc, &gs.field))
+            {
+                return Some((code, geo_sphere_message(code, &why, doc)));
             }
             if let Some(why) = gs.too_many_keys(doc) {
                 return Some((201, why));
@@ -19268,10 +19284,14 @@ impl Storage {
                     return Err(StorageError::MaxTimeExpired);
                 }
                 let d = decode_doc(&blob)?;
-                if let Some(why) =
+                if let Some((code, why)) =
                     secantus_core::geoshape::sphere_key_problem(&gs.field, get_path(&d, &gs.field))
                 {
-                    return Err(scan_stopped(scanned, 16755, &no_geo_keys(&d, &why)));
+                    return Err(scan_stopped(
+                        scanned,
+                        code,
+                        &geo_sphere_message(code, &why, &d),
+                    ));
                 }
                 if let Some(why) = gs.too_many_keys(&d) {
                     return Err(scan_stopped(scanned, 201, &why));
