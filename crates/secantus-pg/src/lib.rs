@@ -132,6 +132,7 @@ mod portal_stream;
 mod predtest;
 mod procedures;
 mod progress;
+mod recheck;
 mod renames;
 mod row_type_depends;
 mod row_waits;
@@ -2454,6 +2455,9 @@ impl PlHost<'_> {
         &self,
         f: impl Fn() -> Result<T, plpgsql_fn::PlError>,
     ) -> Result<T, plpgsql_fn::PlError> {
+        if self.h.read_committed_now() {
+            return self.h.following_rows(f);
+        }
         let undo = self
             .h
             .undo_held()
@@ -2463,7 +2467,8 @@ impl PlHost<'_> {
             let (Err(e), Some(undo)) = (&out, &undo) else {
                 return out;
             };
-            if e.sqlstate != "40001" || !undo.can_wait() {
+            if e.sqlstate != "40001" || PgHandler::raised(e.context.as_deref()) || !undo.can_wait()
+            {
                 return out;
             }
             self.h.wait_unwritten(undo).map_err(|e| pl_error(&e))?;
@@ -7720,7 +7725,7 @@ impl PgHandler {
             Ok(build) => secantus_pgplan::defer_object_comments(build),
             Err(e) => {
                 complete.set(false);
-                secantus_pgplan::set_object_comments(Err(Self::plan_error_of(e)));
+                secantus_pgplan::set_object_comments(Err(Self::to_plan_error(e)));
             }
         }
         secantus_pgplan::set_shared_comments(self.read_in_block(|| self.shared_comments()));
@@ -12733,17 +12738,6 @@ impl PgHandler {
         Ok((schema, restore(self).unwrap_or_default()))
     }
 
-    /// A wire error as a planner error, its SQLSTATE kept.
-    fn plan_error_of(e: PgWireError) -> PlanError {
-        match e {
-            PgWireError::UserError(info) => {
-                let code: &'static str = Box::leak(info.code.clone().into_boxed_str());
-                PlanError::Sqlstate(code, info.message.clone())
-            }
-            other => PlanError::Internal(other.to_string()),
-        }
-    }
-
     fn subquery_rows(&self, stmt: &Statement) -> std::result::Result<Vec<Vec<Bson>>, PlanError> {
         // A data-modifying WITH item runs here, once, and its RETURNING rows
         // stand in for it.
@@ -12751,7 +12745,7 @@ impl PgHandler {
             stmt,
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
         ) {
-            let run = || self.dml_returning_values(stmt.clone());
+            let run = || self.with_item_following_rows(|| self.dml_returning_values(stmt.clone()));
             let out = match self.txn.try_lock() {
                 Ok(mut guard) => match guard.as_mut() {
                     Some(handle) => {
@@ -12768,7 +12762,7 @@ impl PgHandler {
                 },
                 Err(_) => run(),
             };
-            return out.map(|(_, rows)| rows).map_err(Self::plan_error_of);
+            return out.map(|(_, rows)| rows).map_err(Self::to_plan_error);
         }
         // INSIDE the open transaction, because a WiredTiger transaction reads
         // its own snapshot and this read happens during PLANNING -- outside
@@ -12803,7 +12797,7 @@ impl PgHandler {
             *self.plan_apart.lock().unwrap_or_else(|e| e.into_inner()) = Some(tmp);
             let (_, rows) = rows
                 .map_err(|e| PlanError::Internal(format!("could not read a subquery: {e}")))?
-                .map_err(Self::plan_error_of)?;
+                .map_err(Self::to_plan_error)?;
             return Ok(rows
                 .into_iter()
                 .map(|r| r.into_iter().map(|v| v.unwrap_or(Bson::Null)).collect())
@@ -12816,7 +12810,7 @@ impl PgHandler {
                     // as its execution would: a serializable transaction
                     // registers first, or the read takes no SIREAD lock.
                     self.ssi_begin_reading(handle)
-                        .map_err(Self::plan_error_of)?;
+                        .map_err(Self::to_plan_error)?;
                     self.storage
                         .with_user_transaction(handle, read)
                         .map_err(|e| {
@@ -12829,7 +12823,7 @@ impl PgHandler {
         };
         // A user error inside (a division by zero, a float overflow) keeps
         // its SQLSTATE, as PostgreSQL raises it from the subquery.
-        let (_, rows) = rows.map_err(Self::plan_error_of)?;
+        let (_, rows) = rows.map_err(Self::to_plan_error)?;
         Ok(rows
             .into_iter()
             .map(|r| r.into_iter().map(|v| v.unwrap_or(Bson::Null)).collect())
@@ -13551,6 +13545,8 @@ impl PgHandler {
             .storage
             .find_matching(self.db(), table, filter)
             .map_err(|e| Self::storage_err("could not read", e))?;
+        // Joined to the rows the statement began with (`EvalPlanQual`).
+        let _begun = secantus_storage::statement_recheck::as_begun();
         let mut ids = Vec::new();
         for bytes in raw {
             let d: Document =
@@ -15152,6 +15148,7 @@ impl PgHandler {
     fn open_transaction_handle(&self) -> PgWireResult<UserTransactionHandle> {
         self.ensure_catalog_collections()?;
         secantus_storage::set_row_claim(row_waits::claim);
+        secantus_storage::statement_recheck::log_commits(recheck::logged);
         let handle = self
             .storage
             .begin_user_transaction()
@@ -44838,6 +44835,11 @@ impl PgHandler {
         // uncorrelated subqueries and data-modifying CTEs, so it must not
         // start before the check. An aborted block answers 25P02 instead.
         let mut planned_in_snapshot = false;
+        if let Ok(mut guard) = self.txn.try_lock() {
+            if let Some(handle) = guard.as_mut() {
+                handle.end_statement_views();
+            }
+        }
         if !self.txn_failed.load(std::sync::atomic::Ordering::Relaxed) {
             self.within_block(|| self.check_sql_privileges(sql))?;
             // Each of these walks the whole statement: cancellation points
@@ -45609,6 +45611,7 @@ impl PgHandler {
                     // A FETCH / MOVE / CLOSE keeps the snapshot: a streamed
                     // cursor reads on in the snapshot it was declared in.
                     let cursor_op = Self::cursor_op(&stmt);
+                    secantus_storage::statement_recheck::forget_rechecks();
                     let handle = if cursor_op {
                         handle
                     } else {
@@ -45637,7 +45640,8 @@ impl PgHandler {
                     let undo = writes
                         .then(|| self.open_statement_undo(handle.held_rows()))
                         .flatten();
-                    loop {
+                    let attempt = rebase.then(|| self.open_attempt(handle.held_rows()));
+                    let ran = (|| loop {
                         let handle = if cursor_op {
                             &mut *handle
                         } else {
@@ -45690,12 +45694,8 @@ impl PgHandler {
                                 // PostgreSQL waits for the transaction holding
                                 // the row -- holding this one's rows meanwhile,
                                 // so a cycle is a deadlock -- then re-checks it.
-                                let target = secantus_storage::last_row_written();
-                                if let Some(t) = &target {
-                                    handle.release_row(t);
-                                }
+                                let (target, waited) = self.wait_for_row(handle, poll)?;
                                 collided = true;
-                                let waited = self.wait_for_row_holder(target.as_ref(), poll)?;
                                 if !self.read_committed_now() {
                                     // REPEATABLE READ: only when the holder
                                     // went away WITHOUT committing (nothing
@@ -45707,25 +45707,30 @@ impl PgHandler {
                                     }
                                     break out;
                                 }
-                                self.storage
-                                    .rollback_user_transaction(handle)
-                                    .map_err(|e| Self::storage_err("could not roll back", e))?;
-                                *handle = self.open_transaction_handle()?;
                                 if !waited {
                                     poll()?;
                                     blocking_wait(|| std::thread::sleep(delay));
                                     delay = (delay * 2).min(std::time::Duration::from_millis(20));
                                 }
+                                self.continue_statement(handle, target.as_ref())?;
                             }
                             (Err(e), None) if rebase && Self::is_write_conflict(e) => {
-                                let rerun =
-                                    self.rerun_after_conflict(handle, &stmt, max_rows, start);
+                                let rerun = self.rerun_after_conflict(
+                                    handle,
+                                    &stmt,
+                                    max_rows,
+                                    start,
+                                    attempt.as_ref(),
+                                );
                                 break self.after_create_collision(&stmt, rerun);
                             }
                             _ if collided => break self.after_create_collision(&stmt, out),
                             _ => break out,
                         }
-                    }
+                    })();
+                    handle.end_statement_views();
+                    secantus_storage::statement_recheck::forget_rechecks();
+                    ran
                 }
                 // Not when a transaction is already active on this thread: a
                 // trigger's or MERGE's own writes join the statement they serve.
@@ -45951,16 +45956,13 @@ impl PgHandler {
         stmt: &Statement,
         max_rows: usize,
         start: usize,
+        attempt: Option<&recheck::Attempt>,
     ) -> PgWireResult<Vec<Response>> {
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         let read_committed = self.read_committed_now();
         let mut poll = self.lock_wait_poll();
-        let mut target = secantus_storage::last_row_written();
         loop {
-            if let Some(t) = &target {
-                handle.release_row(t);
-            }
-            let waited = self.wait_for_row_holder(target.as_ref(), &mut poll)?;
+            let (target, waited) = self.wait_for_row(handle, &mut poll)?;
             if !waited {
                 if !read_committed {
                     return Err(Self::serialization_failure());
@@ -45985,8 +45987,14 @@ impl PgHandler {
                     }
                 }
             }
+            if read_committed {
+                handle.keep_statement_view(target.as_ref());
+            }
             if !self.move_snapshot(handle, start)? {
                 return Err(Self::serialization_failure());
+            }
+            if let Some(attempt) = attempt {
+                attempt.again();
             }
             let out = self
                 .storage
@@ -45994,10 +46002,7 @@ impl PgHandler {
                 .map_err(|e| Self::storage_err("transaction failed", e))
                 .and_then(|r| r);
             match out {
-                Err(e) if Self::is_write_conflict(&e) => {
-                    target = secantus_storage::last_row_written();
-                    continue;
-                }
+                Err(e) if Self::is_write_conflict(&e) => {}
                 other => return other,
             }
         }
@@ -46030,9 +46035,10 @@ impl PgHandler {
     /// A planning error that is a write's collision: a function's INSERT
     /// folded while planning met a row another transaction holds.
     fn plan_write_conflict(e: &PlanError) -> bool {
+        let text = e.to_string();
         e.sqlstate() == "40001"
-            && e.to_string()
-                .starts_with("could not serialize access due to concurrent update")
+            && text.starts_with(Self::CONCURRENT_UPDATE)
+            && !Self::raised(text.split_once("\nContext: ").map(|(_, c)| c))
     }
 
     /// A block's statement whose planning collided with another
@@ -46080,6 +46086,8 @@ impl PgHandler {
         let Some(handle) = guard.as_mut() else {
             return Ok(false);
         };
+        // Planned again, it starts again.
+        handle.end_statement_views();
         self.move_snapshot(handle, start)
     }
 
@@ -46165,11 +46173,10 @@ impl PgHandler {
 
     /// PostgreSQL's answer to a write that collided under REPEATABLE READ.
     fn serialization_failure() -> PgWireError {
-        Self::user_error(
-            "40001",
-            "could not serialize access due to concurrent update".into(),
-        )
+        Self::user_error("40001", Self::CONCURRENT_UPDATE.into())
     }
+
+    const CONCURRENT_UPDATE: &str = "could not serialize access due to concurrent update";
 
     /// Move the open transaction onto a fresh snapshot, keeping its first
     /// `keep` write-set entries (`UserTransactionHandle::write_set_len`):
@@ -46249,7 +46256,18 @@ impl PgHandler {
         // SSI's 40001 is the transaction's answer, never a write to wait
         // out and run again.
         matches!(e, PgWireError::UserError(info)
-            if info.code == "40001" && info.message != crate::ssi::Failure::MESSAGE)
+            if info.code == "40001"
+                && info.message != crate::ssi::Failure::MESSAGE
+                && !Self::raised(info.where_context.as_deref()))
+    }
+
+    /// Does an error's CONTEXT say a PL/pgSQL `RAISE` made it? A 40001 a
+    /// function raises is its answer, whatever its message, and running the
+    /// statement again would only raise it again.
+    fn raised(context: Option<&str>) -> bool {
+        context
+            .and_then(|c| c.lines().next())
+            .is_some_and(|l| l.starts_with("PL/pgSQL function ") && l.ends_with(" at RAISE"))
     }
 
     /// Run an autocommit row write in a transaction of its own, as
@@ -46302,6 +46320,7 @@ impl PgHandler {
         let mut delay = std::time::Duration::from_millis(2);
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         let mut handle = self.open_transaction_handle()?;
+        secantus_storage::statement_recheck::forget_rechecks();
         let counted = self.stats().checkpoint();
         let mut collided = false;
         let changes_catalog = Self::may_change_catalog(&stmt);
@@ -46319,6 +46338,8 @@ impl PgHandler {
                     self.autocommit_defers
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                     let out = out?;
+                    self.storage
+                        .with_active_handle(UserTransactionHandle::end_statement_views);
                     if self.deferred.queued() {
                         self.xact_finish_statement(1);
                         self.run_deferred_checks()?;
@@ -46358,11 +46379,7 @@ impl PgHandler {
             // PostgreSQL waits for the transaction holding the row, keeping
             // the rows this statement already wrote (so a cycle is a
             // deadlock), then re-checks it.
-            let target = secantus_storage::last_row_written();
-            if let Some(t) = &target {
-                handle.release_row(t);
-            }
-            let waited = match self.wait_for_row_holder(target.as_ref(), &mut poll) {
+            let (target, waited) = match self.wait_for_row(&handle, &mut poll) {
                 Ok(w) => w,
                 Err(wait_err) => break Err(wait_err),
             };
@@ -46376,12 +46393,6 @@ impl PgHandler {
                     _ => break Err(e),
                 }
             }
-            // A handle that committed has nothing to roll back; one that
-            // failed is rolled back before the statement runs again.
-            let _ = self
-                .storage
-                .rollback_user_transaction(&mut handle)
-                .map_err(|re| eprintln!("secantusd-pg: rolling back a failed statement: {re}"));
             if !waited {
                 if let Err(poll_err) = poll() {
                     break Err(poll_err);
@@ -46389,11 +46400,11 @@ impl PgHandler {
                 blocking_wait(|| std::thread::sleep(delay));
                 delay = (delay * 2).min(std::time::Duration::from_millis(20));
             }
-            handle = match self.open_transaction_handle() {
-                Ok(h) => h,
-                Err(open_err) => break Err(open_err),
-            };
+            if let Err(open_err) = self.continue_statement(&mut handle, target.as_ref()) {
+                break Err(open_err);
+            }
         };
+        secantus_storage::statement_recheck::forget_rechecks();
         // Whatever happened, the statement's transaction is over.
         let _ = self
             .storage
@@ -47212,6 +47223,12 @@ impl PgHandler {
                 .is_some();
             self.rc_apart
                 .store(apart, std::sync::atomic::Ordering::Relaxed);
+            return Ok(handle);
+        }
+        if handle.has_statement_view() {
+            // It has waited, and goes on reading what it began with.
+            self.rc_apart
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             return Ok(handle);
         }
         self.with_isolation_for(handle, Some((stmt, sql)))
@@ -49900,6 +49917,7 @@ impl PgHandler {
         joined: &[(String, secantus_pgplan::ColumnExpr)],
         row: &Document,
     ) -> Result<Document, PgWireError> {
+        let _begun = secantus_storage::statement_recheck::as_begun();
         let mut values = Document::new();
         for (field, expr) in joined {
             let v = secantus_pgplan::apply_row_expr(expr, row).map_err(|e| Self::err(&e))?;
@@ -50018,6 +50036,8 @@ impl PgHandler {
         max_rows: usize,
     ) -> PgWireResult<(Vec<Document>, TableDef)> {
         let _hint = am_ssi::hint_select(sel);
+        let _checked = (sel.lock.is_some() || !sel.lock_clauses.is_empty())
+            .then(secantus_storage::statement_recheck::as_checked);
         // `FOR UPDATE` over the stored table: the rows returned are locked.
         let mut row_lock: Option<secantus_pgplan::RowLock> = None;
         // A LIMIT straight over a scan of the table, nothing between them
@@ -50622,7 +50642,12 @@ impl PgHandler {
         }
         for t in &targets {
             let base = self.lock_target_rows(t, &docs)?;
-            self.lock_selected_rows(&t.table, &base, t.lock)?;
+            if let Err(e) = self.lock_selected_rows(&t.table, &base, t.lock) {
+                if Self::is_write_conflict(&e) && self.read_committed_now() {
+                    self.recheck_joined(&targets, &docs)?;
+                }
+                return Err(e);
+            }
         }
         Ok((docs, def))
     }
@@ -50800,7 +50825,9 @@ impl PgHandler {
             Err(e) => {
                 let err = Self::storage_err("could not lock the selected rows", e);
                 if Self::is_write_conflict(&err) {
-                    if lock.wait == RowLockWait::Nowait {
+                    if lock.wait == RowLockWait::Nowait
+                        && !secantus_storage::statement_recheck::rechecks_pending()
+                    {
                         secantus_storage::forget_unwritten_conflict();
                         return Err(nowait());
                     }
@@ -50879,6 +50906,9 @@ impl PgHandler {
             let Some(id) = stored_row_id(d) else {
                 continue;
             };
+            self.storage
+                .check_seen_newest(self.db(), table, &id)
+                .map_err(|e| Self::storage_err("could not lock a row", e))?;
             let Some(row) = self
                 .storage
                 .row_of_id(self.db(), table, &id)
@@ -52802,7 +52832,7 @@ impl PgHandler {
     fn describe_columns(&self, sql: &str) -> std::result::Result<Vec<Vec<Bson>>, PlanError> {
         let fields = self
             .describe_fields(sql, 0, &[])
-            .map_err(Self::plan_error_of)?
+            .map_err(Self::to_plan_error)?
             .unwrap_or_default();
         Ok(fields
             .iter()
@@ -52885,13 +52915,13 @@ impl PgHandler {
         };
         if cursor.tail.is_some() {
             self.fill_cursor(cursor, direction, wanted)
-                .map_err(Self::plan_error_of)?;
+                .map_err(Self::to_plan_error)?;
         }
         // The rows it reaches are computed outside the cursor lock.
         if cursor.pending.is_some() {
             drop(cursors);
             self.fill_pending(name, direction, wanted, false)
-                .map_err(Self::plan_error_of)?;
+                .map_err(Self::to_plan_error)?;
             cursors = self.cursors.lock().unwrap_or_else(|e| e.into_inner());
             let Some(again) = cursors.get_mut(name) else {
                 return Err(PlanError::Sqlstate(
@@ -54063,17 +54093,21 @@ impl PgHandler {
                     self.check_view_conditions(&def, row, &ins.view_checks)?;
                     self.check_partition_route(&def, row)?;
                 }
-                self.check_expression_unique(&def, &ins.rows, &[])?;
-                self.check_partition_unique(&def, &ins.rows, &[])?;
-                self.check_exclusions(&def, &ins.rows, &[])?;
+                secantus_storage::statement_recheck::reading_latest(|| {
+                    self.check_expression_unique(&def, &ins.rows, &[])?;
+                    self.check_partition_unique(&def, &ins.rows, &[])?;
+                    self.check_exclusions(&def, &ins.rows, &[])
+                })?;
                 // Under ON CONFLICT a row the arbiter skips is never checked
                 // against the other indexes, so they are checked row by row.
                 if ins.on_conflict.is_none() {
-                    self.check_computed_uniques(&def, &ins.rows, &[])?;
+                    secantus_storage::statement_recheck::reading_latest(|| {
+                        self.check_computed_uniques(&def, &ins.rows, &[])
+                    })?;
                 }
-                if let Some(dup) =
-                    self.wide_numeric_pk_conflict(&ins.table, &def, &ins.rows, &[])?
-                {
+                if let Some(dup) = secantus_storage::statement_recheck::reading_latest(|| {
+                    self.wide_numeric_pk_conflict(&ins.table, &def, &ins.rows, &[])
+                })? {
                     return Err(self.write_error(
                         &ins.table,
                         &def,
@@ -54081,7 +54115,9 @@ impl PgHandler {
                         None,
                     ));
                 }
-                self.check_foreign_keys(&def, &ins.rows)?;
+                secantus_storage::statement_recheck::reading_latest(|| {
+                    self.check_foreign_keys(&def, &ins.rows)
+                })?;
                 let n = ins.rows.len();
                 // `ON CONFLICT` writes row by row so the STORAGE LAYER stays
                 // the arbiter of whether a key already exists. A
@@ -54092,7 +54128,9 @@ impl PgHandler {
                 // So the insert is ATTEMPTED, and the duplicate it reports is
                 // what the clause acts on.
                 let (written, ins_rows) = if let Some(oc) = ins.on_conflict.take() {
-                    self.insert_on_conflict(&ins.table, &def, ins.rows, &oc)?
+                    secantus_storage::statement_recheck::reading_latest(|| {
+                        self.insert_on_conflict(&ins.table, &def, ins.rows, &oc)
+                    })?
                 } else {
                     self.stamp_inserted(&ins.table, &def, &mut ins.rows)?;
                     // Handed to storage decoded as well as encoded: it
@@ -63254,6 +63292,7 @@ impl PgHandler {
                 self.ssi_scan(&upd.table, &upd.filter)?;
                 upd.filter =
                     self.narrow_by_residual(&upd.table, &upd.filter, upd.residual.take())?;
+                self.recheck_chosen(&upd.table, &upd.filter)?;
                 let def = self.lookup(&upd.table);
                 // A table another one REFERENCES has to see each row's old and
                 // new key, for the referencing side's ON UPDATE action.
@@ -63355,6 +63394,7 @@ impl PgHandler {
                         let (mut set, mut unset) = if !per_row {
                             (upd.set.clone(), upd.unset.clone())
                         } else {
+                            let _begun = secantus_storage::statement_recheck::as_begun();
                             secantus_pgplan::update_row_sets(&upd, &row)
                                 .map_err(|e| Self::err(&e))?
                         };
@@ -63510,20 +63550,28 @@ impl PgHandler {
                         }
                     }
                     if let Some(def) = def.as_ref() {
-                        self.check_foreign_keys(def, &new_rows)?;
+                        secantus_storage::statement_recheck::reading_latest(|| {
+                            self.check_foreign_keys(def, &new_rows)
+                        })?;
                         let replacing: Vec<Bson> = writes
                             .iter()
                             .map(|(id, _, _)| id.clone())
                             .chain(rekeys.iter().map(|(old, _)| row_id(old)))
                             .collect();
-                        self.check_expression_unique(def, &new_rows, &replacing)?;
-                        self.check_partition_unique(def, &new_rows, &replacing)?;
-                        self.check_exclusions(def, &new_rows, &replacing)?;
-                        self.check_computed_uniques(def, &new_rows, &replacing)?;
+                        secantus_storage::statement_recheck::reading_latest(|| {
+                            self.check_expression_unique(def, &new_rows, &replacing)?;
+                            self.check_partition_unique(def, &new_rows, &replacing)?;
+                            self.check_exclusions(def, &new_rows, &replacing)?;
+                            self.check_computed_uniques(def, &new_rows, &replacing)
+                        })?;
                         // A wide numeric key is stored by its text, so the
                         // storage index cannot see `1e41` equal `1e41.0`.
                         if let Some(dup) =
-                            self.wide_numeric_pk_conflict(&upd.table, def, &new_rows, &replacing)?
+                            secantus_storage::statement_recheck::reading_latest(|| {
+                                self.wide_numeric_pk_conflict(
+                                    &upd.table, def, &new_rows, &replacing,
+                                )
+                            })?
                         {
                             return Err(self.write_error(
                                 &upd.table,
@@ -63534,8 +63582,10 @@ impl PgHandler {
                         }
                     }
                     if let (true, Some(def)) = (referenced, def.as_ref()) {
-                        self.check_rekeys(&upd.table, def, &rekeys)?;
-                        self.check_referencing_updates(def, &key_changes)?;
+                        secantus_storage::statement_recheck::reading_latest(|| {
+                            self.check_rekeys(&upd.table, def, &rekeys)?;
+                            self.check_referencing_updates(def, &key_changes)
+                        })?;
                     }
                     let mut matched = 0usize;
                     if !rekeys.is_empty() {
@@ -63655,6 +63705,7 @@ impl PgHandler {
                 self.ssi_scan(&del.table, &del.filter)?;
                 del.filter =
                     self.narrow_by_residual(&del.table, &del.filter, del.residual.take())?;
+                self.recheck_chosen(&del.table, &del.filter)?;
                 if let Some(def) = self.lookup(&del.table) {
                     self.check_referencing_rows(&def, &del.filter)?;
                 }
@@ -64518,7 +64569,9 @@ impl PgHandler {
         def: &TableDef,
         rekeys: &[(Document, Document)],
     ) -> PgWireResult<usize> {
-        self.check_rekeys(table, def, rekeys)?;
+        secantus_storage::statement_recheck::reading_latest(|| {
+            self.check_rekeys(table, def, rekeys)
+        })?;
         self.move_rekeyed_rows(table, def, rekeys)
     }
 
@@ -64597,6 +64650,9 @@ impl PgHandler {
                 self.insert_checked(table, vec![bytes], "could not restore a row")?;
                 return Err(self.write_error(table, def, first, Some(new)));
             }
+            self.storage
+                .note_row_moved(self.db(), table, &row_id(old), &row_id(new))
+                .map_err(|e| Self::storage_err("could not update", e))?;
         }
         Ok(rekeys.len())
     }
@@ -65470,6 +65526,11 @@ impl PgHandler {
             .find_matching(self.db(), &def.name, filter)
             .map_err(|e| Self::storage_err("could not read", e))?;
         let going: Vec<Document> = raw.iter().filter_map(|b| decode_doc(b).ok()).collect();
+        self.wait_before_referencing(
+            &def.name,
+            going.iter(),
+            secantus_pgplan::RowLockStrength::Update,
+        )?;
         for (child, fk) in referencing {
             let Some((fields, ref_fields)) = Self::fk_fields(&child, def, &fk) else {
                 continue;
@@ -65489,16 +65550,18 @@ impl PgHandler {
                     let going_ids: Vec<Bson> = going.iter().map(row_id).collect();
                     child_filter.insert("_id", bson::doc! { "$nin": going_ids });
                 }
-                self.apply_referential_action(
-                    def,
-                    &child,
-                    &fk,
-                    fk.on_delete.as_deref(),
-                    &fields,
-                    &key,
-                    &child_filter,
-                    None,
-                )?;
+                secantus_storage::statement_recheck::reading_latest(|| {
+                    self.apply_referential_action(
+                        def,
+                        &child,
+                        &fk,
+                        fk.on_delete.as_deref(),
+                        &fields,
+                        &key,
+                        &child_filter,
+                        None,
+                    )
+                })?;
             }
         }
         Ok(())
@@ -65818,7 +65881,16 @@ impl PgHandler {
         def: &TableDef,
         pairs: &[(Document, Document)],
     ) -> PgWireResult<()> {
-        for (child, fk) in self.referencing_keys(&def.name)? {
+        let referencing = self.referencing_keys(&def.name)?;
+        if !referencing.is_empty() {
+            let changed = pairs.iter().map(|(before, _)| before);
+            self.wait_before_referencing(
+                &def.name,
+                changed,
+                secantus_pgplan::RowLockStrength::NoKeyUpdate,
+            )?;
+        }
+        for (child, fk) in referencing {
             let Some((fields, ref_fields)) = Self::fk_fields(&child, def, &fk) else {
                 continue;
             };
