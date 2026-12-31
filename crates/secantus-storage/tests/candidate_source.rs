@@ -3,6 +3,7 @@
 //! leaves written. Against real WiredTiger.
 
 use bson::doc;
+use secantus_core::deadline::Pull;
 use secantus_storage::{Pulled, Storage};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -30,15 +31,28 @@ fn seeded(home: &std::path::Path, n: i64) -> (Storage, Vec<(secantus_storage::Re
     (st, rows)
 }
 
+/// What a source answers a yield it is asked for between two pulls.
+fn yielded() -> Pulled {
+    Pulled {
+        yields: Vec::new(),
+        rows: Vec::new(),
+        exhausted: false,
+        stopped: false,
+    }
+}
+
 /// A source over `rows` that hands out `want` at a time and stops after
 /// `pulls` pulls, recording each `want` it was asked for.
 fn source(
     rows: Vec<(secantus_storage::RecordId, Vec<u8>)>,
     pulls: usize,
     asked: &RefCell<Vec<usize>>,
-) -> impl FnMut(usize, usize, bool) -> Pulled + '_ {
+) -> impl FnMut(usize, usize, Pull) -> Pulled + '_ {
     let mut rest = rows.into_iter();
-    move |want, _max_bytes, _boundaries| {
+    move |want, _max_bytes, pull| {
+        if pull == Pull::Yield {
+            return yielded();
+        }
         asked.borrow_mut().push(want);
         if asked.borrow().len() > pulls {
             return Pulled {
@@ -100,7 +114,10 @@ fn an_update_many_writes_a_row_met_twice_once() {
     // write moved them ahead of it) meets them all again.
     let twice: Vec<_> = rows.iter().chain(rows.iter()).cloned().collect();
     let mut pulled = 0;
-    let mut src = |_want: usize, _max: usize, _boundaries: bool| {
+    let mut src = |_want: usize, _max: usize, pull: Pull| {
+        if pull == Pull::Yield {
+            return yielded();
+        }
         pulled += 1;
         Pulled {
             yields: Vec::new(),

@@ -4,6 +4,7 @@
 use bson::{doc, Bson, Document};
 
 use secantus_core::collation::Collation;
+use secantus_core::deadline::MaxTimeMsExpired;
 use secantus_core::vars::Vars;
 
 use crate::aggregate::{
@@ -56,7 +57,7 @@ impl<'a> Writer<'a> {
         for doc in docs {
             match self {
                 Writer::Out(out) => out.add(doc)?,
-                Writer::Merge(merge) => merge.add(doc)?,
+                Writer::Merge(merge) => merge.add(doc).map_err(interrupted_in_write)?,
             }
         }
         Ok(())
@@ -66,9 +67,27 @@ impl<'a> Writer<'a> {
     pub(crate) fn finish(self) -> Result<(), CommandError> {
         match self {
             Writer::Out(mut out) => out.finish(),
-            Writer::Merge(mut merge) => merge.flush(),
+            Writer::Merge(mut merge) => merge.flush().map_err(interrupted_in_write),
         }
     }
+}
+
+/// Interrupted in a write, it is the aggregate that was: the statement's own
+/// wrapper is not reported.
+fn interrupted_in_write(mut e: CommandError) -> CommandError {
+    if e.code == MaxTimeMsExpired::CODE {
+        e.errmsg = MaxTimeMsExpired::MESSAGE.to_string();
+    }
+    e
+}
+
+/// mongod's `$out` checks for interrupt between its steps, so one whose time
+/// ran out in a write (it waited for the cache, say) leaves the target as it
+/// was.
+fn between_steps() -> Result<(), CommandError> {
+    use MaxTimeMsExpired as E;
+    secantus_core::deadline::poll_now()
+        .map_err(|_| CommandError::new(E::CODE, E::CODE_NAME, E::MESSAGE))
 }
 
 /// `$out`: the replacement is built beside the target and swapped in, so a
@@ -223,6 +242,7 @@ impl<'a> Out<'a> {
         storage
             .create_collection_with_options(db, tmp, options)
             .map_err(command_error)?;
+        between_steps()?;
         if self.time_series {
             crate::ts_store::create_buckets(storage, db, tmp)?;
         }
@@ -314,6 +334,7 @@ impl<'a> Out<'a> {
                 .finish_time_series_create(&self.db, &self.tmp)
                 .map_err(command_error)?;
         }
+        between_steps()?;
         // A time-series target's buckets go with it.
         if self.time_series {
             crate::ts_store::drop_buckets(self.storage, &self.db, &self.coll)?;

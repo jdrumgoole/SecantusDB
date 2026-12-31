@@ -21,6 +21,7 @@ on:
       - "vendor/zstandard/**"
       - "scripts/wt_sys_refresh.py"
       - "cmake/patch_wt_*.py"
+      - "tests/test_wt_*_patch.py"
       - "vendor/wiredtiger"
       - ".github/workflows/wt-sys.yml"
   push:
@@ -33,6 +34,7 @@ on:
       - "vendor/zstandard/**"
       - "scripts/wt_sys_refresh.py"
       - "cmake/patch_wt_*.py"
+      - "tests/test_wt_*_patch.py"
       - "vendor/wiredtiger"
       - ".github/workflows/wt-sys.yml"
   # Windows builds only weekly and on demand (Joe, 2026-11-25: "For
@@ -76,6 +78,15 @@ jobs:
       - name: Regenerate the WiredTiger copy and check the stamp
         shell: bash
         run: python scripts/wt_sys_refresh.py --check
+      - name: The patches that change WiredTiger's behaviour
+        # Each applies to the vendored source, twice without a change, and
+        # refuses a source it does not know.
+        shell: bash
+        run: |
+          python -m pip install pytest
+          python -m pytest -o addopts= -q -p no:cacheprovider --noconftest \
+            tests/test_wt_dsync_group_patch.py tests/test_wt_fsync_group_patch.py \
+            tests/test_wt_read_cache_wait_patch.py
       - name: Package and build from the tarball, outside the repo
         shell: bash
         run: |

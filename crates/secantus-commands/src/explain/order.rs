@@ -37,6 +37,7 @@ use super::{catalog, parsed, resolve_hint};
 use crate::storage::{Pulled, RawHint, RecordId, Storage, StorageError};
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
+use secantus_core::deadline::Pull;
 use secantus_core::vars::Vars;
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -2978,7 +2979,23 @@ fn streamed<T>(
         let stream = &mut read.stream;
         let (plan, upsert, profiled) = (write_read(&read.plan), read.upsert, read.profiled);
         let batched = matches!(read.plan, Node::Delete { batched: true, .. });
-        let mut source = |want: usize, max_bytes: usize, boundaries: bool| {
+        let mut source = |want: usize, max_bytes: usize, pull: Pull| {
+            // The read may have failed already, on a document past the ones
+            // the write has yet to take: those are still to be written, and
+            // only what the yield itself finds ends the write before them.
+            if pull == Pull::Yield {
+                let yielded = stream.yield_for_write(storage);
+                let stopped = yielded.is_err();
+                if let Err(e) = yielded {
+                    failed = Some(e);
+                }
+                return Pulled {
+                    rows: Vec::new(),
+                    yields: Vec::new(),
+                    exhausted: false,
+                    stopped,
+                };
+            }
             if failed.is_some() {
                 return Pulled {
                     rows: Vec::new(),
@@ -3001,7 +3018,8 @@ fn streamed<T>(
                 }
                 tried_at = profiled.then(|| stream.works(plan));
             }
-            let (batch, error) = stream.pull_for_write(storage, want, max_bytes, boundaries);
+            let (batch, error) =
+                stream.pull_for_write(storage, want, max_bytes, pull == Pull::RowsAtBoundaries);
             let (rows, yields, exhausted) = match batch {
                 Ok(batch) => {
                     keys_examined += batch.keys_examined;
@@ -3058,7 +3076,13 @@ fn streamed<T>(
             tried,
         }),
     });
+    // The read is ahead of the write: it may have failed on a document past
+    // the one the write itself failed on, whose error came first. A write
+    // its read stopped says only that it is out of time.
+    let out_of_time = secantus_core::deadline::MaxTimeMsExpired::CODE;
+    let stopped_by_read = |e: &StorageError| matches!(e, StorageError::WriteError { code, .. } if *code == out_of_time);
     match (failed, out) {
+        (Some(_), Some(Err(e))) if !stopped_by_read(&e) => Err(e),
         (Some(e), _) => Err(e),
         (None, Some(out)) => out,
         (None, None) => unreachable!("the write ran"),

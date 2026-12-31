@@ -301,8 +301,8 @@ engines.
   collect theirs at release time. Details: `build-and-test`.
 - WiredTiger is **vendored** at `vendor/wiredtiger` (mongodb-8.2.11, WiredTiger 12.0, as mongod 8.2 ships it). Fix
   WiredTiger-side problems by extending a `cmake/patch_wt_*.py` patcher, never by
-  editing the submodule; two patchers change behaviour (group commit under
-  `dsync` / `fsync`), and three builds must apply the same list. Details, and
+  editing the submodule; three patchers change behaviour (group commit under
+  `dsync` / `fsync`, and a bare read's cache wait), and three builds must apply the same list. Details, and
   the wheel matrix: the `build-and-test` skill.
 - **Sync with `./inv sync`, never a bare `uv sync`**: `uv sync` does not
   rebuild the `secantus-core` path dependency, and a sync without the `rust`

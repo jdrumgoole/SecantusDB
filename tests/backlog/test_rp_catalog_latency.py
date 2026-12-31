@@ -580,7 +580,7 @@ def test_ten_create_tables_in_one_block_cost_what_they_do_one_at_a_time(pg: Any)
 
 
 @pytest.mark.backlog_fixed("RP-1765")
-def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
+def test_a_create_table_in_a_block_costs_the_same_at_1600_tables(
     pg_pair: tuple[Any, Any],
 ) -> None:
     """PostgreSQL 15.20 takes the same time for a `CREATE TABLE` inside a
@@ -614,9 +614,19 @@ def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
     type catalog to lay the block's own rows over it, and listed every
     relation. Ten runs on CI's runner then measured 7.2 to 7.6 ms with no
     other table against 7.3 to 7.9 ms with 400, all within the bound
-    (before: 7.1 to 7.8 against 9.8 to 11.8, none)."""
+    (before: 7.1 to 7.8 against 9.8 to 11.8, none).
+
+    At 400 tables the bound left under 1 ms for the noise of the dozen
+    syncs a statement waits on, and noise still decided it (main's run
+    52991619924, 5.5 against 6.4 ms, 2026-12-31) where the server's CPU
+    time a statement did not grow: 13.2 ms with none, 14.8 with 400, 13.7
+    with 1,600, 14.1 with 4,800 (arm64 macOS). So it is asked at 1,600
+    tables with the same growth allowed for each: real growth is four
+    times as large there and the noise is not. Ten runs each on CI's
+    runner (run 53003789524): 0.1 to 0.5 ms more than with none, of the 3
+    ms allowed, and before #3494 5.1 to 5.7 ms more, of 3.7 allowed."""
     small, large = pg_pair
-    _grow(large, "rp_bg", GROWTH_TABLES)
+    _grow(large, "rp_bg", 4 * GROWTH_TABLES)
     rounds: dict[int, list[list[float]]] = {0: [], 1: []}
     for r in range(BLOCK_ROUNDS):
         for side, conn in ((0, small), (1, large)) if r % 2 == 0 else ((1, large), (0, small)):
@@ -626,10 +636,10 @@ def test_a_create_table_in_a_block_costs_the_same_at_400_tables(
         for side, blocks in rounds.items()
     }
     late = {side: statistics.median(c[-BLOCK_SAMPLE:]) for side, c in best.items()}
-    assert late[1] < 1.05 * late[0] + 0.0005, (
+    assert late[1] - late[0] < 4 * (0.05 * late[0] + 0.0005), (
         f"the last {BLOCK_SAMPLE} of {BLOCK_STATEMENTS} CREATE TABLEs in a block: "
         f"{late[0] * 1000:.1f} ms each with no other table, "
-        f"{late[1] * 1000:.1f} ms with {GROWTH_TABLES}"
+        f"{late[1] * 1000:.1f} ms with {4 * GROWTH_TABLES}"
     )
 
 

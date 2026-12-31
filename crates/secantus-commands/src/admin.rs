@@ -6073,16 +6073,9 @@ pub fn rename_collection(doc: &Document, ctx: &mut CommandContext) -> HandlerRes
 
 /// `serverStatus` — the sections this server has true numbers for, in
 /// mongod's order (`crate::status` has the counting rules). A section of
-/// mongod's that needs a mechanism this server does not have (`locks`, a lock
-/// manager's acquisitions; `repl`; the plan cache) is absent rather than
-/// reported as zeros. `metrics.cursor.open.total` is live so drivers can track
-/// cursor lifecycle (mongo-php-driver `cursor-destruct-001` opens a batched
-/// cursor and asserts the count rises by one, then returns to baseline after
-/// `killCursors`).
+/// mongod's whose numbers this server does not keep is absent rather than
+/// reported as zeros.
 pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    // `CursorRegistry::len` prunes idle cursors then counts the live ones — the
-    // count rises while a batched cursor is open and drops on killCursors.
-    let open_cursors = ctx.cursors().map(|c| c.len()).unwrap_or(0) as i64;
     // Real counts when the server supplied them; zeros off-server (unit tests).
     let conns = ctx.conn_stats.unwrap_or_default();
     // Defaults to persistent when there is no storage (unit-test contexts),
@@ -6094,12 +6087,9 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if let Some(status) = status {
         metrics.insert("commands", status.commands());
     }
-    metrics.insert(
-        "cursor",
-        doc! {
-            "open": { "total": open_cursors, "pinned": 0i64, "noTimeout": 0i64 },
-        },
-    );
+    if let Some(cursors) = ctx.cursors.as_ref() {
+        metrics.insert("cursor", cursors.server_status());
+    }
     if let Some(status) = status {
         metrics.insert("document", status.document());
         metrics.insert("operation", status.operation());
@@ -6167,14 +6157,16 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if let Some([batches, docs, staged, millis, refetches]) =
         ctx.storage().ok().and_then(|s| s.batched_deletes())
     {
+        // An int while it fits one.
+        let number = |n: i64| i32::try_from(n).map_or(Bson::Int64(n), Bson::Int32);
         reply.insert(
             "batchedDeletes",
             doc! {
-                "batches": Bson::Int64(batches),
-                "docs": Bson::Int64(docs),
-                "stagedSizeBytes": Bson::Int64(staged),
-                "timeInBatchMillis": Bson::Int64(millis),
-                "refetchesDueToYield": Bson::Int64(refetches),
+                "batches": number(batches),
+                "docs": number(docs),
+                "stagedSizeBytes": number(staged),
+                "timeInBatchMillis": number(millis),
+                "refetchesDueToYield": number(refetches),
             },
         );
     }
@@ -6211,8 +6203,21 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
             .append_stats_connections(&mut connections);
     }
     reply.insert("connections", connections);
+    if let Some(defaults) = crate::rwconcern::server_status(ctx) {
+        reply.insert("defaultRWConcern", defaults);
+    }
     if let Some(extra) = crate::procstats::extra_info() {
         reply.insert("extra_info", extra);
+    }
+    let fcv = crate::cluster_admin::current_fcv(ctx);
+    if let Some((major, minor)) = fcv
+        .split_once('.')
+        .and_then(|(a, b)| Some((a.parse::<i32>().ok()?, b.parse::<i32>().ok()?)))
+    {
+        reply.insert(
+            "featureCompatibilityVersion",
+            doc! { "major": major, "minor": minor, "transitioning": 0_i32 },
+        );
     }
     if let Some(status) = status {
         reply.insert("globalLock", global_lock(status, up_millis, ctx));
@@ -6275,12 +6280,25 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
             status.op_latencies(txns.map(|t| t.latency), buckets),
         );
     }
+    // This node applies no other member's operations.
+    let applied: Document = opcounters
+        .keys()
+        .map(|name| (name.clone(), Bson::Int64(0)))
+        .collect();
     reply.insert("opcounters", opcounters);
+    reply.insert("opcountersRepl", applied);
     reply.insert(
         "querySettings",
         crate::query_settings::server_status_section(ctx),
     );
     reply.insert("queues", queues_section(ctx));
+    if let Some(status) = status {
+        reply.insert("readConcernCounters", status.read_concern_counters());
+    }
+    if let Some(mut repl) = crate::handshake::member_fields(ctx, "isWritablePrimary") {
+        repl.insert("rbid", 1_i32);
+        reply.insert("repl", repl);
+    }
     if let Some(status) = status {
         reply.insert("security", status.security());
     }

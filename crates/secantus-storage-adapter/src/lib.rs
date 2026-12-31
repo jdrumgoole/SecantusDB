@@ -16,6 +16,7 @@
 //!   hints / unsupported query constructs become a `BadValue` (2) write error,
 //!   and engine/IO faults become `Internal`.
 
+use secantus_commands::storage::Pull;
 use secantus_commands::vars::Vars;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -1186,11 +1187,11 @@ impl CmdStorage for StorageAdapter {
 
     fn with_candidate_source(
         &self,
-        source: &mut dyn FnMut(usize, usize, bool) -> secantus_commands::storage::Pulled,
+        source: &mut dyn FnMut(usize, usize, Pull) -> secantus_commands::storage::Pulled,
         f: &mut dyn FnMut(),
     ) {
-        let mut source = |want: usize, max_bytes: usize, boundaries: bool| {
-            let pulled = source(want, max_bytes, boundaries);
+        let mut source = |want: usize, max_bytes: usize, pull: Pull| {
+            let pulled = source(want, max_bytes, pull);
             secantus_storage::Pulled {
                 rows: pulled.rows,
                 yields: pulled.yields,

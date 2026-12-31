@@ -84,18 +84,73 @@ pub(crate) fn stored(ctx: &CommandContext) -> Result<Option<Document>, CommandEr
 /// the stored one, or `None` for mongod's implicit `w: "majority"` (which
 /// a one-member set always satisfies).
 pub(crate) fn default_write_concern(ctx: &CommandContext) -> Option<Document> {
+    in_force(ctx)?
+        .get_document("defaultWriteConcern")
+        .ok()
+        .cloned()
+}
+
+/// The stored settings, read once and kept until something may have written
+/// them.
+fn in_force(ctx: &CommandContext) -> Option<Document> {
     // A standalone keeps no defaults: its implicit one is `w: 1` (RM-551).
     ctx.replica_set_name.as_ref()?;
     if let Some(p) = &ctx.server_params {
         if let Some(cached) = p.rw_defaults_cached() {
-            return cached.and_then(|d| d.get_document("defaultWriteConcern").ok().cloned());
+            return cached;
         }
     }
     let settings = stored(ctx).ok()?;
     if let Some(p) = &ctx.server_params {
         p.cache_rw_defaults(settings.clone());
     }
-    settings.and_then(|d| d.get_document("defaultWriteConcern").ok().cloned())
+    settings
+}
+
+/// Count a read that ran (`request`, answered with `reply`) in
+/// `readConcernCounters`; `txn` is its transaction's read concern when it is
+/// in one. mongod counts a `find`, `count` or `distinct` once it parsed, and
+/// an `aggregate` once its pipeline did (measured 8.2.11, 2026-12-31).
+pub(crate) fn count_read(
+    request: &Document,
+    reply: &Document,
+    ctx: &CommandContext,
+    txn: Option<Option<&Document>>,
+) {
+    use crate::util::ReplyOk;
+    let Some(stats) = &ctx.top_stats else {
+        return;
+    };
+    let ran = match request.keys().next().map(String::as_str) {
+        Some("find" | "count" | "distinct") => !crate::util::did_not_parse(reply),
+        Some("aggregate" | "mapReduce" | "mapreduce") => reply.ok_number().unwrap_or(0.0) == 1.0,
+        _ => false,
+    };
+    if !ran {
+        return;
+    }
+    let given = txn.unwrap_or_else(|| request.get_document("readConcern").ok());
+    // A change stream takes the implicit default whatever is stored.
+    let change_stream = request.get_array("pipeline").is_ok_and(|p| {
+        p.first()
+            .and_then(Bson::as_document)
+            .is_some_and(|d| d.contains_key("$changeStream"))
+    });
+    let stored = in_force(ctx).filter(|_| !change_stream);
+    let default = stored
+        .as_ref()
+        .and_then(|d| d.get_document("defaultReadConcern").ok())
+        .and_then(|rc| rc.get_str("level").ok());
+    stats.status.read_concern(txn.is_some(), given, default);
+}
+
+/// `serverStatus`'s `defaultRWConcern`: `getDefaultRWConcern`'s answer. A
+/// standalone has none.
+pub(crate) fn server_status(ctx: &CommandContext) -> Option<Document> {
+    ctx.replica_set_name.as_ref()?;
+    let mut out = reply(in_force(ctx).as_ref(), None);
+    out.remove("ok");
+    Some(out)
 }
 
 /// A command that may have written `config.settings` behind the cache's

@@ -1,7 +1,7 @@
 ### A `CREATE TABLE`, alone or in a transaction block, costs the same however many tables there are
 
 Fixes RP-1765
-(`tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables`).
+(`tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_1600_tables`).
 Profiled on CI's x86_64 runner, the time a `CREATE TABLE` gained with the
 schema was a handful of walks over the whole catalog, each now gone. Ten
 runs of the block test measured 7.2 to 7.6 ms a statement with no other

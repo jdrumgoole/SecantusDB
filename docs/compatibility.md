@@ -72,8 +72,9 @@ The connection stays open after each.
 - **Transactions.** Multi-document transactions commit and abort as
   WiredTiger transactions. They need the default replica-set persona (not
   `--standalone`).
-- **Idle cursors** time out after 10 minutes, as on `mongod`
-  (`cursorTimeoutMillis`, default 600000).
+- **Idle cursors** opened outside a session time out after 10 minutes, as on
+  `mongod` (`cursorTimeoutMillis`, default 600000). One opened in a session,
+  as drivers open theirs, lives until the session ends or expires.
 - **TTL indexes** expire documents on a 60-second monitor pass, as on
   `mongod`; see [Indexes](indexes.md#ttl-indexes).
 - **`_id` values** compare as BSON values do: `1`, `1.0` and

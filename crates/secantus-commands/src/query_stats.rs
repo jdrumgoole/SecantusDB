@@ -1133,8 +1133,15 @@ fn key_doc(request: &Document, db: &str, parts: &Parts, shape: &Document, debug:
     if let Ok(rp) = request.get_document("$readPreference") {
         key.insert("$readPreference", read_preference(rp));
     }
-    if let Ok(wc) = request.get_document("writeConcern") {
-        key.insert("writeConcern", wc.clone());
+    // As mongod parsed it; one that names no `w` is the default, which is no
+    // part of the key (measured 8.2.11, 2026-12-31).
+    if let Some(wc) = request
+        .get_document("writeConcern")
+        .ok()
+        .filter(|wc| wc.contains_key("w"))
+    {
+        let provenance = wc.get_str("provenance").unwrap_or("clientSupplied");
+        key.insert("writeConcern", crate::parsed_write_concern(wc, provenance));
     }
     if let Some(client) = &parts.client {
         key.insert("client", client.clone());

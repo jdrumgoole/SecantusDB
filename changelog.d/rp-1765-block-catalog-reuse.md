@@ -13,4 +13,4 @@ runner 0.77 ms more at 400 tables, ten runs, three over the test's bound).
   previous read, as PostgreSQL's relcache keeps every entry no invalidation
   names; a block that has not written a type-catalog collection reads it as
   committed, patched by what commits changed. Ten runs on CI's runner: 0.24 ms
-  more at 400 tables (`tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_400_tables`).
+  more at 400 tables (`tests/backlog/test_rp_catalog_latency.py::test_a_create_table_in_a_block_costs_the_same_at_1600_tables`).

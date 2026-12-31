@@ -1911,8 +1911,7 @@ live. Not filed here: `$rankFusion` / `$score` / `$scoreFusion` (RM-198),
       parsed structures, so the point a partition starts evicting differs
       by a few bytes an entry; `otherNss` past one namespace is in the
       order the pipeline names them, where mongod's is a hash set's; and,
-      unmeasured, the key's `writeConcern` and `$readPreference` (copied as
-      the command gave them) and `fromMultiPlanner` for a rooted `$or` the
+      unmeasured, `fromMultiPlanner` for a rooted `$or` the
       subplanner plans (counted false here). Found 2026-11-10 working
       RM-215; trimmed 2026-11-14.
       Verify: none -- the sizes are C++ object sizes this server does not
