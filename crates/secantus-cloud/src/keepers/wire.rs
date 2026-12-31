@@ -45,7 +45,7 @@ pub struct Extent {
 
 /// Every one but `Look` is refused if its ballot is lower than one the
 /// keeper has seen.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Request {
     /// The highest ballot seen, and whose log it is.
     Look,
@@ -83,7 +83,7 @@ pub enum Request {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Reply {
     Seen {
         ballot: Ballot,

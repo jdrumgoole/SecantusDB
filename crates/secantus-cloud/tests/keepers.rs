@@ -17,7 +17,7 @@ use rand::{Rng, SeedableRng};
 
 use secantus_cloud::keepers::disk::Disk;
 use secantus_cloud::keepers::quorum::{Propose, Quorum, Settle};
-use secantus_cloud::keepers::wire::{Ballot, KeeperId, Reply, Request, Segment, NO_STORE};
+use secantus_cloud::keepers::wire::{Ballot, Extent, KeeperId, Reply, Request, Segment, NO_STORE};
 
 /// Log files in these tests are this long, so that there are many.
 const FULL: u64 = 3000;
@@ -175,7 +175,8 @@ impl World {
         }
         self.cut(g, k);
         let gateway = &mut self.gateways[g];
-        let epoch = gateway.quorum.connected(link);
+        let disk_id = self.keepers[k].disk.as_ref().unwrap().id();
+        let epoch = gateway.quorum.connected(link, disk_id);
         gateway.wires[k].up = Some((epoch, self.keepers[k].life));
         self.post(g);
     }
@@ -1242,6 +1243,66 @@ fn what_is_learned_late_takes_nothing_back() {
 /// them, and say that the next sync succeeded. A keeper that starts again, and
 /// is about to say that it has them, writes them anew.
 #[cfg(target_os = "linux")]
+/// The gateway before this one was about to write a volume to the store itself,
+/// and did so after this one had read where the store's copy ended. Whoever looks
+/// again finds the store further than the keepers ever were, and goes on from there.
+#[test]
+fn the_store_is_further_than_the_keepers() {
+    let mut quorum = Quorum::new(ballot(2), 1, 1);
+    let one: Segment = Arc::new(b"one".to_vec());
+    let epoch = quorum.connected(0, [1; 16]);
+    let extent = Extent {
+        ballot: ballot(1),
+        base: 0,
+        end: 1,
+    };
+    let volumes = vec![("v".into(), extent)];
+    quorum.reply(0, epoch, Reply::Promised { volumes });
+    quorum.settle("v", Some(0));
+    let (volume, held) = ("v".into(), Some((ballot(1), 0, vec![one])));
+    quorum.reply(0, epoch, Reply::Fetched { volume, held });
+    quorum.settle("v", Some(0));
+    let (volume, base, end) = ("v".into(), 0, 1);
+    quorum.reply(0, epoch, Reply::Holds { volume, base, end });
+    assert_eq!(quorum.settle("v", None), Settle::Ready);
+    quorum.uploaded("v", 1);
+    // Segment 2 is there, and is another's.
+    assert_eq!(quorum.learned("v", 2), None);
+    assert_eq!(quorum.propose("v", 2, b"two"), Propose::Taken);
+    assert_eq!(quorum.propose("v", 3, b"three"), Propose::Sent);
+}
+
+/// Two keepers come back each at the address the other had, while a gateway runs.
+/// What it knew of one under its old address is not another keeper that has the
+/// same.
+#[test]
+fn keepers_that_change_places_count_once() {
+    let mut quorum = Quorum::new(ballot(1), 3, 3);
+    let id = |k: usize| [k as u8 + 1; 16];
+    let nothing = || Reply::Promised { volumes: vec![] };
+    for k in 0..3 {
+        let epoch = quorum.connected(k, id(k));
+        quorum.reply(k, epoch, nothing());
+    }
+    quorum.made("v", 0);
+    assert_eq!(quorum.propose("v", 1, b"one"), Propose::Sent);
+    let (volume, base, end) = ("v".to_owned(), 0, 1);
+    let ballot = ballot(1);
+    quorum.reply(0, 1, Reply::Holds { volume, base, end });
+    assert_eq!(quorum.committed("v"), Some(0));
+    quorum.disconnected(0, 1);
+    quorum.disconnected(1, 1);
+    let epoch = quorum.connected(1, id(0));
+    let volumes = vec![("v".into(), Extent { ballot, base, end })];
+    quorum.reply(1, epoch, Reply::Promised { volumes });
+    assert_eq!(quorum.committed("v"), Some(0));
+    // The other has it too, and says so.
+    let epoch = quorum.connected(0, id(1));
+    let volumes = vec![("v".into(), Extent { ballot, base, end })];
+    quorum.reply(0, epoch, Reply::Promised { volumes });
+    assert_eq!(quorum.committed("v"), Some(1));
+}
+
 #[test]
 fn what_a_keeper_reads_as_it_starts_it_writes_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -1308,7 +1369,7 @@ fn nothing_is_forgotten_behind_the_back_of_a_keeper() {
     let forgets = |links: usize| {
         let mut quorum = Quorum::new(ballot(1), links, 5);
         for k in 0..links {
-            let epoch = quorum.connected(k);
+            let epoch = quorum.connected(k, [k as u8; 16]);
             quorum.reply(k, epoch, Reply::Promised { volumes: vec![] });
         }
         assert_eq!(quorum.settle("v", Some(3)), Settle::Wait);
@@ -1327,4 +1388,34 @@ fn nothing_is_forgotten_behind_the_back_of_a_keeper() {
     };
     assert!(forgets(5));
     assert!(!forgets(3));
+}
+
+/// What was on its way to a keeper over a connection that broke can arrive after
+/// what was said over the next one. The keeper then has what the store has, and
+/// is told so again: nobody may write that volume for a long time.
+#[test]
+fn a_segment_that_arrives_after_its_upload_is_given_up() {
+    let mut quorum = Quorum::new(ballot(1), 1, 1);
+    let epoch = quorum.connected(0, [1; 16]);
+    quorum.reply(0, epoch, Reply::Promised { volumes: vec![] });
+    quorum.made("v", 0);
+    assert_eq!(quorum.propose("v", 1, b"one"), Propose::Sent);
+    let holds = |base| Reply::Holds {
+        volume: "v".into(),
+        base,
+        end: 1,
+    };
+    quorum.reply(0, epoch, holds(0));
+    quorum.uploaded("v", 1);
+    quorum.take_out();
+    quorum.reply(0, epoch, holds(0));
+    let (volume, ballot, upto) = ("v".to_owned(), ballot(1), 1);
+    let trim = Request::Trim {
+        ballot,
+        volume,
+        upto,
+    };
+    assert_eq!(quorum.take_out(), [(0, trim)]);
+    quorum.reply(0, epoch, holds(1));
+    assert_eq!(quorum.take_out(), []);
 }

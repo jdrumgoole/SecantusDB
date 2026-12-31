@@ -4,14 +4,14 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use secantus_volume::{
-    branch, clean, create, delete, Created, Error, FileStore, JoinedStore, ObjectStore, Options,
-    Result, Volume,
+    branch, clean, create, delete, head, Created, Error, FileStore, JoinedStore, ObjectStore,
+    Options, Result, Volume,
 };
 use tokio::runtime::Runtime;
 
@@ -27,9 +27,45 @@ struct Store {
     /// Every read waits for as long as this is set.
     slow: AtomicBool,
     segments: AtomicU64,
+    /// Objects whose making waits, once.
+    held: Mutex<BTreeMap<String, Arc<Pause>>>,
+}
+
+/// Somebody who is stopped just before he does something.
+#[derive(Default)]
+struct Pause {
+    there: AtomicBool,
+    goes: AtomicBool,
+    /// It is done then, and he is not told.
+    unsaid: AtomicBool,
+}
+
+impl Pause {
+    fn until(flag: &AtomicBool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !flag.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "nobody came");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn reached(&self) {
+        Pause::until(&self.there);
+    }
+
+    fn go(&self) {
+        self.goes.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Store {
+    /// Whoever is the next to make `key` stops before that.
+    fn hold(&self, key: &str) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        self.held.lock().unwrap().insert(key.into(), pause.clone());
+        pause
+    }
+
     fn wait(&self) {
         while self.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
@@ -39,6 +75,15 @@ impl Store {
 
 impl ObjectStore for Store {
     fn create(&self, key: &str, data: &[u8]) -> Result<Created> {
+        let held = self.held.lock().unwrap().remove(key);
+        if let Some(pause) = held {
+            pause.there.store(true, Ordering::SeqCst);
+            Pause::until(&pause.goes);
+            if pause.unsaid.load(Ordering::SeqCst) {
+                self.files.create(key, data)?;
+                return Err(Error::Store("no answer".into()));
+            }
+        }
         if key.contains("/seg/") {
             if self.refuses.load(Ordering::SeqCst) {
                 return Err(Error::Store("it takes nothing".into()));
@@ -98,6 +143,7 @@ impl Host {
                 refuses: AtomicBool::new(false),
                 slow: AtomicBool::new(false),
                 segments: AtomicU64::new(0),
+                held: Mutex::default(),
             }),
             dir,
             keepers: Vec::new(),
@@ -946,4 +992,180 @@ fn a_change_of_keepers_nobody_told_the_new_ones_of() {
     let last = Arc::new(go(&host, &some(&host, &next, &[])).unwrap());
     assert_eq!(read(&host.open(last, "v").unwrap(), "f"), b"onetwo");
     assert!(changing.join().unwrap().is_some());
+}
+
+/// A gateway says that everything is in the store when the next has already
+/// looked and found that it had not. Meanwhile one without keepers may start, and
+/// the next then knows of it: of two that write a volume one is told so.
+#[test]
+fn one_without_keepers_starts_as_one_with_them_does() {
+    let mut host = Host::new();
+    let first = host.gateway(NEVER);
+    create(&*first, "v").unwrap();
+    let says = host.store.hold("log/0000000000000001-drained");
+    let takes = host.store.hold("log/0000000000000002");
+    let (plain, next) = std::thread::scope(|s| {
+        let ends = s.spawn(|| first.finish().unwrap());
+        says.reached();
+        let next = s.spawn(|| host.gateway(NEVER));
+        takes.reached();
+        says.go();
+        ends.join().unwrap();
+        let upto = without_keepers(&*host.store).unwrap();
+        takes.go();
+        (upto, next.join().unwrap())
+    });
+    let plain = Arc::new(JoinedStore::new(host.store.clone(), plain));
+    let one = host.open(plain, "v").unwrap();
+    let other = host.open(next, "v").unwrap();
+    let done = [
+        write(&other, "f", 0, b"other").is_ok(),
+        write(&one, "f", 0, b"one").is_ok(),
+    ];
+    assert_ne!(done, [true, true], "both were told that they had written");
+}
+
+/// Most keepers are lost, and a gateway without any goes on with what the store
+/// has. What the one that is left still holds is of another history by then: it
+/// does not come back when there are keepers again.
+#[test]
+fn what_a_lost_log_held_stays_away_once_somebody_went_on_without() {
+    let mut host = Host::new();
+    let gateway = host.gateway(NEVER);
+    create(&*gateway, "v").unwrap();
+    let v = host.open(gateway.clone(), "v").unwrap();
+    for n in 0..5 {
+        write(&v, "f", 3 * n, b"old").unwrap();
+    }
+    drop((v, gateway));
+    host.lose(1);
+    host.lose(2);
+    let name = "log/0000000000000001-drained";
+    host.store.put(name, b"").unwrap();
+    let v = plainly(&mut host, "v").unwrap();
+    write(&v, "g", 0, b"new").unwrap();
+    drop(v);
+    let gateway = host.gateway(NEVER);
+    let v = host.open(gateway.clone(), "v").unwrap();
+    assert_eq!(
+        (v.list(""), read(&v, "g")),
+        (vec!["g".into()], b"new".to_vec())
+    );
+    write(&v, "g", 3, b"er").unwrap();
+    drop(v);
+    gateway.finish().unwrap();
+    assert_eq!(read(&plainly(&mut host, "v").unwrap(), "g"), b"newer");
+}
+
+/// A gateway stops for long just before it takes its place in the log. Others
+/// have had that place and have gone since: it must not be free again, or this one
+/// would serve beside the last of them, on other keepers.
+#[test]
+fn a_place_in_the_log_is_not_free_again() {
+    let mut host = Host::new();
+    host.keepers.push(("127.0.0.1:0".parse().unwrap(), None));
+    host.keeper(3);
+    let with = |k: usize| {
+        let mut settings = host.settings(NEVER);
+        settings.keepers = vec![settings.keepers.swap_remove(k)];
+        start(host.runtime.handle(), host.store.clone(), &settings)
+    };
+    with(0).unwrap().finish().unwrap();
+    let takes = host.store.hold("log/0000000000000002");
+    std::thread::scope(|s| {
+        let late = s.spawn(|| with(0));
+        takes.reached();
+        with(3).unwrap().finish().unwrap();
+        let _serves = with(3).unwrap();
+        takes.go();
+        assert!(late.join().unwrap().is_err());
+    });
+}
+
+/// The first segment a gateway writes of a volume that is new to the log keepers
+/// goes to the store itself. It arrives there late, and unanswered, after the next
+/// gateway has shown the volume without it: found there, it may not be taken for
+/// written before the keepers have said that nobody has taken over.
+#[test]
+fn a_first_segment_that_arrives_late() {
+    let mut host = Host::new();
+    let none = Arc::new(JoinedStore::new(host.store.clone(), 0));
+    create(&*none, "v").unwrap();
+    let gateway = host.gateway(NEVER);
+    let v = host.open(gateway.clone(), "v").unwrap();
+    let late = host.store.hold("v/seg/0000000000000001");
+    late.unsaid.store(true, Ordering::SeqCst);
+    std::thread::scope(|s| {
+        let writing = s.spawn(|| write(&v, "f", 0, b"one"));
+        late.reached();
+        let next = host.gateway(NEVER);
+        let w = host.open(next, "v").unwrap();
+        assert_eq!(w.list(""), Vec::<String>::new());
+        late.go();
+        let done = writing.join().unwrap();
+        assert!(matches!(done, Err(Error::Fenced { .. })), "{done:?}");
+    });
+}
+
+/// One of three keepers is away, and the gateway is stopped as it should be and
+/// started again: a majority is there, as after one that was killed.
+#[test]
+fn a_keeper_is_away_after_an_orderly_end() {
+    let mut host = Host::new();
+    let gateway = host.gateway(NEVER);
+    create(&*gateway, "v").unwrap();
+    let v = host.open(gateway.clone(), "v").unwrap();
+    write(&v, "f", 0, b"one").unwrap();
+    drop((v, gateway));
+    // Still with what the others give up.
+    host.stop_keeper(0);
+    let next = host.gateway(NEVER);
+    next.finish().unwrap();
+    drop(next);
+    let again = host.gateway(NEVER);
+    let v = host.open(again.clone(), "v").unwrap();
+    assert_eq!(read(&v, "f"), b"one");
+    host.keeper(0);
+    std::thread::sleep(Duration::from_millis(1500));
+    write(&v, "f", 3, b"more").unwrap();
+    assert_eq!(again.stats().connected, 3);
+    drop(v);
+    drop(again);
+    let last = host.gateway(NEVER);
+    assert_eq!(read(&host.open(last, "v").unwrap(), "f"), b"onemore");
+}
+
+/// A gateway has everything in the store and is about to say so when a keeper
+/// comes back with a write that failed. That one stays away: whoever is next has
+/// shown the volume without it by the time it would arrive.
+#[test]
+fn a_keeper_that_is_back_as_a_gateway_ends() {
+    let mut host = Host::new();
+    let first = host.gateway(NEVER);
+    create(&*first, "v").unwrap();
+    let v = host.open(first.clone(), "v").unwrap();
+    host.stop_keeper(1);
+    host.stop_keeper(2);
+    std::thread::scope(|s| {
+        let writing = s.spawn(|| write(&v, "f", 0, b"one"));
+        std::thread::sleep(Duration::from_millis(500));
+        first.finish().unwrap_err();
+        assert!(writing.join().unwrap().is_err());
+    });
+    drop((v, first));
+    host.stop_keeper(0);
+    host.keeper(1);
+    host.keeper(2);
+    let next = host.gateway(Duration::ZERO);
+    let says = host.store.hold("log/0000000000000002-drained");
+    std::thread::scope(|s| {
+        let ends = s.spawn(|| next.finish().unwrap());
+        says.reached();
+        host.keeper(0);
+        std::thread::sleep(Duration::from_millis(3000));
+        let plain = JoinedStore::new(host.store.clone(), 2);
+        assert_eq!(head(&plain, "v").unwrap(), 0);
+        says.go();
+        ends.join().unwrap();
+    });
 }

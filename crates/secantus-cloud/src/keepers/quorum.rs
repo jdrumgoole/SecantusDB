@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar};
 
-use super::wire::{Ballot, Extent, Reply, Request, Segment, StoreId, NO_STORE};
+use super::wire::{Ballot, Extent, KeeperId, Reply, Request, Segment, StoreId, NO_STORE};
 
 /// How often a volume must be found with nothing waiting before the keepers
 /// are told to forget it.
@@ -19,6 +19,8 @@ const IDLE: u8 = 3;
 struct Link {
     /// Counts its connections: what an earlier one still says is not heard.
     epoch: u64,
+    /// Who was last at its other end.
+    id: Option<KeeperId>,
     up: bool,
     /// It has promised on this connection.
     ready: bool,
@@ -249,15 +251,18 @@ impl Quorum {
     }
 
     /// Have every keeper answer for a volume, also those that were told to
-    /// forget it.
-    pub fn remind(&mut self, volume: &str) {
+    /// forget it. Returns whether any had to be asked.
+    pub fn remind(&mut self, volume: &str) -> bool {
+        let mut any = false;
         for keeper in 0..self.links.len() {
             let at = self.tails.get_mut(volume).map(|t| &mut t.at[keeper]);
             if let Some(at) = at.filter(|at| at.absent) {
                 *at = At::default();
                 self.send(volume, keeper);
+                any = true;
             }
         }
+        any
     }
 
     /// Whether a majority knows that the store has a volume's segments up to
@@ -277,9 +282,19 @@ impl Quorum {
 
     // The keepers' side.
 
-    /// A connection to a keeper stands. Returns its number, to be given with
-    /// what is heard on it.
-    pub fn connected(&mut self, keeper: usize) -> u64 {
+    /// A connection to a keeper stands, and `id` is at its other end. Returns its
+    /// number, to be given with what is heard on it.
+    pub fn connected(&mut self, keeper: usize, id: KeeperId) -> u64 {
+        // One that is at another address than before is not one more, and what
+        // was known of whoever was at this one is not known of him.
+        for other in 0..self.links.len() {
+            let was = self.links[other].id;
+            if was.is_some() && (was == Some(id)) != (other == keeper) {
+                self.links[other].id = None;
+                self.unknown(other);
+            }
+        }
+        self.links[keeper].id = Some(id);
         let link = &mut self.links[keeper];
         link.epoch += 1;
         link.up = true;
@@ -288,6 +303,17 @@ impl Quorum {
         let (ballot, store) = (self.ballot, self.store);
         self.out.push((keeper, Request::Promise { ballot, store }));
         self.links[keeper].epoch
+    }
+
+    /// Nothing is known of what a keeper has.
+    fn unknown(&mut self, keeper: usize) {
+        for tail in self.tails.values_mut() {
+            tail.at[keeper] = At::default();
+        }
+        self.found.retain(|_, held| {
+            held.retain(|(from, _)| *from != keeper);
+            !held.is_empty()
+        });
     }
 
     pub fn disconnected(&mut self, keeper: usize, epoch: u64) {
@@ -332,6 +358,18 @@ impl Quorum {
                     at.absent = false;
                     tail.settled = tail.settled || tail.is_settled(need);
                     tail.changed.notify_all();
+                    // What was on its way over a connection that broke can come
+                    // after what was said over the next. If more follows, a trim
+                    // does too.
+                    if base < tail.base && tail.segments.is_empty() {
+                        let (ballot, upto) = (self.ballot, tail.base);
+                        let trim = Request::Trim {
+                            ballot,
+                            volume,
+                            upto,
+                        };
+                        self.out.push((keeper, trim));
+                    }
                 }
             }
             Reply::Behind { volume } => {
@@ -575,7 +613,15 @@ impl Quorum {
     /// where it is known to have been, if that is further: then this was looked
     /// up before that, or the store has lost something.
     pub fn learned(&mut self, volume: &str, stored: u64) -> Option<u64> {
-        let tail = self.tails.get_mut(volume).filter(|t| !t.known)?;
+        let tail = self.tails.get_mut(volume)?;
+        if tail.known {
+            // It can end further on than when that was looked up: the gateway
+            // before this one may have written the volume to the store itself.
+            if stored > tail.last() {
+                self.uploaded(volume, stored);
+            }
+            return None;
+        }
         if stored < tail.base {
             return Some(tail.base);
         }
@@ -721,5 +767,53 @@ impl Quorum {
             over -= usize::from(goes);
             !goes
         });
+    }
+}
+
+/// For the model of the protocol: everything that what is here does next
+/// depends on, so that two of the same are one state of it. What is of one
+/// keeper stands apart, since which of them it is makes no difference.
+#[cfg(test)]
+impl Quorum {
+    pub(super) fn hash_common(&self, volumes: &[String], into: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let whole = (self.ballot, self.store, self.from, self.keepers, self.need);
+        (whole, self.refused, self.links.len()).hash(into);
+        assert!(self.out.is_empty());
+        for volume in volumes {
+            let tail = self.tails.get(volume);
+            tail.map(|t| (t.base, t.known, &t.segments, t.settled, t.idle.min(IDLE)))
+                .hash(into);
+            self.fetched.get(volume).hash(into);
+            self.fetching.contains_key(volume).hash(into);
+        }
+    }
+
+    pub(super) fn hash_link(
+        &self,
+        volumes: &[String],
+        keeper: usize,
+        into: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash;
+        let link = &self.links[keeper];
+        (link.up, link.ready, link.slow).hash(into);
+        for volume in volumes {
+            let at = self.tails.get(volume).map(|t| &t.at[keeper]);
+            at.map(|a| (a.sent, a.held, a.absent, a.told)).hash(into);
+            let found = self.found.get(volume).into_iter().flatten();
+            for (_, extent) in found.filter(|(from, _)| *from == keeper) {
+                extent.hash(into);
+            }
+            (self.fetching.get(volume) == Some(&keeper)).hash(into);
+        }
+    }
+
+    pub(super) fn id_at(&self, keeper: usize) -> Option<KeeperId> {
+        self.links[keeper].id
+    }
+
+    pub(super) fn is_fetching(&self, volume: &str) -> bool {
+        self.fetching.contains_key(volume)
     }
 }
