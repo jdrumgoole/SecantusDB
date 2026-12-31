@@ -432,10 +432,15 @@ mod tests {
     #[test]
     fn a_group_of_this_process_is_left_alone() {
         let limits = Limits::new(128 << 20, None);
-        // The group it tried with is gone.
-        assert!(limits.left.lock().unwrap().is_empty());
-        let (_entry, member) = limits.admit().unwrap();
         let mine = std::process::id();
+        // The group it tried with is gone. Those of another gateway, which
+        // was killed and whose workers are ending, may be left.
+        let tried = |dir: &PathBuf| {
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            maker(name).is_some_and(|(pid, _)| pid == mine)
+        };
+        assert!(!limits.left.lock().unwrap().iter().any(tried));
+        let (_entry, member) = limits.admit().unwrap();
         let before: Vec<_> = limits
             .parents
             .iter()

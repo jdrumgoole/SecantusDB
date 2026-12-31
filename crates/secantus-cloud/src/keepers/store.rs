@@ -910,7 +910,11 @@ impl LogStore {
     /// nothing is left with them.
     pub fn finish(&self) -> Result<()> {
         self.shared.core().ended = true;
-        self.empty(FINISH)?;
+        match self.empty(FINISH) {
+            // Whoever took over has everything a majority did.
+            Err(Error::Fenced { .. }) => return Ok(()),
+            done => done?,
+        }
         // If another has begun meanwhile, this says nothing: only the last
         // one's counts.
         let key = format!("{}{DRAINED}", entry_key(self.shared.place));
