@@ -694,7 +694,11 @@ mod correct_index_tests {
                 held.push((cur.get_key_u().unwrap(), cur.get_value_u().unwrap()));
             }
             assert_eq!(held.len(), 3);
+            // The `_id` index of a store of timestamped tables takes a write
+            // with no timestamp only from a transaction that says so.
+            begin_untimestamped(&session, st.timestamped).unwrap();
             f(&st, &session, &cur, held);
+            commit_untimestamped(&session).unwrap();
         }
         st
     }
