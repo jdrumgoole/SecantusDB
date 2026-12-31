@@ -1860,12 +1860,16 @@ fn build_read(
     buffered: bool,
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
     if !buffered {
-        if let Some(read) = blocking_behind_lookups(storage, ask)? {
+        if let Some(read) = crate::explain::order::counted_if_kept(storage, || {
+            blocking_behind_lookups(storage, ask)
+        })? {
             return Ok(Some(read));
         }
     }
     if !buffered {
-        if let Some(read) = group_over_lookups(storage, ask)? {
+        if let Some(read) =
+            crate::explain::order::counted_if_kept(storage, || group_over_lookups(storage, ask))?
+        {
             return Ok(Some(read));
         }
     }
@@ -1902,6 +1906,7 @@ fn build_read(
             ask.db,
             ask.coll,
             ask.pipeline,
+            ask.hint,
             ask.collation,
         )
         .map_err(read_error)?;
@@ -2124,8 +2129,11 @@ fn build_read(
             .map_err(read_error)?;
     }
     // A `$unionWith`'s read counts its plan's indexes too, once (RM-966).
-    let ran =
-        crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find);
+    let front = crate::explain::order::Uses::Front {
+        sbe,
+        grouped: crate::explain::tries_distinct_group(storage, ask.db, ask.coll, ask.pipeline),
+    };
+    let ran = crate::explain::order::count_index_use(storage, &order, front);
     let indexes = ran.unwrap_or_else(|| crate::explain::order::plan_indexes(storage, &order));
     if sbe && !stages.is_empty() {
         let end = if mixed { in_plan - 2 } else { stages.len() };
@@ -2879,7 +2887,7 @@ fn time_series_distinct(
     pipeline.push(Bson::Document(doc! { "$group": { "_id": id } }));
     pipeline.extend(rest.iter().cloned());
     let Some(read) =
-        crate::explain::distinct_group_read(storage, ask.db, &buckets, &pipeline, None)
+        crate::explain::distinct_group_read(storage, ask.db, &buckets, &pipeline, None, None)
             .map_err(read_error)?
     else {
         return Ok(None);
@@ -4550,6 +4558,9 @@ fn geo_near(
             asked: Default::default(),
         };
         crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find);
+    } else if !crate::explain::order::is_uncounted() {
+        // It looks for its plan as any query does.
+        crate::explain::plan_cache::note_found(crate::explain::plan_cache::Found::Miss);
     }
     let source = Stream::of_near(ask.db, ask.coll, &read.query, ask.vars, measure, base, 0, 0);
     let mut cursor = AggStream::new(
@@ -4585,7 +4596,8 @@ fn distinct_group(
         return Ok(None);
     };
     let index = scanned_index(&plan).unwrap_or_default();
-    storage.record_index_use(ask.db, ask.coll, std::slice::from_ref(&index));
+    crate::explain::order::note_index_use(storage, ask.db, ask.coll, vec![index.clone()]);
+    crate::explain::order::note_group_scan(ask.hint);
     let or_null = |v: Bson| Bson::Document(doc! { "$ifNull": [v, Bson::Null] });
     // A covered scan gives null for a field its document lacks, in a key
     // that is a document too (`{x: null}`); a fetched document does not
@@ -5247,13 +5259,26 @@ impl AggStream {
         // differ in one share an entry.
         let shape = crate::explain::plan_cache::forced_shape(&queried)
             .unwrap_or_else(|| queried.filter.to_string());
+        let bound = crate::explain::pipeline_canonical(&sub.from, &pipeline);
         let spec_key = format!(
             "{}|{}|{}|{}|{}|{}|{}",
-            sub.joins
-                .map_or(String::new(), |(_, foreign)| format!("joins:{foreign}")),
+            // The join's own query: `$in` for an array, `$eq` for a value.
+            sub.joins.map_or(String::new(), |(_, foreign)| {
+                format!(
+                    "joins:{foreign}:{:x}",
+                    crate::explain::plan_cache::joined_shape(&bound.filter, bound.sort.as_ref())
+                        .unwrap_or(0)
+                )
+            }),
             shape,
-            queried.sort.map_or(String::new(), |s| s.to_string()),
-            queried.projection.map_or(String::new(), |p| p.to_string()),
+            queried
+                .sort
+                .as_ref()
+                .map_or(String::new(), |s| s.to_string()),
+            queried
+                .projection
+                .as_ref()
+                .map_or(String::new(), |p| p.to_string()),
             queried.skip,
             queried.limit,
             let_spec.map_or(String::new(), |l| l
@@ -5285,7 +5310,9 @@ impl AggStream {
         }
         // `$indexStats` counts the sub-pipeline's reads where `$lookup` runs
         // them (RM-966), not again for this model of its checks.
+        crate::explain::order::take_joined();
         let built = crate::explain::order::uncounted_but_cached(|| build(storage, &ask, true));
+        crate::explain::plan_cache::note_forced(storage, &self.db, &sub.from, &bound, forced);
         crate::explain::plans_nothing();
         let Some((mut inner, _)) = built? else {
             self.counted = false;

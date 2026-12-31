@@ -30,6 +30,7 @@ pub(crate) mod geo;
 pub(crate) mod hoist;
 pub(crate) mod hybrid;
 mod json_schema;
+pub(crate) mod looks;
 pub(crate) mod multi_planner;
 mod node;
 pub(crate) mod order;
@@ -686,6 +687,9 @@ pub(crate) fn sbe_pushdown(
     ) {
         return None;
     }
+    if hinted_group_stays_classic(storage, db, coll, hoisted, hint) {
+        return None;
+    }
     // A time-series collection is a view to mongod's `$lookup`: it resolves
     // to the unpacking of its buckets, so the slot-based engine takes no
     // `$lookup` of it (`DocumentSourceLookUp::determineSbeCompatibility`,
@@ -719,6 +723,61 @@ pub(crate) fn sbe_pushdown(
         .position(shape::is_exclusion_stage)
         .is_some_and(|at| deps::takes_exclusion(&stages[at + 1..]) == Some(true));
     secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine, takes_exclusion)
+}
+
+/// Whether a hinted `$group` runs in the classic engine: one a DISTINCT_SCAN
+/// of the hinted index would answer, were it not for a sort that index does
+/// not give or a query on a field it does not hold (measured 8.2.11,
+/// 2026-12-31: `{$sort: {b: 1, a: 1}}`, or `{$match: {a: 3}}`, and
+/// `{$group: {_id: "$b"}}` hinted to `b_1`).
+fn hinted_group_stays_classic(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    hoisted: &[Bson],
+    hint: Option<&Bson>,
+) -> bool {
+    if hint.is_none()
+        || !hoisted
+            .iter()
+            .any(|s| s.as_document().is_some_and(|d| d.contains_key("$group")))
+    {
+        return false;
+    }
+    let stages: Vec<Document> = hoisted
+        .iter()
+        .map_while(|s| s.as_document().cloned())
+        .collect();
+    let Ok(mut s) = shape::find(coll, &doc! { "find": coll }) else {
+        return false;
+    };
+    shape::absorb(&mut s, &stages);
+    let Some((field, ..)) = group_scan_of(&s) else {
+        return false;
+    };
+    let Ok(catalog) = catalog(storage, db, coll, None) else {
+        return false;
+    };
+    let Ok(Hint::Index(name)) = resolve_hint(hint, &catalog) else {
+        return false;
+    };
+    catalog.iter().find(|ix| ix.name == name).is_some_and(|ix| {
+        let fields = ix.fields();
+        let leads = |i: usize, k: &str| fields.get(i).is_some_and(|(f, _)| *f == k);
+        ix.plain
+            && !ix.sparse
+            && ix.partial.is_none()
+            && leads(0, &field)
+            && !(s
+                .sort
+                .iter()
+                .flat_map(Document::keys)
+                .enumerate()
+                .all(|(i, k)| leads(i, k))
+                && query_fields(&s.filter)
+                    .iter()
+                    .all(|f| ix.position(f).is_some()))
+    })
 }
 
 /// Whether mongod runs `hoisted` over `db.coll` in its slot-based engine,
@@ -1706,6 +1765,34 @@ struct GroupCache<'a> {
     query: &'a Query<'a>,
 }
 
+/// Whether mongod looks for a DISTINCT_SCAN to answer the `$group` that
+/// follows the query of `pipeline`, as it does when the `$group` is one a
+/// scan could answer and some index holds its key (measured 8.2.11,
+/// 2026-12-31). It then looks for the query's own plan when none serves.
+pub(crate) fn tries_distinct_group(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    pipeline: &[Bson],
+) -> bool {
+    let stages: Vec<Document> = pipeline
+        .iter()
+        .map_while(|s| s.as_document().cloned())
+        .collect();
+    if !stages.iter().any(|st| st.contains_key("$group")) {
+        return false;
+    }
+    let Ok(mut s) = shape::find(coll, &doc! { "find": coll }) else {
+        return false;
+    };
+    shape::absorb(&mut s, &stages);
+    let Some((field, _, _, _)) = group_scan_of(&s) else {
+        return false;
+    };
+    catalog(storage, db, coll, None)
+        .is_ok_and(|all| all.iter().any(|ix| ix.key.contains_key(&field)))
+}
+
 /// [`DistinctGroupRead`] of `pipeline`, planned without its documents.
 /// `None`: the pipeline opens with no such `$group`.
 pub(crate) fn distinct_group_read(
@@ -1713,6 +1800,7 @@ pub(crate) fn distinct_group_read(
     db: &str,
     coll: &str,
     pipeline: &[Bson],
+    hint: Option<&Bson>,
     collation: Option<&Collation>,
 ) -> Result<Option<DistinctGroupRead>, crate::storage::StorageError> {
     let stages: Vec<Document> = pipeline
@@ -1722,6 +1810,7 @@ pub(crate) fn distinct_group_read(
     let Ok(mut s) = shape::find(coll, &doc! { "find": coll }) else {
         return Ok(None);
     };
+    s.hint = hint.cloned();
     shape::absorb(&mut s, &stages);
     if !s.rest.first().is_some_and(|st| st.contains_key("$group")) {
         return Ok(None);
@@ -1743,13 +1832,18 @@ pub(crate) fn distinct_group_read(
         .clone()
         .filter(|_| s.sort.is_some() || !s.filter.is_empty())
     {
-        let key = cache_key_of(storage, db, &shape, &canonical, collation, &stages);
+        let key = (!order::keeps_no_cache())
+            .then(|| cache_key_of(storage, db, &shape, &canonical, collation, &stages))
+            .flatten();
         let active = match (&key, plan_cache::place_of(storage, db, coll)?) {
             (Some(key), Some(place)) => plan_cache::get(&place, key)
                 .filter(|e| e.active)
                 .map(|e| (e.signature, e.works)),
             _ => None,
         };
+        if active.is_some() {
+            order::note_followed();
+        }
         let vars = secantus_core::vars::Vars::new();
         let ask = order::Ask {
             db,
@@ -1809,9 +1903,14 @@ pub(crate) fn distinct_group_read(
                 |asked| hinted_distinct(asked, &canonical, collation, &catalog, &implied),
             )
         })?;
-        if let Some(Ok(Some((tried_shape, tried_plan, _)))) = tried {
-            shape = tried_shape;
-            plan = tried_plan;
+        match tried {
+            Some(Ok(Some((tried_shape, tried_plan, _)))) => {
+                shape = tried_shape;
+                plan = tried_plan;
+            }
+            // The trial kept a plan that is no DISTINCT_SCAN.
+            Some(Ok(None)) => return Ok(None),
+            _ => {}
         }
     }
     let Some(Ok(root)) = shape
@@ -1838,7 +1937,8 @@ pub(crate) fn distinct_group_read(
     }))
 }
 
-/// The DISTINCT_SCAN plan of `asked`, planned from the catalog alone.
+/// The DISTINCT_SCAN plan of `asked`, planned from the catalog alone, and
+/// the plans a trial of it would run.
 fn hinted_distinct(
     asked: &Shape,
     canonical: &Document,
@@ -1874,10 +1974,71 @@ fn hinted_distinct(
     let Kind::Distinct(key) = &asked.kind else {
         return Ok((Node::Eof(""), Vec::new()));
     };
+    // What a trial would have listed: `distinct_group_with` tries them.
+    let choices = plan::distinct_choices(&q, catalog, key)
+        .into_iter()
+        .map(|plan| plan::Ranked {
+            plan,
+            score: 0.0,
+            stats: Stats::default(),
+        })
+        .collect();
     Ok((
         plan::distinct(&q, catalog, key, !asked.filter.is_empty()),
-        Vec::new(),
+        choices,
     ))
+}
+
+/// The key of the `$group` that follows `s`'s query, the `newRoot` of the
+/// scan that would answer it, the fields it reads and whether it takes the
+/// `$last` of each; `None` for a `$group` no DISTINCT_SCAN answers.
+fn group_scan_of(s: &Shape) -> Option<(String, Document, Vec<String>, bool)> {
+    let path = |v: &Bson| match v {
+        Bson::String(p) if p.starts_with('$') && !p.starts_with("$$") => Some(p[1..].to_string()),
+        _ => None,
+    };
+    // A `$project` in front of the `$group` leaves it a `GROUP` of the
+    // projected documents, whether or not it keeps `_id` (measured 8.2.11,
+    // RM-10084).
+    if s.kind != Kind::Find
+        || !s.pipeline
+        || s.skip != 0
+        || s.limit != 0
+        || s.projection_stage.is_some()
+    {
+        return None;
+    }
+    let Some(Ok(spec)) = s.rest.first().map(|st| st.get_document("$group")) else {
+        return None;
+    };
+    let id = spec.get("_id")?;
+    let field = match id {
+        Bson::Document(d) if d.len() == 1 => d.values().next().and_then(path),
+        other => path(other),
+    };
+    let field = field?;
+    let mut root = doc! { "_id": id.clone() };
+    let mut reads = vec![field.clone()];
+    let mut last: Option<bool> = None;
+    for (name, acc) in spec.iter().filter(|(k, _)| *k != "_id") {
+        let (op, arg) = acc.as_document().and_then(|d| d.iter().next())?;
+        let is_last = match op.as_str() {
+            "$first" => false,
+            "$last" => true,
+            _ => return None,
+        };
+        // `$first` beside `$last` is a `$group` of its own.
+        if last.is_some_and(|l| l != is_last) {
+            return None;
+        }
+        last = Some(is_last);
+        let read = path(arg)?;
+        if !reads.contains(&read) {
+            reads.push(read);
+        }
+        root.insert(name.clone(), arg.clone());
+    }
+    Some((field, root, reads, last.unwrap_or(false)))
 }
 
 /// A `$group` mongod answers from a DISTINCT_SCAN (`$groupByDistinctScan`,
@@ -1901,60 +2062,16 @@ fn distinct_group_with(
     cache: Option<&GroupCache>,
     plan: impl Fn(&Shape) -> Result<(Node, Vec<plan::Ranked>), CommandError>,
 ) -> Result<Option<(Shape, Node, Vec<plan::Ranked>)>, CommandError> {
-    let path = |v: &Bson| match v {
-        Bson::String(p) if p.starts_with('$') && !p.starts_with("$$") => Some(p[1..].to_string()),
-        _ => None,
-    };
-    // A `$project` in front of the `$group` leaves it a `GROUP` of the
-    // projected documents, whether or not it keeps `_id` (measured 8.2.11,
-    // RM-10084).
-    if s.kind != Kind::Find
-        || !s.pipeline
-        || s.skip != 0
-        || s.limit != 0
-        || s.projection_stage.is_some()
-    {
-        return Ok(None);
-    }
-    let Some(Ok(spec)) = s.rest.first().map(|st| st.get_document("$group")) else {
+    let Some((field, root, reads, last)) = group_scan_of(s) else {
         return Ok(None);
     };
-    let Some(id) = spec.get("_id") else {
-        return Ok(None);
+    // A hint leaves the scan the index it names, and `$natural` leaves it
+    // none (measured 8.2.11, 2026-12-31).
+    let only = match resolve_hint(s.hint.as_ref(), catalog)? {
+        Hint::None => None,
+        Hint::Natural(_) => return Ok(None),
+        Hint::Index(name) => Some(name),
     };
-    let field = match id {
-        Bson::Document(d) if d.len() == 1 => d.values().next().and_then(path),
-        other => path(other),
-    };
-    let Some(field) = field else {
-        return Ok(None);
-    };
-    let mut root = doc! { "_id": id.clone() };
-    let mut reads = vec![field.clone()];
-    let mut last: Option<bool> = None;
-    for (name, acc) in spec.iter().filter(|(k, _)| *k != "_id") {
-        let Some((op, arg)) = acc.as_document().and_then(|d| d.iter().next()) else {
-            return Ok(None);
-        };
-        let is_last = match op.as_str() {
-            "$first" => false,
-            "$last" => true,
-            _ => return Ok(None),
-        };
-        // `$first` beside `$last` is a `$group` of its own.
-        if last.is_some_and(|l| l != is_last) {
-            return Ok(None);
-        }
-        last = Some(is_last);
-        let Some(read) = path(arg) else {
-            return Ok(None);
-        };
-        if !reads.contains(&read) {
-            reads.push(read);
-        }
-        root.insert(name.clone(), arg.clone());
-    }
-    let last = last.unwrap_or(false);
     let mut group_projection = Document::new();
     for f in &reads {
         group_projection.insert(f.clone(), 1_i32);
@@ -2010,6 +2127,10 @@ fn distinct_group_with(
         };
         let fields = ix.fields();
         ix.plain
+            && only.as_ref().is_none_or(|name| *name == ix.name)
+            // A sparse index lacks the documents without the field, which are
+            // a group (measured 8.2.11, 2026-12-31).
+            && !ix.sparse
             && ix.partial.is_none()
             && fields[..at]
                 .iter()
@@ -2145,6 +2266,9 @@ fn distinct_group_with(
                     .and_then(|name| catalog.iter().position(|ix| ix.name == name))
                     .unwrap_or(usize::MAX)
             });
+            // Another of the query's plans may win: the `$group` then groups
+            // what it reads (measured 8.2.11, 2026-12-31).
+            let scans_once = |p: &Node| matches!(scan_of(p.clone()), Node::DistinctScan(..));
             let grouped_shape = || {
                 let mut shape = s.clone();
                 shape.sort = None;
@@ -2162,7 +2286,8 @@ fn distinct_group_with(
                         if plan::group_cached_fits(&plans[at], trial, *works) {
                             trial.cached_ran.set(true);
                             c.hook.chose(&c.lookup, sig.clone());
-                            return Ok(Some((grouped_shape(), plans[at].clone(), Vec::new())));
+                            return Ok(scans_once(&plans[at])
+                                .then(|| (grouped_shape(), plans[at].clone(), Vec::new())));
                         }
                         c.hook.deactivate(&c.lookup.key);
                     }
@@ -2187,7 +2312,9 @@ fn distinct_group_with(
                 if let Some(winner) = ranked.first_mut() {
                     set_aside(&mut winner.stats);
                 }
-                return Ok(Some((grouped_shape(), plans[at].clone(), ranked)));
+                return Ok(
+                    scans_once(&plans[at]).then(|| (grouped_shape(), plans[at].clone(), ranked))
+                );
             }
         }
     }
@@ -3226,7 +3353,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         }
         None => {
             let sbe = front_runs_in_sbe(storage, &db, s, collation.as_ref(), &r.pipeline);
-            let no_fields = shape_counts_keys(storage, &db, s, collation.as_ref(), &r.pipeline);
+            let no_fields = shape_reads_no_field(storage, &db, s, collation.as_ref(), &r.pipeline);
             (
                 s,
                 plan_for(s, &canonical, collation.as_ref(), &t, ctx, sbe, no_fields)?,
@@ -3273,18 +3400,17 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         planner.insert("rejectedPlans", rejected);
     }
     if let Some(front) = pushed_down {
-        // The plan fetches from an index scan (RM-695).
-        let mut fetched = false;
+        // The plan reads an index scan (RM-695).
+        let mut sought = false;
         let built = if t.exists {
             // The plan the trial chose is a forward collection scan: the
             // query in front of the group is that scan's filter and paging.
+            // One of a `{$natural: -1}` hint is the same plan, read backward.
+            let backward = plan_scans_backward(&plan);
             let forward_scan = matches!(
                 plan.without_paging(),
-                Node::CollScan {
-                    backward: false,
-                    range: None,
-                    ..
-                }
+                Node::CollScan { backward: b, range: None, .. }
+                    if !*b || (front.lookups.is_empty() && !front.group_first)
             );
             // A forward scan of a clustered collection between two `_id`s
             // (RM-820): the scan is bounded, and its filter is what the
@@ -3367,18 +3493,14 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 // A group that reads each document whole is no count: its
                 // `FETCH` stays one (measured 8.2.11, 2026-12-14).
                 let whole = front.group.as_ref().is_some_and(sbe::group_reads_document);
-                (tried.len() <= 1 && !whole)
+                (!whole)
                     .then(|| count_seek(&plan).or_else(|| points_seek(&plan)))
                     .flatten()
                     .or_else(|| fetch_seek(&plan))
-                    .or_else(|| {
-                        (tried.len() <= 1)
-                            .then(|| group_fetch_seek(&plan).or_else(|| group_covered_seek(&plan)))
-                            .flatten()
-                    })
-            } else if tried.len() <= 1
-                && (s.sort.as_ref().is_none_or(Document::is_empty)
-                    || !matches!(plan.without_paging(), Node::Sort { .. }))
+                    .or_else(|| group_fetch_seek(&plan))
+                    .or_else(|| group_covered_seek(&plan))
+            } else if s.sort.as_ref().is_none_or(Document::is_empty)
+                || !matches!(plan.without_paging(), Node::Sort { .. })
             {
                 // A paged scan, or one in the order of the sort the index
                 // serves: the group's fields decide whether it fetches
@@ -3417,13 +3539,13 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                     None => sbe::Filter::parse_find(&parsed, &s.filter, collation.as_ref()),
                 },
             };
-            fetched = seek.as_ref().is_some_and(|sk| sk.fetched);
+            sought = seek.is_some();
             let left_empty = matches!(&range, Some((_, None)));
             // A blocking sort the group reads from (RM-10022).
             let sort_keys = if front.group_first || !front.lookups.is_empty() {
                 None
             } else {
-                sorted_scan(s, &plan).or_else(|| {
+                sorted_scan_either(s, &plan, backward).or_else(|| {
                     group_sort_seek
                         .as_ref()
                         .and_then(|_| s.sort.as_ref().and_then(sort_keys))
@@ -3442,7 +3564,6 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             };
             let filtered = s.filter.is_empty() || left_empty || on.filter.is_some();
             // `fetch_scan` declines a fetch's filter it has no program for.
-            let sought = on.seek.is_some();
             let uuid = crate::admin::collection_uuid_text(storage, &db, &s.coll);
             let last = front.tail.is_empty() && s.rest.len() == front.pushed;
             if front.group_first {
@@ -3514,6 +3635,12 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                             || on.seek.is_some()
                     })
                     .and_then(|g| sbe::group_plan(g, &uuid, last, &on, sort_keys.as_deref()))
+                    .map(|mut built| {
+                        if backward {
+                            built.read_backward();
+                        }
+                        built
+                    })
             } else if sought || ((forward_scan || sorted_scan(s, &plan).is_some()) && filtered) {
                 // A blocking sort over a `FETCH` the join reads from is
                 // built as a `find`'s is (RM-827), unless it pages with both
@@ -3700,8 +3827,8 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             // An SBE plan chosen by the classic multi-planner is not in the
             // SBE plan cache, whatever the classic cache holds; the trial's
             // plans are listed as the classic ones ran (measured 8.2.11).
-            let is_cached = !fetched && cache.as_ref().is_some_and(|c| c.cached(&plan));
-            let trials = (fetched && tried.len() > 1)
+            let is_cached = !sought && cache.as_ref().is_some_and(|c| c.cached(&plan));
+            let trials = (sought && tried.len() > 1)
                 .then(|| all_plans_entries(&tried, &tried[0].2, &|_: &Node| false));
             let sbe = Pushed {
                 plan: &built,
@@ -4088,12 +4215,11 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
     Ok(reply)
 }
 
-/// Whether mongod runs `pipeline`'s query on `db.coll` as a count of index
-/// keys where its plan allows (`turnIxscanIntoCount`): its query has no
-/// skip, limit, sort, projection, hint or collation, and the one stage SBE
-/// takes after it is a `$group` (or `$count`) that reads no field -- a
-/// `count_documents` (RM-494).
-pub(crate) fn pipeline_counts_keys(
+/// Whether mongod answers `pipeline`'s query on `db.coll` from index keys
+/// alone where its plan allows: the one stage SBE takes after it is a
+/// `$group` (or `$count`) that reads no field -- a `count_documents`
+/// (RM-494) -- so no document is fetched, a skip or limit in front or not.
+pub(crate) fn pipeline_reads_no_field(
     storage: &dyn crate::storage::Storage,
     db: &str,
     coll: &str,
@@ -4112,11 +4238,24 @@ pub(crate) fn pipeline_counts_keys(
     };
     shape::absorb(&mut s, &stages);
     s.hint = hint.cloned();
-    shape_counts_keys(storage, db, &s, collation, &stages)
+    shape_reads_no_field(storage, db, &s, collation, &stages)
 }
 
-/// [`pipeline_counts_keys`] for the shape `s` of `pipeline`.
+/// Whether mongod runs the read as a count of index keys, a COUNT_SCAN,
+/// where its plan is one run of them (`turnIxscanIntoCount`): it reads no
+/// field ([`pipeline_reads_no_field`]) and nothing pages it.
 pub(crate) fn shape_counts_keys(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    s: &Shape,
+    collation: Option<&Collation>,
+    pipeline: &[Document],
+) -> bool {
+    s.skip == 0 && s.limit == 0 && shape_reads_no_field(storage, db, s, collation, pipeline)
+}
+
+/// [`pipeline_reads_no_field`] for the shape `s` of `pipeline`.
+fn shape_reads_no_field(
     storage: &dyn crate::storage::Storage,
     db: &str,
     s: &Shape,
@@ -4131,12 +4270,10 @@ pub(crate) fn shape_counts_keys(
             _ => false,
         }
     }
-    s.skip == 0
-        && s.limit == 0
-        && sbe_front(storage, db, s, collation, pipeline, true)
-            .filter(|f| f.lookups.is_empty())
-            .and_then(|f| f.group)
-            .is_some_and(|g| !g.values().any(reads))
+    sbe_front(storage, db, s, collation, pipeline, true)
+        .filter(|f| f.lookups.is_empty())
+        .and_then(|f| f.group)
+        .is_some_and(|g| !g.values().any(reads))
 }
 
 /// The `COUNT_SCAN` that counts the keys of `plan` for a read that needs
@@ -4174,6 +4311,15 @@ pub(crate) fn points_scan_of(plan: &Node) -> Option<node::IxScan> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Whether `plan` is a backward collection scan, sorted or not.
+fn plan_scans_backward(plan: &Node) -> bool {
+    match plan.without_paging() {
+        Node::CollScan { backward, .. } => *backward,
+        Node::Sort { input, .. } | Node::Projection { input, .. } => plan_scans_backward(input),
+        _ => false,
     }
 }
 
@@ -4225,11 +4371,21 @@ fn count_seek(plan: &Node) -> Option<sbe::Seek> {
     index_seek(ix, described, None, false).filter(|s| s.intervals.len() == 1)
 }
 
+/// Whether SBE runs the index scan of `plan` as a seek for each of its
+/// intervals ([`index_seek`]), which examines no key outside them.
+pub(crate) fn seeks_intervals(plan: &Node) -> bool {
+    let read = match plan.without_paging() {
+        Node::Fetch { input, .. } => input.without_paging(),
+        other => other,
+    };
+    matches!(read, Node::IxScan(ix) if index_seek(ix, Document::new(), None, true).is_some())
+}
+
 /// The bare `IXSCAN` mongod 8.2.11 plans for a group that reads no field
-/// over an index scan of several points that decides the whole query
+/// over an index scan of several intervals that decides the whole query
 /// (RM-862): no `FETCH`, and no `COUNT_SCAN`, which reads one interval.
 /// Built for the indexes [`count_seek`] serves.
-fn points_seek(plan: &Node) -> Option<sbe::Seek> {
+pub(crate) fn points_seek(plan: &Node) -> Option<sbe::Seek> {
     let Node::Fetch {
         filter: None,
         input,
@@ -4245,7 +4401,12 @@ fn points_seek(plan: &Node) -> Option<sbe::Seek> {
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    index_seek(ix, described, None, false).filter(|s| s.intervals.len() > 1)
+    // Ranges on two fields are one `ixscan_generic` over the keys (measured
+    // 8.2.11, 2026-12-31).
+    match index_seek(ix, described.clone(), None, false) {
+        Some(seek) => Some(seek).filter(|s| s.intervals.len() > 1),
+        None => generic_seek(ix, described, None, false),
+    }
 }
 
 /// A single-field index's eligibility for an `ixseek` that nothing is
@@ -4271,7 +4432,6 @@ fn keys_decide(ix: &node::IxScan) -> bool {
     !(ix.filter.is_some()
         || ix.no_bounds
         || !index.plain
-        || index.sparse
         || index.partial.is_some()
         || index.collation.is_some())
 }
@@ -4298,7 +4458,6 @@ fn fetchable_on(ix: &node::IxScan, collated: bool, dotted: bool) -> bool {
     !(ix.filter.is_some()
         || ix.no_bounds
         || !index.plain
-        || index.sparse
         || index.partial.is_some()
         || (index.collation.is_some() && !collated)
         || (!dotted && index.fields().iter().any(|(f, _)| f.contains('.'))))
@@ -4467,11 +4626,7 @@ fn group_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
         } => input,
         plan => plan,
     };
-    let Node::Fetch {
-        filter: None,
-        input,
-    } = plan
-    else {
+    let Node::Fetch { filter, input } = plan else {
         return None;
     };
     let Node::IxScan(ix) = &**input else {
@@ -4482,8 +4637,11 @@ fn group_fetch_seek(plan: &Node) -> Option<sbe::Seek> {
     }
     let mut described = Node::IxScan(ix.clone()).to_doc(None);
     described.remove("stage");
-    let mut seek = index_seek(ix, described.clone(), None, true)
-        .or_else(|| generic_seek(ix, described, None, true))?;
+    // What the index left of the query is a filter over the fetch, its
+    // fields read after the group's (measured 8.2.11, 2026-12-31).
+    let left = filter.as_ref().map(|f| Document::clone(f));
+    let mut seek = index_seek(ix, described.clone(), left.clone(), true)
+        .or_else(|| generic_seek(ix, described, left, true))?;
     seek.skip_under = Some(false);
     Some(seek)
 }
@@ -4539,7 +4697,8 @@ fn paged_group_seek(plan: &Node, no_field: bool) -> Option<sbe::Seek> {
         }
         let mut described = Node::IxScan(ix.clone()).to_doc(None);
         described.remove("stage");
-        return index_seek(ix, described, None, false);
+        return index_seek(ix, described.clone(), None, false)
+            .or_else(|| generic_seek(ix, described, None, false));
     }
     // Fields the keys hold: a covered scan, its skip under the projection.
     if let Node::Projection {
@@ -4884,7 +5043,7 @@ fn front_is_covered(
     pipeline: &[Document],
 ) -> Result<bool, CommandError> {
     let sbe = front_runs_in_sbe(storage, db, s, collation, pipeline);
-    let no_fields = shape_counts_keys(storage, db, s, collation, pipeline);
+    let no_fields = shape_reads_no_field(storage, db, s, collation, pipeline);
     let (plan, _) = plan_for(s, canonical, collation, t, ctx, sbe, no_fields)?;
     let plan = match &plan {
         Node::Limit(_, input) => input,
@@ -4996,12 +5155,7 @@ fn sbe_front(
     };
     if let (Some((first, second, group_after, tail)), true) = (behind, exists) {
         if let (Ok(g), Ok(l)) = (first.get_document("$group"), second.get_document("$lookup")) {
-            if collation.is_none()
-                && s.sort.is_none()
-                && s.hint.is_none()
-                && s.skip == 0
-                && s.limit == 0
-            {
+            if collation.is_none() && s.sort.is_none() && s.skip == 0 && s.limit == 0 {
                 return Some(SbeFront {
                     pushed,
                     group: Some(g.clone()),
@@ -5171,14 +5325,13 @@ fn sbe_front(
     let plain =
         // A `$project` in front that only keeps fields is the query's
         // projection, no stage of the plan (measured 8.2.11, RM-071).
-        ((group.is_some()
+        (group.is_some()
             && pushed == 1
             && collation.is_none()
             && s.projection_stage
                 .as_ref()
                 .is_none_or(|st| group.as_ref().is_some_and(|g| project_keeps_for_group(st, g))))
-            || !lookups.is_empty())
-            && s.hint.is_none();
+            || !lookups.is_empty();
     (plain || !exists).then_some(SbeFront {
         pushed,
         group,
@@ -5807,6 +5960,9 @@ pub fn explain(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             }))
         });
     let reply = explain_reply(doc, ctx)?;
+    if let (Ok(storage), Ok(inner)) = (ctx.storage(), doc.get_document("explain")) {
+        looks::note(storage, &ctx.db_name, inner);
+    }
     let Some(shape) = doc
         .get_document("explain")
         .ok()
@@ -6712,6 +6868,11 @@ fn dotted_projection(spec: &Document) -> Document {
 /// The keys of the query's sort when the plan is a blocking `SORT` over a
 /// forward collection scan, as a `$lookup` in SBE sorts under it (RM-827).
 fn sorted_scan(s: &Shape, plan: &Node) -> Option<Vec<(String, bool)>> {
+    sorted_scan_either(s, plan, false)
+}
+
+/// [`sorted_scan`] over a scan read `backwards` or not.
+fn sorted_scan_either(s: &Shape, plan: &Node, backwards: bool) -> Option<Vec<(String, bool)>> {
     let keys = s
         .sort
         .as_ref()
@@ -6726,7 +6887,7 @@ fn sorted_scan(s: &Shape, plan: &Node) -> Option<Vec<(String, bool)>> {
             ..
         } if matches!(
             input.without_paging(),
-            Node::CollScan { backward: false, range: None, .. }
+            Node::CollScan { backward, range: None, .. } if *backward == backwards
         )
     )
     .then_some(keys)

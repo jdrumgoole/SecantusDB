@@ -1037,6 +1037,11 @@ struct IndexUse {
 }
 
 fn use_index(index: &Arc<IndexInfo>, leaves: &[Leaf], parts: &[Document], q: &Query) -> IndexUse {
+    // A hinted partial index whose filter the query does not imply answers
+    // none of it: it is read end to end, and each document is checked
+    // (measured 8.2.11, 2026-12-31).
+    let unmet = index.partial.as_ref().is_some_and(|p| !(q.implies)(p));
+    let leaves = if unmet { &[][..] } else { leaves };
     // A collated index orders a string bound by its collation's keys, a
     // plain one by code point (RM-1087).
     let _active = super::bounds::index_collation(index.collation.as_ref());
@@ -4464,7 +4469,22 @@ fn tried(
     if found.len() < 2 || trial.failure.is_met() {
         return None;
     }
-    let plans: Vec<Node> = found.iter().map(|(a, _)| wrap(a.clone(), q)).collect();
+    let mut plans: Vec<Node> = found.iter().map(|(a, _)| wrap(a.clone(), q)).collect();
+    if q.keys_only || q.no_fields {
+        // A read that needs no field is tried without the FETCH its keys
+        // make needless, and the first plan that is one run of keys counts
+        // them: mongod keeps that COUNT_SCAN alone, with no trial and
+        // nothing cached (measured 8.2.11, 2026-12-31).
+        // A paged one is no COUNT_SCAN, and is tried as any other.
+        plans = plans.into_iter().map(unfetched).collect();
+        let paged = q.skip != 0 || q.limit != 0;
+        if let Some(at) = plans
+            .iter()
+            .position(|p| !paged && matches!(p, Node::IxScan(ix) if counts_keys(ix)))
+        {
+            return Some(found.swap_remove(at).0);
+        }
+    }
     // mongod looks the query up in its plan cache before any trial: an
     // active entry's plan runs in place of the trial, as long as it does
     // no worse than ten times the works it was cached with
@@ -4910,8 +4930,15 @@ fn unfetched(node: Node) -> Node {
             input,
         } => *input,
         Node::Subplan(inner) => Node::Subplan(Box::new(unfetched(*inner))),
+        Node::Skip(n, input) => Node::Skip(n, Box::new(unfetched(*input))),
+        Node::Limit(n, input) => Node::Limit(n, Box::new(unfetched(*input))),
         other => other,
     }
+}
+
+/// Whether `ix` reads one run of keys, which a COUNT_SCAN counts.
+fn counts_keys(ix: &IxScan) -> bool {
+    ix.filter.is_none() && ix.single_range().is_some()
 }
 
 /// The plan for `count`.
@@ -4947,9 +4974,7 @@ fn count_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
         ..q.clone()
     };
     let node = match unfetched(wrap(access(&bare, catalog, cluster.as_ref()), &bare)) {
-        Node::IxScan(ix) if ix.filter.is_none() && ix.single_range().is_some() => {
-            Node::CountScan(ix)
-        }
+        Node::IxScan(ix) if counts_keys(&ix) => Node::CountScan(ix),
         other => other,
     };
     Node::Count(Box::new(node))
@@ -4974,6 +4999,107 @@ pub(crate) fn distinct(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: 
     node
 }
 
+/// The DISTINCT_SCAN of `key` over `ix`, whose first `width` fields it
+/// reads.
+fn scan_of_key(ix: IxScan, width: usize, key: &str) -> Node {
+    if ix.index.collation.is_some() {
+        return Node::DistinctScan(ix, width, true);
+    }
+    Node::Projection {
+        name: if key.contains('.') {
+            "PROJECTION_DEFAULT"
+        } else {
+            "PROJECTION_COVERED"
+        },
+        spec: if key == "_id" {
+            doc! { "_id": 1 }
+        } else {
+            doc! { "_id": 0, key: 1 }
+        },
+        input: Box::new(Node::DistinctScan(ix, width, false)),
+    }
+}
+
+/// `found` as a `distinct` of `key` reads it: a DISTINCT_SCAN where its
+/// index holds the key.
+fn distinct_of(found: Access, key: &str, bare: &Query) -> Node {
+    let position = found.index.as_ref().and_then(|ix| ix.position(key));
+    match (&found.scan, position, &found.fetch_filter) {
+        (Node::IxScan(ix), Some(pos), None)
+            if ix.filter.is_none()
+                && !collation_differs(&ix.index, bare.collation)
+                && ix.index.multikey_paths.get(pos).is_none_or(Vec::is_empty) =>
+        {
+            scan_of_key(ix.clone(), pos + 1, key)
+        }
+        _ => wrap(found, bare),
+    }
+}
+
+/// The plans mongod tries for a `distinct` of `key` with a query and no
+/// hint, listed without a trial.
+pub(crate) fn distinct_choices(q: &Query, catalog: &[Arc<IndexInfo>], key: &str) -> Vec<Node> {
+    if q.hint != Hint::None || q.canonical.is_empty() {
+        return Vec::new();
+    }
+    let bare = Query {
+        sort: None,
+        projection: None,
+        skip: 0,
+        limit: 0,
+        wanted: Some(key),
+        ..q.clone()
+    };
+    let (cluster, indexes) = split_cluster(catalog);
+    distinct_candidates(
+        &clauses(q.canonical),
+        &bare,
+        &indexes,
+        cluster.as_ref(),
+        key,
+    )
+}
+
+/// The plans mongod tries for a `distinct` with a query over `parts`: each
+/// index a predicate bounds, one that holds the key as a DISTINCT_SCAN.
+fn distinct_candidates(
+    parts: &[Document],
+    bare: &Query,
+    catalog: &[Arc<IndexInfo>],
+    cluster: Option<&Arc<IndexInfo>>,
+    key: &str,
+) -> Vec<Node> {
+    let leaves = leaves_of(parts);
+    let uses = candidate_uses(&leaves, parts, bare, catalog);
+    // The clustered collection's own scan is tried beside them.
+    let scan = cluster
+        .filter(|_| !parts.iter().any(|p| p.contains_key("$or")))
+        .and_then(|c| clustered_scan(parts, bare, c, None))
+        .filter(bounded);
+    // An `$or` beside the other clauses is read branch by branch too,
+    // and tried first, as a `find` tries it (measured 8.2.11,
+    // 2026-12-01, RM-974: `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr:
+    // {$gt: ["$b", 0]}}` over `a_1` and `b_1` reads the branches).
+    // Its branches are planned as a `find`'s: the key asked for offers
+    // no plan of its own there.
+    let ors = or_plans(
+        parts,
+        &Query {
+            wanted: None,
+            ..bare.clone()
+        },
+        catalog,
+    );
+    ors.into_iter()
+        .map(|a| wrap(a, bare))
+        .chain(
+            uses.into_iter()
+                .map(|u| distinct_of(access_of(u, parts, bare), key, bare)),
+        )
+        .chain(scan.map(|s| wrap(s, bare)))
+        .collect()
+}
+
 fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) -> Node {
     if never(q) {
         return Node::Eof("predicateEvalsToFalse");
@@ -4994,24 +5120,6 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
     let (cluster, indexes) = split_cluster(catalog);
     let cluster = cluster.as_ref();
     let catalog: &[Arc<IndexInfo>] = &indexes;
-    let scan_of_key = |ix: IxScan, width: usize| {
-        if ix.index.collation.is_some() {
-            return Node::DistinctScan(ix, width, true);
-        }
-        Node::Projection {
-            name: if key.contains('.') {
-                "PROJECTION_DEFAULT"
-            } else {
-                "PROJECTION_COVERED"
-            },
-            spec: if key == "_id" {
-                doc! { "_id": 1 }
-            } else {
-                doc! { "_id": 0, key: 1 }
-            },
-            input: Box::new(Node::DistinctScan(ix, width, false)),
-        }
-    };
     let parts = clauses(q.canonical);
     if parts.is_empty() && asked {
         return wrap(access(&bare, catalog, cluster), &bare);
@@ -5028,64 +5136,22 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
                 && !collation_differs(ix, q.collation)
         });
         return match led {
-            Some(ix) => scan_of_key(IxScan::full(ix.clone()), 1),
+            Some(ix) => scan_of_key(IxScan::full(ix.clone()), 1, key),
             None => wrap(access(&bare, catalog, cluster), &bare),
         };
     }
-    let distinct_of = |found: Access| {
-        let position = found.index.as_ref().and_then(|ix| ix.position(key));
-        match (&found.scan, position, &found.fetch_filter) {
-            (Node::IxScan(ix), Some(pos), None)
-                if ix.filter.is_none()
-                    && !collation_differs(&ix.index, q.collation)
-                    && ix.index.multikey_paths.get(pos).is_none_or(Vec::is_empty) =>
-            {
-                scan_of_key(ix.clone(), pos + 1)
-            }
-            _ => wrap(found, &bare),
-        }
-    };
     // Several indexes a predicate bounds: mongod tries each, the one that
     // holds the key as a DISTINCT_SCAN.
     if let (Hint::None, Some(trial)) = (&q.hint, q.trial) {
-        let leaves = leaves_of(&parts);
-        let uses = candidate_uses(&leaves, &parts, &bare, catalog);
-        // The clustered collection's own scan is tried beside them.
-        let scan = cluster
-            .filter(|_| !parts.iter().any(|p| p.contains_key("$or")))
-            .and_then(|c| clustered_scan(&parts, &bare, c, None))
-            .filter(bounded);
-        // An `$or` beside the other clauses is read branch by branch too,
-        // and tried first, as a `find` tries it (measured 8.2.11,
-        // 2026-12-01, RM-974: `{$or: [{b: 3, a: 1}, {a: 2, b: 4}], $expr:
-        // {$gt: ["$b", 0]}}` over `a_1` and `b_1` reads the branches).
-        // Its branches are planned as a `find`'s: the key asked for offers
-        // no plan of its own there.
-        let ors = or_plans(
-            &parts,
-            &Query {
-                wanted: None,
-                ..bare.clone()
-            },
-            catalog,
-        );
-        if ors.len() + uses.len() + usize::from(scan.is_some()) > 1 {
-            let mut plans: Vec<Node> = ors
-                .into_iter()
-                .map(|a| wrap(a, &bare))
-                .chain(
-                    uses.into_iter()
-                        .map(|u| distinct_of(access_of(u, &parts, &bare))),
-                )
-                .chain(scan.map(|s| wrap(s, &bare)))
-                .collect();
+        let mut plans = distinct_candidates(&parts, &bare, catalog, cluster, key);
+        if plans.len() > 1 {
             // A contested `distinct` goes through the plan cache as a
             // `find` does, keyed and created with its key (measured 8.2.11,
             // 2026-12-07, RM-967).
             let looked = trial.cache.and_then(|c| c.lookup(&bare).map(|l| (c, l)));
             let mode = match follow_active(&plans, &bare, trial, looked.as_ref()) {
                 Active::Ran(at) => return plans.swap_remove(at),
-                Active::Failed => return distinct_of(access(&bare, catalog, cluster)),
+                Active::Failed => return distinct_of(access(&bare, catalog, cluster), key, &bare),
                 Active::Try(mode) => mode,
             };
             if let Some((at, outcome)) = pick(plans.clone(), &bare, trial) {
@@ -5094,7 +5160,7 @@ fn distinct_plan(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) 
             }
         }
     }
-    distinct_of(access(&bare, catalog, cluster))
+    distinct_of(access(&bare, catalog, cluster), key, &bare)
 }
 
 /// The plan for an update or a delete. `returns`: findAndModify, which hands

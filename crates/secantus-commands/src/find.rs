@@ -535,13 +535,28 @@ pub fn find(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             collation: collation.as_ref(),
             vars: &Vars::new(),
             limit: 0,
-            asked: Default::default(),
+            asked: crate::near::Asked {
+                skip: doc.get("skip").and_then(as_i64).unwrap_or(0),
+                limit: doc.get("limit").and_then(as_i64).unwrap_or(0),
+                projection: doc.get_document("projection").ok(),
+                ..Default::default()
+            },
         };
+        let uncached = doc.get("tailable").is_some_and(crate::util::truthy)
+            || ["min", "max"]
+                .iter()
+                .any(|k| doc.get_document(k).is_ok_and(|d| !d.is_empty()));
         // The plan ran once: each index it read is used once more.
         let ran = crate::explain::order::count_index_use(
             storage,
             &ask,
-            crate::explain::order::Uses::Find,
+            if crate::views::is_view(storage, &ctx.db_name, &coll) {
+                crate::explain::order::Uses::Joined
+            } else if uncached {
+                crate::explain::order::Uses::Uncached
+            } else {
+                crate::explain::order::Uses::Find
+            },
         );
         if let Some(id) = open {
             let indexes = ran.unwrap_or_else(|| crate::explain::order::plan_indexes(storage, &ask));
@@ -1043,6 +1058,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     cached: true,
                     distinct: None,
                     sbe,
+                    no_fields: false,
                 },
             },
         )

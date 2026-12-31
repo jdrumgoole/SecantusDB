@@ -494,7 +494,8 @@ impl Stage {
             Stage::Filter { input, .. }
             | Stage::LimitSkip { input, .. }
             | Stage::Project { input, .. }
-            | Stage::Sort { input, .. } => input.read_backward(),
+            | Stage::Sort { input, .. }
+            | Stage::Group { input, .. } => input.read_backward(),
             _ => {}
         }
     }

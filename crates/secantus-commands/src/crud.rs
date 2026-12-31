@@ -2054,7 +2054,6 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         ..Default::default()
                     },
                 },
-                false,
             );
             if let Err(e) = unless_read_fails!(planned, index, "delete", write_errors, ordered) {
                 log::warn!("planning a delete of many documents: {e:?}");
@@ -2381,22 +2380,48 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         crate::notablescan::check(ctx, &read)?;
         // A `hint` forces a specific index; for an empty filter this still walks
         // that index, so hinting a sparse index counts only the docs present in
-        // it (php-lib Count `testHintOption`). Count via the hinted find, which
-        // honours the hint + sparse semantics. Mirrors `commands.py::_count`.
-        storage
-            .find_collated(
-                &ctx.db_name,
-                &coll,
-                &filter,
-                None,
-                Some(hint),
-                collation.as_ref(),
-                &Vars::new(),
-            )
-            .map_err(|e| {
-                crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
-            })?
-            .len() as i64
+        // it (php-lib Count `testHintOption`).
+        let no_vars = Vars::new();
+        let ask = crate::explain::order::Ask {
+            db: &ctx.db_name,
+            coll: &coll,
+            filter: &filter,
+            sort: None,
+            hint: Some(hint),
+            collation: collation.as_ref(),
+            vars: &no_vars,
+            limit: 0,
+            asked: Default::default(),
+        };
+        let counted = count_read(storage, &ask, skip, limit.abs(), &mut planned).map_err(|e| {
+            crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
+        })?;
+        if let Some((counted, keys, docs, run, plan)) = counted {
+            examined = Some((keys, docs));
+            stages = run;
+            summary = plan;
+            paged = true;
+            counted
+        } else {
+            storage
+                .find_collated(
+                    &ctx.db_name,
+                    &coll,
+                    &filter,
+                    None,
+                    Some(hint),
+                    collation.as_ref(),
+                    &no_vars,
+                )
+                .map_err(|e| {
+                    crate::util::read_error_on_namespace(
+                        e,
+                        "count",
+                        &format!("{}.{coll}", ctx.db_name),
+                    )
+                })?
+                .len() as i64
+        }
     } else {
         // A `$near` needs its index whether or not the order matters.
         if let Some(near) = crate::near::find_near(&filter).map_err(command_error)? {
@@ -2521,10 +2546,10 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         skip,
                         limit: limit.abs(),
                         cached: true,
+                        no_fields: true,
                         ..Default::default()
                     },
                 },
-                true,
             )
             .map_err(|e| {
                 crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
@@ -3520,7 +3545,6 @@ pub(crate) fn update_in(
                             ..Default::default()
                         },
                     },
-                    false,
                 );
                 if let Err(e) = unless_read_fails!(planned, index, "update", write_errors, ordered)
                 {

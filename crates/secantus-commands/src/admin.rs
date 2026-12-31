@@ -5940,6 +5940,7 @@ pub fn rename_collection(doc: &Document, ctx: &mut CommandContext) -> HandlerRes
         };
         return Ok(CommandError::new(code, name, m).into_reply());
     }
+    crate::explain::plan_cache::renamed(storage, (&src_db, &src_coll), (&dst_db, &dst_coll));
     crate::topstats::dropped(&src_db, &src_coll);
     if drop_target {
         crate::topstats::dropped(&dst_db, &dst_coll);
@@ -5978,7 +5979,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if let Some(status) = status {
         metrics.insert("document", status.document());
         metrics.insert("operation", status.operation());
-        metrics.insert("query", status.query());
+        metrics.insert("query", status.query(ctx.storage.as_deref()));
     }
     metrics.insert("queryExecutor", crate::query_executor::document());
     // The query stats store's size and counters (RM-532).
