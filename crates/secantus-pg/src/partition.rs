@@ -336,6 +336,36 @@ impl PgHandler {
         })
     }
 
+    /// [`Self::partition_path_condition`] among `tables`, an earlier state of
+    /// the catalog, with the root of `part`'s tree there.
+    pub(crate) fn root_and_condition_among(
+        part: &TableDef,
+        tables: &std::collections::HashMap<String, TableDef>,
+    ) -> (TableDef, Option<String>) {
+        let mut conds = Vec::new();
+        let mut cur = part;
+        for _ in 0..64 {
+            let Some(parent) = parent_of(cur).and_then(|p| tables.get(p)) else {
+                break;
+            };
+            let siblings: Vec<Document> = tables
+                .values()
+                .filter(|s| s.name != cur.name && parent_of(s) == Some(&parent.name))
+                .map(bound_of)
+                .collect();
+            conds.push(partitions::bound_condition(
+                &key_of(parent),
+                &bound_of(cur),
+                &siblings,
+            ));
+            cur = parent;
+        }
+        (
+            cur.clone(),
+            (!conds.is_empty()).then(|| conds.join(" AND ")),
+        )
+    }
+
     /// Every partition as the planner reads it: a view over its parent.
     pub(crate) fn partition_views(&self) -> Vec<(String, String)> {
         let Ok(defs) = self.shared_table_defs() else {
@@ -888,7 +918,12 @@ impl PgHandler {
         Ok(())
     }
 
-    fn row_satisfies(&self, def: &TableDef, cond: &str, row: &Document) -> PgWireResult<bool> {
+    pub(crate) fn row_satisfies(
+        &self,
+        def: &TableDef,
+        cond: &str,
+        row: &Document,
+    ) -> PgWireResult<bool> {
         let expr = secantus_pgplan::plan_check_expression(cond, def).map_err(|e| Self::err(&e))?;
         Ok(
             secantus_pgplan::apply_row_expr(&expr, row).map_err(|e| Self::err(&e))?

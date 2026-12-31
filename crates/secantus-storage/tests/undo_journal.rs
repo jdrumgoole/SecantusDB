@@ -178,7 +178,7 @@ fn nothing_is_recorded_without_a_frame_or_while_paused() {
 }
 
 #[test]
-fn a_dropped_collection_records_every_row_and_that_it_existed() {
+fn a_dropped_collection_records_its_table_and_the_rows_written_before() {
     with_db(|st| {
         for i in 1..=3 {
             st.insert_one("app", "c", &enc(&doc! {"_id": i, "v": i}))
@@ -194,16 +194,11 @@ fn a_dropped_collection_records_every_row_and_that_it_existed() {
         })
         .unwrap();
         let frame = held.lock().unwrap().undo.rollback_to(1).unwrap();
-        let mut got = priors(&frame);
-        got.sort_by_key(|(id, _)| id.as_i32());
-        assert_eq!(
-            got,
-            vec![
-                (Bson::Int32(1), Some(1)),
-                (Bson::Int32(2), Some(2)),
-                (Bson::Int32(3), Some(3)),
-            ]
-        );
+        // The table is listed again with the rows it held at the drop, so
+        // only the one written before it is to be put back.
+        assert_eq!(priors(&frame), vec![(Bson::Int32(2), Some(2))]);
+        let tables: Vec<&str> = frame.tables.iter().map(|t| t.coll.as_str()).collect();
+        assert_eq!(tables, ["c"]);
         let colls: Vec<(String, bool)> = frame
             .collections
             .iter()

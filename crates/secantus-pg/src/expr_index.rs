@@ -146,7 +146,7 @@ pub(crate) struct ExprIndex {
     /// Its storage index's key fields, in key order.
     key_fields: Vec<String>,
     /// A plain-column partial index's predicate, evaluated for its errors.
-    check_only: bool,
+    pub(crate) check_only: bool,
     exprs: Vec<secantus_pgplan::ColumnExpr>,
     /// Per expression, whether its key is a `bpchar`: keyed with its
     /// trailing blanks trimmed (`bcTruelen`), as `bpcharcmp` compares

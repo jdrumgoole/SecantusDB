@@ -3,7 +3,7 @@
 //! Against real WiredTiger.
 
 use bson::{doc, Document};
-use secantus_storage::{Storage, StorageError, StorageOptions};
+use secantus_storage::{active_held_rows, Storage, StorageError, StorageOptions, UndoPause};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -154,4 +154,79 @@ fn an_older_transaction_cannot_write_to_a_replaced_table() {
     assert_eq!(rows(&st), []);
     drop(st);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Rolling back to a savepoint lists a dropped collection's own table again,
+/// with a row committed since the snapshot; a second drop then takes it away.
+#[test]
+fn a_dropped_table_comes_back_with_rows_the_snapshot_does_not_see() {
+    let home = temp_home();
+    let st = open(&home);
+    setup(&st);
+    let mut txn = st.begin_user_transaction().unwrap();
+    st.with_user_transaction(&mut txn, || {
+        assert_eq!(rows(&st).len(), 3);
+        Ok::<_, StorageError>(())
+    })
+    .unwrap()
+    .unwrap();
+    st.insert_one("app", "c", &enc(&doc! {"_id": 4, "x": 40}))
+        .unwrap();
+    let table = st.collection_table_name("app", "c").unwrap();
+    assert!(table.is_some());
+    st.with_user_transaction(&mut txn, || {
+        let held = active_held_rows().unwrap();
+        let frame = 1;
+        held.lock().unwrap().undo.open(frame);
+        assert!(st.drop_collection("app", "c")?);
+        assert!(!st.collection_exists("app", "c")?);
+        let undone = held.lock().unwrap().undo.rollback_to(frame).unwrap();
+        assert!(undone.rows.is_empty(), "the table has its rows");
+        {
+            let _paused = UndoPause::new(&held);
+            for was in &undone.tables {
+                st.restore_table(was)?;
+            }
+        }
+        assert_eq!(rows(&st), [(1, 10), (2, 20), (3, 30)]);
+        st.insert_one("app", "c", &enc(&doc! {"_id": 5, "x": 50}))?;
+        Ok::<_, StorageError>(())
+    })
+    .unwrap()
+    .unwrap();
+    st.commit_user_transaction(&mut txn).unwrap();
+    assert_eq!(st.collection_table_name("app", "c").unwrap(), table);
+    assert_eq!(rows(&st), [(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]);
+}
+
+/// Rows given in place of the snapshot's are what the transaction reads,
+/// and no other session sees them; not once it has written the collection.
+#[test]
+fn rows_of_a_definition_changed_since_replace_the_snapshots() {
+    let home = temp_home();
+    let st = open(&home);
+    setup(&st);
+    let mut txn = st.begin_user_transaction().unwrap();
+    st.with_user_transaction(&mut txn, || {
+        let given = vec![enc(&doc! {"_id": 2, "x": 7}), enc(&doc! {"_id": 9, "x": 8})];
+        assert!(st.note_rows_altered("app", "c", given)?);
+        assert_eq!(rows(&st), [(2, 7), (9, 8)]);
+        Ok::<_, StorageError>(())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(rows(&st), [(1, 10), (2, 20), (3, 30)]);
+    st.commit_user_transaction(&mut txn).unwrap();
+    assert_eq!(rows(&st), [(1, 10), (2, 20), (3, 30)]);
+
+    let mut txn = st.begin_user_transaction().unwrap();
+    st.with_user_transaction(&mut txn, || {
+        st.insert_one("app", "c", &enc(&doc! {"_id": 6, "x": 60}))?;
+        assert!(!st.note_rows_altered("app", "c", Vec::new())?);
+        assert_eq!(rows(&st).len(), 4);
+        Ok::<_, StorageError>(())
+    })
+    .unwrap()
+    .unwrap();
+    st.rollback_user_transaction(&mut txn).unwrap();
 }
