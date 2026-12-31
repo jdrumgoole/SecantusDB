@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use secantus_cloud::config::{self, Parsed};
 use secantus_cloud::gateway::Gateway;
+use secantus_cloud::keepers::server::{self, Keeper};
 
 /// One line an event on standard error. There is none per message.
 struct Log;
@@ -51,8 +52,7 @@ fn raise_file_limit() {
 }
 
 fn main() -> ExitCode {
-    let config = match config::parse(std::env::args().skip(1)) {
-        Ok(Parsed::Run(config)) => *config,
+    let parsed = match config::parse(std::env::args().skip(1)) {
         Ok(Parsed::Print(text)) => {
             print!("{text}");
             return ExitCode::SUCCESS;
@@ -61,6 +61,7 @@ fn main() -> ExitCode {
             eprintln!("secantusd-cloud: {e}; see --help");
             return ExitCode::from(2);
         }
+        Ok(run) => run,
     };
     log::set_logger(&Log).expect("the only logger");
     log::set_max_level(match std::env::var("SECANTUS_LOG").as_deref() {
@@ -77,7 +78,12 @@ fn main() -> ExitCode {
         }
     };
     runtime.block_on(async {
-        match run(config).await {
+        let ended = match parsed {
+            Parsed::Keeper(config) => keep(config).await,
+            Parsed::Run(config) => run(*config).await,
+            Parsed::Print(_) => Ok(()),
+        };
+        match ended {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("secantusd-cloud: {e}");
@@ -85,6 +91,21 @@ fn main() -> ExitCode {
             }
         }
     })
+}
+
+async fn keep(config: server::Config) -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let keeper = Keeper::start(config).await?;
+    println!("{}", serde_json::json!({"keeper": keeper.address}));
+    std::io::stdout().flush()?;
+    // What it has answered is on its disk: there is nothing to finish.
+    tokio::select! {
+        _ = terminate.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
+        why = keeper.failed() => Err(why),
+    }
 }
 
 async fn run(config: config::Config) -> std::io::Result<()> {

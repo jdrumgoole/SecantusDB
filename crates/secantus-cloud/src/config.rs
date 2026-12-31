@@ -4,6 +4,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::keepers::link::{self, Address, Token};
+use crate::keepers::{server, store};
+
 /// The least `--worker-disk-mb`: half of it is the database's cache.
 const LEAST_DISK_MB: u32 = 256;
 
@@ -57,8 +60,38 @@ OPTIONS:
     --open-timeout-seconds S How long a store may take to open (default 60)
     --shutdown-grace-seconds S  How long requests in flight have at shutdown
                              (default 5)
+    --log-keeper HOST:PORT   Given three times or more: a commit is answered once
+                             more than half of these log keepers have it on their
+                             disks, and the store gets it a little later
+    --log-keeper-token-file FILE  The secret shared with them, 32 characters or
+                             more
+    --log-keeper-ca PEM      Speak TLS to them, and take only certificates from
+                             this authority
+    --log-upload-seconds S   How long a commit waits for others to go to the store
+                             with it (default 2)
     -h, --help               Print this
     --version                Print the version
+
+    secantusd-cloud keeper   One log keeper; see secantusd-cloud keeper --help
+";
+
+pub const KEEPER_USAGE: &str = "\
+secantusd-cloud keeper: hold commits on this host's disk until the store has them
+
+USAGE:
+    secantusd-cloud keeper --data-dir DIR --token-file FILE [OPTIONS]
+
+    Run three, each on a host of its own, and name them to the gateway with
+    --log-keeper. Its directory must not be copied or put back from a backup.
+
+OPTIONS:
+    --data-dir DIR           What it holds (created if missing)
+    --token-file FILE        The secret shared with the gateway, 32 characters or
+                             more
+    --listen ADDR            Default 127.0.0.1:7070; port 0 picks one
+    --tls-cert-file PEM      The certificate chain, for the name the gateway is
+    --tls-key-file PEM       given; with its key, it speaks only TLS
+    -h, --help               Print this
 ";
 
 #[derive(Clone, Debug)]
@@ -92,6 +125,7 @@ pub struct Config {
     pub open_timeout: Duration,
     pub sleep_timeout: Duration,
     pub shutdown_grace: Duration,
+    pub log: Option<store::Settings>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +137,7 @@ pub struct TlsFiles {
 #[derive(Debug)]
 pub enum Parsed {
     Run(Box<Config>),
+    Keeper(server::Config),
     Print(String),
 }
 
@@ -128,10 +163,23 @@ fn address(name: &str, s: &str) -> Result<SocketAddr, String> {
         .map_err(|_| format!("{name} takes an address and port such as 127.0.0.1:0, not {s:?}"))
 }
 
+fn tls_files(cert: Option<PathBuf>, key: Option<PathBuf>) -> Result<Option<TlsFiles>, String> {
+    match (cert, key) {
+        (Some(cert), Some(key)) => Ok(Some(TlsFiles { cert, key })),
+        (None, None) => Ok(None),
+        _ => Err("--tls-cert-file and --tls-key-file go together".into()),
+    }
+}
+
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    if args.next_if(|first| first == "keeper").is_some() {
+        return parse_keeper(args);
+    }
     let mut data_dir = None;
     let mut store = None;
+    let (mut keepers, mut keeper_token, mut keeper_ca) = (Vec::new(), None, None);
+    let mut upload_after = None;
     let mut token_file = None;
     let mut mongodb_listen = address("", "127.0.0.1:27017")?;
     let mut postgresql_listen = address("", "127.0.0.1:5432")?;
@@ -191,9 +239,31 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "--idle-seconds" => idle = seconds(&flag, &value()?)?,
             "--open-timeout-seconds" => open_timeout = seconds(&flag, &value()?)?,
             "--shutdown-grace-seconds" => shutdown_grace = seconds(&flag, &value()?)?,
+            "--log-keeper" => keepers.push(value()?),
+            "--log-keeper-token-file" => keeper_token = Some(PathBuf::from(value()?)),
+            "--log-keeper-ca" => keeper_ca = Some(PathBuf::from(value()?)),
+            "--log-upload-seconds" => upload_after = Some(seconds(&flag, &value()?)?),
             _ => return Err(format!("unknown option {flag:?}")),
         }
     }
+    if keepers.is_empty()
+        && (keeper_token.is_some() || keeper_ca.is_some() || upload_after.is_some())
+    {
+        return Err(
+            "--log-keeper-token-file, --log-keeper-ca and --log-upload-seconds need --log-keeper"
+                .into(),
+        );
+    }
+    let log = if keepers.is_empty() {
+        None
+    } else {
+        Some(log_settings(
+            keepers,
+            keeper_token,
+            keeper_ca,
+            upload_after,
+        )?)
+    };
     let data_dir = data_dir.ok_or("--data-dir is required")?;
     let store = store.ok_or("--store is required")?;
     let token_file = token_file.ok_or("--api-token-file is required")?;
@@ -207,11 +277,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             token_file.display()
         ));
     }
-    let tls = match (cert, key) {
-        (Some(cert), Some(key)) => Some(TlsFiles { cert, key }),
-        (None, None) => None,
-        _ => return Err("--tls-cert-file and --tls-key-file go together".into()),
-    };
+    let tls = tls_files(cert, key)?;
     if tls.is_none() && (tls_require || domain.is_some()) {
         return Err("--tls-require and --domain need --tls-cert-file and --tls-key-file".into());
     }
@@ -269,5 +335,68 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         open_timeout,
         sleep_timeout: Duration::from_secs(60),
         shutdown_grace,
+        log,
     })))
+}
+
+fn log_settings(
+    keepers: Vec<String>,
+    token: Option<PathBuf>,
+    ca: Option<PathBuf>,
+    upload_after: Option<Duration>,
+) -> Result<store::Settings, String> {
+    if keepers.len() < store::FEWEST {
+        return Err(format!(
+            "--log-keeper must be given {} times or more: with fewer, losing one would stop \
+             every write",
+            store::FEWEST
+        ));
+    }
+    let token = token.ok_or("--log-keeper needs --log-keeper-token-file")?;
+    let token = Token::read("--log-keeper-token-file", &token)?;
+    let tls = ca
+        .map(|ca| link::tls(&ca).map_err(|e| format!("--log-keeper-ca {e}")))
+        .transpose()?;
+    for (i, at) in keepers.iter().enumerate() {
+        let port = at.rsplit_once(':').map(|(_, port)| port.parse::<u16>());
+        if !matches!(port, Some(Ok(1..))) {
+            return Err(format!("--log-keeper takes HOST:PORT, not {at:?}"));
+        }
+        if keepers[..i].contains(at) {
+            return Err(format!("--log-keeper {at} is given twice"));
+        }
+    }
+    let address = |at| Address {
+        at,
+        token: token.clone(),
+        tls: tls.clone(),
+    };
+    Ok(store::Settings {
+        keepers: keepers.into_iter().map(address).collect(),
+        upload_after: upload_after.unwrap_or(Duration::from_secs(2)),
+    })
+}
+
+fn parse_keeper(mut args: impl Iterator<Item = String>) -> Result<Parsed, String> {
+    let (mut data_dir, mut token, mut cert, mut key) = (None, None, None, None);
+    let mut listen = address("", "127.0.0.1:7070")?;
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(Parsed::Print(KEEPER_USAGE.into())),
+            "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
+            "--token-file" => token = Some(PathBuf::from(value()?)),
+            "--listen" => listen = address(&flag, &value()?)?,
+            "--tls-cert-file" => cert = Some(PathBuf::from(value()?)),
+            "--tls-key-file" => key = Some(PathBuf::from(value()?)),
+            _ => return Err(format!("unknown option {flag:?} of a keeper")),
+        }
+    }
+    let token = token.ok_or("--token-file is required")?;
+    Ok(Parsed::Keeper(server::Config {
+        data_dir: data_dir.ok_or("--data-dir is required")?,
+        listen,
+        token: Token::read("--token-file", &token)?,
+        tls: tls_files(cert, key)?,
+    }))
 }

@@ -509,9 +509,7 @@ fn stats(shared: &Shared) -> Answer {
             )
         })
         .collect();
-    Ok((
-        StatusCode::OK,
-        json!({
+    let mut out = json!({
             "databases": manager.catalogue.len()?,
             "complete": manager.catalogue.is_complete(),
             "awake": awake,
@@ -534,6 +532,12 @@ fn stats(shared: &Shared) -> Answer {
                 "open_ms": spread(|w| w.open_ms),
                 "first_reply_ms": spread(|w| w.first_reply_ms),
             },
-        }),
-    ))
+    });
+    if let Some(log) = manager.volumes.log() {
+        out["log"] = json!(log.stats());
+    }
+    if let Some(counts) = manager.volumes.counts() {
+        out["store"] = json!(counts);
+    }
+    Ok((StatusCode::OK, out))
 }

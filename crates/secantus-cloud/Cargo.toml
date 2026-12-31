@@ -45,6 +45,8 @@ subtle = "2"
 rand = "0.9"
 log = "0.4"
 libc = "0.2"
+# Checksums of what a log keeper is sent and writes.
+crc32fast = "1"
 
 [dev-dependencies]
 tempfile = "3"

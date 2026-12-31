@@ -12,6 +12,8 @@
 //!   memory for one that is asleep.
 //! - `manager`: the ones that are awake: waking, sleeping, the cap on them.
 //! - `limits`: what one of them may take of the host.
+//! - `volumes`: the object store. `keepers`: the servers that hold what is on
+//!   its way there, if there are any.
 //! - `mongo`, `pg`: the two wires. `api`: the HTTP control API.
 
 pub mod api;
@@ -20,6 +22,7 @@ pub mod catalogue;
 pub mod config;
 pub mod gate;
 pub mod gateway;
+pub mod keepers;
 pub mod limits;
 pub mod manager;
 pub mod mongo;
@@ -27,6 +30,7 @@ pub mod net;
 pub mod pg;
 pub mod pool;
 pub mod process;
+pub mod slow;
 pub mod volumes;
 pub mod worker;
 

@@ -5,16 +5,18 @@
 //! host             which gateway serves this store
 //! databases/<id>   the record, as JSON
 //! <volume>/...     the volume
+//! log/<place>      a gateway with log keepers served this store (`keepers`)
 //! ```
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use secantus_volume as volume;
-use volume::{Cleaned, Created, DelayedStore, Error, FileStore, ObjectStore, S3Config, S3Store};
+use volume::{Cleaned, Created, Error, FileStore, JoinedStore, ObjectStore, S3Config, S3Store};
 
 use crate::catalogue::{At, Catalogue, CatalogueError, DbId, Record};
+use crate::keepers::store::{self as log_store, LogStore};
+use crate::slow::{Counts, SlowStore};
 
 const HOST: &str = "host";
 const RECORDS: &str = "databases/";
@@ -62,28 +64,10 @@ type Result<T> = std::result::Result<T, StoreError>;
 #[derive(Clone)]
 pub struct Volumes {
     store: Arc<dyn ObjectStore>,
-}
-
-/// With this set to two numbers of milliseconds, `write,read`, the store
-/// answers no sooner: how a database behaves over a store that is far away,
-/// measured on one machine.
-const DELAY: &str = "SECANTUS_CLOUD_STORE_DELAY_MS";
-
-fn delayed(store: Arc<dyn ObjectStore>) -> std::result::Result<Arc<dyn ObjectStore>, String> {
-    let Ok(delay) = std::env::var(DELAY) else {
-        return Ok(store);
-    };
-    let ms = |s: &str| s.trim().parse().map(Duration::from_millis).ok();
-    let (write, read) = delay
-        .split_once(',')
-        .and_then(|(w, r)| Some((ms(w)?, ms(r)?)))
-        .ok_or_else(|| format!("{DELAY} is two numbers, as in 30,15, not {delay:?}"))?;
-    log::warn!("{DELAY}: every request to the store takes at least {write:?} or {read:?}");
-    Ok(Arc::new(DelayedStore {
-        inner: store,
-        write,
-        read,
-    }))
+    /// With log keepers: `store` is this.
+    log: Option<Arc<LogStore>>,
+    /// With the test tool that makes it slow.
+    counts: Option<Arc<Counts>>,
 }
 
 fn record_key(id: &DbId) -> String {
@@ -103,14 +87,68 @@ impl Volumes {
             let config = S3Config::from_url(url).map_err(|e| format!("--store {url}: {e}"))?;
             Arc::new(S3Store::new(config).map_err(|e| format!("--store {url}: {e}"))?)
         };
+        let slow = SlowStore::around(&store)?;
+        let counts = slow.as_ref().map(|s| s.counts.clone());
         Ok(Volumes {
-            store: delayed(store)?,
+            store: match slow {
+                Some(slow) => Arc::new(slow),
+                None => store,
+            },
+            log: None,
+            counts,
         })
+    }
+
+    /// The same store as this gateway is to write it, which has claimed it:
+    /// with log keepers, or without. A gateway with them may have left writes
+    /// there that one without would not see.
+    pub async fn ready(mut self, log: Option<log_store::Settings>) -> Result<Volumes> {
+        let store = self.store.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let begin = move || -> volume::Result<_> {
+            let (log, store): (_, Arc<dyn ObjectStore>) = match log {
+                Some(settings) => {
+                    let log = Arc::new(log_store::start(&runtime, store, &settings)?);
+                    (Some(log.clone()), log)
+                }
+                None => {
+                    let upto = log_store::without_keepers(&*store)?;
+                    (None, Arc::new(JoinedStore::new(store, upto)))
+                }
+            };
+            Ok((log, store))
+        };
+        (self.log, self.store) = tokio::task::spawn_blocking(begin)
+            .await
+            .map_err(|e| StoreError::Failed(format!("starting the log was abandoned: {e}")))??;
+        Ok(self)
+    }
+
+    pub fn log(&self) -> Option<&Arc<LogStore>> {
+        self.log.as_ref()
+    }
+
+    pub fn counts(&self) -> Option<&Counts> {
+        self.counts.as_deref()
+    }
+
+    /// Have the store hold everything: nobody writes it any more.
+    pub async fn finish(&self) -> Result<()> {
+        let Some(log) = self.log.clone() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || log.finish())
+            .await
+            .map_err(|e| StoreError::Failed(format!("ending the log was abandoned: {e}")))?
+            .map_err(StoreError::from)
     }
 
     /// Serve one volume, and nothing else of the store, on a socket at `path`.
     pub fn serve(&self, volume: &str, path: &Path) -> std::io::Result<volume::Serving> {
         let listener = std::os::unix::net::UnixListener::bind(path)?;
+        if let Some(log) = &self.log {
+            log.prepare(volume)?;
+        }
         Ok(volume::serve(listener, self.store.clone(), volume))
     }
 

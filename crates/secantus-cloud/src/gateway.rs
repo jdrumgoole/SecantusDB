@@ -181,6 +181,10 @@ impl Gateway {
             .claim()
             .await
             .map_err(|e| named("the store", &config.store, e))?;
+        let volumes = volumes
+            .ready(config.log.clone())
+            .await
+            .map_err(|e| named("the store", &config.store, e))?;
         let secret = catalogue
             .secret()
             .map_err(|e| named("the catalogue", path.display(), e))?;
@@ -246,6 +250,24 @@ impl Gateway {
     /// Wait until another gateway has taken over the store. What is asleep
     /// here may since have been written there, so this one must stop.
     pub async fn taken_over(&self) {
+        let refused = async {
+            match self.shared.manager.volumes.log() {
+                // The log keepers know at once.
+                Some(log) => {
+                    if log.taken_over().wait_for(|over| *over).await.is_err() {
+                        std::future::pending().await
+                    }
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = refused => {}
+            () = self.claim_lost() => {}
+        }
+    }
+
+    async fn claim_lost(&self) {
         loop {
             tokio::time::sleep(CLAIM_EVERY).await;
             match self.shared.manager.volumes.lost(&self.claim).await {
@@ -271,6 +293,9 @@ impl Gateway {
         }
         self.stop.send_replace(true);
         self.shared.manager.shutdown().await;
+        if let Err(e) = self.shared.manager.volumes.finish().await {
+            log::error!("{e}");
+        }
     }
 }
 
