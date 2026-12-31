@@ -23587,6 +23587,14 @@ impl Storage {
             .collect();
         let mut expected: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
         let mut keys: HashMap<String, i64> = HashMap::new();
+        // A vector index's table is a graph, whose entries are its nodes'.
+        let mut graphs = Vec::new();
+        for desc in &descs {
+            if let Some(index) = &desc.vector {
+                let held = vector_index::entries_of(session, (db, coll, &desc.name), index)?;
+                graphs.push((desc, index, held, 0i64));
+            }
+        }
         // A unique index's values, to the record that has each, and the
         // first pair of records that share one.
         let mut owners: HashMap<(&str, Vec<u8>), RecordId> = HashMap::new();
@@ -23624,6 +23632,14 @@ impl Storage {
                     != Some(&recordid)
             {
                 id_missing += 1;
+            }
+            for (desc, index, held, missing) in &mut graphs {
+                if let (Some(row), true) = (recordid.as_long(), self.doc_in_partial(&doc, desc)?) {
+                    if let Some(entry) = index.graph_entry(&doc, row) {
+                        *keys.entry(desc.name.clone()).or_default() += 1;
+                        *missing += i64::from(!held.contains(&entry));
+                    }
+                }
             }
             for desc in descs.iter().filter(|d| d.vector.is_none()) {
                 let packed = self.packed_entry_keys(&doc, desc, &recordid)?;
@@ -23712,6 +23728,17 @@ impl Storage {
         for desc in &descs {
             let want = expected.get(&desc.name).unwrap_or(&empty);
             let have = actual.remove(&desc.name).unwrap_or_default();
+            // A graph's entries of rows that are gone are not amiss: they
+            // stay until it is vacuumed, and no search answers with one.
+            if let Some((.., missing)) = graphs.iter().find(|(d, ..)| d.name == desc.name) {
+                indexes.push(Bson::Document(bson::doc! {
+                    "name": desc.name.clone(),
+                    "keys": keys.get(&desc.name).copied().unwrap_or(0),
+                    "missing": *missing,
+                    "extra": 0i64,
+                }));
+                continue;
+            }
             let mut index = bson::doc! {
                 "name": desc.name.clone(),
                 "keys": keys.get(&desc.name).copied().unwrap_or(0),
@@ -28088,7 +28115,7 @@ impl Storage {
         hint: Option<&Hint>,
     ) -> Result<ExplainPlan> {
         // Lock-free read (see the `lock` field's invariants).
-        let session = self.conn.open_session()?;
+        let session = self.pooled_session()?;
         let (sort_field, sort_dir) = single_sort_spec(sort);
 
         if let Some(h) = hint {

@@ -4,7 +4,12 @@
 
 use bson::{doc, spec::BinarySubtype, Binary, Bson, Document};
 use secantus_storage::repair::repair;
-use secantus_storage::{Storage, StorageOptions};
+use secantus_storage::search_index::NewSearchIndex;
+use secantus_storage::vars::Vars;
+
+use secantus_storage::vector_index::{VectorIndex, VECTOR_OPT};
+use secantus_storage::{Storage, StorageOptions, TextAsk};
+use secantus_vector::hnsw::Metric;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -307,6 +312,142 @@ fn repair_moves_a_resurrected_duplicate_to_lost_and_found() {
     }));
     st.close().unwrap();
     // The connection closes as the store drops: before its files go.
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A vector index, a search index's graph and a text index over the
+/// documents of a damaged table hold those that survive, and every one after
+/// a `reIndex`; a sound store's are left as they are.
+#[test]
+fn vector_and_text_indexes_are_right_after_a_repair() {
+    const N: i64 = 3_000;
+    let home = temp_home();
+    let vector = |i: i64| -> Vec<u8> {
+        let of = |b: u8| (f32::from(b) / 256.0).to_le_bytes();
+        noise(i as u64 + 1, 8).into_iter().flat_map(of).collect()
+    };
+    let document = |i: i64| {
+        let mut held = vec![0x27, 0];
+        held.extend(vector(i));
+        doc! {
+            "_id": i,
+            "v": Bson::Binary(Binary { subtype: BinarySubtype::Vector, bytes: held }),
+            "t": format!("word{} common", i % 10),
+            "p": Bson::Binary(Binary {
+                subtype: BinarySubtype::Generic,
+                bytes: noise(i as u64, 1000),
+            }),
+        }
+    };
+    let graph = |search| VectorIndex {
+        field: "v".into(),
+        search,
+        metric: Metric::L2,
+        dimensions: 8,
+        m: 8,
+        ef_construction: 64,
+    };
+    let open = || Storage::open_with_options(home.to_str().unwrap(), &options(false)).unwrap();
+    let searched = |st: &Storage| {
+        let all = st.search_indexes("app", "c").unwrap();
+        all[0].serving().unwrap().graphs[0].name.clone()
+    };
+    let right = |st: &Storage| {
+        let held = consistent(st, "app", "c");
+        st.build_search_graphs(None, &Default::default()).unwrap();
+        for name in ["v_ix", &searched(st)] {
+            let check = st.check_vector_index("app", "c", name).unwrap();
+            assert_eq!((&check.missing[..], &check.faults[..]), (&[][..], &[][..]));
+            assert_eq!(check.entries as i64, held, "{name}");
+            let (mut found, mut asked) = (0, 0);
+            for i in (0..N).step_by(101) {
+                if st
+                    .find_by_id("app", "c", &Bson::Int64(i))
+                    .unwrap()
+                    .is_none()
+                {
+                    continue;
+                }
+                let mut first = None;
+                st.vector_search("app", "c", name, &vector(i), 60, &mut |blob| {
+                    let d: Document = bson::from_slice(&blob).unwrap();
+                    first = Some(d.get_i64("_id").unwrap());
+                    false
+                })
+                .unwrap();
+                asked += 1;
+                found += i32::from(first == Some(i));
+            }
+            assert!(found >= asked - 1, "{name}: {found} of {asked}");
+        }
+        for (term, share) in [("common", 1), ("word3", 10)] {
+            let ask = TextAsk {
+                index: "t_text",
+                prefix: &[],
+                terms: &[term.to_string()],
+                filter: &Document::new(),
+                vars: &Vars::new(),
+                collation: None,
+                max: None,
+            };
+            let found = st.text_rows("app", "c", &ask).unwrap().unwrap().rows.len();
+            let exact = st.find_matching("app", "c", &doc! {"t": {"$regex": term}});
+            assert_eq!(found, exact.unwrap().len());
+            assert!(found as i64 * share > held / 2, "{term}: {found}");
+        }
+        held
+    };
+    {
+        let st = open();
+        st.create_index(
+            "app",
+            "c",
+            "v_ix",
+            &doc! {"v": "hnsw"},
+            &doc! {
+                VECTOR_OPT: graph(false).option(),
+            },
+        )
+        .unwrap();
+        let text = doc! {"weights": {"t": 1}, "default_language": "english",
+        "language_override": "language", "textIndexVersion": 3};
+        st.create_index(
+            "app",
+            "c",
+            "t_text",
+            &doc! {"_fts": "text", "_ftsx": 1},
+            &text,
+        )
+        .unwrap();
+        for start in (0..N).step_by(500) {
+            let docs = (start..start + 500).map(|i| bson::to_vec(&document(i)).unwrap());
+            st.insert("app", "c", docs.collect(), true).unwrap();
+        }
+        let new = NewSearchIndex {
+            id: "s".into(),
+            name: "s".into(),
+            kind: "vectorSearch".into(),
+            definition: doc! {"fields": []},
+            graphs: vec![graph(true)],
+        };
+        assert_eq!(st.create_search_indexes("app", "c", &[new]).unwrap(), None);
+        assert_eq!(right(&st), N);
+        st.close().unwrap();
+    }
+    let report = repair(home.to_str().unwrap(), &options(false), &mut |_| {}).unwrap();
+    assert!(report.rebuilt.is_empty(), "{report:?}");
+    damage(&home, &table_of(&home, "app", "c", false));
+    let report = repair(home.to_str().unwrap(), &options(false), &mut |_| {}).unwrap();
+    assert_eq!(report.rebuilt, ["app.c"]);
+    let st = open();
+    let kept = right(&st);
+    assert!(kept > N / 2 && kept < N, "kept {kept}");
+    st.insert("app", "c", vec![bson::to_vec(&document(N)).unwrap()], true)
+        .unwrap();
+    assert_eq!(right(&st), kept + 1);
+    st.rebuild_secondary_indexes("app", "c").unwrap();
+    assert_eq!(right(&st), kept + 1);
     drop(st);
     let _ = std::fs::remove_dir_all(&home);
 }
