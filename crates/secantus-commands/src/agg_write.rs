@@ -45,30 +45,63 @@ impl<'a> Writer<'a> {
     /// ahead of an expression that fails).
     pub(crate) fn of(stage: &Bson, place: Place<'a>) -> Result<Option<Writer<'a>>, CommandError> {
         let spec = stage.as_document().and_then(|d| d.values().next());
-        Ok(Some(match stage_name(stage) {
-            "$out" => Writer::Out(Box::new(Out::begin(spec, place)?)),
-            "$merge" => Writer::Merge(Box::new(Merge::begin(spec, place)?)),
-            _ => return Ok(None),
-        }))
+        writing(place.storage, || {
+            Ok(Some(match stage_name(stage) {
+                "$out" => Writer::Out(Box::new(Out::begin(spec, place)?)),
+                "$merge" => Writer::Merge(Box::new(Merge::begin(spec, place)?)),
+                _ => return Ok(None),
+            }))
+        })
+    }
+
+    fn storage(&self) -> &'a dyn Storage {
+        match self {
+            Writer::Out(out) => out.storage,
+            Writer::Merge(merge) => merge.storage,
+        }
     }
 
     pub(crate) fn add(&mut self, docs: Vec<Document>) -> Result<(), CommandError> {
-        for doc in docs {
-            match self {
-                Writer::Out(out) => out.add(doc)?,
-                Writer::Merge(merge) => merge.add(doc)?,
+        writing(self.storage(), || {
+            for doc in docs {
+                match self {
+                    Writer::Out(out) => out.add(doc)?,
+                    Writer::Merge(merge) => merge.add(doc)?,
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Every document was given.
     pub(crate) fn finish(self) -> Result<(), CommandError> {
-        match self {
+        writing(self.storage(), || match self {
             Writer::Out(mut out) => out.finish(),
             Writer::Merge(mut merge) => merge.flush(),
-        }
+        })
     }
+}
+
+/// Run `f`, a part of the stage's writing. The pipeline ahead of it may read
+/// at a timestamp (`readConcern: "majority"`); what it writes is written now.
+fn writing<T>(
+    storage: &dyn Storage,
+    f: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let mut f = Some(f);
+    let mut out = None;
+    storage.outside_read_at(&mut || {
+        if let Some(f) = f.take() {
+            out = Some(f());
+        }
+    });
+    out.unwrap_or_else(|| {
+        Err(CommandError::new(
+            1,
+            "InternalError",
+            "the write did not run",
+        ))
+    })
 }
 
 /// `$out`: the replacement is built beside the target and swapped in, so a
@@ -93,7 +126,7 @@ impl Drop for Out<'_> {
     fn drop(&mut self) {
         if !self.settled {
             // One that cannot be dropped goes when the store is next opened.
-            if let Err(e) = self.discard() {
+            if let Err(e) = writing(self.storage, || self.discard()) {
                 eprintln!("$out could not drop {}.{}: {}", self.db, self.tmp, e.errmsg);
             }
         }

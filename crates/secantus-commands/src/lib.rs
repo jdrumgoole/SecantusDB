@@ -2917,15 +2917,44 @@ fn admit_ingress(name: &str, doc: &Document, ctx: &mut CommandContext) -> Result
 /// 2026-09-28 the budget was parsed and validated exactly as mongod validates
 /// it and then never checked — a `createIndexes` over 100,000 documents with
 /// `maxTimeMS: 1` answered `ok` where mongod answers code 50.
+///
+/// What a read owes its read concern once it has read
+/// ([`snapshot::settle`]) is done here, when its locks are gone.
 fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Document {
-    let budget = match max_time_ms_budget(doc) {
+    let owed = snapshot::owed(doc, command_name(doc), ctx);
+    let mut reply = run_handler_locked(handler, doc, ctx);
+    let Some(owed) = owed.filter(|_| reply.ok_number().unwrap_or(0.0) == 1.0) else {
+        return reply;
+    };
+    let _deadline = arm_budget(doc, ctx);
+    match snapshot::settle(&owed, &mut reply, ctx) {
+        Ok(()) => reply,
+        Err(e) => {
+            ctx.pending_batch = None;
+            e.into_reply()
+        }
+    }
+}
+
+/// `doc`'s `maxTimeMS`, or the default a read has.
+fn time_budget(doc: &Document, ctx: &CommandContext) -> i64 {
+    match max_time_ms_budget(doc) {
         0 => cluster_params::default_read_budget(doc, ctx),
         b => b,
-    };
-    let _deadline = deadline::arm_since(
+    }
+}
+
+fn arm_budget(doc: &Document, ctx: &CommandContext) -> deadline::Guard {
+    let budget = time_budget(doc, ctx);
+    deadline::arm_since(
         ctx.exec_started.unwrap_or_else(std::time::Instant::now),
         (budget > 0).then_some(budget),
-    );
+    )
+}
+
+fn run_handler_locked(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Document {
+    let budget = time_budget(doc, ctx);
+    let _deadline = arm_budget(doc, ctx);
     // mongod checks every command for interrupt once its budget is set and
     // before it runs (`ExecCommandDatabase::_initiateCommand`, RM-360).
     if let Err(e) = deadline::check_for_interrupt() {
@@ -2933,7 +2962,9 @@ fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Do
     }
     // A read that carries `readConcern.afterClusterTime` waits for the
     // oplog's earlier writes to be visible before it takes its own locks
-    // (RM-355).
+    // (RM-355); a majority or snapshot read waits for the majority-commit
+    // point instead (`await_read_concern`), which is below no write in
+    // flight, and takes no ticket for it.
     if !ctx.txn_locks
         && !doc.contains_key("autocommit")
         && ctx.replica_set_name.is_some()
@@ -2941,9 +2972,10 @@ fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Do
             command_name(doc),
             "find" | "aggregate" | "distinct" | "count"
         )
-        && doc
-            .get_document("readConcern")
-            .is_ok_and(|rc| matches!(rc.get("afterClusterTime"), Some(Bson::Timestamp(_))))
+        && doc.get_document("readConcern").is_ok_and(|rc| {
+            matches!(rc.get("afterClusterTime"), Some(Bson::Timestamp(_)))
+                && !matches!(rc.get_str("level"), Ok("majority" | "snapshot"))
+        })
     {
         if let Some(lm) = ctx.locks.as_ref() {
             if lock_manager::wait_for_visible_oplog(lm).is_err() {
@@ -2952,6 +2984,9 @@ fn run_handler(handler: Handler, doc: &Document, ctx: &mut CommandContext) -> Do
                     .into_reply();
             }
         }
+    }
+    if let Err(e) = snapshot::await_read_concern(doc, command_name(doc), ctx) {
+        return e.into_reply();
     }
     let _write_block_bypass = misc_admin::write_block_bypass(ctx);
     // Expressions are parsed under the feature compatibility version.
@@ -3746,6 +3781,15 @@ fn validate_read_concern(
             }
         }
     }
+    if rc.contains_key("afterClusterTime")
+        && !matches!(level, None | Some("local" | "majority" | "snapshot"))
+    {
+        return Err(invalid(
+            "afterClusterTime field can be set only if level is equal to majority, local, or \
+             snapshot"
+                .into(),
+        ));
+    }
     if let Some(Bson::Timestamp(_)) = rc.get("atClusterTime") {
         if level != Some("snapshot") {
             return Err(invalid(
@@ -3766,6 +3810,13 @@ fn validate_read_concern(
             246,
             "SnapshotUnavailable",
             "Snapshot read concern is not supported on standalone",
+        ));
+    }
+    if level == "linearizable" && ctx.replica_set_name.is_none() {
+        return Err(CommandError::new(
+            123,
+            "NotAReplicaSet",
+            "node needs to be a replica set member to use read concern",
         ));
     }
     // Only the read commands take a read concern above `local`, and `count`
@@ -3798,12 +3849,15 @@ fn validate_read_concern(
     } else {
         return too_old();
     };
-    let at = match rc.get("atClusterTime") {
-        Some(Bson::Timestamp(t)) => {
-            format!("atClusterTime: Timestamp({}, {}), ", t.time, t.increment)
-        }
-        _ => String::new(),
-    };
+    let at: String = ["afterClusterTime", "atClusterTime"]
+        .into_iter()
+        .filter_map(|field| match rc.get(field) {
+            Some(Bson::Timestamp(t)) => {
+                Some(format!("{field}: Timestamp({}, {}), ", t.time, t.increment))
+            }
+            _ => None,
+        })
+        .collect();
     Err(CommandError::new(
         72,
         "InvalidOptions",

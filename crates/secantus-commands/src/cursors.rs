@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use bson::{doc, Bson, Document};
 
 use crate::argtypes;
+use crate::snapshot::ReadPoint;
 use crate::util::as_i64;
 use crate::{
     CommandContext, CommandError, HandlerResult, DEFAULT_BATCH_SIZE, MAX_GETMORE_BATCH_BYTES,
@@ -169,9 +170,9 @@ struct Entry {
     /// The collection the cursor reads, when it is not the one it names (a
     /// view's): its drops, and its indexes', are the ones that kill it.
     reads: Option<String>,
-    /// The timestamp a snapshot read opened the cursor at; its getMores read
-    /// at it too (RM-210).
-    read_at: Option<bson::Timestamp>,
+    /// Where the read that opened the cursor read, when not simply the latest
+    /// data; its getMores read there too (RM-210).
+    read_at: Option<ReadPoint>,
     // The tailable fields below are written by `register_tailable` but only read
     // by the change-stream getMore slice (deferred), so they're allow(dead_code)
     // until that lands.
@@ -854,7 +855,13 @@ impl CursorRegistry {
                 dropped: None,
                 plan_indexes: Vec::new(),
                 reads: None,
-                read_at: crate::snapshot::current(),
+                // A change stream delivers majority-committed events
+                // whatever the read concern it was opened with.
+                read_at: if opts.change_stream {
+                    Some(ReadPoint::Majority)
+                } else {
+                    crate::snapshot::current()
+                },
                 await_data: opts.await_data,
                 no_cursor_timeout: opts.no_cursor_timeout,
                 producer: Some(producer),
@@ -1223,15 +1230,20 @@ impl CursorRegistry {
         }
     }
 
-    /// The cursor reads `namespace`, not the view it names: dropping that
-    /// collection or one of the plan's indexes kills it, and dropping the
-    /// view does not (measured 8.2.11, 2026-10-25).
-    /// The timestamp the cursor reads at, if a snapshot read opened it.
-    pub fn read_at(&self, cursor_id: i64) -> Option<bson::Timestamp> {
+    /// Where the cursor reads, by the read concern that opened it.
+    pub fn read_point(&self, cursor_id: i64) -> Option<ReadPoint> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.cursors.get(&cursor_id).and_then(|e| e.read_at)
     }
 
+    pub fn is_tailable(&self, cursor_id: i64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cursors.get(&cursor_id).is_some_and(|e| e.tailable)
+    }
+
+    /// The cursor reads `namespace`, not the view it names: dropping that
+    /// collection or one of the plan's indexes kills it, and dropping the
+    /// view does not (measured 8.2.11, 2026-10-25).
     pub fn set_reads(&self, cursor_id: i64, namespace: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = inner.cursors.get_mut(&cursor_id) {
@@ -1707,10 +1719,19 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let mut position;
         let mut closed;
         let mut fatal;
+        // A change stream's poll is of the committed oplog by itself.
+        let committed = cursors.read_point(cursor_id) == Some(ReadPoint::Majority);
         loop {
-            match cursors
-                .tailable_next_batch(cursor_id, batch_size.unwrap_or(DEFAULT_BATCH_SIZE as i64))
-            {
+            let next = || {
+                cursors
+                    .tailable_next_batch(cursor_id, batch_size.unwrap_or(DEFAULT_BATCH_SIZE as i64))
+            };
+            let next = if committed && !info.change_stream {
+                crate::snapshot::at_majority(storage, next)?
+            } else {
+                next()
+            };
+            match next {
                 Ok((b, p, c, f)) => {
                     batch = b;
                     position = p;
@@ -1761,7 +1782,13 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     break;
                 }
                 let slice = left.min(Duration::from_millis(100));
-                if storage.wait_for_oplog(position, slice.as_millis().max(1) as u64) > position {
+                let slice = slice.as_millis().max(1) as u64;
+                let tail = if committed {
+                    storage.wait_for_majority_oplog(position, slice)
+                } else {
+                    storage.wait_for_oplog(position, slice)
+                };
+                if tail > position {
                     break;
                 }
             });

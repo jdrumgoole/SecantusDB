@@ -645,6 +645,47 @@ pub trait Storage: Send + Sync {
         Ok(())
     }
 
+    /// Run `f`, inside [`Self::read_at`], outside its timestamp: it reads
+    /// the latest data, and what it writes is written. The default just runs
+    /// it.
+    fn outside_read_at(&self, f: &mut dyn FnMut()) {
+        f();
+    }
+
+    /// The majority-commit point: every write at or below it survives a
+    /// crash. `None` for a store that has none apart from its newest write
+    /// (a standalone's, one held in memory, a test double).
+    fn majority_point(&self) -> Result<Option<bson::Timestamp>, StorageError> {
+        Ok(None)
+    }
+
+    /// Wait at most `timeout` for the majority-commit point to reach `at`,
+    /// and say whether it has.
+    fn wait_for_majority(
+        &self,
+        _at: bson::Timestamp,
+        _timeout: std::time::Duration,
+    ) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+
+    /// The newest oplog entry the majority-commit point covers, as a
+    /// position: mongod's last committed optime.
+    fn majority_tail_seq(&self) -> i64 {
+        self.oplog_tail_seq()
+    }
+
+    /// [`Self::wait_for_oplog`] for majority-committed entries.
+    fn wait_for_majority_oplog(&self, after_seq: i64, timeout_ms: u64) -> i64 {
+        self.wait_for_oplog(after_seq, timeout_ms)
+    }
+
+    /// The oplog position the last stable checkpoint holds the data up to,
+    /// 0 when there is none.
+    fn stable_checkpoint_seq(&self) -> i64 {
+        0
+    }
+
     /// The next monotonic cluster time, ADVANCING and persisting it — for
     /// `hello`'s `lastWrite.opTime.ts` (mirrors `Storage.current_cluster_time`).
     /// Minting (rather than peeking) keeps the advertised opTime strictly greater
@@ -662,8 +703,8 @@ pub trait Storage: Send + Sync {
     // drives these trait methods; the adapter implements them by tailing the
     // oplog and projecting. Defaults make test fakes (which don't tail) compile.
 
-    /// Poll the oplog from `after_seq` (exclusive) for up to `limit` change
-    /// events matching `scope`, projecting each. Returns the event bytes, the
+    /// Poll the majority-committed oplog from `after_seq` (exclusive) for up
+    /// to `limit` change events matching `scope`, projecting each. Returns the event bytes, the
     /// new position consumed, and whether an invalidating event was produced.
     /// Default: an empty batch at the same position (no oplog to tail).
     fn change_stream_poll(

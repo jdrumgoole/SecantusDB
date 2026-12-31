@@ -98,6 +98,28 @@ pub(crate) fn default_write_concern(ctx: &CommandContext) -> Option<Document> {
     settings.and_then(|d| d.get_document("defaultWriteConcern").ok().cloned())
 }
 
+/// The level of the default read concern, once `setDefaultRWConcern` has set
+/// one: a read with no read concern of its own reads at it.
+pub(crate) fn default_read_level(ctx: &CommandContext) -> Option<String> {
+    ctx.replica_set_name.as_ref()?;
+    let level = |settings: Option<&Document>| {
+        settings
+            .and_then(|d| d.get_document("defaultReadConcern").ok())
+            .and_then(|rc| rc.get_str("level").ok())
+            .map(str::to_string)
+    };
+    let params = ctx.server_params.as_ref();
+    if let Some(cached) = params.and_then(|p| p.rw_defaults_cached()) {
+        return level(cached.as_ref());
+    }
+    let settings = stored(ctx).ok()?;
+    let found = level(settings.as_ref());
+    if let Some(p) = params {
+        p.cache_rw_defaults(settings);
+    }
+    found
+}
+
 /// A command that may have written `config.settings` behind the cache's
 /// back ran: read the document again next time.
 pub(crate) fn forget_cached(ctx: &CommandContext) {
