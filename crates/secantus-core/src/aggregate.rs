@@ -232,7 +232,9 @@ pub fn apply_pipeline(
                 // `std::sort` (or its spilled runs' merge) puts them, not as
                 // they were read (RM-527). The stage's own ordering is
                 // stable, so it keeps them there.
-                if let Some(order) = order.filter(|_| !hoisted_past_unwind) {
+                // Documents the read sorted already keep that order.
+                let read_sorted = first && LEADING_INPUT.with(|l| l.borrow_mut().take()).is_some();
+                if let Some(order) = order.filter(|_| !hoisted_past_unwind && !read_sorted) {
                     let mut taken: Vec<Option<Document>> = docs.into_iter().map(Some).collect();
                     docs = order
                         .iter()
@@ -3280,7 +3282,8 @@ impl LeadingSort {
     /// The documents the query layer's sort took in, in its plan's order:
     /// a sort with a limit counts what mongod's top-k sorter does over them,
     /// which depends on that order and on the documents the limit leaves
-    /// out (RM-399).
+    /// out (RM-399). For a `$setWindowFields`, that its documents come
+    /// sorted already.
     pub fn with_input(self, input: Option<Vec<Document>>) -> Self {
         LEADING_INPUT.with(|l| *l.borrow_mut() = input);
         self

@@ -539,7 +539,7 @@ impl StatusCounters {
 
     /// `metrics.query`: the multi-document updates and deletes, the spills
     /// and the plan trials.
-    pub fn query(&self) -> Document {
+    pub fn query(&self, storage: Option<&dyn crate::storage::Storage>) -> Document {
         let names = [
             "deleteManyCount",
             "updateDeleteManyDocumentsMaxCount",
@@ -569,6 +569,10 @@ impl StatusCounters {
         out.insert("bucketAuto", spills(&BUCKET_AUTO_METRICS));
         out.insert("group", spills(&GROUP_METRICS));
         out.insert("multiPlanner", crate::explain::multi_planner::document());
+        out.insert(
+            "planCache",
+            crate::explain::plan_cache::server_status(storage),
+        );
         out.insert("setWindowFields", spills(&WINDOW_METRICS));
         out.insert(
             "sort",

@@ -794,8 +794,12 @@ pub(crate) fn desugared_window(spec: &Document) -> Vec<Document> {
             }
         },
     }
+    let on = sort.keys().next().cloned();
+    let partitioned_on = |k: &str| on.as_deref() == Some(k);
     if let Some(Bson::Document(by)) = spec.get("sortBy") {
-        for (k, v) in by {
+        // A field the partition sorts on already keeps its direction
+        // (measured 8.2.11, 2026-12-31).
+        for (k, v) in by.iter().filter(|(k, _)| !partitioned_on(k)) {
             sort.insert(k.clone(), v.clone());
         }
     }

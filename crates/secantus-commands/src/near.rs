@@ -190,6 +190,9 @@ pub(crate) struct Asked<'a> {
     /// The read is an aggregate's front that mongod runs in SBE
     /// (`explain::plan::Query::sbe`).
     pub sbe: bool,
+    /// The read needs no field of its documents: a `count`'s, or that of a
+    /// `$group` that reads none (`explain::plan::Query::no_fields`).
+    pub no_fields: bool,
 }
 
 impl Found {

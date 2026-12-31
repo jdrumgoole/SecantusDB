@@ -508,7 +508,9 @@ pub fn top_k_order(n: usize, k: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -
     if data.len() == k {
         heap::sort(&mut data, &less);
     } else {
-        data.sort_by(|a, b| cmp(*a, *b));
+        // Fewer than `k` came: `std::sort`, as with no limit (measured
+        // 8.2.11, 2026-12-31: 37 documents under a limit of 50).
+        data = std_sort_order(data.len(), cmp);
     }
     data
 }
@@ -831,7 +833,7 @@ impl<'a> TopK<'a> {
     }
 
     /// `TopKSorter::sort`: `std::sort_heap` over a heap of `k`, and
-    /// `std::stable_sort` over fewer, which still stand in arrival order.
+    /// `std::sort` over fewer, which still stand in arrival order.
     fn sort(&mut self) {
         let cmp = self.cmp;
         if self.data.len() == self.k && self.heap.len() == self.k {
@@ -849,7 +851,16 @@ impl<'a> TopK<'a> {
                 .map(|&i| taken[i].take().expect("each slot once"))
                 .collect();
         } else {
-            self.data.sort_by(|(a, _), (b, _)| cmp(&a.0, &b.0));
+            let data = &self.data;
+            let order = std_sort_order(data.len(), &|a, b| cmp(&data[a].0 .0, &data[b].0 .0));
+            let mut taken: Vec<Option<(Held, usize)>> = std::mem::take(&mut self.data)
+                .into_iter()
+                .map(Some)
+                .collect();
+            self.data = order
+                .into_iter()
+                .map(|i| taken[i].take().expect("each place once"))
+                .collect();
         }
         self.heap.clear();
     }
