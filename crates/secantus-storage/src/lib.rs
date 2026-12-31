@@ -319,6 +319,9 @@ pub struct OpenRecord {
     /// tables, the recovery and the catalog work (mongod's
     /// `createStorageEngineMillis`).
     pub open: Duration,
+    /// The store was closed cleanly, by any server, and nothing has written
+    /// it since.
+    pub clean: bool,
     /// What the server that closed the store cleanly noted as it did
     /// ([`Storage::set_close_note`]), when nothing has written the store
     /// since: `None` after a write that a crash or another server left, or a
@@ -10279,6 +10282,7 @@ impl Storage {
                     None => adopt::LastWriter::Unknown,
                 }
             };
+            let own = matches!(last, adopt::LastWriter::ThisServer);
             // What the replay below drops is judged and adopted as gone, as
             // mongod's restart replays it first (RM-756). Only a store whose
             // data is recovered by replaying the oplog replays it.
@@ -10362,10 +10366,18 @@ impl Storage {
                 truncation,
                 reconciled.unfinished,
                 unbuilt_graphs,
+                own,
             )
         };
-        let (mut state, oplog_table, replay_from, truncation, unfinished_builds, unbuilt_graphs) =
-            state;
+        let (
+            mut state,
+            oplog_table,
+            replay_from,
+            truncation,
+            unfinished_builds,
+            unbuilt_graphs,
+            own,
+        ) = state;
         let oplog_uri = oplog_table.uri.clone();
         // The oplog state as the last close left it: the size storer's
         // counts are trusted only when it is the state they were saved with.
@@ -10546,6 +10558,7 @@ impl Storage {
                 recovery_timestamp,
                 oplog_truncation: truncation,
                 open: Duration::ZERO,
+                clean: false,
                 close_note: None,
             },
             lock_file,
@@ -10556,7 +10569,8 @@ impl Storage {
             storage.timestamped && !storage.member.load(Ordering::Acquire),
             Ordering::Release,
         );
-        storage.open_record.close_note = storage.open_size_storer(&size_fingerprint)?;
+        (storage.open_record.clean, storage.open_record.close_note) =
+            storage.open_size_storer(&size_fingerprint)?;
         // What the store writes as it opens -- its genesis, the catalog and
         // views brought in line, drops a crash interrupted -- logs no
         // entry and is untimestamped, as mongod's startup writes are; a
@@ -10604,15 +10618,20 @@ impl Storage {
         storage.count_unclean_shutdown(oplog_created)?;
         storage.revive_prepared_xacts()?;
         storage.note_existing_timeseries()?;
-        // `_mdb_catalog` from the registry, after everything above that can
-        // rewrite index rows.
-        if !storage.in_memory {
-            storage.resync_catalog()?;
-        }
-        // Each database's `system.views` from the registry, which a crash
-        // between a view's DDL and its document can leave behind.
-        for db in storage.list_databases()? {
-            storage.sync_system_views(&db)?;
+        // What this version left as it closed the store cleanly, with
+        // nothing written since, is as the two steps below would have it.
+        let settled = own && unfinished_builds.is_empty() && !rekey;
+        if !(settled && storage.sizes.closed_by_this_version()) {
+            // `_mdb_catalog` from the registry, after everything above that
+            // can rewrite index rows.
+            if !storage.in_memory {
+                storage.resync_catalog()?;
+            }
+            // Each database's `system.views` from the registry, which a crash
+            // between a view's DDL and its document can leave behind.
+            for db in storage.list_databases()? {
+                storage.sync_system_views(&db)?;
+            }
         }
         storage.load_user_write_block()?;
         // Builds mongod left unfinished are recorded as this server's
@@ -19329,9 +19348,9 @@ impl Storage {
     }
 
     /// Start the size storer at open: the counts a clean close saved, or
-    /// one walk of the store when there are none to trust. Answers the note
-    /// that close left ([`Self::set_close_note`]), if it is to be trusted.
-    fn open_size_storer(&self, fingerprint: &[i64]) -> Result<Option<String>> {
+    /// one walk of the store when there are none to trust. Answers whether
+    /// there were, and the note that close left ([`Self::set_close_note`]).
+    fn open_size_storer(&self, fingerprint: &[i64]) -> Result<(bool, Option<String>)> {
         let session = self.conn.open_session()?;
         // Logged whatever the data tables are, as mongod's `sizeStorer` is:
         // the clean-close marker must not roll back with them.
@@ -19391,7 +19410,7 @@ impl Storage {
         let mut st = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
         st.live_count = records;
         st.live_bytes = bytes;
-        Ok(self.sizes.take_note())
+        Ok((trusted, self.sizes.take_note()))
     }
 
     /// Take the sizes from where they are kept through a crash, unless a
