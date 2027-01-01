@@ -797,28 +797,29 @@ fn parsed(p: &Param, stored: Option<&Document>) -> Document {
     out
 }
 
+/// The parameter a `setClusterParameter` sets.
+pub(crate) fn parse_set(doc: &Document) -> Result<&Document, CommandError> {
+    match doc.get("setClusterParameter") {
+        Some(Bson::Document(d)) => Ok(d),
+        None | Some(Bson::Null) => Err(error(
+            40414,
+            "BSON field 'setClusterParameter.setClusterParameter' is missing but a \
+                 required field",
+        )),
+        Some(other) => Err(error(
+            14,
+            format!(
+                "BSON field 'setClusterParameter.setClusterParameter' is the wrong type \
+                     '{}', expected type 'object'",
+                type_name(other)
+            ),
+        )),
+    }
+}
+
 /// `setClusterParameter`.
 pub fn set_cluster_parameter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    let arg = match doc.get("setClusterParameter") {
-        Some(Bson::Document(d)) => d,
-        None | Some(Bson::Null) => {
-            return Err(error(
-                40414,
-                "BSON field 'setClusterParameter.setClusterParameter' is missing but a \
-                 required field",
-            ))
-        }
-        Some(other) => {
-            return Err(error(
-                14,
-                format!(
-                    "BSON field 'setClusterParameter.setClusterParameter' is the wrong type \
-                     '{}', expected type 'object'",
-                    type_name(other)
-                ),
-            ))
-        }
-    };
+    let arg = parse_set(doc)?;
     let mut entries = arg.iter();
     let (name, value) = match (entries.next(), entries.next()) {
         (None, _) => return Err(error(4, "No cluster parameter provided")),
@@ -861,7 +862,7 @@ pub fn set_cluster_parameter(doc: &Document, ctx: &mut CommandContext) -> Handle
 }
 
 /// The names `getClusterParameter` asks for: `None` for `"*"`.
-fn requested_names(doc: &Document) -> Result<Option<Vec<String>>, CommandError> {
+pub(crate) fn requested_names(doc: &Document) -> Result<Option<Vec<String>>, CommandError> {
     let wrong = |v: &Bson| {
         error(
             14,
@@ -875,7 +876,7 @@ fn requested_names(doc: &Document) -> Result<Option<Vec<String>>, CommandError> 
     match doc.get("getClusterParameter") {
         Some(Bson::String(s)) if s == "*" => Ok(None),
         Some(Bson::String(s)) => Ok(Some(vec![s.clone()])),
-        Some(Bson::Array(names)) => {
+        Some(list @ Bson::Array(names)) => {
             if names.is_empty() {
                 return Err(error(
                     2,
@@ -887,7 +888,7 @@ fn requested_names(doc: &Document) -> Result<Option<Vec<String>>, CommandError> 
                 .iter()
                 .map(|n| match n {
                     Bson::String(s) => Ok(s.clone()),
-                    other => Err(wrong(other)),
+                    _ => Err(wrong(list)),
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(Some)

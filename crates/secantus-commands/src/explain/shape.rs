@@ -237,7 +237,7 @@ pub(crate) fn count(coll: &str, inner: &Document) -> Result<Shape, CommandError>
 
 pub(crate) fn distinct(coll: &str, inner: &Document) -> Result<Shape, CommandError> {
     let key = match inner.get("key") {
-        None => return Err(missing("distinctCommandRequest.key")),
+        None | Some(Bson::Null) => return Err(missing("distinctCommandRequest.key")),
         Some(Bson::String(k)) => k.clone(),
         Some(other) => return Err(wrong_type("distinctCommandRequest.key", other, "string")),
     };

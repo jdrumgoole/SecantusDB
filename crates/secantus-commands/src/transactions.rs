@@ -148,6 +148,33 @@ pub fn session_text(key: &[u8]) -> String {
     )
 }
 
+/// A refusal that names the session names an internal one (`txnUUID`) whole:
+/// its `txnNumber` and its uuid follow the session's own two parts (measured
+/// 8.2.12).
+pub(crate) fn name_internal_session(doc: &Document, reply: &mut Document) {
+    let Ok(lsid) = doc.get_document("lsid") else {
+        return;
+    };
+    let Some(bson::Bson::Binary(uuid)) = lsid.get("txnUUID") else {
+        return;
+    };
+    if !matches!(reply.get_i32("code"), Ok(225 | 251)) {
+        return;
+    }
+    let number = lsid
+        .get("txnNumber")
+        .and_then(crate::util::as_i64)
+        .map_or_else(String::new, |n| n.to_string());
+    if let Ok(message) = reply.get_str("errmsg") {
+        let named = message.replacen(
+            " -  -  ",
+            &format!(" - {number} - {} ", uuid_text(&uuid.bytes)),
+            1,
+        );
+        reply.insert("errmsg", named);
+    }
+}
+
 fn uuid_text(bytes: &[u8]) -> String {
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     if hex.len() != 32 {

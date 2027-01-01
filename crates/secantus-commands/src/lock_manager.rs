@@ -1099,6 +1099,14 @@ pub fn statement_rounds(
         | "planCacheListFilters"
         | "planCacheSetFilter" => {
             let ns = if name == "dataSize" {
+                // A name that is no collection's is refused before any lock.
+                let names_one = |ns: &&str| {
+                    ns.split_once('.')
+                        .is_some_and(|(d, c)| !d.is_empty() && !c.is_empty())
+                };
+                if coll.filter(names_one).is_none() {
+                    return Some(Vec::new());
+                }
                 coll.map(str::to_string)
             } else {
                 coll.map(|c| format!("{db}.{c}"))

@@ -120,15 +120,31 @@ fn find_refuses_what_it_does_not_understand() {
         // An empty hint is no hint.
         let reply = dispatch_full(&doc! {"find": "c", "filter": {"v": 5}, "hint": {}}, c);
         assert_eq!(ids(&reply, "firstBatch").len(), 2, "{reply}");
-        // The collection a command names is a non-empty string.
+        // The collection a command names is a non-empty string, which is asked
+        // once the command has the fields it needs (mongod 8.2.11).
+        let reply = dispatch(&doc! {"insert": 5}, c);
+        assert_eq!(code(&reply), Some(40414), "{reply}");
         for name in ["find", "count", "distinct", "insert", "drop", "listIndexes"] {
-            let reply = dispatch(&doc! {name: 5}, c);
+            let named = |value: Bson| {
+                let mut command = doc! {name: value};
+                match name {
+                    "insert" => _ = command.insert("documents", vec![doc! {"_id": 1}]),
+                    "distinct" => _ = command.insert("key", "v"),
+                    _ => {}
+                }
+                command
+            };
+            let reply = dispatch(&named(Bson::Int32(5)), c);
             assert_eq!(
                 reply.get_str("errmsg").ok(),
                 Some("Collection name has invalid type int"),
                 "{name}"
             );
-            assert_eq!(code(&dispatch(&doc! {name: ""}, c)), Some(73), "{name}");
+            assert_eq!(
+                code(&dispatch(&named(Bson::from("")), c)),
+                Some(73),
+                "{name}"
+            );
         }
     });
 }

@@ -421,79 +421,69 @@ pub fn array_filters_refusal(update: &Document, filters: &[Document]) -> Option<
         })
 }
 
-/// `Hint must be a string or an object` (FailedToParse, 9).
-///
-/// Not the BSON-field family: no field name, no type name, and an explicit
-/// `null` is rejected like any other wrong type. The same message serves
-/// `find` / `count` / `aggregate` / `update` / `delete` / `findAndModify`, so
-/// one validator covers six commands. A *string* hint naming no index is a
-/// different, later error (the planner's), not this one.
-/// Fields mongod's parser takes on ANY command, beside the command's own.
-const GENERIC_FIELDS: &[&str] = &[
-    "apiVersion",
-    "apiStrict",
-    "apiDeprecationErrors",
-    "maxTimeMS",
-    "readConcern",
-    "writeConcern",
-    "lsid",
-    "txnNumber",
-    "txnRetryCounter",
-    "autocommit",
-    "startTransaction",
-    "stmtId",
-    "comment",
-    "coordinator",
-    "databaseVersion",
-    "shardVersion",
-    "expectPrefix",
-    "serialization_context",
-    "mayBypassWriteBlocking",
-    "allowImplicitCollectionCreation",
-    "isTimeseriesNamespace",
-    "versionContext",
-    "tracking_info",
-    "help",
-];
-
-/// What mongod refuses about a command's `let`: a name that is not a user
-/// variable's, or a value that reads a field. Measured 8.2.11, 2026-10-12.
-pub fn let_problem(vars: &Document) -> Option<(i32, String)> {
+/// What mongod refuses about a command's `let`, a variable at a time: a name
+/// that is not a user variable's, or a value that does not parse, reads a
+/// field or cannot be computed. Measured 8.2.11, 2026-10-12 and 2027-01-01.
+/// A write's `let` may read the `clock`, `$$NOW` and `$$CLUSTER_TIME`; a
+/// read's is computed before they are set.
+pub fn let_problem(vars: &Document, clock: bool) -> Option<(i32, String)> {
+    fn variable(s: &str) -> Option<&str> {
+        s.strip_prefix("$$").and_then(|n| n.split('.').next())
+    }
     fn reads_a_field(value: &Bson) -> bool {
         match value {
-            Bson::String(s) => s.starts_with('$') && !s.starts_with("$$"),
+            Bson::String(s) => match variable(s) {
+                Some(name) => matches!(name, "ROOT" | "CURRENT"),
+                None => s.starts_with('$'),
+            },
             Bson::Array(items) => items.iter().any(reads_a_field),
-            Bson::Document(d) => d
-                .iter()
-                .any(|(k, v)| k != "$literal" && k != "$const" && reads_a_field(v)),
+            Bson::Document(d) => d.iter().any(|(k, v)| match k.as_str() {
+                "$literal" | "$const" => false,
+                "$meta" => true,
+                // Without an `input` it reads the document's own field.
+                "$getField" if !matches!(v, Bson::Document(d) if d.contains_key("input")) => true,
+                _ => reads_a_field(v),
+            }),
             _ => false,
         }
     }
-    for (name, value) in vars {
-        let first_ok = name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || !c.is_ascii());
-        if !first_ok {
-            return Some((
-                9,
-                format!(
-                    "Invalid 'let' parameter :: caused by :: '{name}' starts with an invalid \
-                     character for a user variable name"
-                ),
-            ));
+    fn unavailable(value: &Bson, clock: bool) -> Option<&str> {
+        match value {
+            Bson::String(s) => variable(s).filter(|name| {
+                *name == "USER_ROLES" || !clock && matches!(*name, "NOW" | "CLUSTER_TIME")
+            }),
+            Bson::Array(items) => items.iter().find_map(|v| unavailable(v, clock)),
+            Bson::Document(d) => d
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "$literal" | "$const"))
+                .find_map(|(_, v)| unavailable(v, clock)),
+            _ => None,
         }
-        if let Some(bad) = name
-            .chars()
-            .find(|c| !(c.is_ascii_alphanumeric() || *c == '_' || !c.is_ascii()))
-        {
-            return Some((
-                9,
-                format!(
-                    "Invalid 'let' parameter :: caused by :: '{name}' contains an invalid \
-                     character for a variable name: '{bad}'"
-                ),
-            ));
+    }
+    let mongo =
+        |f: &secantus_core::fallback::Fallback| f.as_mongo().map(|(code, m)| (code, m.to_string()));
+    let mut so_far = Vars::new();
+    so_far.insert("NOW", bson::DateTime::now());
+    so_far.insert(
+        "CLUSTER_TIME",
+        bson::Timestamp {
+            time: 1,
+            increment: 1,
+        },
+    );
+    let mut bound: Vec<String> = Vec::new();
+    for (name, value) in vars {
+        if let Some(problem) = variable_name_problem(name) {
+            return Some(problem);
+        }
+        if let Err(f) = secantus_core::expr_parse::operand(value) {
+            return Some(mongo(&f).unwrap_or((2, "invalid expression".to_string())));
+        }
+        if matches!(value, Bson::String(s) if variable(s) == Some("")) {
+            return Some((9, "empty variable names are not allowed".to_string()));
+        }
+        if let Some(problem) = expression_problem(value, &bound) {
+            return Some(problem);
         }
         if reads_a_field(value) {
             return Some((
@@ -503,13 +493,57 @@ pub fn let_problem(vars: &Document) -> Option<(i32, String)> {
                     .to_string(),
             ));
         }
+        if let Some(name) = unavailable(value, clock) {
+            return Some((
+                51144,
+                format!("Builtin variable '$${name}' is not available"),
+            ));
+        }
+        match secantus_core::expressions::evaluate_field(&Document::new(), value, &so_far) {
+            Ok(v) => so_far.insert(name.clone(), v),
+            Err(f) => {
+                if let Some(problem) = mongo(&f) {
+                    return Some(problem);
+                }
+            }
+        }
+        bound.push(name.clone());
     }
     None
 }
 
-/// Whether every command takes a field of this name.
+/// What is wrong with a command-level `let`'s variable name.
+fn variable_name_problem(name: &str) -> Option<(i32, String)> {
+    if matches!(
+        name,
+        "NOW" | "CLUSTER_TIME" | "JS_SCOPE" | "IS_MR" | "USER_ROLES"
+    ) {
+        return Some((4738901, format!("Attempt to set internal constant: {name}")));
+    }
+    if name == "CURRENT" {
+        return None;
+    }
+    let invalid = |why: String| Some((9, format!("Invalid 'let' parameter :: caused by :: {why}")));
+    let Some(first) = name.chars().next() else {
+        return invalid("empty variable names are not allowed".to_string());
+    };
+    if first.is_ascii() && !first.is_ascii_lowercase() {
+        return invalid(format!(
+            "'{name}' starts with an invalid character for a user variable name"
+        ));
+    }
+    let bad = name
+        .chars()
+        .find(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && *c != '_')?;
+    invalid(format!(
+        "'{name}' contains an invalid character for a variable name: '{bad}'"
+    ))
+}
+
+/// Whether `generic::check` has settled the field of this name for every
+/// command, so that a command's own parser passes over it.
 pub fn is_generic_field(name: &str) -> bool {
-    GENERIC_FIELDS.contains(&name)
+    crate::generic::is_settled(name)
 }
 
 /// The first field of `doc` a command does not take: not one of its own
@@ -518,7 +552,7 @@ pub fn is_generic_field(name: &str) -> bool {
 pub fn unknown_field<'a>(doc: &'a Document, known: &[&str]) -> Option<&'a str> {
     doc.keys()
         .map(String::as_str)
-        .find(|k| !k.starts_with('$') && !known.contains(k) && !GENERIC_FIELDS.contains(k))
+        .find(|k| !k.starts_with('$') && !known.contains(k) && !is_generic_field(k))
 }
 
 /// The options of a command's `cursor` document, named under `path` in an
@@ -609,28 +643,27 @@ pub fn require_natural_hint(hint: Option<&Bson>) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The names in a command's `let`: a user variable starts with a lower-case
-/// letter (or is `CURRENT`).
-pub fn require_let_names(doc: &Document) -> Result<(), CommandError> {
-    let Some(Bson::Document(vars)) = doc.get("let") else {
+/// [`let_problem`] of a `find` or an `aggregate`.
+pub fn require_let(doc: &Document) -> Result<(), CommandError> {
+    let Ok(vars) = doc.get_document("let") else {
         return Ok(());
     };
-    for name in vars.keys() {
-        let ok = name == "CURRENT"
-            || name
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_lowercase() || !c.is_ascii());
-        if !ok {
-            return Err(failed_to_parse(format!(
-                "Invalid 'let' parameter :: caused by :: '{name}' starts with an invalid \
-                 character for a user variable name"
-            )));
-        }
-    }
-    Ok(())
+    let_problem(vars, false).map_or(Ok(()), |(code, m)| {
+        Err(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            m,
+        ))
+    })
 }
 
+/// `Hint must be a string or an object` (FailedToParse, 9).
+///
+/// Not the BSON-field family: no field name, no type name, and an explicit
+/// `null` is rejected like any other wrong type. The same message serves
+/// `find` / `count` / `aggregate` / `update` / `delete` / `findAndModify`, so
+/// one validator covers six commands. A *string* hint naming no index is a
+/// different, later error (the planner's), not this one.
 pub fn require_hint(doc: &Document, field: &str) -> Result<(), CommandError> {
     match doc.get(field) {
         None | Some(Bson::String(_)) | Some(Bson::Document(_)) => Ok(()),
@@ -745,7 +778,20 @@ pub fn require_count_limit(doc: &Document, field: &str) -> Result<(), CommandErr
 /// slot has two codes split by null-ness — just not the two it used to have.
 pub fn require_index_specs(doc: &Document) -> Result<(), CommandError> {
     match doc.get("indexes") {
-        Some(Bson::Array(_)) => Ok(()),
+        Some(Bson::Array(specs)) => {
+            match specs
+                .iter()
+                .enumerate()
+                .find(|(_, spec)| !matches!(spec, Bson::Document(_)))
+            {
+                Some((i, other)) => Err(type_mismatch(format!(
+                    "BSON field 'createIndexes.indexes.{i}' is the wrong type '{}', expected type \
+                     'object'",
+                    bson_type_name(other)
+                ))),
+                None => Ok(()),
+            }
+        }
         None | Some(Bson::Null) => Err(CommandError::new(
             40414,
             "IDLFailedToParse",
@@ -830,30 +876,35 @@ const MAX_TIME_MS_LIMIT: i64 = i32::MAX as i64;
 /// other 21 commands took a wrong-typed value silently; it now runs in
 /// `dispatch`. Mirrors `commands._require_max_time_ms`.
 pub fn require_max_time_ms(doc: &Document, command: &str) -> Result<(), CommandError> {
-    let value = match doc.get("maxTimeMS") {
+    match doc.get("maxTimeMS") {
         // 8.x treats an explicit null as the field being absent.
-        None | Some(Bson::Null) => return Ok(()),
-        Some(v) => v,
-    };
+        None | Some(Bson::Null) => Ok(()),
+        Some(value) => max_time_ms("maxTimeMS", value, command),
+    }
+}
+
+/// The value of `maxTimeMS`, or of `maxTimeMSOpOnly`, which mongod reads the
+/// same way and bounds in other words.
+pub fn max_time_ms(field: &str, value: &Bson, command: &str) -> Result<(), CommandError> {
     let number: i64 = match value {
         Bson::Int32(n) => i64::from(*n),
         Bson::Int64(n) => *n,
         Bson::Double(d) => {
             if d.is_nan() {
                 return Err(failed_to_parse(format!(
-                    "Expected an integer, but found NaN in: maxTimeMS: {}",
+                    "Expected an integer, but found NaN in: {field}: {}",
                     render_double(*d)
                 )));
             }
             if d.is_infinite() || *d < i64::MIN as f64 || *d > i64::MAX as f64 {
                 return Err(failed_to_parse(format!(
-                    "Cannot represent as a 64-bit integer: maxTimeMS: {}",
+                    "Cannot represent as a 64-bit integer: {field}: {}",
                     render_double(*d)
                 )));
             }
             if d.fract() != 0.0 {
                 return Err(failed_to_parse(format!(
-                    "Expected an integer: maxTimeMS: {}",
+                    "Expected an integer: {field}: {}",
                     render_double(*d)
                 )));
             }
@@ -873,19 +924,30 @@ pub fn require_max_time_ms(doc: &Document, command: &str) -> Result<(), CommandE
                 }
                 _ => {
                     return Err(failed_to_parse(format!(
-                        "Cannot represent as a 64-bit integer: maxTimeMS: {text}"
+                        "Cannot represent as a 64-bit integer: {field}: {text}"
                     )))
                 }
             }
         }
         _ => {
             return Err(type_mismatch(format!(
-                "BSON field '{}.maxTimeMS' is the wrong type '{}', expected types {NUMERIC_TYPES}",
+                "BSON field '{}.{field}' is the wrong type '{}', expected types {NUMERIC_TYPES}",
                 max_time_ms_struct(command),
                 bson_type_name(value)
             )))
         }
     };
+    if field == "maxTimeMSOpOnly" {
+        // mongod allows it a little beyond the limit of `maxTimeMS`, for the
+        // time a command spends on the way.
+        const LIMIT: i64 = 2_147_483_747;
+        if !(0..=LIMIT).contains(&number) {
+            return Err(bad_value(format!(
+                "{number} value for maxTimeMSOpOnly is out of range [0, {LIMIT}]"
+            )));
+        }
+        return Ok(());
+    }
     if number < 0 {
         return Err(bad_value(format!(
             "BSON field 'maxTimeMS' value must be >= 0, actual value '{number}'"
