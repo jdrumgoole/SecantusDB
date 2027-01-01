@@ -8,11 +8,16 @@ PostgreSQL and then against this server.
 - A `timestamp` or a `date` compared with a `timestamptz` is an instant of the
   session's time zone, as `timestamptz_eq_timestamp` and its kind read it. It
   was taken for UTC's, so with `TimeZone` anything else an equality found
-  nothing and a range was hours off.
+  nothing and a range was hours off. The same in `COALESCE`, `CASE`,
+  `GREATEST` and `LEAST` over the two.
 - `ORDER BY v->'k'` over `jsonb` (also in a window, an aggregate's `ORDER BY`
   and a grouped query) sorts as `jsonb`, not by the value's text.
 - `GROUP BY 1`, or by an output column's name, where that column is a table's
-  primary key: the table's other columns may be selected.
+  primary key: the table's other columns may be selected, also beside a
+  subquery.
+- `ALTER TABLE ... ADD COLUMN ... REFERENCES ... DEFERRABLE INITIALLY DEFERRED`
+  keeps its `DEFERRABLE`, so the `SET CONSTRAINTS` Django sends after each
+  foreign key it adds is no longer refused.
 - `unnest(a, b)` over `int2vector` and `oidvector` columns, which reads an
   index's columns from `pg_index`.
 - `ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY [IF EXISTS]` and `SET
