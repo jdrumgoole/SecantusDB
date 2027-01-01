@@ -11318,12 +11318,12 @@ def test_a_portal_outside_a_block_streams_from_one_snapshot(home: Path) -> None:
 
 def test_a_streamed_portal_is_cancelled_by_statement_timeout(home: Path) -> None:
     """A large streamed SELECT runs into `statement_timeout` while it reads
-    (the reader's working time, 200k rows, is well past 5ms): 57014, as on
+    (the reader's working time, 200k rows, is well past 50ms): 57014, as on
     PostgreSQL 15, and the connection carries on."""
     with _Server(home) as server, server.connect() as c:
         c.execute("create table sto_t (k int, v text)")
         c.execute("insert into sto_t select g, repeat('x', 200) from generate_series(1, 200000) g")
-        c.execute("set statement_timeout = '5ms'")
+        c.execute("set statement_timeout = '50ms'")
         with pytest.raises(psycopg.errors.QueryCanceled), c.cursor() as cur:
             for _ in cur.stream("select k, v from sto_t"):
                 pass
@@ -17451,6 +17451,52 @@ def test_autocommit_write_waits_and_reevaluates(home: Path) -> None:
             worker.join(10)
             assert not worker.is_alive()
         assert _fetch(a, "SELECT n FROM lu") == [(202,)]
+
+
+def test_statement_timeout_counts_one_statement_at_a_time(home: Path) -> None:
+    """The timer starts with a statement's first message and ends with the
+    statement: an idle session's next Parse is not out of time, whichever
+    statement ran last and however it ended, and each statement of a pipeline
+    or of a batch has the whole of it, one run by a function none of its own."""
+    with _Server(home) as server, server.connect() as a:
+        a.execute("create table st (id int)")
+        a.execute("insert into st values (1)")
+        a.execute(
+            "create function slow(n int) returns int language plpgsql as $$ begin "
+            "for i in 1..n loop perform pg_sleep(0.05); end loop; return n; end $$"
+        )
+        a.execute("set statement_timeout = '400ms'")
+        extended = ("select id from st where id = %s", (1,))
+        for ended in ("select 1", "select slow(20)"):
+            state = "57014" if "slow" in ended else None
+            if state:
+                assert _sqlstate(a, ended) == state
+                with pytest.raises(psycopg.errors.QueryCanceled):
+                    a.execute("select slow(%s)", (20,))
+            else:
+                a.execute(ended)
+                a.execute(*extended)
+            time.sleep(0.6)
+            assert a.execute(*extended, prepare=True).fetchall() == [(1,)]
+            assert a.execute(*extended).fetchall() == [(1,)]
+        a.execute("select pg_sleep(0.25); select pg_sleep(0.25)")
+        with a.pipeline():
+            cursors = [a.execute("select pg_sleep(%s)", (0.25,)) for _ in range(3)]
+        assert all(c.fetchone() is not None for c in cursors)
+        a.execute("begin")
+        time.sleep(0.6)
+        assert a.execute(*extended).fetchall() == [(1,)]
+        a.execute("commit")
+        # A COPY waiting for its data is the statement it began with.
+        with (
+            pytest.raises(psycopg.errors.QueryCanceled),
+            a.cursor().copy("copy st from stdin") as copy,
+        ):
+            copy.write("2\n")
+            time.sleep(0.6)
+            for _ in range(200):
+                copy.write("3\n" * 1000)
+        assert a.execute("select count(*) from st").fetchone() == (1,)
 
 
 def test_statement_and_lock_timeouts(home: Path) -> None:
@@ -23923,3 +23969,27 @@ def test_pg_tables_and_pg_matviews_are_views_over_pg_class(home: Path) -> None:
         assert rows == [("information_schema", 4), ("pg_catalog", 64)]
         shared = "select tablespace from pg_tables where tablename = 'pg_authid'"
         assert conn.execute(shared).fetchone() == ("pg_global",)
+
+
+def test_an_undeclared_bpchar_array_keeps_its_blanks(home: Path) -> None:
+    """A list psycopg sends as text has no declared type: `$1::bpchar[]` reads
+    it by `bpcharin` with no length, which keeps the blanks (15.20)."""
+    sent = b'{"b "," "}'
+    with _Server(home) as server, server.connect() as conn:
+        conn.execute("create table bpa (id int, f char(3)[], g bpchar[])")
+
+        def ask(sql: str, *args: bytes) -> list[bytes | None]:
+            r = conn.pgconn.exec_params(sql.encode(), list(args) or None)
+            assert r.status == 2, r.error_message
+            return [r.get_value(i, j) for i in range(r.ntuples) for j in range(r.nfields)]
+
+        assert ask("select $1::bpchar[]", sent) == [sent]
+        assert ask("select $1::bpchar[]", b'[0:1]={"b "," "}') == [b'[0:1]={"b "," "}']
+        assert ask("select octet_length(($1::bpchar[])[1])", sent) == [b"2"]
+        assert ask("select unnest($1::bpchar[])", sent) == [b"b ", b" "]
+        assert ask("insert into bpa values (1, $1, $1) returning f", sent) == [b'{"b  ","   "}']
+        for column in ("f", "g"):
+            assert ask(f"select id from bpa where {column} = $1", b'{b,""}') == [b"1"]
+            assert ask(f"select id from bpa where {column} = $1", b'{"b   ",""}') == [b"1"]
+        assert ask("select array['b '::bpchar, ' ']") == [sent]
+        assert ask("""select '[0:1]={"b "," "}'::bpchar[]""") == [b'[0:1]={"b "," "}']

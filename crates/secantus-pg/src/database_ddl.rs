@@ -77,6 +77,60 @@ impl PgHandler {
         })
     }
 
+    /// `TerminateOtherDBBackends`, for `DROP DATABASE ... WITH (FORCE)`: every
+    /// other session on `db` is told to end. All are checked first, so one
+    /// this role may not end leaves the rest as they are; a prepared
+    /// transaction of the database has no session to end and refuses it.
+    pub(crate) fn terminate_other_sessions(&self, db: &str) -> PgWireResult<()> {
+        let prepared = self
+            .storage
+            .list_prepared_xacts()
+            .map_err(|e| Self::storage_err("could not read the prepared transactions", e))?
+            .iter()
+            .filter(|x| x.database == db)
+            .count();
+        if prepared > 0 {
+            let mut info = ErrorInfo::new(
+                "ERROR".into(),
+                "55006".into(), // object_in_use
+                format!("database \"{db}\" is being used by prepared transactions"),
+            );
+            info.detail = Some(if prepared == 1 {
+                "There is 1 prepared transaction using the database.".into()
+            } else {
+                format!("There are {prepared} prepared transactions using the database.")
+            });
+            return Err(PgWireError::UserError(Box::new(info)));
+        }
+        let me = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
+        let others: Vec<(i32, String)> = backend_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(pid, b)| {
+                let activity = b.activity.lock().unwrap_or_else(|e| e.into_inner());
+                (*pid != me && activity.datname == db).then(|| (*pid, activity.usename.clone()))
+            })
+            .collect();
+        for (_, role) in &others {
+            self.check_signal_privilege(Some(role), true)?;
+        }
+        for (pid, _) in others {
+            // One that left meanwhile is as good as ended.
+            if let Some(entry) = backend_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pid)
+            {
+                entry
+                    .terminate
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                entry.wake.notify_one();
+            }
+        }
+        Ok(())
+    }
+
     /// `dropdb` / `RenameDatabase`: 55006 with `errdetail_busy_db` when
     /// other sessions are still on `db` after `CountOtherDBBackends`' wait.
     pub(crate) fn refuse_busy_database(&self, db: &str) -> PgWireResult<()> {

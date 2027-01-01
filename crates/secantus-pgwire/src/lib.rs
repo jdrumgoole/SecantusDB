@@ -118,6 +118,7 @@ pub mod api;
 pub mod error;
 /// the protocol layer.
 pub mod messages;
+mod source_location;
 /// server entry-point for tokio based application.
 #[cfg(any(feature = "server-api", feature = "client-api"))]
 pub mod tokio;

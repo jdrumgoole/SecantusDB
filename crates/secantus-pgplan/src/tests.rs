@@ -3615,10 +3615,18 @@ fn create_and_drop_database_plan() {
         other => panic!("wrong statement: {other:?}"),
     }
     match plan_ok("DROP DATABASE IF EXISTS mydb") {
-        Statement::DropDatabase { name, if_exists } => {
+        Statement::DropDatabase {
+            name,
+            if_exists,
+            force,
+        } => {
             assert_eq!(name, "mydb");
-            assert!(if_exists);
+            assert!(if_exists && !force);
         }
+        other => panic!("wrong statement: {other:?}"),
+    }
+    match plan_ok("DROP DATABASE mydb WITH (FORCE)") {
+        Statement::DropDatabase { force, .. } => assert!(force),
         other => panic!("wrong statement: {other:?}"),
     }
     match plan_ok("SELECT current_catalog AS c") {

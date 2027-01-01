@@ -176,6 +176,8 @@ impl Display for ErrorInfo {
 impl ErrorInfo {
     fn into_fields(self) -> Vec<(u8, String)> {
         let mut fields = Vec::with_capacity(18);
+        let place =
+            crate::source_location::find(&self.code, self.position.is_some(), &self.message);
 
         // PostgreSQL (9.6+) always sends the non-localized severity `V`
         // beside the localized `S`; a client reading
@@ -206,13 +208,23 @@ impl ErrorInfo {
         if let Some(value) = self.where_context {
             fields.push((b'W', value));
         }
-        if let Some(value) = self.file_name {
+        // SecantusDB patch: where PostgreSQL raises it, unless the error says.
+        let (mut file_name, mut line, mut routine) = (self.file_name, self.line, self.routine);
+        if file_name.is_none()
+            && routine.is_none()
+            && let Some(at) = place
+        {
+            file_name = Some(at.file.to_string());
+            line = Some(at.line);
+            routine = Some(at.routine.to_string());
+        }
+        if let Some(value) = file_name {
             fields.push((b'F', value));
         }
-        if let Some(value) = self.line {
+        if let Some(value) = line {
             fields.push((b'L', value.to_string()));
         }
-        if let Some(value) = self.routine {
+        if let Some(value) = routine {
             fields.push((b'R', value));
         }
         if let Some(value) = self.schema {
