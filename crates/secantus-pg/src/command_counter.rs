@@ -140,11 +140,7 @@ impl PgHandler {
         // The indexes a partition is given are its parent's (`DefineIndex`
         // for each, inside `DefineRelation`).
         let cloned = match &partition_of {
-            Some(parent) => self
-                .table_index_relations_of(parent)
-                .iter()
-                .count()
-                .max(own_indexes),
+            Some(parent) => self.table_index_relations_of(parent).len().max(own_indexes),
             None => 0,
         };
 
@@ -253,7 +249,7 @@ impl PgHandler {
     /// `reindex_relation` rebuilds each index in two steps.
     pub(crate) fn truncate_steps(&self, def: &TableDef, in_place: bool) {
         let toast = Self::toast_relid(def).is_some();
-        let indexes = self.table_index_relations_of(&def.name).iter().count() + usize::from(toast);
+        let indexes = self.table_index_relations_of(&def.name).len() + usize::from(toast);
         if in_place {
             self.catalog_steps(indexes);
         } else {
@@ -370,7 +366,7 @@ impl PgHandler {
             // table's, and each index rebuilt.
             S::RefreshMatView { name, .. } => match self.lookup(name) {
                 Some(def) => {
-                    let indexes = self.table_index_relations_of(&def.name).iter().count();
+                    let indexes = self.table_index_relations_of(&def.name).len();
                     6 + 8 * usize::from(Self::has_toast_table(&def)) + 2 * indexes
                 }
                 None => 1,

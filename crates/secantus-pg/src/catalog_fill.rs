@@ -1681,10 +1681,7 @@ impl PgHandler {
                     // filenode; a rewrite since moved it. A mapped
                     // catalog's 0 stays: its move is in the relation map.
                     if (name, *column) == ("pg_class", "relfilenode")
-                        && row
-                            .get(&f)
-                            .and_then(crate::bson_i64)
-                            .is_some_and(|n| n != 0)
+                        && row.get(f).and_then(crate::bson_i64).is_some_and(|n| n != 0)
                     {
                         if let Some(n) = filenodes.get(&int(get(row, "oid"))) {
                             row.insert((*f).clone(), Bson::Int64(*n));
