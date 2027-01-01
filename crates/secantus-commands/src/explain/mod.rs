@@ -59,7 +59,7 @@ pub(crate) use parsed::parsed_query;
 pub(crate) use plan::{
     begin_operation, is_id_point, near_refusal, plan_is_cached, plan_untried, planned_apart,
     planned_collection_scan, planned_scans, planning_scope, planning_spent, plans_again,
-    plans_nothing, refused_plan, replanned, wildcard_hint_refusal,
+    plans_nothing, refused_plan, replanned, wildcard_hint_refusal, without_checks,
 };
 use plan::{Hint, Query};
 use secantus_core::collation::Collation;
@@ -1853,10 +1853,13 @@ pub(crate) fn distinct_group_read(
     hint: Option<&Bson>,
     collation: Option<&Collation>,
 ) -> Result<Option<DistinctGroupRead>, crate::storage::StorageError> {
+    // A sub-pipeline's own entry serves it (`plan_cache::forced_run`).
+    let served = plan::take_cache_served();
     let mut cached = false;
     let read = plan::without_checks(|| {
         plan_group_read(storage, db, coll, pipeline, hint, collation, &mut cached)
     })?;
+    cached |= served && read.is_some();
     if read.is_none() && !tries_distinct_group(storage, db, coll, pipeline) {
         return Ok(read);
     }

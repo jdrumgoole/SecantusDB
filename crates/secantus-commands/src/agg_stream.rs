@@ -5395,7 +5395,26 @@ impl AggStream {
             kept: 0,
             in_union: false,
         };
-        let blocked = !blocking.is_empty();
+        // A `$group` an index's keys answer reads one document for each group,
+        // and its stages are its own (measured 8.2.11, 2027-01-01).
+        let whole = Ask {
+            pipeline: &pipeline,
+            ..ask
+        };
+        let grouped = prefix.is_none()
+            && blocking.first().is_some_and(|s| stage_name(s) == "$group")
+            && crate::explain::without_checks(|| {
+                crate::explain::distinct_group_read(
+                    storage,
+                    &self.db,
+                    &sub.from,
+                    &pipeline,
+                    None,
+                    self.collation.as_ref(),
+                )
+            })
+            .is_ok_and(|read| read.is_some());
+        let blocked = !blocking.is_empty() && !grouped;
         // The sub-pipeline's query is planned with the plan cache forced
         // on (`setForcePlanCache`), so a single plan is multi-planned and
         // cached too: the first two runs of a shape are trials, each with a
@@ -5421,11 +5440,11 @@ impl AggStream {
         let shape = crate::explain::plan_cache::forced_shape(&queried)
             .unwrap_or_else(|| queried.filter.to_string());
         let bound = crate::explain::pipeline_canonical(&sub.from, &pipeline);
-        // A join with nothing else to its query has the shape a pipeline of
+        // A join with nothing else to its filter has the shape a pipeline of
         // that one `$match` has, and shares its entry (measured 8.2.11,
         // 2027-01-01).
         let (joins, shape) = match sub.joins {
-            Some(_) if unbound.is_empty() => (
+            Some(_) if queried.filter.is_empty() => (
                 None,
                 crate::explain::plan_cache::forced_shape(&bound).unwrap_or(shape),
             ),
@@ -5484,13 +5503,21 @@ impl AggStream {
         // `$indexStats` counts the sub-pipeline's reads where `$lookup` runs
         // them (RM-966), not again for this model of its checks.
         crate::explain::order::take_joined();
-        let built = crate::explain::order::uncounted_but_cached(|| build(storage, &ask, true));
+        let built = crate::explain::order::uncounted_but_cached(|| match grouped {
+            true => build(storage, &whole, false),
+            false => build(storage, &ask, true),
+        });
         crate::explain::plan_cache::note_forced(storage, &self.db, &sub.from, &bound, forced);
         crate::explain::plans_nothing();
         let Some((mut inner, _)) = built? else {
             self.counted = false;
             return Ok(());
         };
+        // A `$group` read by keys leaves the entry its one plan does, unless
+        // its query matches everything, which no entry is kept for.
+        if grouped && trial && !bound.filter.is_empty() {
+            crate::explain::plan_cache::forced_set(storage, &self.db, &sub.from, &spec_key, 0, 0);
+        }
         // What the trial or the cached plan's run did to the cache entry.
         if let Some((plan, need, true)) = inner.plan.take() {
             crate::explain::order::settle_forced(

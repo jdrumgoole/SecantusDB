@@ -334,6 +334,12 @@ pub(crate) fn plan_is_cached() {
     CACHE_SERVED.with(|c| c.set(true));
 }
 
+/// Whether [`plan_is_cached`] was said of the query about to be planned,
+/// which it is no longer.
+pub(crate) fn take_cache_served() -> bool {
+    CACHE_SERVED.with(std::cell::Cell::take)
+}
+
 /// Whether the operation has its planning checks still to make.
 pub(crate) fn checks_owed() -> bool {
     !CHECKED.with(std::cell::Cell::get)
