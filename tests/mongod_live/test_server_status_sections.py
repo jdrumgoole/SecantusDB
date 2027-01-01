@@ -14,6 +14,7 @@ import pytest
 from pymongo.errors import OperationFailure
 from pymongo.read_concern import ReadConcern
 
+from tests.backlog.conftest import _replica_set, rust_mongo_server
 from tests.mongod_live.conftest import same
 
 DB = "status_sections"
@@ -186,7 +187,8 @@ def test_the_set_the_defaults_and_the_version(rust_mongo: Any, mongod_rs: Any) -
         repl, hello = status["repl"], client.admin.command("hello")
         for key in ("hosts", "setName", "setVersion", "isWritablePrimary", "primary", "me"):
             assert repl[key] == hello[key], key
-        defaults = client.admin.command("getDefaultRWConcern")
+        # `inMemory`: any other reads them again, and says when.
+        defaults = client.admin.command("getDefaultRWConcern", inMemory=True)
         assert status["defaultRWConcern"] == {
             k: v for k, v in defaults.items() if k in status["defaultRWConcern"]
         }
@@ -203,3 +205,32 @@ def test_the_set_the_defaults_and_the_version(rust_mongo: Any, mongod_rs: Any) -
             }
         )
     same(*shapes)
+
+
+def test_the_defaults_are_loaded_again_until_some_are_stored(tmp_path: Any) -> None:
+    """`localUpdateWallClockTime`: each `getDefaultRWConcern` moves it while
+    none are stored, one with `inMemory` and `serverStatus` do not. On servers
+    of its own: a default write concern, once set, cannot be unset."""
+
+    def moves(client: Any) -> list[bool]:
+        admin = client.admin
+        reads = [
+            lambda: admin.command("serverStatus")["defaultRWConcern"],
+            lambda: admin.command("getDefaultRWConcern", inMemory=True),
+            lambda: admin.command("getDefaultRWConcern"),
+        ]
+        out, last = [], reads[0]()["localUpdateWallClockTime"]
+        for i in (0, 1, 2, 0, 1, 2, 2, None, 0, 1, 2, 2, 0):
+            time.sleep(0.02)
+            if i is None:
+                reply = admin.command("setDefaultRWConcern", 1, defaultWriteConcern={"w": 1})
+            else:
+                reply = reads[i]()
+            now = reply["localUpdateWallClockTime"]
+            out.append(now != last)
+            last = now
+        return out
+
+    replica_set = contextlib.contextmanager(_replica_set)
+    with rust_mongo_server(tmp_path) as ours, replica_set() as theirs:
+        assert moves(ours) == moves(theirs)

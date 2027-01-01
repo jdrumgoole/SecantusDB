@@ -407,6 +407,8 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     if !expr_upsert {
         crate::util::validate_hint(storage, &ctx.db_name, &coll, doc.get("hint"), &shown)?;
     }
+    let plain = !doc.contains_key("hint") && !doc.contains_key("collation");
+    crate::operator_counters::write(&query, update, plain);
     // Command `let` (visible to `$expr` in `query`) + `collation` apply to the
     // match. The subsequent update/delete is keyed by the matched doc's `_id`.
     let let_vars = crate::util::command_let_vars(doc.get("let"), ctx);

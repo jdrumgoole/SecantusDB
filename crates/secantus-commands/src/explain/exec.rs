@@ -955,55 +955,80 @@ pub(crate) fn outside_of(ranges: &[Ranges], key: &[Vec<u8>]) -> Option<(usize, b
         .map(|(f, (part, list))| (f, list.first_after(part).is_some()))
 }
 
+/// `IndexBoundsChecker::getStartSeekPoint`: each field's first interval's
+/// start. Where that start is exclusive, a key equal to it there is still
+/// before the seek point.
+pub(crate) fn start_point(ranges: &[Ranges]) -> Vec<(Vec<u8>, bool)> {
+    ranges
+        .iter()
+        .map(|list| list.first().map_or((vec![], true), |r| (r.0.clone(), r.1)))
+        .collect()
+}
+
+/// Whether `key` comes before the seek point `point`: each field's value,
+/// and whether a key equal to it there is at the point or before it.
+pub(crate) fn before_point(key: &[Vec<u8>], point: &[(Vec<u8>, bool)]) -> bool {
+    key.iter()
+        .zip(point)
+        .find_map(|(k, (s, inclusive))| {
+            if k != s {
+                Some(k < s)
+            } else if !inclusive {
+                Some(true)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// Where a scan seeks from `key`, whose `field` is outside its intervals:
+/// to the key's prefix, the field's next interval's start and the first
+/// interval's start of each later field, when an interval is still `ahead`;
+/// past every key with the same prefix otherwise.
+pub(crate) fn next_point(
+    ranges: &[Ranges],
+    key: &[Vec<u8>],
+    field: usize,
+    ahead: bool,
+) -> Vec<(Vec<u8>, bool)> {
+    let mut point: Vec<(Vec<u8>, bool)> = key[..field].iter().map(|k| (k.clone(), true)).collect();
+    if ahead {
+        point.extend(
+            ranges[field]
+                .first_after(&key[field])
+                .map(|r| (r.0.clone(), r.1)),
+        );
+        point.extend(start_point(&ranges[field + 1..]));
+    } else if let Some(last) = point.last_mut() {
+        last.1 = false;
+    }
+    point
+}
+
+/// Whether every field before `field` holds the inclusive end of its last
+/// interval (a point, or a range's end): no later key can fall inside the
+/// bounds again (mongod's checker ends the scan there, RM-996).
+pub(crate) fn on_last_points(ranges: &[Ranges], key: &[Vec<u8>], field: usize) -> bool {
+    key[..field].iter().zip(ranges).all(|(part, list)| {
+        list.last()
+            .is_some_and(|r| r.3 && part == &r.2 && inside(part, r))
+    })
+}
+
 impl Scan {
     /// The first seek goes straight to the low end of the first intervals:
     /// the keys before it are never examined.
     fn seek_start(&mut self) {
-        // `IndexBoundsChecker::getStartSeekPoint`: each field's first
-        // interval's start. Where that start is exclusive, a key equal to it
-        // there is still before the seek point.
-        let start: Vec<(Vec<u8>, bool)> = self
-            .ranges
-            .iter()
-            .map(|list| list.first().map_or((vec![], true), |r| (r.0.clone(), r.1)))
-            .collect();
+        let start = start_point(&self.ranges);
         self.skip_before(&start);
     }
 
-    /// Move past every entry before the seek point `start` (each field's
-    /// value, and whether a key equal to it there is at the point or
-    /// before it).
+    /// Move past every entry before the seek point `start`.
     fn skip_before(&mut self, start: &[(Vec<u8>, bool)]) {
-        while self.pos < self.entries.len() {
-            let key = &self.entries[self.pos].0;
-            let before = key
-                .iter()
-                .zip(start)
-                .find_map(|(k, (s, inclusive))| {
-                    if k != s {
-                        Some(k < s)
-                    } else if !inclusive {
-                        Some(true)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(false);
-            if !before {
-                break;
-            }
+        while self.pos < self.entries.len() && before_point(&self.entries[self.pos].0, start) {
             self.pos += 1;
         }
-    }
-
-    /// Whether every field before `field` holds the inclusive end of its
-    /// last interval (a point, or a range's end): no later key can fall
-    /// inside the bounds again (mongod's checker ends the scan there, RM-996).
-    fn on_last_points(&self, key: &[Vec<u8>], field: usize) -> bool {
-        key[..field].iter().zip(&self.ranges).all(|(part, list)| {
-            list.last()
-                .is_some_and(|r| r.3 && part == &r.2 && inside(part, r))
-        })
     }
 
     /// One unit of mongod's work: an entry inside the bounds, a key that
@@ -1055,36 +1080,13 @@ impl Scan {
             // field, the scan is over when no earlier field can move on to
             // another key -- the first field, or earlier fields each on the
             // inclusive end of their last interval.
-            if !ahead && self.on_last_points(&key, field) {
+            if !ahead && on_last_points(&self.ranges, &key, field) {
                 self.done = true;
                 return Step::End;
             }
             self.pos += 1;
-            if ahead {
-                // Seek to the key's prefix, the field's next interval's
-                // start, and the first interval's start of each later field.
-                let part = &key[field];
-                let next = self.ranges[field]
-                    .first_after(part)
-                    .map(|r| (r.0.clone(), r.1));
-                let mut start: Vec<(Vec<u8>, bool)> =
-                    key[..field].iter().map(|k| (k.clone(), true)).collect();
-                start.extend(next);
-                start.extend(
-                    self.ranges[field + 1..]
-                        .iter()
-                        .map(|list| list.first().map_or((vec![], true), |r| (r.0.clone(), r.1))),
-                );
-                self.skip_before(&start);
-            } else {
-                // Seek past every key with the same prefix.
-                let prefix = key[..field].to_vec();
-                while self.pos < self.entries.len()
-                    && self.entries[self.pos].0[..field] == prefix[..]
-                {
-                    self.pos += 1;
-                }
-            }
+            let point = next_point(&self.ranges, &key, field, ahead);
+            self.skip_before(&point);
             self.seek_pending = true;
             return Step::Seek;
         }

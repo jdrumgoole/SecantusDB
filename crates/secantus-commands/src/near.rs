@@ -192,6 +192,9 @@ pub(crate) struct Asked<'a> {
     pub sbe: bool,
     /// The read is a pipeline's, whose collation mongod prints with it.
     pub pipeline: bool,
+    /// The read needs no field of its documents: a `count`'s, or that of a
+    /// `$group` that reads none (`explain::plan::Query::no_fields`).
+    pub no_fields: bool,
 }
 
 impl Found {

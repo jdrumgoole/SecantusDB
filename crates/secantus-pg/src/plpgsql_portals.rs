@@ -59,12 +59,14 @@ impl PlHost<'_> {
         };
         let name = name.or(reserved.as_deref());
         if dml.is_some() {
-            let read = self.joined(|| {
-                self.atomic(|| {
-                    self.h
-                        .capture_for_savepoints(&stmt)
-                        .and_then(|()| self.h.dml_returning_rows(stmt))
-                        .map_err(|e| pl_error(&e))
+            let read = self.waiting_for_rows(|| {
+                self.joined(|| {
+                    self.atomic(|| {
+                        self.h
+                            .capture_for_savepoints(&stmt)
+                            .and_then(|()| self.h.dml_returning_rows(stmt.clone()))
+                            .map_err(|e| pl_error(&e))
+                    })
                 })
             });
             drop(level);
@@ -91,11 +93,12 @@ impl PlHost<'_> {
             Statement::Select(sel) if self.h.simply_updatable(sel) => Some(sel.table.clone()),
             _ => None,
         };
-        if updatable.is_some() {
-            *self.h.cursor_ids.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
-        }
-        let read = self
-            .joined(|| self.atomic(|| self.h.rows_with_schema(&stmt).map_err(|e| pl_error(&e))));
+        let read = self.waiting_for_rows(|| {
+            if updatable.is_some() {
+                *self.h.cursor_ids.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+            }
+            self.joined(|| self.atomic(|| self.h.rows_with_schema(&stmt).map_err(|e| pl_error(&e))))
+        });
         drop(level);
         let ids = self
             .h

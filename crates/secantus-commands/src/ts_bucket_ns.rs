@@ -176,6 +176,16 @@ fn listed_on_buckets(ix: Document, layout: &Layout) -> Document {
     }
     if let Ok(original) = ix.get_document(crate::admin::TS_ORIGINAL_SPEC) {
         out.insert("originalSpec", original.clone());
+    } else if out.get_document("key").is_ok_and(|key| {
+        key.values()
+            .any(|kind| kind.as_str() == Some("2dsphere_bucket"))
+    }) {
+        // Its key on the buckets does not say what was asked for.
+        let asked: Document = ["name", "key", "v"]
+            .iter()
+            .filter_map(|k| Some((k.to_string(), ix.get(k)?.clone())))
+            .collect();
+        out.insert("originalSpec", asked);
     }
     out
 }

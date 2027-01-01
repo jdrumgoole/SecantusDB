@@ -482,6 +482,8 @@ pub struct ServerParams {
     /// and kept so a write need not look it up (`crate::rwconcern`). The
     /// outer `None` is "not read yet"; the inner one is "no document".
     rw_defaults: Mutex<Option<Option<Document>>>,
+    /// When `getDefaultRWConcern` last read them and found none.
+    rw_defaults_loaded: Mutex<Option<bson::DateTime>>,
     /// `notablescan`, read by every query: kept here as well as in `values`
     /// so the read takes no lock.
     notablescan: std::sync::atomic::AtomicBool,
@@ -801,6 +803,18 @@ impl ServerParams {
         if let Ok(mut guard) = self.rw_defaults.lock() {
             *guard = Some(settings);
         }
+    }
+
+    /// The defaults were read again and there are none, which mongod takes as
+    /// a change of them.
+    pub fn reloaded_rw_defaults(&self) {
+        if let Ok(mut guard) = self.rw_defaults_loaded.lock() {
+            *guard = Some(bson::DateTime::now());
+        }
+    }
+
+    pub fn rw_defaults_loaded(&self) -> Option<bson::DateTime> {
+        *self.rw_defaults_loaded.lock().ok()?
     }
 
     pub fn forget_rw_defaults(&self) {

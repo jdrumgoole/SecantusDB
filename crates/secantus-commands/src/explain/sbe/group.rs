@@ -495,10 +495,10 @@ pub(super) fn scan(
         let merged_skip = (skip > 0 && limited).then(|| slots.next());
         let several = interval_slots(seek, slots);
         let record_id = slots.next();
-        // A `COUNT_SCAN` reads one interval; several points stay an
+        // A `COUNT_SCAN` reads one interval; several stay an
         // `IXSCAN` (RM-862), and so does a paged scan, which no
         // `COUNT_SCAN` serves (RM-10022).
-        let stage = if several.is_some() || paged {
+        let stage = if several.is_some() || seek.generic.is_some() || paged {
             "IXSCAN"
         } else {
             "COUNT_SCAN"

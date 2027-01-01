@@ -31,7 +31,7 @@
 //! In memory, as mongod keeps it: a restart empties it.
 
 use bson::{doc, Bson, Document};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -59,6 +59,138 @@ pub(crate) fn set_max_entries(n: i32, storage: Option<&dyn crate::storage::Stora
     }
     MAX_ENTRIES.store(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
 }
+
+/// `serverStatus.metrics.query.planCache.classic`: what each planned read
+/// found in the plan cache, and what became of the entries (8.2.11). The
+/// `sbe` counters beside them belong to a cache mongod keeps only under
+/// `featureFlagSbeFull`, and stay at 0 there too.
+struct Counters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    skipped: AtomicU64,
+    replanned: AtomicU64,
+    replanned_same: AtomicU64,
+    evicted: AtomicU64,
+    inactive_replaced: AtomicU64,
+}
+
+static COUNTERS: Counters = Counters {
+    hits: AtomicU64::new(0),
+    misses: AtomicU64::new(0),
+    skipped: AtomicU64::new(0),
+    replanned: AtomicU64::new(0),
+    replanned_same: AtomicU64::new(0),
+    evicted: AtomicU64::new(0),
+    inactive_replaced: AtomicU64::new(0),
+};
+
+/// What a planned read found in the cache.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Found {
+    /// An active entry, though its plan may then have been replanned.
+    Hit,
+    /// No active entry for a query the cache may hold.
+    Miss,
+    /// A query it never holds (`shouldCacheQuery`), or an explained one.
+    Skipped,
+}
+
+pub(crate) fn note_found(found: Found) {
+    super::order::count_found(found);
+}
+
+/// [`note_found`], of a read that is not given up.
+pub(super) fn add_found(found: Found) {
+    let counter = match found {
+        Found::Hit => &COUNTERS.hits,
+        Found::Miss => &COUNTERS.misses,
+        Found::Skipped => &COUNTERS.skipped,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `serverStatus.metrics.query.planCache` of `storage`. A cache whose
+/// collection was dropped, or whose indexes changed, since its last read is
+/// emptied first, as mongod empties it there and then.
+pub(crate) fn server_status(storage: Option<&dyn crate::storage::Storage>) -> Document {
+    let (mut shapes, mut bytes) = (0u64, 0u64);
+    if let Some(storage) = storage {
+        let store = super::order::store_address(storage);
+        let held: Vec<(String, String)> = {
+            let guard = CACHES.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .flatten()
+                .filter(|((s, ..), c)| {
+                    *s == store && !(c.entries.is_empty() && c.forced.is_empty())
+                })
+                .map(|((_, db, coll), _)| (db.clone(), coll.clone()))
+                .collect()
+        };
+        for (db, coll) in held {
+            match place_of(storage, &db, &coll) {
+                Ok(Some(place)) => {
+                    let (n, size) = with(&place, |c| {
+                        // Two entries may be one of mongod's: its key is
+                        // the query with the document's values in it.
+                        let forced = c
+                            .forced
+                            .values()
+                            .filter(|e| e.query != 0)
+                            .map(|e| e.query)
+                            .collect::<HashSet<_>>()
+                            .len();
+                        let size = forced * (size_of::<ForcedEntry>() + size_of::<u128>());
+                        (c.entries.len() + forced, c.counted + size as u64)
+                    });
+                    shapes += n as u64;
+                    bytes += size;
+                }
+                Ok(None) => forget(store, &db, &coll),
+                Err(_) => {}
+            }
+        }
+    }
+    let n = |c: &AtomicU64| c.load(Ordering::Relaxed) as i64;
+    let c = &COUNTERS;
+    let counts = |on: i64| {
+        doc! {
+            "cached_plans_evicted": on * n(&c.evicted),
+            "hits": on * n(&c.hits),
+            "inactive_cached_plans_replaced": on * n(&c.inactive_replaced),
+            "misses": on * n(&c.misses),
+            "replanned": on * n(&c.replanned),
+            "replanned_plan_is_cached_plan": on * n(&c.replanned_same),
+            "skipped": on * n(&c.skipped),
+        }
+    };
+    doc! {
+        "totalQueryShapes": shapes as i64,
+        "totalSizeEstimateBytes": bytes as i64,
+        "classic": counts(1),
+        "sbe": counts(0),
+    }
+}
+
+/// The collection is gone, and its cache with it.
+fn forget(store: usize, db: &str, coll: &str) {
+    let mut guard = CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(&(store, db.to_string(), coll.to_string()));
+    }
+}
+
+/// A renamed collection keeps its cache, under its new name.
+pub(crate) fn renamed(storage: &dyn crate::storage::Storage, from: (&str, &str), to: (&str, &str)) {
+    let store = super::order::store_address(storage);
+    let mut guard = CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        if let Some(cache) = map.remove(&(store, from.0.to_string(), from.1.to_string())) {
+            map.insert((store, to.0.to_string(), to.1.to_string()), cache);
+        }
+    }
+}
+
 /// `internalQueryCacheWorksGrowthCoefficient`.
 const GROWTH: f64 = 2.0;
 
@@ -167,6 +299,9 @@ struct Collection {
     entries: Vec<Entry>,
     /// What `entries` count towards [`DEBUG_INFO_LIMIT`].
     counted: u64,
+    /// The key and plan of an entry just made inactive, whose query is being
+    /// planned again.
+    replanning: Option<(String, i64)>,
     /// [`max_entries`] when the cache was made: mongod sizes a collection's
     /// cache once, when the collection is made or its indexes change
     /// (measured 8.2.12, 2026-12-30).
@@ -182,9 +317,13 @@ struct Collection {
 
 /// One entry of [`Collection::forced`].
 #[derive(Clone, Copy)]
-struct ForcedEntry {
+pub(crate) struct ForcedEntry {
     active: bool,
     works: i64,
+    /// Its plan ([`solution_hash`]).
+    solution: i64,
+    /// Its query's shape, its join's equality included ([`joined_shape`]).
+    query: u128,
     used: u64,
 }
 
@@ -250,6 +389,7 @@ fn with<T>(place: &Place, f: impl FnOnce(&mut Collection) -> T) -> T {
         catalog: place.catalog.clone(),
         entries: Vec::new(),
         counted: 0,
+        replanning: None,
         limit: max_entries(),
         forced: HashMap::new(),
         used: 0,
@@ -282,6 +422,8 @@ pub(crate) fn deactivate(place: &Place, key: &CacheKey) {
         if let Some(at) = c.entries.iter().position(|e| e.key == key.key) {
             let mut entry = c.entries.remove(at);
             entry.active = false;
+            COUNTERS.replanned.fetch_add(1, Ordering::Relaxed);
+            c.replanning = Some((entry.key.clone(), entry.solution_hash));
             c.entries.insert(0, entry);
         }
     });
@@ -291,6 +433,9 @@ pub(crate) fn deactivate(place: &Place, key: &CacheKey) {
 /// (`getNewEntryState`). `new.works` is the trial's.
 pub(crate) fn set(place: &Place, mut new: Entry) {
     with(place, |c| {
+        if c.replanning.take() == Some((new.key.clone(), new.solution_hash)) {
+            COUNTERS.replanned_same.fetch_add(1, Ordering::Relaxed);
+        }
         let old = c
             .entries
             .iter()
@@ -310,9 +455,16 @@ pub(crate) fn set(place: &Place, mut new: Entry) {
                 new.works = grown.max(old.works + 1);
                 new.active = false;
             }
-            Some(_) => new.active = true,
+            Some(old) => {
+                if old.solution_hash != new.solution_hash {
+                    COUNTERS.inactive_replaced.fetch_add(1, Ordering::Relaxed);
+                }
+                new.active = true;
+            }
         }
         c.entries.insert(0, new);
+        let over = c.entries.len().saturating_sub(c.limit) as u64;
+        COUNTERS.evicted.fetch_add(over, Ordering::Relaxed);
         c.entries.truncate(c.limit);
         c.counted = c.entries.iter().map(Entry::counted).sum();
     });
@@ -395,17 +547,14 @@ pub(crate) fn forced_shape(query: &super::PipelineQuery) -> Option<String> {
     ))
 }
 
-/// The entry of `shape`: whether it is active, and its works.
+/// The entry of `shape`, for [`forced_restore`].
 pub(crate) fn forced_entry(
     storage: &dyn crate::storage::Storage,
     (db, coll): (&str, &str),
     shape: &str,
-) -> Option<(bool, i64)> {
+) -> Option<ForcedEntry> {
     let place = place_of(storage, db, coll).ok()??;
-    with(&place, |c| {
-        let entry = c.forced.get(&forced_key(shape))?;
-        Some((entry.active, entry.works))
-    })
+    with(&place, |c| c.forced.get(&forced_key(shape)).copied())
 }
 
 /// Puts back the entry a trial that failed found: it writes none.
@@ -413,25 +562,128 @@ pub(crate) fn forced_restore(
     storage: &dyn crate::storage::Storage,
     (db, coll): (&str, &str),
     shape: &str,
-    entry: Option<(bool, i64)>,
+    entry: Option<ForcedEntry>,
 ) {
     if let Ok(Some(place)) = place_of(storage, db, coll) {
         let key = forced_key(shape);
         with(&place, |c| match entry {
-            Some((active, works)) => {
+            Some(entry) => {
                 let used = next_use();
-                let entry = ForcedEntry {
-                    active,
-                    works,
-                    used,
-                };
-                c.forced.insert(key, entry);
+                c.forced.insert(key, ForcedEntry { used, ..entry });
             }
             None => {
                 c.forced.remove(&key);
             }
         });
     }
+}
+
+thread_local! {
+    /// The shape of the `$lookup` query being planned ([`note_forced`]),
+    /// and what tells its `$expr` from another's of that shape: a plan holds
+    /// the expression with its constants, so two that differ in one are two
+    /// plans to `inactive_cached_plans_replaced` (0: no `$expr`).
+    static JOINED_SHAPE: std::cell::Cell<(u128, i64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The key of a query's shape as a read outside a `$lookup` has it.
+pub(crate) fn joined_shape(filter: &Document, sort: Option<&Document>) -> Option<u128> {
+    let query = super::PipelineQuery {
+        filter: filter.clone(),
+        sort: sort.filter(|s| !s.is_empty()).cloned(),
+        projection: None,
+        skip: 0,
+        limit: 0,
+        rest: Vec::new(),
+        projection_stage: None,
+    };
+    forced_shape(&query).map(|s| forced_key(&s))
+}
+
+/// Whether a `$lookup`'s query left an active entry for the shape of `ask`.
+pub(crate) fn forced_active(
+    storage: &dyn crate::storage::Storage,
+    ask: &super::order::Ask,
+) -> bool {
+    let store = super::order::store_address(storage);
+    let any = {
+        let guard = CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|m| m.get(&(store, ask.db.to_string(), ask.coll.to_string())))
+            .is_some_and(|c| c.forced.values().any(|e| e.active))
+    };
+    if !any || ask.asked.projection.is_some_and(|p| !p.is_empty()) || ask.collation.is_some() {
+        return false;
+    }
+    let Some(shape) = joined_shape(ask.filter, ask.sort) else {
+        return false;
+    };
+    holds_active(storage, ask.db, ask.coll, shape)
+}
+
+fn holds_active(storage: &dyn crate::storage::Storage, db: &str, coll: &str, shape: u128) -> bool {
+    let Ok(Some(place)) = place_of(storage, db, coll) else {
+        return false;
+    };
+    with(&place, |c| {
+        c.forced.values().any(|e| e.active && e.query == shape)
+    })
+}
+
+/// Counts what a query a `$lookup` or `$graphLookup` makes of `coll` found:
+/// its entry, or nothing it may keep (no collection, everything, or one
+/// `_id`). `forced` says what its own entry held, and `query` is the query
+/// with this document's values in it.
+pub(crate) fn note_forced(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    query: &super::PipelineQuery,
+    forced: Forced,
+) {
+    let contested = super::order::take_joined();
+    let everything = query.filter.is_empty() && query.sort.as_ref().is_none_or(|s| s.is_empty());
+    let there = storage.collection_exists(db, coll).unwrap_or(true);
+    let shape = joined_shape(&query.filter, query.sort.as_ref()).unwrap_or(0);
+    let expr = query
+        .filter
+        .contains_key("$expr")
+        .then(|| solution_hash(&query.filter.to_string()));
+    // What mongod keeps no entry for has no shape (0).
+    let unkept = !there || everything || super::order::id_value(&query.filter).is_some();
+    JOINED_SHAPE.with(|s| s.set((if unkept { 0 } else { shape }, expr.unwrap_or(0))));
+    note_found(match (contested, forced) {
+        _ if unkept => Found::Skipped,
+        (Some(true), _) | (None, Forced::Cached(_)) => Found::Hit,
+        (None, _) if shape != 0 && holds_active(storage, db, coll, shape) => Found::Hit,
+        _ => Found::Miss,
+    });
+}
+
+/// A `$graphLookup`'s search of `coll` by `filter`: it follows an entry that
+/// a `$lookup` of its shape left, and leaves none itself (measured 8.2.11,
+/// 2026-12-31).
+pub(crate) fn note_search(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    filter: &Document,
+) {
+    if super::order::is_uncounted() {
+        return;
+    }
+    let query = super::PipelineQuery {
+        filter: filter.clone(),
+        sort: None,
+        projection: None,
+        skip: 0,
+        limit: 0,
+        rest: Vec::new(),
+        projection_stage: None,
+    };
+    super::order::take_joined();
+    note_forced(storage, db, coll, &query, Forced::Trial);
 }
 
 /// How a `$lookup` sub-pipeline's query is run, as [`forced_run`] says.
@@ -452,16 +704,24 @@ pub(crate) fn forced_set(
     coll: &str,
     shape: &str,
     works: i64,
+    solution: i64,
 ) {
     let Ok(Some(place)) = place_of(storage, db, coll) else {
         return;
     };
+    let (query, expr) = JOINED_SHAPE.with(std::cell::Cell::get);
+    let solution = solution ^ expr;
     with(&place, |c| {
         let key = forced_key(shape);
-        let old = c.forced.get(&key).map(|e| (e.active, e.works));
+        let kept = c.forced.get(&key).copied();
+        let old = kept.map(|e| (e.active, e.works));
         if let Some((active, works)) = next_entry(old, works) {
             if old.is_none() && c.forced.len() >= c.limit {
                 evict_oldest(&mut c.forced, |e| e.used);
+                COUNTERS.evicted.fetch_add(1, Ordering::Relaxed);
+            }
+            if active && kept.is_some_and(|e| !e.active && e.solution != solution) {
+                COUNTERS.inactive_replaced.fetch_add(1, Ordering::Relaxed);
             }
             let used = next_use();
             c.forced.insert(
@@ -469,6 +729,8 @@ pub(crate) fn forced_set(
                 ForcedEntry {
                     active,
                     works,
+                    solution,
+                    query,
                     used,
                 },
             );
@@ -490,6 +752,9 @@ pub(crate) fn forced_deactivate(
     with(&place, |c| {
         if let Some(entry) = c.forced.get_mut(&forced_key(shape)) {
             entry.active = false;
+            COUNTERS.replanned.fetch_add(1, Ordering::Relaxed);
+            // The one plan it has is the plan it is planned with again.
+            COUNTERS.replanned_same.fetch_add(1, Ordering::Relaxed);
         }
     });
 }

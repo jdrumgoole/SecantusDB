@@ -458,6 +458,15 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             return Ok(problem.into_reply());
         }
     }
+    // An `explain` counts what it explains itself.
+    let explained =
+        crate::explain::order::is_uncounted() || doc.get("explain") == Some(&Bson::Boolean(true));
+    let misplaced = pipeline
+        .iter()
+        .rev()
+        .skip(1)
+        .any(|s| matches!(stage_name(s), "$out" | "$merge"));
+    let counted = !explained && !misplaced && nested_stage_problem(&pipeline).is_none();
     let mut pipeline = pipeline;
     argtypes::normalise_pipeline_sorts(&mut pipeline);
     // Every `$sort` has parsed: one a later `$sort` overrides goes, as
@@ -470,12 +479,20 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     }
     // A time-series `$group` on the meta field that only counts sums each
     // bucket's `control.count` on mongod (RM-719).
+    let mut plain = true;
     if let (Ok(storage), Some(c)) = (ctx.storage(), coll.as_deref()) {
         crate::agg_stream::count_bucket_controls(storage, &ctx.db_name, c, &mut pipeline);
         let options = storage.get_collection_options(&ctx.db_name, c).ok();
+        plain = options
+            .as_ref()
+            .is_none_or(crate::operator_counters::is_plain);
         if let Some(fields) = options.and_then(|o| crate::timeseries::Fields::of(&o)) {
             crate::explain::ts_engine::absorb_sort(&mut pipeline, &fields);
         }
+    }
+    if let (true, Ok(written)) = (counted, doc.get_array("pipeline")) {
+        let storage = ctx.storage().ok().filter(|_| !plain);
+        crate::operator_counters::aggregation(storage, &ctx.db_name, coll.as_deref(), written);
     }
     // A `$geoNear` over a time-series collection must name its `key`:
     // mongod refuses it while it optimizes, 5892921 (RM-1045).
@@ -1003,12 +1020,19 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // the read, when its filter is part of what is pushed down,
                 // and the stages between the markers.
                 let mut sbe_read = false;
+                let mut grouped = false;
                 let geonear_candidate_none = geonear_candidate.is_none();
                 let (filter, rest) = match geonear_candidate {
                     Some(cand) => (cand, pipeline),
                     None => {
                         let hoisted = crate::explain::hoist::hoist_runnable(&pipeline);
                         let (filter, rest) = lift_leading_match(&hoisted);
+                        grouped = crate::explain::tries_distinct_group(
+                            storage,
+                            &ctx.db_name,
+                            c,
+                            &hoisted,
+                        );
                         match crate::explain::sbe_pushdown(
                             storage,
                             &ctx.db_name,
@@ -1204,6 +1228,14 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     });
                 }
                 let lead = leading_sort(&rest, filter.is_empty());
+                // A leading `$setWindowFields` sorts in the query's plan too,
+                // so what compares equal comes in that plan's order (measured
+                // 8.2.11, 2026-12-31). The stage sorts for itself, so it is
+                // handed what that plan's sort took in: mongod's sorter is
+                // not stable, and sorting twice moves the ties again.
+                let window = window_sort(&rest)
+                    .flatten()
+                    .filter(crate::explain::order::plain_sort);
                 // The query mongod plans for the pipeline's front, as its
                 // plan cache keys it: the projection of what the stages
                 // read, the skip and limit it takes in.
@@ -1213,14 +1245,19 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // top-k sorter keeps (RM-399), which a spilled run holds
                 // (RM-395), and every key a sorter of one saw (RM-468). The
                 // read keeps that for it.
-                let keep_input = lead.sort.is_some();
+                let keep_input = lead.sort.is_some() || window.is_some();
                 let mut sort_input: Option<Vec<Vec<u8>>> = None;
+                // The projection below the sort the read runs.
                 let mut below_sort = None;
                 // The read outgrew what is held whole: what was read, and
                 // the stream that goes on.
                 let mut large = None;
-                // A group that reads no field counts index keys (RM-494).
-                let counts_keys = crate::explain::pipeline_counts_keys(
+                let mut read_sorts: Option<bool> = None;
+                let mut refused = false;
+                // The documents read are still to be sorted.
+                let mut unsorted = false;
+                // A group that reads no field is read from index keys (RM-494).
+                let no_fields = crate::explain::pipeline_reads_no_field(
                     storage,
                     &ctx.db_name,
                     c,
@@ -1230,37 +1267,6 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 );
                 let mut read = |sort: Option<&Document>, limit: i64| {
                     let moved = lead.filter.as_ref().filter(|_| sort.is_some());
-                    let ask = crate::explain::order::Ask {
-                        db: &ctx.db_name,
-                        coll: c,
-                        filter: moved.unwrap_or(&filter),
-                        sort,
-                        hint,
-                        collation: collation.as_ref(),
-                        vars: &vars,
-                        limit,
-                        // A count of keys is SBE's `ixseek`, which pings
-                        // the yield policy as its stages do (RM-355).
-                        asked: crate::near::Asked {
-                            sbe: sbe_read,
-                            pipeline: true,
-                            ..Default::default()
-                        },
-                    };
-                    if counts_keys {
-                        if let Some((counted, summary)) = crate::explain::order::count_scanned(
-                            storage,
-                            &ask,
-                            front.projection.as_ref(),
-                        )? {
-                            crate::opdebug::note_examined(
-                                counted.keys_examined,
-                                counted.docs_examined,
-                                Some(summary),
-                            );
-                            return Ok(counted.docs);
-                        }
-                    }
                     // Read as mongod's plan reads, counting what it examines
                     // (RM-023), when a stream can run the plan.
                     let counted = crate::explain::order::find_counted(
@@ -1286,6 +1292,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 distinct: None,
                                 sbe: sbe_read,
                                 pipeline: true,
+                                no_fields,
                             },
                         },
                         front.projection.as_ref(),
@@ -1323,8 +1330,10 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 counted.summary,
                             );
                         }
+                        unsorted = counted.unsorted;
                         sort_input = counted.sort_input;
                         below_sort = counted.project;
+                        read_sorts = Some(counted.sorts);
                         return Ok(counted.docs);
                     }
                     // A time-series sort on the meta field reads the
@@ -1353,6 +1362,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     )? {
                         crate::opdebug::note_examined(keys, docs, None);
                     }
+                    let sort = sort.filter(|_| window.is_none());
                     crate::explain::order::find(
                         storage,
                         &crate::explain::order::Ask {
@@ -1373,18 +1383,22 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 distinct: None,
                                 sbe: sbe_read,
                                 pipeline: true,
+                                no_fields,
                             },
                         },
                     )
                 };
                 let engine = secantus_core::sbe::enter(sbe_read);
-                let bytes = match lead.sort.as_ref() {
+                let bytes = match lead.sort.as_ref().or(window.as_ref()) {
                     // A sort or filter the read refuses is the pipeline's
                     // to report: read as if neither had been moved.
                     // One that failed as its plan was chosen is mongod's answer.
                     Some(sort) => read(Some(sort), lead.limit).or_else(|e| match e {
                         crate::storage::StorageError::Planner { .. } => Err(e),
-                        _ => read(None, 0),
+                        _ => {
+                            refused = true;
+                            read(None, 0)
+                        }
                     }),
                     // A front that limits what an unsorted read hands on
                     // bounds the read, as mongod's plan stops at its LIMIT
@@ -1403,7 +1417,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     )
                 })?;
                 drop(engine);
-                if let Some((stream, counted, sorted)) = large {
+                if let Some((stream, mut counted, sorted)) = large {
+                    // A window's sort takes in whole documents.
+                    if lead.sort.is_none() {
+                        counted.project = None;
+                    }
                     let mut rest = rest;
                     crate::agg_meta::rewrite_sort_metadata(&mut rest, || {
                         crate::agg_meta::query_sort(c, &read_pipeline)
@@ -1413,7 +1431,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         db: &db,
                         coll: c,
                         filter: lead.filter.as_ref().filter(|_| sorted).unwrap_or(&filter),
-                        sort: lead.sort.as_ref().filter(|_| sorted),
+                        sort: lead.sort.as_ref().or(window.as_ref()).filter(|_| sorted),
                         hint,
                         collation: collation.as_ref(),
                         vars: &vars,
@@ -1421,8 +1439,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         asked: Default::default(),
                     };
                     let leading = match (sorted, window_sort(&rest)) {
-                        // The sort is the pipeline's to run, unless an
-                        // index gave the order.
+                        // The sort, a window's among them, is the
+                        // pipeline's to run, unless an index gave the order.
                         (true, _) => Some((counted.unsorted, sbe_read)),
                         (false, Some(Some(sort))) => Some((
                             crate::explain::order::sorts_in_memory(
@@ -1448,12 +1466,26 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                             stream,
                             counted,
                             sbe: sbe_read,
+                            uses: front_uses(sampled_at_random.is_some(), sbe_read, grouped),
                             stages: &rest,
                             leading,
                             batch_size,
                         },
                     );
                 }
+                // Read again without its sort, which is still the pipeline's to
+                // do, and to refuse.
+                if refused {
+                    read_sorts = None;
+                    unsorted = false;
+                }
+                // A sort of index keys keeps no documents to hand on: the
+                // stage's come sorted, and it is told so.
+                let window_sorted = window.is_some() && sort_input.is_none() && !unsorted;
+                let bytes = match sort_input.take_if(|_| window.is_some()) {
+                    Some(input) => input,
+                    None => bytes,
+                };
                 // A pipeline mongod's query layer runs whole checks as its
                 // `find` does, which this read has counted (RM-360).
                 if crate::explain::query_layer_takes_whole(
@@ -1536,13 +1568,22 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     limit: lead.limit,
                     asked: Default::default(),
                 };
+                // The sort in front of a window is its plan's too.
                 first_read_ran = crate::explain::order::count_index_use(
                     storage,
-                    &first_read,
-                    crate::explain::order::Uses::Find,
+                    &crate::explain::order::Ask {
+                        sort: first_read.sort.or(window.as_ref()),
+                        ..first_read
+                    },
+                    front_uses(sampled_at_random.is_some(), sbe_read, grouped),
                 );
                 // Whether the pipeline's leading `$sort` is a blocking sort
-                // in mongod's plan, which its budget holds (RM-315).
+                // in mongod's plan, which its budget holds (RM-315): as the
+                // plan that was read says, since a trial may have chosen an
+                // index that gives the order, whose ties a second sort would
+                // move (measured 8.2.11, 2026-12-31).
+                let read_sorts = read_sorts
+                    .filter(|_| crate::ts_store::layout_of(storage, &ctx.db_name, c).is_none());
                 if first_read.sort.is_some() {
                     let input = match sort_input.take() {
                         Some(found) => Some(decode_docs(crate::ts_buckets::as_read(
@@ -1569,6 +1610,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         {
                             Some(decode_docs(bytes.clone())?)
                         }
+                        // A sort of index keys, below the FETCH: what it
+                        // read stands in its order.
+                        None if read_sorts == Some(true) && !unsorted => {
+                            Some(decode_docs(bytes.clone())?)
+                        }
                         None => None,
                     };
                     // What a projection below the sort leaves of them is
@@ -1583,11 +1629,13 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         }
                         (input, _) => input,
                     };
-                    // The documents are in its order.
-                    led = Some((false, sbe_read));
+                    // The documents are in its order, unless its sort is to run.
+                    led = Some((unsorted, sbe_read));
                     leading_guard = Some(
                         secantus_core::aggregate::leading_sort(
-                            if read_pipeline
+                            if let Some(sorts) = read_sorts {
+                                sorts
+                            } else if read_pipeline
                                 .first()
                                 .is_some_and(|s| stage_name(s) == "$sort")
                             {
@@ -1607,6 +1655,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     // would: from an index if one gives the order.
                     let blocking = match &sort {
                         None => true,
+                        Some(_) if read_sorts.is_some() => read_sorts == Some(true),
                         Some(sort) => crate::explain::order::sorts_in_memory(
                             storage,
                             &crate::explain::order::Ask {
@@ -1616,9 +1665,12 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                             },
                         ),
                     };
-                    led = Some((blocking, sbe_read));
-                    leading_guard =
-                        Some(secantus_core::aggregate::leading_sort(blocking, sbe_read));
+                    let sorted = window_sorted && read_sorts == Some(true);
+                    led = Some((blocking && !sorted, sbe_read));
+                    leading_guard = Some(
+                        secantus_core::aggregate::leading_sort(blocking, sbe_read)
+                            .with_input(sorted.then(Vec::new)),
+                    );
                 }
                 // A cursor left open over that read is killed when one of its
                 // indexes is dropped, as a `find` cursor is (mongod 8.2.11:
@@ -6074,31 +6126,42 @@ fn run_sub(
 /// entry active (measured 8.2.11, 2026-12-29). Where the runs are modelled
 /// (`AggStream::run_sub_pipeline`) that has the exact state, and refuses
 /// first.
-struct Tried {
-    /// There is no active entry for the plan, which has a sort to refuse.
-    fresh: bool,
-    runs: usize,
+struct Tried<'a> {
+    storage: &'a dyn crate::storage::Storage,
+    db: &'a str,
+    /// The stage, when its plan has a sort to refuse.
+    stage: Option<Bson>,
+    /// For each plan cache key its documents' queries have: whether there was
+    /// no active entry, and the runs since.
+    runs: std::collections::HashMap<String, (bool, usize)>,
 }
 
-impl Tried {
+impl<'a> Tried<'a> {
     fn of(
-        storage: &dyn crate::storage::Storage,
-        db: &str,
+        storage: &'a dyn crate::storage::Storage,
+        db: &'a str,
         spec: &Document,
         sub: Option<&[Bson]>,
     ) -> Self {
-        let fresh = !secantus_core::memlimit::disk_allowed()
-            && sub.is_some_and(|sub| crate::pipe::plan_sort_at(sub).is_some())
-            && {
-                let stage = Bson::Document(bson::doc! { "$lookup": spec.clone() });
-                !crate::agg_stream::lookup_is_cached(storage, db, &stage)
-            };
-        Tried { fresh, runs: 0 }
+        let refuses = !secantus_core::memlimit::disk_allowed()
+            && sub.is_some_and(|sub| crate::pipe::plan_sort_at(sub).is_some());
+        Tried {
+            storage,
+            db,
+            stage: refuses.then(|| Bson::Document(bson::doc! { "$lookup": spec.clone() })),
+            runs: Default::default(),
+        }
     }
 
-    /// Whether the next run is a trial.
-    fn trial(&self) -> bool {
-        self.fresh && self.runs < 2
+    /// Whether the run for `doc`, which is about to start, is a trial.
+    fn trial(&mut self, doc: &Document) -> bool {
+        let Some(stage) = &self.stage else {
+            return false;
+        };
+        let (key, cached) = crate::agg_stream::lookup_entry(self.storage, self.db, stage, doc);
+        let (fresh, runs) = self.runs.entry(key).or_insert((!cached, 0));
+        *runs += 1;
+        *fresh && *runs <= 2
     }
 }
 
@@ -6314,6 +6377,15 @@ fn apply_storage_stage(
 /// does.
 pub(crate) const COLLECTIONLESS_COLL: &str = "$cmd.aggregate";
 
+/// What the read of a pipeline's front counts. The random cursor of a
+/// `$sample` looks for no plan.
+fn front_uses(sampled: bool, sbe: bool, grouped: bool) -> crate::explain::order::Uses<'static> {
+    match sampled {
+        true => crate::explain::order::Uses::Joined,
+        false => crate::explain::order::Uses::Front { sbe, grouped },
+    }
+}
+
 /// Count the indexes one read of `from` by a sub-pipeline uses, as mongod
 /// counts each plan its executor runs (`$indexStats`' `accesses.ops`; RM-966,
 /// measured 8.2.11): `stages` is the sub-pipeline whose leading stages make
@@ -6325,6 +6397,7 @@ fn count_foreign_read(
     stages: &[Bson],
     vars: &Vars,
     collation: Option<&Collation>,
+    uses: crate::explain::order::Uses,
 ) {
     let q = crate::explain::pipeline_canonical(from, stages);
     count_foreign_query(
@@ -6335,11 +6408,13 @@ fn count_foreign_read(
         q.sort.as_ref(),
         vars,
         collation,
+        uses,
     );
 }
 
 /// [`count_foreign_read`] for a query already made.
-fn count_foreign_query(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn count_foreign_query(
     storage: &dyn crate::storage::Storage,
     db: &str,
     from: &str,
@@ -6347,6 +6422,7 @@ fn count_foreign_query(
     sort: Option<&Document>,
     vars: &Vars,
     collation: Option<&Collation>,
+    uses: crate::explain::order::Uses,
 ) {
     let ask = crate::explain::order::Ask {
         db,
@@ -6359,7 +6435,7 @@ fn count_foreign_query(
         limit: 0,
         asked: Default::default(),
     };
-    crate::explain::order::count_index_use(storage, &ask, crate::explain::order::Uses::Find);
+    crate::explain::order::count_index_use(storage, &ask, uses);
 }
 
 /// `$lookup` — join a foreign collection in: the `localField` /
@@ -6537,36 +6613,79 @@ fn apply_lookup(
     // once per outer document (3). The `localField` / `foreignField` form
     // with no pipeline is one indexed nested-loop join in SBE (1), and a
     // read per outer document in the classic engine (3).
+    let bound = |doc: &Document| -> Result<(Vec<Bson>, Vars), CommandError> {
+        let mut stages: Vec<Bson> = Vec::new();
+        if let Some((lf, ff)) = local_field.zip(foreign_field) {
+            stages.push(Bson::Document(
+                bson::doc! { "$match": lookup_filter(doc, lf, ff) },
+            ));
+        }
+        if let Some(sub) = sub_pipeline {
+            stages.extend(sub.iter().cloned());
+        }
+        // mongod optimizes the sub-pipeline for each outer document
+        // with its `let` variables bound as constants, so its query
+        // plans over them.
+        let sub_vars = bind(doc)?;
+        let stages = stages
+            .iter()
+            .map(|s| bind_let_constants(s, let_spec, &sub_vars))
+            .collect();
+        Ok((stages, sub_vars))
+    };
+    let count = |stages: &[Bson], sub_vars: &Vars| {
+        count_foreign_read(
+            storage,
+            db,
+            from,
+            stages,
+            sub_vars,
+            collation,
+            crate::explain::order::Uses::Joined,
+        );
+    };
+    // How many of the queries are still to be counted as they run.
+    let owed = std::cell::Cell::new(0);
+    let note = |doc: &Document| -> Result<crate::agg_stream::Noted, CommandError> {
+        let Some(left) = usize::checked_sub(owed.get(), 1) else {
+            return Ok(Default::default());
+        };
+        owed.set(left);
+        let counts = crate::agg_stream::next_join(spec);
+        if !counts.reads && !counts.finds {
+            return Ok(Default::default());
+        }
+        let (stages, sub_vars) = bound(doc)?;
+        if counts.reads {
+            count(&stages, &sub_vars);
+        }
+        if !counts.finds {
+            return Ok(Default::default());
+        }
+        Ok(crate::agg_stream::note_join(
+            storage, db, spec, doc, &stages, &sub_vars, collation,
+        ))
+    };
     if !docs.is_empty() {
         let joins = local_field.zip(foreign_field);
         let correlated = joins.is_some()
             || written_pipeline
                 .and_then(|p| p.first())
                 .is_some_and(|first| uses_variable(first, let_spec));
-        let once = !correlated || (sub_pipeline.is_none() && secantus_core::sbe::active());
+        // One of a pipeline runs in the classic engine.
+        let classic = sub_pipeline.is_some() || !secantus_core::sbe::active();
+        let once = !correlated || !classic;
         let take = match once {
             true => usize::from(first_read(db, from, as_field)),
             false => docs.len(),
         };
-        for doc in docs.iter().take(take) {
-            let mut stages: Vec<Bson> = Vec::new();
-            if let Some((lf, ff)) = joins {
-                stages.push(Bson::Document(
-                    bson::doc! { "$match": lookup_filter(doc, lf, ff) },
-                ));
+        if classic && crate::agg_stream::joins_are_noted() {
+            owed.set(take);
+        } else {
+            for doc in docs.iter().take(take) {
+                let (stages, sub_vars) = bound(doc)?;
+                count(&stages, &sub_vars);
             }
-            if let Some(sub) = sub_pipeline {
-                stages.extend(sub.iter().cloned());
-            }
-            // mongod optimizes the sub-pipeline for each outer document
-            // with its `let` variables bound as constants, so its query
-            // plans over them.
-            let sub_vars = bind(doc)?;
-            let stages: Vec<Bson> = stages
-                .iter()
-                .map(|s| bind_let_constants(s, let_spec, &sub_vars))
-                .collect();
-            count_foreign_read(storage, db, from, &stages, &sub_vars, collation);
         }
     }
 
@@ -6600,12 +6719,14 @@ fn apply_lookup(
         if let (Some(lf), Some(ff)) = (local_field, foreign_field) {
             if query_each || foreign_field_has_leading_index(storage, db, from, ff)? {
                 if let (true, Some(doc)) = (onward.opens, docs.first()) {
+                    note(doc)?;
                     let filter = lookup_filter(doc, lf, ff);
                     onward.opened = Some(open(&filter, &[], vars)?);
                     return Ok(docs);
                 }
                 let mut out = Joins::new(onward);
                 for doc in docs {
+                    note(&doc)?;
                     let filter = lookup_filter(&doc, lf, ff);
                     let (joined, bytes) = if query_each {
                         read_each(&filter, &[], vars, false)?
@@ -6710,7 +6831,8 @@ fn apply_lookup(
     if let (true, Some(doc), Some(sub)) = (onward.opens, docs.first(), sub_pipeline) {
         if searched_rest.is_none() {
             let mut nested = open(&each_filter(doc), sub, &bind(doc)?)?;
-            nested.trial = tried.trial();
+            nested.trial = tried.trial(doc);
+            note(doc)?;
             onward.opened = Some(nested);
             return Ok(docs);
         }
@@ -6724,8 +6846,11 @@ fn apply_lookup(
         }
         if let (true, Some(sub)) = (query_each, sub_pipeline) {
             let filter = each_filter(&doc);
-            let (joined, bytes) = read_each(&filter, sub, &bind(&doc)?, tried.trial())?;
-            tried.runs += 1;
+            let sub_vars = bind(&doc)?;
+            let trial = tried.trial(&doc);
+            let noted = note(&doc)?;
+            let (joined, bytes) = read_each(&filter, sub, &sub_vars, trial)
+                .map_err(|e| noted.refused(storage, db, trial, e))?;
             if let Some(same) = same.as_mut() {
                 same.keep(&joined, bytes)?;
             }
@@ -6750,9 +6875,9 @@ fn apply_lookup(
             let _sub = InSubPipeline::enter(SubPipeline::Lookup);
             let sort = sorts.get_or_insert_with(|| SubSort::of(storage, db, from, sub, collation));
             let names = (db, from);
-            let trial = tried.trial();
+            let trial = tried.trial(&doc);
+            let noted = note(&doc)?;
             let _trial = secantus_core::sorter::on_trial(trial);
-            tried.runs += 1;
             let limit = secantus_core::memlimit::limit_made(HELD_AT_ONCE);
             let ran = run_sub(
                 candidates,
@@ -6769,16 +6894,18 @@ fn apply_lookup(
                 // Its stages are given what they make a part at a time.
                 Err(_) if hit && searched_rest.is_none() => {
                     let filter = each_filter(&doc);
-                    let (joined, bytes) = read_each(&filter, sub, &sub_vars, trial)?;
+                    let (joined, bytes) = read_each(&filter, sub, &sub_vars, trial)
+                        .map_err(|e| noted.refused(storage, db, trial, e))?;
                     if let Some(same) = same.as_mut() {
                         same.keep(&joined, bytes)?;
                     }
                     out.push(doc, as_field, joined, bytes)?;
                     continue;
                 }
-                ran => ran?,
+                ran => ran.map_err(|e| noted.refused(storage, db, trial, e))?,
             }
         } else {
+            note(&doc)?;
             // Simple form: localField == foreignField (array-aware).
             let lf = local_field
                 .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
@@ -7021,6 +7148,14 @@ pub(crate) fn open_union(
         sub_pipeline.map_or(&[][..], Vec::as_slice),
         &sys,
         collation,
+        crate::explain::looks::front(
+            storage,
+            db,
+            from,
+            sub_pipeline.map_or(&[][..], Vec::as_slice),
+            None,
+            collation,
+        ),
     );
     let searched = match sub_pipeline {
         Some(sub) => crate::text_pipeline::read_nested(
@@ -9329,8 +9464,12 @@ fn window_sort(rest: &[Bson]) -> Option<Option<Document>> {
         Some(_) => return Some(None),
     }
     if let Ok(by) = spec.get_document("sortBy") {
+        // The partition's field keeps its direction, as mongod's sort
+        // pattern keeps the first of two.
         for (k, v) in by {
-            sort.insert(k.clone(), v.clone());
+            if !sort.contains_key(k) {
+                sort.insert(k.clone(), v.clone());
+            }
         }
     }
     (!sort.is_empty()).then_some(Some(sort))

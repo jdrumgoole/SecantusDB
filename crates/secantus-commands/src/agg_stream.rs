@@ -16,7 +16,7 @@
 //! and is not streamed here.
 
 use secantus_core::vars::Vars;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use bson::{doc, Bson, Document};
 
@@ -627,8 +627,8 @@ fn resolve_from(storage: &dyn Storage, db: &str, from: &str) -> Option<(String, 
 impl PipelineLookup<'_> {
     /// What the plan cache keeps the entry of its query under: the query's
     /// shape, its constants out, so two sub-pipelines that differ in one
-    /// share an entry.
-    fn plan_key(&self, spec: &Document) -> String {
+    /// share an entry. `doc`: the document it joins to.
+    fn plan_key(&self, spec: &Document, doc: &Document) -> String {
         let unbound: Vec<Bson> = self
             .view
             .iter()
@@ -643,8 +643,16 @@ impl PipelineLookup<'_> {
             .unwrap_or_else(|| queried.filter.to_string());
         format!(
             "{}|{}|{}|{}|{}|{}|{}",
-            self.joins
-                .map_or(String::new(), |(_, foreign)| format!("joins:{foreign}")),
+            // The join's own query: `$in` for an array, `$eq` for a value.
+            // Not beside the rest of the filter, where a value equal to one
+            // of its constants would fold into it and read as another shape.
+            self.joins.map_or(String::new(), |(local, foreign)| {
+                let joined = crate::aggregate::lookup_filter(doc, local, foreign);
+                format!(
+                    "joins:{foreign}:{:x}",
+                    crate::explain::plan_cache::joined_shape(&joined, None).unwrap_or(0)
+                )
+            }),
             shape,
             queried.sort.map_or(String::new(), |s| s.to_string()),
             queried.projection.map_or(String::new(), |p| p.to_string()),
@@ -659,18 +667,211 @@ impl PipelineLookup<'_> {
     }
 }
 
-/// Whether the plan cache has an active entry for the query of the `$lookup`
-/// in `stage`.
-pub(crate) fn lookup_is_cached(storage: &dyn Storage, db: &str, stage: &Bson) -> bool {
+/// What the plan cache keeps the query under that the `$lookup` in `stage`
+/// makes for `doc`, and whether it has an active entry for it.
+pub(crate) fn lookup_entry(
+    storage: &dyn Storage,
+    db: &str,
+    stage: &Bson,
+    doc: &Document,
+) -> (String, bool) {
     use crate::explain::plan_cache::{forced_run, Forced};
     let spec = stage
         .as_document()
         .and_then(|d| d.get_document("$lookup").ok());
-    let sub = pipeline_lookup(true, storage, db, stage);
-    sub.zip(spec).is_some_and(|(sub, spec)| {
-        let entry = forced_run(storage, db, &sub.from, &sub.plan_key(spec));
-        matches!(entry, Forced::Cached(_))
+    let Some((sub, spec)) = pipeline_lookup(true, storage, db, stage).zip(spec) else {
+        return Default::default();
+    };
+    let key = sub.plan_key(spec, doc);
+    let entry = forced_run(storage, db, &sub.from, &key);
+    (key, matches!(entry, Forced::Cached(_)))
+}
+
+/// How many queries each `$lookup` of a pipeline, by its `from` and `as`, has
+/// run.
+pub(crate) type JoinsRun = HashMap<(String, String), usize>;
+
+fn join_of(spec: &Document) -> (String, String) {
+    let text = |key: &str| spec.get_str(key).unwrap_or_default().to_string();
+    (text("from"), text("as"))
+}
+
+/// What the queries of a pipeline's `$lookup`s count: the indexes they read,
+/// and what they find in the plan cache. Stages that made too much to hold
+/// run again over the same documents, whose queries mongod runs once.
+#[derive(Default)]
+pub(crate) struct JoinNotes {
+    /// Those run, the ones counted before among them.
+    ran: JoinsRun,
+    /// Those that are to run again, and whose indexes are counted.
+    read: JoinsRun,
+    /// Those that are to run again, and whose finds are counted.
+    found: JoinsRun,
+    /// Something else counts the finds: [`AggStream::run_sub_pipeline`].
+    modelled: bool,
+}
+
+/// What a query about to run is to count.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Counts {
+    pub reads: bool,
+    pub finds: bool,
+}
+
+impl JoinNotes {
+    fn next(&mut self, spec: &Document) -> Counts {
+        let join = join_of(spec);
+        let new = |counted: &mut JoinsRun| match counted.get_mut(&join) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        };
+        let reads = new(&mut self.read);
+        let finds = new(&mut self.found) && !self.modelled;
+        *self.ran.entry(join).or_default() += 1;
+        Counts { reads, finds }
+    }
+}
+
+thread_local! {
+    /// The running pipeline's.
+    static NOTES: std::cell::RefCell<Option<JoinNotes>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Hands the notes back when dropped.
+pub(crate) struct NotesJoins<'a>(&'a mut JoinNotes, Option<JoinNotes>);
+
+impl Drop for NotesJoins<'_> {
+    fn drop(&mut self) {
+        *self.0 = NOTES.with(|n| n.replace(self.1.take())).unwrap_or_default();
+    }
+}
+
+/// While the guard lives, each `$lookup` counts its queries as they run.
+pub(crate) fn note_joins(notes: &mut JoinNotes) -> NotesJoins<'_> {
+    let taken = std::mem::take(notes);
+    let outer = NOTES.with(|n| n.replace(Some(taken)));
+    NotesJoins(notes, outer)
+}
+
+pub(crate) fn joins_are_noted() -> bool {
+    NOTES.with(|n| n.borrow().is_some())
+}
+
+/// The `$lookup` of `spec` is about to run its next query.
+pub(crate) fn next_join(spec: &Document) -> Counts {
+    NOTES
+        .with(|n| n.borrow_mut().as_mut().map(|n| n.next(spec)))
+        .unwrap_or_default()
+}
+
+/// The queries run so far, for [`joins_run_again`].
+pub(crate) fn joins_run() -> JoinsRun {
+    NOTES.with(|n| {
+        n.borrow()
+            .as_ref()
+            .map(|n| n.ran.clone())
+            .unwrap_or_default()
     })
+}
+
+/// The queries run since `before` are run again.
+pub(crate) fn joins_run_again(before: &JoinsRun) {
+    NOTES.with(|n| {
+        if let Some(notes) = n.borrow_mut().as_mut() {
+            for (join, ran) in &notes.ran {
+                let since = ran - before.get(join).copied().unwrap_or(0);
+                for counted in [&mut notes.read, &mut notes.found] {
+                    *counted.entry(join.clone()).or_default() += since;
+                }
+            }
+        }
+    });
+}
+
+/// What [`note_join`] found for one query.
+#[derive(Default)]
+pub(crate) struct Noted(
+    Option<(
+        String,
+        String,
+        Option<crate::explain::plan_cache::ForcedEntry>,
+    )>,
+);
+
+impl Noted {
+    /// The query failed with `e`. One whose sort was refused on trial
+    /// leaves no entry (measured 8.2.11, 2026-12-29).
+    pub(crate) fn refused(
+        self,
+        storage: &dyn Storage,
+        db: &str,
+        trial: bool,
+        e: CommandError,
+    ) -> CommandError {
+        if let (true, 292, Some((from, key, entry))) = (trial, e.code, self.0) {
+            crate::explain::plan_cache::forced_restore(storage, (db, &from), &key, entry);
+        }
+        e
+    }
+}
+
+/// The query the `$lookup` of `spec` makes for `doc`, its sub-pipeline being
+/// `stages` with the values of `doc` in them: counts what it finds in the
+/// plan cache, and leaves there what its trial leaves.
+pub(crate) fn note_join(
+    storage: &dyn Storage,
+    db: &str,
+    spec: &Document,
+    doc: &Document,
+    stages: &[Bson],
+    vars: &Vars,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Noted {
+    use crate::explain::{order, plan_cache};
+    let stage = Bson::Document(doc! { "$lookup": spec.clone() });
+    let Some(sub) = pipeline_lookup(true, storage, db, &stage) else {
+        return Noted::default();
+    };
+    if sub.time_series {
+        return Noted::default();
+    }
+    let mut pipeline = sub.view.clone();
+    pipeline.extend(stages.iter().cloned());
+    let pipeline = optimized_stages(&pipeline);
+    let (front, _) = split_blocking(&pipeline);
+    let key = sub.plan_key(spec, doc);
+    let forced = plan_cache::forced_run(storage, db, &sub.from, &key);
+    let ask = Ask {
+        db,
+        coll: &sub.from,
+        ns: &crate::aggregate::command_namespace(db),
+        pipeline: front,
+        hint: None,
+        vars,
+        batch_size: 0,
+        command: &Document::new(),
+        collation,
+        direct: false,
+        kept: 0,
+        in_union: false,
+    };
+    let entry = plan_cache::forced_entry(storage, (db, &sub.from), &key);
+    order::take_joined();
+    // What refuses the read is the join's own to report.
+    let built = order::uncounted_but_cached(|| build(storage, &ask, true));
+    let query = crate::explain::pipeline_canonical(&sub.from, &pipeline);
+    plan_cache::note_forced(storage, db, &sub.from, &query, forced);
+    if let Ok(Some((mut inner, _))) = built {
+        if let Some((plan, need, true)) = inner.plan.take() {
+            order::settle_forced(
+                storage, db, &sub.from, &key, vars, collation, &plan, need, forced,
+            );
+        }
+    }
+    Noted(Some((sub.from, key, entry)))
 }
 
 fn pipeline_lookup<'a>(
@@ -1933,12 +2134,16 @@ fn build_read(
     buffered: bool,
 ) -> Result<Option<(AggStream, Vec<String>)>, CommandError> {
     if !buffered {
-        if let Some(read) = blocking_behind_lookups(storage, ask)? {
+        if let Some(read) = crate::explain::order::counted_if_kept(storage, || {
+            blocking_behind_lookups(storage, ask)
+        })? {
             return Ok(Some(read));
         }
     }
     if !buffered {
-        if let Some(read) = group_over_lookups(storage, ask)? {
+        if let Some(read) =
+            crate::explain::order::counted_if_kept(storage, || group_over_lookups(storage, ask))?
+        {
             return Ok(Some(read));
         }
     }
@@ -1975,6 +2180,7 @@ fn build_read(
             ask.db,
             ask.coll,
             ask.pipeline,
+            ask.hint,
             ask.collation,
         )
         .map_err(read_error)?;
@@ -2198,8 +2404,11 @@ fn build_read(
             .map_err(read_error)?;
     }
     // A `$unionWith`'s read counts its plan's indexes too, once (RM-966).
-    let ran =
-        crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find);
+    let front = crate::explain::order::Uses::Front {
+        sbe,
+        grouped: crate::explain::tries_distinct_group(storage, ask.db, ask.coll, ask.pipeline),
+    };
+    let ran = crate::explain::order::count_index_use(storage, &order, front);
     let indexes = ran.unwrap_or_else(|| crate::explain::order::plan_indexes(storage, &order));
     if sbe && !stages.is_empty() {
         let end = if mixed { in_plan - 2 } else { stages.len() };
@@ -2954,7 +3163,7 @@ fn time_series_distinct(
     pipeline.push(Bson::Document(doc! { "$group": { "_id": id } }));
     pipeline.extend(rest.iter().cloned());
     let Some(read) =
-        crate::explain::distinct_group_read(storage, ask.db, &buckets, &pipeline, None)
+        crate::explain::distinct_group_read(storage, ask.db, &buckets, &pipeline, None, None)
             .map_err(read_error)?
     else {
         return Ok(None);
@@ -4625,6 +4834,9 @@ fn geo_near(
             asked: Default::default(),
         };
         crate::explain::order::count_index_use(storage, &order, crate::explain::order::Uses::Find);
+    } else if !crate::explain::order::is_uncounted() {
+        // It looks for its plan as any query does.
+        crate::explain::plan_cache::note_found(crate::explain::plan_cache::Found::Miss);
     }
     let source = Stream::of_near(ask.db, ask.coll, &read.query, ask.vars, measure, base, 0, 0);
     let mut cursor = AggStream::new(
@@ -4660,7 +4872,8 @@ fn distinct_group(
         return Ok(None);
     };
     let index = scanned_index(&plan).unwrap_or_default();
-    storage.record_index_use(ask.db, ask.coll, std::slice::from_ref(&index));
+    crate::explain::order::note_index_use(storage, ask.db, ask.coll, vec![index.clone()]);
+    crate::explain::order::note_group_scan(ask.hint);
     let or_null = |v: Bson| Bson::Document(doc! { "$ifNull": [v, Bson::Null] });
     // A covered scan gives null for a field its document lacks, in a key
     // that is a document too (`{x: null}`); a fetched document does not
@@ -4925,6 +5138,12 @@ struct AggStream {
     /// A batch of this cursor ran what this server cannot count the pings of:
     /// every later batch's yields are unknown too, as they are mongod's.
     declined: bool,
+    /// Its `$lookup`s note their own queries ([`note_joins`]).
+    notes_joins: bool,
+    /// The queries of its `$lookup`s that counted what they found, for the
+    /// documents that run, and those that counted the indexes they read.
+    joins_found: JoinsRun,
+    joins_read: std::cell::RefCell<JoinsRun>,
     /// The calls the stages from the last blocking one make at the end,
     /// once each: the tail's own ticks, which a pull of the pipeline's end
     /// makes.
@@ -5125,6 +5344,9 @@ impl AggStream {
             blocking: None,
             live: Vec::new(),
             declined: false,
+            notes_joins: false,
+            joins_found: HashMap::new(),
+            joins_read: Default::default(),
             tail_end: 0,
             unpacks: false,
             bucket_level: false,
@@ -5225,6 +5447,7 @@ impl AggStream {
         // they are not counted.
         if crate::aggregate::too_large_to_pool(storage, &self.db, &sub.from)? {
             self.counted = false;
+            self.notes_joins = true;
             return Ok(());
         }
         // The cache stage that replaces an uncorrelated sub-pipeline hands
@@ -5335,7 +5558,8 @@ impl AggStream {
         // view, or the pipeline's own, behind its `$match`): a `$lookup` of
         // a collection and one of a view of it share the query's entry
         // (measured 8.2.11, 2026-12-12).
-        let spec_key = sub.plan_key(&spec);
+        let spec_key = sub.plan_key(&spec, doc);
+        let bound = crate::explain::pipeline_canonical(&sub.from, &pipeline);
         if self.command.contains_key("autocommit")
             && !std::mem::replace(&mut self.foreign_locked, true)
         {
@@ -5359,7 +5583,10 @@ impl AggStream {
         }
         // `$indexStats` counts the sub-pipeline's reads where `$lookup` runs
         // them (RM-966), not again for this model of its checks.
+        crate::explain::order::take_joined();
         let built = crate::explain::order::uncounted_but_cached(|| build(storage, &ask, true));
+        crate::explain::plan_cache::note_forced(storage, &self.db, &sub.from, &bound, forced);
+        *self.joins_found.entry(join_of(&spec)).or_default() += 1;
         crate::explain::plans_nothing();
         // The sort of a plan on trial is refused under the planner's prefix,
         // and the trial leaves no entry (measured 8.2.11, 2026-12-29).
@@ -6148,6 +6375,8 @@ impl AggStream {
             if joined.local.is_some() && joined.local_bytes > MOST_COUNTED {
                 self.joined = None;
                 self.declined = true;
+                // Nor is the join then one of the classic engine's.
+                self.counted = false;
             } else if let Some(local) = joined.local.as_mut() {
                 local.extend(crate::util::decode_docs(read.docs.clone())?);
             }
@@ -6808,7 +7037,13 @@ impl AggStream {
                 _ => self.stages[i].clone(),
             })
             .collect();
-        self.large = Some(Box::new(Pipe::new(env, &stages, None, None)));
+        let mut pipe = Pipe::new(env, &stages, None, None);
+        pipe.joins = JoinNotes {
+            read: self.joins_read.take(),
+            found: std::mem::take(&mut self.joins_found),
+            ..Default::default()
+        };
+        self.large = Some(Box::new(pipe));
         self.counted = false;
         self.read_extra.clear();
     }
@@ -6904,6 +7139,11 @@ impl AggStream {
         // before decides the document a run-time error names (RM-809).
         let _behind = secantus_core::aggregate::behind_stages(&self.stages[..from]);
         let _command = crate::aggregate::InCommand::enter(&self.ns);
+        let mut notes = JoinNotes {
+            modelled: !self.notes_joins,
+            ..Default::default()
+        };
+        let joins = note_joins(&mut notes);
         // The engine markers switch to SBE and back.
         let _engine = secantus_core::sbe::enter(false);
         let _disk_use = secantus_core::memlimit::allow_disk_use(
@@ -6911,7 +7151,7 @@ impl AggStream {
         );
         let _budgets = secantus_core::memlimit::with_budgets(self.budgets);
         let _spill = secantus_core::spill_table::with_tables(storage.spill_tables());
-        crate::aggregate::run_segmented(
+        let made = crate::aggregate::run_segmented(
             docs,
             &stages,
             &self.db,
@@ -6921,7 +7161,13 @@ impl AggStream {
             self.collation.as_ref(),
             &self.command,
             None,
-        )
+        );
+        drop(joins);
+        let mut read = self.joins_read.borrow_mut();
+        for (join, ran) in notes.ran {
+            *read.entry(join).or_default() += ran;
+        }
+        made
     }
 }
 
@@ -7104,6 +7350,8 @@ impl StreamCursor for AggStream {
                     };
                     self.block_tick(rows + 1)?;
                 }
+                self.joins_found.clear();
+                self.joins_read.take();
                 let ran = match (self.ticking(), self.blocking) {
                     (true, Some(at)) => self.drain_blocking(storage, all, at),
                     _ => self
@@ -7148,6 +7396,8 @@ impl StreamCursor for AggStream {
                 .is_some()
                 .then(|| secantus_core::memlimit::limit_made(crate::explain::stream::LARGE));
             let docs = crate::util::decode_docs(chunk)?;
+            self.joins_found.clear();
+            self.joins_read.take();
             let ran = if self.ticking() {
                 self.run_counted(storage, docs)
             } else {
