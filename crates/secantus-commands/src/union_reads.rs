@@ -271,7 +271,7 @@ impl Tally {
         // finds the end before the ones that wait for it do.
         if let (true, Some((last, ahead))) = (input > 0, pipelines.split_last()) {
             let streams = !ended(last) && !last.iter().any(|s| waits(stage_name(s)));
-            asks += usize::from(streams && !ahead.iter().all(|p| ended(p)));
+            asks += usize::from(streams && !ahead.iter().all(&ended));
         }
         if let Some((keys, docs)) = last {
             let asks = i64::try_from(asks).unwrap_or(i64::MAX);
