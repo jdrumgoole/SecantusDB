@@ -30944,10 +30944,26 @@ fn call_arg_types(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Vec<Stri
 
 /// A function the PostgreSQL this server reports (15) does not have,
 /// answered as PostgreSQL answers it: 42883 naming the argument types.
+///
+/// Not one with an argument that reads a column where there is no row: such
+/// an argument has no type here, and the caller, trying the expression as a
+/// constant, is to learn from its evaluation that it is none
+/// (`where n = abs(n)`).
 fn function_absent_in_reference(
     f: &pg_query::protobuf::FuncCall,
     params: &[Bson],
 ) -> Option<Error> {
+    let absent = call_absent_in_reference(f, params)?;
+    // A row's evaluation has put its values where the columns stood.
+    let rowless = f.args.iter().filter_map(|a| a.node.as_ref()).any(|a| {
+        a.nodes()
+            .iter()
+            .any(|(n, ..)| matches!(n, pg_query::NodeRef::ColumnRef(_)))
+    });
+    (!rowless).then_some(absent)
+}
+
+fn call_absent_in_reference(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Option<Error> {
     if let Some(e) = text_function_mismatch(f, &call_arg_types(f, params)) {
         return Some(e);
     }
@@ -36460,9 +36476,19 @@ fn plan_aggregate_direct(
         // A LIMIT or OFFSET on the inner select also goes to the materialised
         // source: `JoinSelect` has neither, so the clause was dropped and
         // `count(*)` over `(... join ... limit 3)` counted every joined row.
-        let limited = inner.limit_count.is_some() || inner.limit_offset.is_some();
-        let joined = if limited {
-            Err(Error::Unsupported("a LIMIT on a joined subquery".into()))
+        // Nor has it a GROUP BY, HAVING or DISTINCT: `count(*)` over
+        // `(select a.id ... join ... group by a.id)` counted the joined rows,
+        // not the groups.
+        let more_than_a_join = inner.limit_count.is_some()
+            || inner.limit_offset.is_some()
+            || !inner.group_clause.is_empty()
+            || inner.having_clause.is_some()
+            || !inner.distinct_clause.is_empty()
+            || inner.with_clause.is_some();
+        let joined = if more_than_a_join {
+            Err(Error::Unsupported(
+                "a clause of its own on a joined subquery".into(),
+            ))
         } else {
             plan_join_select(inner, lookup, params)
         };
