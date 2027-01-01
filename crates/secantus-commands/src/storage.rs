@@ -560,8 +560,9 @@ pub trait Storage: Send + Sync {
         Ok(vec![event])
     }
 
-    /// Poll the oplog from `after_seq` (exclusive) for up to `limit` change
-    /// events matching `scope`, projecting each. Returns the event bytes, the
+    /// Read up to `limit` entries of the oplog from `after_seq` (exclusive),
+    /// fewer where they are large, and project the change events that match
+    /// `scope`. Returns the event bytes, the
     /// new position consumed, and whether an invalidating event was produced.
     /// Default: an empty batch at the same position (no oplog to tail).
     fn change_stream_poll(

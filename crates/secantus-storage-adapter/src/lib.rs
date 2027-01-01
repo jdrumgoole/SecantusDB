@@ -19,6 +19,7 @@
 use secantus_commands::catalog_stats::{Features, INDEX_FEATURES};
 use secantus_commands::storage::Pull;
 use secantus_commands::vars::Vars;
+use secantus_commands::MAX_GETMORE_BATCH_BYTES;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -460,9 +461,10 @@ impl CmdStorage for StorageAdapter {
         // read_oplog's start_seq is inclusive; after_seq is the last consumed.
         let rows = self
             .inner
-            .read_oplog(after_seq + 1, limit)
+            .read_oplog_within(after_seq + 1, limit, MAX_GETMORE_BATCH_BYTES)
             .map_err(map_err)?;
         let mut events: Vec<Vec<u8>> = Vec::new();
+        let (mut counted, mut read) = (0, 0);
         let mut new_position = after_seq;
         let mut invalidated = false;
         let mut fatal: Option<(i32, String)> = None;
@@ -532,7 +534,12 @@ impl CmdStorage for StorageAdapter {
                     }
                 }
             }
-            if fatal.is_some() || invalidated {
+            // An event can be far larger than its entry: a batch of them is
+            // enough, and the next read goes on from here.
+            let bytes: usize = events[counted..].iter().map(Vec::len).sum();
+            counted = events.len();
+            read += bytes;
+            if fatal.is_some() || invalidated || read >= MAX_GETMORE_BATCH_BYTES {
                 break;
             }
         }
