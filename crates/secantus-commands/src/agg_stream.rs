@@ -6095,7 +6095,12 @@ impl AggStream {
                     "pipeline": union.stages[..union.pushed].to_vec(),
                 }
             };
-            let docs = self.read_whole(storage, Bson::Document(head))?;
+            // What it examines is counted where it runs: no cursor stage here
+            // reads the collection.
+            let docs = {
+                let _nested = crate::foreign_reads::nested();
+                self.read_whole(storage, Bson::Document(head))?
+            };
             let mut head = AggStream::new(
                 Feed::Read(crate::util::encode_docs(docs)?),
                 None,

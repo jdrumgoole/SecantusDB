@@ -2201,9 +2201,6 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .get_collection_options(&ctx.db_name, &coll)
         .ok()
         .and_then(|o| o.get_str("viewOn").ok().map(String::from));
-    if view_on.is_none() {
-        crate::operator_counters::count_of_time_series(storage, &ctx.db_name, &coll, &filter);
-    }
     if view_on.is_some() || crate::ts_store::layout_of(storage, &ctx.db_name, &coll).is_some() {
         return view_count(doc, &coll, &filter, skip, limit, collation.as_ref(), ctx);
     }
