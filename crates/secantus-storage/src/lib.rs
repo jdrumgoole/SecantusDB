@@ -6144,36 +6144,6 @@ impl Drop for CollGuard<'_> {
     }
 }
 
-/// The store's lock for changes to its namespaces. Counted as a storage lock
-/// as a collection's is: what holds it must not let its statement's other
-/// locks go, or wait for an execution ticket.
-#[derive(Default)]
-struct DdlLock(Mutex<()>);
-
-/// The held [`DdlLock`], released on drop.
-struct DdlGuard<'a> {
-    _held: std::sync::MutexGuard<'a, ()>,
-}
-
-impl DdlLock {
-    fn lock(&self) -> std::sync::LockResult<DdlGuard<'_>> {
-        let noted = |held| {
-            deadline::storage_lock_taken();
-            DdlGuard { _held: held }
-        };
-        match self.0.lock() {
-            Ok(held) => Ok(noted(held)),
-            Err(e) => Err(std::sync::PoisonError::new(noted(e.into_inner()))),
-        }
-    }
-}
-
-impl Drop for DdlGuard<'_> {
-    fn drop(&mut self) {
-        deadline::storage_lock_released();
-    }
-}
-
 /// The fewest entries at which `coll_lock` prunes.
 const COLL_LOCKS_PRUNE_FLOOR: usize = 1024;
 
@@ -6353,7 +6323,7 @@ pub struct Storage {
     /// yield-and-refresh collscan semantics). A read method that starts
     /// writing must take the appropriate write lock — `collection_uuid`'s
     /// mint path does.
-    lock: DdlLock,
+    lock: Mutex<()>,
     /// Idle WiredTiger sessions kept for the next user transaction.
     ///
     /// The PG server opens a transaction handle for EVERY autocommit
@@ -9930,7 +9900,7 @@ impl Storage {
         let mut storage = Storage {
             conn,
             home: home.to_string(),
-            lock: DdlLock::default(),
+            lock: Mutex::new(()),
             txn_session_pool: Mutex::new(Vec::new()),
             op_pool: Mutex::new(Vec::new()),
             nested_pool: Mutex::new(Vec::new()),
@@ -32440,20 +32410,6 @@ mod tests {
         waiter.join().unwrap();
         assert!(late.join().unwrap(), "a late IX runs after the waiting X");
         assert!(lock.try_lock().is_ok());
-    }
-
-    /// The store's lock counts as a storage lock as long as it is held.
-    #[test]
-    fn the_ddl_lock_is_a_storage_lock() {
-        let lock = DdlLock::default();
-        assert!(!deadline::storage_lock_held());
-        let held = lock.lock().unwrap();
-        assert!(deadline::storage_lock_held());
-        let under = CollLock::default();
-        drop(under.lock().unwrap());
-        assert!(deadline::storage_lock_held());
-        drop(held);
-        assert!(!deadline::storage_lock_held());
     }
     use bson::doc;
 
