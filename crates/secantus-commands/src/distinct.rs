@@ -174,8 +174,10 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut stages: Option<Document> = None;
     // The plan a stream ran, which a trial may have chosen (RM-939).
     let mut summary: Option<String> = None;
-    let mut values: Vec<Bson> = if on_view {
-        crate::views::check_hint(storage, &ctx.db_name, &coll, hint, &filter)?;
+    let mut values: Vec<Bson> = if as_view {
+        if on_view {
+            crate::views::check_hint(storage, &ctx.db_name, &coll, hint, &filter)?;
+        }
         match view_values(ctx, &coll, &key, &filter, hint, collation.as_ref())? {
             Ok(values) => values,
             Err(refused) => return Ok(refused),
@@ -243,6 +245,14 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             &ask,
             crate::explain::order::Uses::Distinct(&key),
         );
+        // The EOF plan of a collection that is not there ends without the
+        // check a read makes (mongod 8.2.11).
+        if !storage
+            .collection_exists(&ctx.db_name, &coll)
+            .unwrap_or(true)
+        {
+            secantus_core::deadline::count_checks(-1);
+        }
         values
     };
     // mongod answers the distinct values in BSON sort order, and "distinct"

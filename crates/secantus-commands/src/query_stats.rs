@@ -320,6 +320,27 @@ impl Snapshot {
         self.has_sort_stage |= more.has_sort_stage;
         self.used_disk |= more.used_disk;
     }
+
+    /// As a command that asked for its own counts is given them.
+    fn to_doc(self) -> Document {
+        let long = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        doc! {
+            "keysExamined": long(self.keys_examined),
+            "docsExamined": long(self.docs_examined),
+            "bytesRead": long(self.bytes_read),
+            "readingTimeMicros": long(self.read_micros),
+            "workingTimeMillis": long(self.working_millis),
+            "hasSortStage": self.has_sort_stage,
+            "usedDisk": self.used_disk,
+            "fromMultiPlanner": self.from_multi_planner,
+            "fromPlanCache": self.from_plan_cache,
+            "cpuNanos": self.cpu_nanos,
+            "delinquentAcquisitions": long(self.delinquent_acquisitions),
+            "totalAcquisitionDelinquencyMillis": long(self.total_delinquency_millis),
+            "maxAcquisitionDelinquencyMillis": long(self.max_delinquency_millis),
+            "numInterruptChecks": long(self.interrupt_checks),
+        }
+    }
 }
 
 /// `AggregatedMetric`: sum, max, min and the sum of squares.
@@ -897,7 +918,7 @@ pub fn after_operation(
     if name == "getMore" {
         if let Some(id) = cursor_of(request) {
             if store.open_count.load(Ordering::Relaxed) > 0 {
-                let more = snapshot(name, reply, ctx, worked);
+                let more = snapshot(name, request, reply, ctx, worked);
                 store.get_more_ends(id, &more);
             }
         }
@@ -921,7 +942,7 @@ pub fn after_operation(
         return;
     };
     let key = key(&request, ctx, &shape, explain);
-    let snapshot = snapshot(name, reply, ctx, worked);
+    let snapshot = snapshot(name, &request, reply, ctx, worked);
     let cursor_id = reply
         .get_document("cursor")
         .ok()
@@ -948,6 +969,58 @@ pub fn after_operation(
         // The cursor closed already.
         on_close.disarm();
         store.closed(cursor_id);
+    }
+}
+
+/// The `metrics` a command that sent `includeQueryStatsMetrics: true` gets
+/// with its answer: what this operation alone counted. They go last in the
+/// `cursor`, or after what a `count` or `distinct` found. An `explain` has
+/// none, and nor has a `count` mongod runs as an aggregation, one of a view
+/// or of a time-series collection (measured 8.2.11, 2027-01-01).
+pub(crate) fn include_metrics(
+    name: &str,
+    request: &Document,
+    reply: &mut Document,
+    ctx: &CommandContext,
+    worked: Duration,
+) {
+    if request.get_bool("includeQueryStatsMetrics") != Ok(true)
+        || reply.ok_number().unwrap_or(0.0) != 1.0
+    {
+        return;
+    }
+    let answer = match name {
+        "find" | "aggregate" | "getMore" => "cursor",
+        "distinct" => "values",
+        "count" => {
+            let coll = request.get_str(name).unwrap_or_default();
+            if matches!(
+                collection_type(request, ctx, &ctx.db_name, coll),
+                "view" | "timeseries"
+            ) {
+                return;
+            }
+            "n"
+        }
+        _ => return,
+    };
+    if !reply.contains_key(answer) {
+        return;
+    }
+    let metrics = snapshot(name, request, reply, ctx, worked).to_doc();
+    if let Ok(cursor) = reply.get_document_mut("cursor") {
+        cursor.insert("metrics", metrics);
+        return;
+    }
+    let mut metrics = Some(metrics);
+    for (key, value) in std::mem::take(reply) {
+        let last = key == answer;
+        reply.insert(key, value);
+        if last {
+            if let Some(metrics) = metrics.take() {
+                reply.insert("metrics", metrics);
+            }
+        }
     }
 }
 
@@ -1016,7 +1089,14 @@ fn changes(request: &Document) -> bool {
 }
 
 /// What the operation counted (`captureMetrics`).
-fn snapshot(name: &str, reply: &Document, ctx: &CommandContext, worked: Duration) -> Snapshot {
+fn snapshot(
+    name: &str,
+    request: &Document,
+    reply: &Document,
+    ctx: &CommandContext,
+    worked: Duration,
+) -> Snapshot {
+    let registered = crate::slowop::registered_counted_cursor(request, reply, ctx);
     let exec = ctx.exec_stats.as_ref();
     let micros = u64::try_from(worked.as_micros()).unwrap_or(u64::MAX);
     let returned = match name {
@@ -1054,7 +1134,9 @@ fn snapshot(name: &str, reply: &Document, ctx: &CommandContext, worked: Duration
         delinquent_acquisitions: delinquent(admission.delinquent_acquisitions()),
         total_delinquency_millis: unsigned(admission.total_acquisition_delinquency_millis()),
         max_delinquency_millis: unsigned(admission.max_acquisition_delinquency_millis()),
-        interrupt_checks: unsigned(secantus_core::deadline::interrupt_checks()),
+        interrupt_checks: unsigned(
+            secantus_core::deadline::interrupt_checks() - i64::from(registered),
+        ),
         has_sort_stage: exec.is_some_and(|e| e.has_sort_stage) || spilled.has_sort_stage,
         used_disk: spilled.used_disk,
         from_multi_planner: planned.from_multi_planner,

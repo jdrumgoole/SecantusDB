@@ -797,6 +797,24 @@ fn of_counted_cursor(_request: &Document, ctx: &CommandContext) -> bool {
     }
 }
 
+/// Whether the command left a cursor open whose checks are counted: to
+/// register one checks once more, after what the command counted was taken.
+pub(crate) fn registered_counted_cursor(
+    request: &Document,
+    reply: &Document,
+    ctx: &CommandContext,
+) -> bool {
+    let open = reply
+        .get_document("cursor")
+        .is_ok_and(|c| c.get_i64("id").unwrap_or(0) != 0);
+    open && match request.keys().next().map(String::as_str) {
+        Some("find") => true,
+        Some("aggregate") => pipeline_counted(),
+        Some("getMore") => of_counted_cursor(request, ctx),
+        _ => false,
+    }
+}
+
 pub fn with_interrupt_checks(
     request: &Document,
     ctx: &CommandContext,
