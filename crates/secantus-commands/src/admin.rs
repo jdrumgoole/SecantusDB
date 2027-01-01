@@ -2671,7 +2671,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         // (mongo-ruby-driver `hidden is false` asserts hidden isn't echoed).
         let mut spec = s.clone();
         if let (Some(layout), Ok(filter)) = (
-            ts_layout.as_ref(),
+            ts_layout.as_ref().filter(|_| ctx.bucket_specs.is_none()),
             s.get_document("partialFilterExpression"),
         ) {
             crate::timeseries::index_bucket_filter(
@@ -2801,6 +2801,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
             (Err(_), Some(layout)) if ctx.bucket_specs.is_none() => {
                 crate::ts_bucket_ns::original_spec(s, collation.as_ref(), layout)
             }
+            (Err(_), Some(_)) if s.contains_key("partialFilterExpression") => Some(Document::new()),
             _ => None,
         };
         if ts_layout.is_some() {
@@ -3889,7 +3890,8 @@ fn plugin_collation_problem(
         None => asked.clone(),
     };
     shown.remove("collation");
-    if let Some(original) = stored.get(TS_ORIGINAL_SPEC).filter(|_| buckets.is_some()) {
+    let original = stored.get_document(TS_ORIGINAL_SPEC).ok();
+    if let Some(original) = original.filter(|o| buckets.is_some() && !o.is_empty()) {
         shown.insert("originalSpec", original.clone());
     }
     if !shown.contains_key("v") {

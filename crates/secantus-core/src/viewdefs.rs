@@ -273,7 +273,8 @@ pub fn changed_timeseries(current: &Document, change: &Document) -> Document {
 
 /// The option under which the registry keeps, beside a time-series
 /// collection's index, the spec it was asked for with: what mongod keeps as
-/// `originalSpec` in the index on the buckets.
+/// `originalSpec` in the index on the buckets. Empty for an index given on the
+/// buckets with a partial filter: the filter is theirs, not the collection's.
 pub const TS_ORIGINAL_SPEC: &str = "timeseriesOriginalSpec";
 
 /// The spec of an index of a time-series collection with the `timeseries`
@@ -343,6 +344,9 @@ pub fn collection_index_spec(bucket_spec: &Document, ts: &Document) -> Option<Do
         } else {
             out.insert(k.clone(), v.clone());
         }
+    }
+    if bucket_spec.contains_key("partialFilterExpression") {
+        out.insert(TS_ORIGINAL_SPEC, Document::new());
     }
     Some(out)
 }

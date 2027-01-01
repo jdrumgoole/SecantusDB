@@ -2744,7 +2744,12 @@ impl Guard {
         let lm = lm?;
         let mut rounds =
             statement_rounds(doc, db, facts).unwrap_or_else(|| vec![statement_chain(doc, db)]);
-        if facts.raw_data() {
+        // mongod's `insert` and `findAndModify` look it up under none.
+        let looks_up = !matches!(
+            doc.keys().next().map(String::as_str),
+            Some("insert" | "findAndModify" | "findandmodify")
+        );
+        if facts.raw_data() && looks_up {
             rounds.insert(0, vec![(Resource::Global, Mode::Is)]);
         }
         let chain = rounds.pop().unwrap_or_default();

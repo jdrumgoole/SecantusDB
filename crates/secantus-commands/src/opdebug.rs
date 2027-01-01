@@ -425,7 +425,7 @@ pub(crate) fn planned_request(request: &Document) -> std::borrow::Cow<'_, Docume
         "find": coll,
         "filter": request.get("query").cloned().unwrap_or_else(|| Bson::Document(Document::new())),
     };
-    for key in ["sort", "hint", "collation"] {
+    for key in ["sort", "hint", "collation", "rawData"] {
         if let Some(v) = request.get(key) {
             find.insert(key, v.clone());
         }

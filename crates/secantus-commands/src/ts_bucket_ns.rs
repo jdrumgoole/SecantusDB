@@ -177,8 +177,14 @@ pub(crate) fn listed_on_buckets(ix: Document, layout: &Layout) -> Document {
     if let Some(name) = ix.get("name") {
         out.insert("name", name.clone());
     }
+    let original = ix.get_document(crate::admin::TS_ORIGINAL_SPEC).ok();
+    let given_on_buckets = original.is_some_and(Document::is_empty);
     for (k, v) in &ix {
         if let ("partialFilterExpression", Bson::Document(filter)) = (k.as_str(), v) {
+            if given_on_buckets {
+                out.insert(k.clone(), filter.clone());
+                continue;
+            }
             // `createIndexes` refuses a filter that has none.
             if let Ok(over_buckets) = crate::timeseries::index_bucket_filter(
                 filter,
@@ -196,7 +202,7 @@ pub(crate) fn listed_on_buckets(ix: Document, layout: &Layout) -> Document {
             out.insert(k.clone(), v.clone());
         }
     }
-    if let Ok(original) = ix.get_document(crate::admin::TS_ORIGINAL_SPEC) {
+    if let Some(original) = original.filter(|o| !o.is_empty()) {
         out.insert("originalSpec", original.clone());
     }
     out

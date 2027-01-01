@@ -1140,7 +1140,13 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     // concern as a write that logged its own entry does (RM-355).
     let counted_write = counted_write || lock_manager::committing();
     let logged = logged || lock_manager::committing();
-    let wait_shape = lastop::wait_shape(client_wc, default_wc.as_ref());
+    // mongod waits for no write concern in `local`, and takes no lock to
+    // (measured 8.2.11, 2027-01-01).
+    let replicated = ctx.db_name != "local";
+    let wait_shape = match replicated {
+        true => lastop::wait_shape(client_wc, default_wc.as_ref()),
+        false => lastop::WaitShape::None,
+    };
     if counted_write && wait_shape == lastop::WaitShape::Unmatched {
         secantus_core::deadline::unmatched();
     }
@@ -1162,13 +1168,15 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     ) {
         if let Some(storage) = &ctx.storage {
             let waited = std::time::Instant::now();
-            let wait_locks = lock_manager::journal_wait(ctx.locks.as_ref());
+            let wait_locks = replicated
+                .then(|| lock_manager::journal_wait(ctx.locks.as_ref()))
+                .flatten();
             let mut flushed = None;
             // The wait is for the connection's last op (mongod's
             // `ReplClientInfo::getLastOp`), not the newest entry.
             let last_op = ctx.last_op_seq;
             let mut flush = || flushed = Some(storage.flush_journal_for(last_op));
-            if counted_write {
+            if counted_write && replicated {
                 lastop::write_concern_checks(wait_shape, logged, &mut flush);
             }
             // Flushed whatever the checks found: an acknowledged `j` write

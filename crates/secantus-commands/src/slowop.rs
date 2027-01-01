@@ -432,7 +432,9 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
     if let Some(buckets) = &buckets {
         out.insert("ns", format!("{db}.{buckets}"));
     }
-    let coll = buckets.as_deref().or(coll);
+    // The statements of an `update` and a `delete` name the collection, and
+    // the command itself `<db>.$cmd`.
+    let coll = (buckets.as_deref().or(coll)).filter(|_| !matches!(name, "update" | "delete"));
     out.insert("collectionType", line_kind(name, ok, ctx, db, coll));
     // A query that parsed has its shape, whether or not it then ran (RM-358).
     if let Some(shape) = crate::raw_data::shape_hash(ctx, request) {

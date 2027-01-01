@@ -80,6 +80,18 @@ pub(crate) struct DistinctGroupKey {
 }
 
 impl Shape {
+    /// The query the plan cache keys. A `distinct` of every document is keyed
+    /// as a `find` of them is, unless a DISTINCT_SCAN reads it: its key is no
+    /// part of the shape (measured 8.2.11: `distinct("z")` over no index on
+    /// `z` prints the empty find's hashes, `distinct("z", {y: 1})` its own).
+    pub(crate) fn keyed(&self, distinct_scan: bool) -> Shape {
+        let mut keyed = self.clone();
+        if matches!(self.kind, Kind::Distinct(_)) && self.filter.is_empty() && !distinct_scan {
+            keyed.kind = Kind::Find;
+        }
+        keyed
+    }
+
     /// The skip a read of the query takes, which does not know a limit of 0:
     /// past every document when the limit is spent.
     pub(crate) fn read_skip(&self) -> i64 {

@@ -1069,6 +1069,17 @@ fn catalog(
     coll: &str,
     docs: Option<&[Document]>,
 ) -> Result<Vec<Arc<IndexInfo>>, crate::storage::StorageError> {
+    catalog_of(storage, db, coll, docs, false)
+}
+
+/// [`catalog`], with the hidden indexes too where `hidden` asks for them.
+fn catalog_of(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    docs: Option<&[Document]>,
+    hidden: bool,
+) -> Result<Vec<Arc<IndexInfo>>, crate::storage::StorageError> {
     let mut catalog = Vec::new();
     // Without the documents, the store's one read of specs and paths.
     let listed: Vec<(Document, Option<Vec<Vec<String>>>)> = match docs {
@@ -1090,7 +1101,7 @@ fn catalog(
             continue;
         };
         // A hidden index is not there as far as the planner is concerned.
-        if spec.get_bool("hidden").unwrap_or(false) {
+        if !hidden && spec.get_bool("hidden").unwrap_or(false) {
             continue;
         }
         let name = spec.get_str("name").unwrap_or("").to_string();
@@ -1622,7 +1633,8 @@ fn cache_key_of(
     collation: Option<&Collation>,
     pipeline: &[Document],
 ) -> Option<cache_key::CacheKey> {
-    let full = catalog(storage, db, &s.coll, None).ok()?;
+    // A hidden index still tells queries apart (measured 8.2.11, 2027-01-01).
+    let full = catalog_of(storage, db, &s.coll, None, true).ok()?;
     let implies =
         plan::answered_once(|partial: &Document| storage.query_implies_partial(&s.filter, partial));
     let sbe = front_runs_in_sbe(storage, db, s, collation, pipeline);
@@ -3527,7 +3539,20 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
         crate::notablescan::refuse_planned(ctx.storage()?, &db, &read, why)?;
     }
     let tried = tried_plans(s, &plan, &ranked);
-    let cache = cache_view(storage, &db, s, &canonical, collation.as_ref(), &r.pipeline);
+    let distinct_scan = match &plan {
+        Node::DistinctScan(..) => true,
+        Node::Projection { input, .. } => matches!(**input, Node::DistinctScan(..)),
+        _ => false,
+    };
+    let keyed = s.keyed(distinct_scan);
+    let cache = cache_view(
+        storage,
+        &db,
+        &keyed,
+        &canonical,
+        collation.as_ref(),
+        &r.pipeline,
+    );
     let mut planner = query_planner(
         &ns,
         s,
@@ -6801,7 +6826,10 @@ fn aggregate(
     );
     let db = ctx.db_name.clone();
     if inline {
-        echo = inner.clone();
+        echo = match &ctx.raw_data {
+            Some(coll) => crate::raw_data::as_sent(inner.clone(), coll),
+            None => inner.clone(),
+        };
         echo.insert("$db", db.clone());
     }
     // A change stream reads the oplog, through the stages it expands into.

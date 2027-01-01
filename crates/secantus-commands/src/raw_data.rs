@@ -124,12 +124,13 @@ pub(crate) fn shape_hash(ctx: &CommandContext, request: &Document) -> Option<Str
 
 /// The buckets collection the line and profile entry of a raw command name:
 /// every command's but an `aggregate`'s, a `distinct`'s and a
-/// `listIndexes`'s, which name the collection.
+/// `listIndexes`'s, which name the collection, and an `update`'s and a
+/// `delete`'s, whose statements alone name one.
 pub(crate) fn line_collection(ctx: &CommandContext, name: &str) -> Option<String> {
     let coll = ctx.raw_data.as_ref()?;
     matches!(
         name,
-        "find" | "count" | "insert" | "update" | "delete" | "findAndModify" | "findandmodify"
+        "find" | "count" | "insert" | "findAndModify" | "findandmodify"
     )
     .then(|| format!("{BUCKETS_PREFIX}{coll}"))
 }
