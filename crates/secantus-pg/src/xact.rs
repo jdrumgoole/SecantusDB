@@ -643,6 +643,7 @@ impl PgHandler {
 
     /// `start_xact_command`.
     pub(crate) fn xact_start(&self) {
+        self.enable_statement_timeout();
         self.stat_xact_start();
         self.xact(|x, env| x.start(env));
     }

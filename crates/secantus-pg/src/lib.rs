@@ -653,6 +653,8 @@ struct BackendActivity {
     /// `active`, `idle`, `idle in transaction`, `idle in transaction (aborted)`.
     state: &'static str,
     query: String,
+    /// In `pg_sleep`, which waits on the `PgSleep` event.
+    sleeping: bool,
 }
 
 impl BackendEntry {
@@ -678,8 +680,14 @@ impl BackendEntry {
                 state_change: None,
                 state: "idle",
                 query: String::new(),
+                sleeping: false,
             }),
         }
+    }
+
+    /// `disable_statement_timeout`: the statement is done.
+    fn disable_statement_timeout(&self) {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn cancelled(&self) -> bool {
@@ -12544,7 +12552,13 @@ impl PgHandler {
                         Nulls::Last => Ordering::Less,
                     },
                     (Some(x), Some(y)) => {
-                        let c = compare_values(x, y);
+                        let c = match (agg.group_by[key.group_index].pg_type.as_str(), x, y) {
+                            ("jsonb", Bson::String(a), Bson::String(b)) => {
+                                secantus_pgplan::json::jsonb_compare(a, b)
+                                    .unwrap_or_else(|| compare_values(x, y))
+                            }
+                            _ => compare_values(x, y),
+                        };
                         if key.ascending {
                             c
                         } else {
@@ -25254,27 +25268,51 @@ impl PgHandler {
             .map(|p| p.oid)
     }
 
+    /// Keep `doc` as `collection`'s one row of `id`, or drop the row (`None`).
+    /// The row is replaced where it stands: taken out and put back, two
+    /// sessions recording one table's size (`CREATE INDEX IF NOT EXISTS`
+    /// twice at once) both found it gone, and the second failed.
     fn put_comment_doc(
         &self,
         collection: &'static str,
         id: &str,
         doc: Option<Document>,
     ) -> PgWireResult<()> {
+        const WHAT: &str = "could not record the comment";
         self.ensure_collection(collection)?;
-        self.storage
-            .delete_matching(
-                self.db(),
-                collection,
-                &bson::doc! {"_id": id},
-                0,
-                &secantus_core::vars::Vars::new(),
-                None,
-            )
-            .map_err(|e| Self::storage_err("could not record the comment", e))?;
         if let Some(d) = doc {
             let bytes =
                 encode_doc(&d).map_err(|e| Self::storage_err("could not encode the comment", e))?;
-            self.insert_checked(collection, vec![bytes], "could not record the comment")?;
+            let key = Bson::String(id.to_string());
+            let replace = || {
+                self.storage
+                    .replace_by_id(self.db(), collection, &key, &bytes)
+                    .map_err(|e| Self::storage_err(WHAT, e))
+            };
+            if !replace()? {
+                let (_, errors) = self
+                    .storage
+                    .insert(self.db(), collection, vec![bytes.clone()], true)
+                    .map_err(|e| Self::storage_err(WHAT, e))?;
+                // Another session recorded it in between: this one's is later.
+                if let Some(first) = errors.first() {
+                    if first.get_i32("code") != Ok(11000) || !replace()? {
+                        let text = first.get_str("errmsg").unwrap_or("a document was rejected");
+                        return Err(Self::storage_err(WHAT, text));
+                    }
+                }
+            }
+        } else {
+            self.storage
+                .delete_matching(
+                    self.db(),
+                    collection,
+                    &bson::doc! {"_id": id},
+                    0,
+                    &secantus_core::vars::Vars::new(),
+                    None,
+                )
+                .map_err(|e| Self::storage_err(WHAT, e))?;
         }
         // `pg_class` shows what is recorded of a table's size (RP-196): a
         // listing cached before is stale now.
@@ -26355,7 +26393,9 @@ impl PgHandler {
     fn role_by_name_or_oid(&self, v: &Bson) -> PgWireResult<String> {
         let session = self.session_user_name();
         let by_oid = |oid: i64| -> Option<String> {
-            if oid == 10 {
+            // A session of a user no role is (`trust_unknown_users`) is the
+            // bootstrap superuser's.
+            if oid == RoleInfo::BOOTSTRAP_OID && !matches!(self.role(&session), Ok(Some(_))) {
                 return Some(session.clone());
             }
             self.roles()
@@ -33724,9 +33764,18 @@ impl PgHandler {
                             d.insert(field("wait_event_type"), "Lock");
                             d.insert(field("wait_event"), kind.wait_event());
                         }
+                        // Idle, it waits for its client; in `pg_sleep`, for
+                        // the time to pass.
                         None => {
-                            d.insert(field("wait_event_type"), Bson::Null);
-                            d.insert(field("wait_event"), Bson::Null);
+                            let (kind, event) = if a.state.starts_with("idle") {
+                                (Bson::from("Client"), Bson::from("ClientRead"))
+                            } else if a.sleeping {
+                                (Bson::from("Timeout"), Bson::from("PgSleep"))
+                            } else {
+                                (Bson::Null, Bson::Null)
+                            };
+                            d.insert(field("wait_event_type"), kind);
+                            d.insert(field("wait_event"), event);
                         }
                     }
                     d.insert(field("state"), a.state);
@@ -38565,8 +38614,9 @@ fn error_key_columns(keys: &[String], def: &TableDef) -> Vec<String> {
 
 /// Opens a message cycle, if this is its first message: the first message
 /// after a `ReadyForQuery`. A cancel pending from before it targeted nothing
-/// and is dropped, the cycle count moves (the per-cycle catalog cache), and the
-/// backend's idle timer stops -- PostgreSQL's `disable_timeout` of
+/// and is dropped, the last statement's `statement_timeout` is over, the cycle
+/// count moves (the per-cycle catalog cache), and the backend's idle timer
+/// stops -- PostgreSQL's `disable_timeout` of
 /// IDLE_STATS_UPDATE_TIMEOUT as it reads the next command -- so counts it held
 /// for that timer wait until it is idle again (RP-1116). The session's
 /// `MessageStartHook` calls it at the message's first byte, and
@@ -38584,6 +38634,8 @@ fn open_message_cycle(
         return;
     }
     let dropped = backend.cancel.swap(false, Relaxed);
+    // What `statement_timeout` was left of the last cycle's statement.
+    backend.disable_statement_timeout();
     secantus_pgplan::cancel::trace(format_args!(
         "pid {pid} cycle start{}",
         if dropped {
@@ -38699,6 +38751,11 @@ impl PgHandler {
                 }
             });
             let ran = self.run(sql, &[], 0).await;
+            // Each statement of the batch has the whole of `statement_timeout`.
+            // The last one's rows, or a COPY's, are still to come.
+            if i + 1 < stmts.len() {
+                self.backend.disable_statement_timeout();
+            }
             self.sole_implicit
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             match ran {
@@ -40102,6 +40159,29 @@ impl PgHandler {
                 }
                 return Ok(Some(action.clone()));
             }
+            // `ATExecSetIdentity` and `ATExecDropIdentity`.
+            A::SetIdentity { column, .. } | A::DropIdentity { column, .. } => {
+                let Some(c) = def.column(column) else {
+                    return Err(missing_column(column));
+                };
+                if c.identity.is_none() {
+                    let what = format!(
+                        "column \"{column}\" of relation \"{table}\" is not an identity column"
+                    );
+                    if matches!(
+                        action,
+                        A::DropIdentity {
+                            missing_ok: true,
+                            ..
+                        }
+                    ) {
+                        self.notice("00000", format!("{what}, skipping"), None);
+                        return Ok(None);
+                    }
+                    return Err(Self::user_error("55000", what));
+                }
+                return Ok(Some(action.clone()));
+            }
             A::ClusterOn(Some(index)) => {
                 self.cluster_keys(table, index)?;
                 return Ok(Some(action.clone()));
@@ -40552,7 +40632,15 @@ impl PgHandler {
             | A::OfType(_)
             | A::RelOptions(_)
             | A::ColumnStorage { .. }
+            | A::SetIdentity { .. }
             | A::ColumnStatistics { .. } => Ok(()),
+            // The sequence goes with the identity it was made for.
+            A::DropIdentity { column, .. } => {
+                if let Some(seq) = before.column(column).and_then(|c| c.sequence.clone()) {
+                    self.drop_sequence_storage(&seq, "could not drop the sequence")?;
+                }
+                Ok(())
+            }
             // The identity's sequence, owned by the column, typed by it.
             A::AddIdentity {
                 column, options, ..
@@ -43393,6 +43481,13 @@ impl PgHandler {
                 column: arg(1),
             });
         }
+        if name == "pg_notify" {
+            let arg = |i: usize| args.get(i).cloned().unwrap_or(Bson::Null);
+            return self.resolve_const_col(&secantus_pgplan::ConstCol::PgNotify {
+                channel: arg(0),
+                payload: arg(1),
+            });
+        }
         if name == "set_config" {
             let Some(Bson::String(setting)) = args.first() else {
                 return Ok(Bson::Null);
@@ -44378,14 +44473,15 @@ impl PgHandler {
             return Err(Self::admin_shutdown());
         }
         self.recursive_select_refusal(query)?;
-        // `statement_timeout` starts now, for this statement.
-        let timeout = self.ms_setting("statement_timeout");
-        *self
-            .backend
-            .deadline
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = (timeout > 0)
-            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64));
+        // `statement_timeout` starts now, if no earlier message of this
+        // statement's began it, and not for a statement another one runs.
+        if self
+            .statement_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            self.enable_statement_timeout();
+        }
         // A COPY OUT cancelled mid-stream failed after its statement had
         // answered; the block is poisoned from here, as it is on PostgreSQL.
         if self
@@ -44634,6 +44730,12 @@ impl PgHandler {
 
     /// The cycle's `ReadyForQuery` is going out: the backend is idle again.
     fn end_message_cycle(&self) {
+        // A COPY FROM STDIN's transaction goes on past its Query, until its
+        // data ends (`copy_end_transaction`), and its message cycle with it:
+        // a cancel that comes while it waits for data is the COPY's.
+        if self.copy_in_open() {
+            return;
+        }
         self.cycle_open
             .store(false, std::sync::atomic::Ordering::Relaxed);
         secantus_pgplan::cancel::trace(format_args!(
@@ -44649,11 +44751,6 @@ impl PgHandler {
         let in_block = self
             .in_transaction
             .load(std::sync::atomic::Ordering::Relaxed);
-        // A COPY FROM STDIN's transaction goes on past its Query, until its
-        // data ends (`copy_end_transaction`).
-        if self.copy_in_open() {
-            return;
-        }
         let implicit = self
             .stat_implicit
             .lock()
@@ -44727,6 +44824,24 @@ impl PgHandler {
         Ok(())
     }
 
+    /// `enable_statement_timeout`: `statement_timeout` starts now, unless it
+    /// is counting already. `start_xact_command` calls it, for the first of
+    /// a statement's messages (a Parse, a Bind, an Execute) as for a Query.
+    pub(crate) fn enable_statement_timeout(&self) {
+        let timeout = self.ms_setting("statement_timeout");
+        let mut deadline = self
+            .backend
+            .deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if timeout <= 0 {
+            *deadline = None;
+        } else if deadline.is_none() {
+            *deadline =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64));
+        }
+    }
+
     /// A millisecond setting (`statement_timeout`, `lock_timeout`) as a
     /// number; 0 -- off -- when unset.
     fn ms_setting(&self, name: &str) -> i64 {
@@ -44749,15 +44864,24 @@ impl PgHandler {
         }
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.min(3600.0));
-        loop {
+        let sleeping = |now: bool| {
+            let mut a = self.backend.activity.lock();
+            a.as_mut().unwrap_or_else(|e| e.get_mut()).sleeping = now;
+        };
+        sleeping(true);
+        let slept = loop {
             self.send_live_notices();
-            self.check_cancel()?;
+            if let Err(e) = self.check_cancel() {
+                break Err(e);
+            }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return Ok(());
+                break Ok(());
             }
             blocking_wait(|| std::thread::sleep(left.min(std::time::Duration::from_millis(5))));
-        }
+        };
+        sleeping(false);
+        slept
     }
 
     /// The poll a lock wait runs: a cancel or `statement_timeout` ends it, and
@@ -51200,11 +51324,14 @@ impl PgHandler {
                 .collect()),
             Statement::ValuesConstant(vc) => Ok(self.values_fields(vc)),
             Statement::SetOp(inner) => self.set_op_fields(&inner.left),
-            _ => Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".into(),
-                "0A000".into(),
-                "this query is not supported on one side of a set operation".into(),
-            )))),
+            // An aggregate's side is described as it is on its own.
+            other => match self.describe_planned(other.clone())? {
+                Some(fields) => Ok(fields),
+                None => Err(Self::user_error(
+                    "0A000",
+                    "this query is not supported on one side of a set operation".into(),
+                )),
+            },
         }
     }
 
@@ -54299,7 +54426,11 @@ impl PgHandler {
                 Ok(vec![Response::Execution(Tag::new("ALTER DATABASE"))])
             }
 
-            Statement::DropDatabase { name, if_exists } => {
+            Statement::DropDatabase {
+                name,
+                if_exists,
+                force,
+            } => {
                 self.refuse_in_transaction_block("DROP DATABASE")?;
                 let Some(info) = self.databases.lookup(&self.storage, &name)? else {
                     if if_exists {
@@ -54316,6 +54447,16 @@ impl PgHandler {
                         format!("database \"{name}\" does not exist"),
                     ))));
                 };
+                let me = self.current_role_name();
+                if !self.is_superuser(&me)
+                    && info.owner != me
+                    && !self.role_is_member(&me, &info.owner)
+                {
+                    return Err(Self::user_error(
+                        "42501", // insufficient_privilege
+                        format!("must be owner of database {name}"),
+                    ));
+                }
                 if info.is_template {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -54347,6 +54488,9 @@ impl PgHandler {
                         format!("There are {subscriptions} subscriptions.")
                     });
                     return Err(PgWireError::UserError(Box::new(e)));
+                }
+                if force {
+                    self.terminate_other_sessions(&info.name)?;
                 }
                 // `CountOtherDBBackends`: a database another session is on
                 // is not dropped out from under it (RP-344).
@@ -61979,6 +62123,13 @@ impl PgHandler {
                 let me = self.session_user_name();
                 let mut to_drop = Vec::new();
                 for name in &names {
+                    if *name == me {
+                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                            "ERROR".into(),
+                            "55006".into(), // object_in_use
+                            "current user cannot be dropped".to_string(),
+                        ))));
+                    }
                     if name == "postgres" || is_predefined_role(name) {
                         return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                             "ERROR".into(),
@@ -61986,13 +62137,6 @@ impl PgHandler {
                             format!(
                                 "cannot drop role {name} because it is required by the database system"
                             ),
-                        ))));
-                    }
-                    if *name == me {
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".into(),
-                            "55006".into(), // object_in_use
-                            "current user cannot be dropped".to_string(),
                         ))));
                     }
                     if self.role(name)?.is_some() {
@@ -71111,9 +71255,19 @@ fn decode_parameter(
                         "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
                     ))));
                 }
-                Ok(Bson::String(
-                    encoding::decode(cenc, bytes).map_err(|b| encoding::undecodable(cenc, b))?,
-                ))
+                let text =
+                    encoding::decode(cenc, bytes).map_err(|b| encoding::undecodable(cenc, b))?;
+                // `namerecv` does not cut a name too long, as `namein` does.
+                if ty == Some(&Type::NAME) && text.len() > 63 {
+                    let mut info = ErrorInfo::new(
+                        "ERROR".to_owned(),
+                        "42622".to_owned(),
+                        "identifier too long".to_owned(),
+                    );
+                    info.detail = Some("Identifier must be less than 64 characters.".to_owned());
+                    return Err(PgWireError::UserError(Box::new(info)));
+                }
+                Ok(Bson::String(text))
             }
             // `bytea` is raw bytes on the wire -- stored verbatim as Binary.
             Some(17) => Ok(secantus_pgplan::bytea::to_binary(bytes.to_vec())),
@@ -71352,6 +71506,8 @@ fn decode_parameter(
         encoding::decode(cenc, bytes).map_err(|b| encoding::undecodable(cenc, b))?,
     );
     match ty.map(|t| t.oid()) {
+        // An untyped parameter beside a `name` column is one too.
+        Some(19) => Ok(Bson::String(secantus_pgplan::name_in(text.into_owned()))),
         Some(oid @ (21 | 23)) => match text.parse::<i32>() {
             Ok(v) if oid == 23 || i16::try_from(v).is_ok() => Ok(Bson::Int32(v)),
             // Blanks around it, or the type's own refusal.
@@ -71394,7 +71550,7 @@ fn decode_parameter(
         Some(16) => {
             secantus_pgplan::cast_text_to(&text, "bool", tz).map_err(|e| PgHandler::err(&e))
         }
-        Some(25) | Some(1043) | Some(19) | Some(1042) => Ok(Bson::String(text.into_owned())),
+        Some(25) | Some(1043) | Some(1042) => Ok(Bson::String(text.into_owned())),
         Some(17) => secantus_pgplan::bytea::parse_text(&text)
             .map(secantus_pgplan::bytea::to_binary)
             .map_err(|e| PgHandler::err(&e)),
@@ -71648,8 +71804,14 @@ impl PgHandler {
             return Ok(None);
         }
         let text = encoding::decode(cenc, text).map_err(|b| encoding::undecodable(cenc, b))?;
-        // A `bit` parameter has no length, which the name alone reads as 1.
-        let target = if name == "bit" { "varbit" } else { name };
+        // A `bit` parameter has no length, which the name alone reads as 1;
+        // nor has a `bpchar[]` one, whose elements keep their blanks
+        // (`bpcharin` at typmod -1).
+        let target = match name {
+            "bit" => "varbit",
+            "bpchar[]" => "text[]",
+            name => name,
+        };
         match secantus_pgplan::cast_text_to(&text, target, tz) {
             Ok(v) => Ok(Some(v)),
             Err(e) => match Self::err(&e) {
@@ -72806,6 +72968,8 @@ impl ExtendedQueryHandler for PgHandler {
         if out.is_err() {
             self.note_failure();
         }
+        // Each statement of a pipeline has the whole of it.
+        self.backend.disable_statement_timeout();
         out
     }
 
@@ -74010,6 +74174,8 @@ impl PgHandler {
     fn copy_flush(&self, state: &mut CopyInState, last: bool) -> PgWireResult<()> {
         let rows = std::mem::take(&mut state.pending);
         state.pending_bytes = 0;
+        // `CopyFrom` can be cancelled at each row.
+        self.check_cancel()?;
         if rows.is_empty() && !last {
             return Ok(());
         }

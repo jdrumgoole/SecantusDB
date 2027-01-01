@@ -488,6 +488,9 @@ pub(crate) fn split(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Result<Option<pg_query::protobuf::SelectStmt>> {
     check_misplaced_outer_aggregates(s, lookup)?;
+    // A key's table has its other columns grouped too: they are slots.
+    let fixed = crate::functional_grouping::rewrite(s, lookup)?;
+    let s = fixed.as_ref().unwrap_or(s);
     let Some(out) = split_inner_with(s, false, lookup) else {
         return Ok(None);
     };
@@ -701,6 +704,8 @@ pub(crate) fn split_expressions(
     s: &pg_query::protobuf::SelectStmt,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
 ) -> Result<Option<pg_query::protobuf::SelectStmt>> {
+    let fixed = crate::functional_grouping::rewrite(s, lookup)?;
+    let s = fixed.as_ref().unwrap_or(s);
     let Some((stmt, ungrouped)) = split_inner_with(s, true, lookup) else {
         return Ok(None);
     };

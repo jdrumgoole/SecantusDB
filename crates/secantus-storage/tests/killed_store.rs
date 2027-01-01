@@ -521,3 +521,55 @@ fn a_store_whose_log_ends_within_a_table_made_or_dropped_opens() {
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
+
+/// A database may have a `.` in its name (`create database "a.b"` on the
+/// PostgreSQL server), and then shares a namespace with a collection of
+/// another: each is still there after a kill, with what it holds.
+#[test]
+fn a_killed_store_with_a_dot_in_a_database_name_opens() {
+    const TEST: &str = "a_killed_store_with_a_dot_in_a_database_name_opens";
+    // Its tables logged, as the PostgreSQL server has them.
+    let mode = MODES[0];
+    let two = [("a.b", "t", 3), ("a", "b.t", 5)];
+    if let Ok(home) = std::env::var(CHILD) {
+        let st = open(Path::new(&home), mode).unwrap();
+        for (db, coll, rows) in two {
+            st.create_index(db, coll, "k_1", &doc! {"k": 1}, &doc! {"sqlOid": 7})
+                .unwrap();
+            for id in 0..rows {
+                st.insert_one(db, coll, &bson::to_vec(&body(id, id)).unwrap())
+                    .unwrap();
+            }
+        }
+        st.flush_journal().unwrap();
+        println!("ready");
+        std::io::stdout().flush().unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Kill(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+            .env(CHILD, home.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut out = child.0.stdout.take().unwrap();
+    let mut said = Vec::new();
+    while !String::from_utf8_lossy(&said).contains("ready") {
+        let mut byte = [0; 1];
+        assert_eq!(out.read(&mut byte).unwrap(), 1, "no store");
+        said.push(byte[0]);
+    }
+    drop(child);
+    let st = reopen(home.path(), mode, TEST);
+    for (db, coll, rows) in two {
+        let all = st.find_matching(db, coll, &Document::new()).unwrap();
+        assert_eq!(all.len(), rows as usize, "{db} {coll}");
+        let by_index = st.find_matching(db, coll, &doc! {"k": 2}).unwrap();
+        assert_eq!(by_index.len(), 1, "{db} {coll}");
+    }
+}
