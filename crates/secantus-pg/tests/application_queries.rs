@@ -336,6 +336,35 @@ fn pg_notify_sends_one_a_row() {
     });
 }
 
+/// A NOTIFY is its database's own: a listener on the same channel in another
+/// one is not told (pgqueuer's tests share a channel name across theirs).
+#[test]
+fn a_notification_stays_in_its_database() {
+    with_server(async |dsn| {
+        let here = connect(&dsn).await;
+        here.batch_execute("create database other_db")
+            .await
+            .unwrap();
+        let other = dsn.replace("dbname=postgres", "dbname=other_db");
+        assert_ne!(other, dsn);
+        let (listener, mut connection) = tokio_postgres::connect(&other, NoTls).await.unwrap();
+        let (tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(Ok(m)) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+                if let tokio_postgres::AsyncMessage::Notification(n) = m {
+                    tx.send(n.payload().to_string()).unwrap();
+                }
+            }
+        });
+        listener.batch_execute("listen c").await.unwrap();
+        here.batch_execute("notify c, 'elsewhere'").await.unwrap();
+        let there = connect(&other).await;
+        there.batch_execute("notify c, 'here'").await.unwrap();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), notices.recv()).await;
+        assert_eq!(n.unwrap().unwrap(), "here");
+    });
+}
+
 /// `string_agg` takes what has an implicit cast to text, computed or not.
 #[test]
 fn string_agg_over_a_computed_name_or_varchar() {

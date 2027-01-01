@@ -49126,8 +49126,8 @@ impl PgHandler {
     }
 
     /// The transaction ended: apply its LISTEN / UNLISTENs and deliver its
-    /// NOTIFYs to every listening backend's inbox (this one's included) on
-    /// commit; drop both on rollback.
+    /// NOTIFYs to every listening backend's inbox of its database (this one's
+    /// included) on commit; drop both on rollback.
     fn settle_notifies(&self, commit: bool) {
         let listens = std::mem::take(
             &mut *self
@@ -49168,8 +49168,17 @@ impl PgHandler {
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         let registry = backend_registry().lock().unwrap_or_else(|e| e.into_inner());
         for entry in registry.values() {
-            // `SignalBackends`: every listening backend is told, whatever
-            // it listens for, and reads the queue for what is its own.
+            // `SignalBackends`: every listening backend of this database is
+            // told, whatever it listens for, and reads the queue for what is
+            // its own. `asyncQueueProcessPageEntries` ignores messages "for
+            // other databases".
+            let here = {
+                let activity = entry.activity.lock().unwrap_or_else(|e| e.into_inner());
+                activity.datname == self.db()
+            };
+            if !here {
+                continue;
+            }
             let signalled = {
                 let listening = entry.listening.lock().unwrap_or_else(|e| e.into_inner());
                 let mut inbox = entry.inbox.lock().unwrap_or_else(|e| e.into_inner());
