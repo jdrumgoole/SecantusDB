@@ -7385,6 +7385,7 @@ mod parity_tests {
                 available: 97,
                 total_created: 7,
                 rejected: 2,
+                ..Default::default()
             });
         let reply2 = server_status(&doc! {"serverStatus": 1}, &mut c2).unwrap();
         let conns2 = reply2.get_document("connections").unwrap();
