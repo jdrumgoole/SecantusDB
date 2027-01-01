@@ -173,6 +173,104 @@ impl PgHandler {
         Ok(catalog)
     }
 
+    /// Could analysing `query` read a row of the catalogs that is the
+    /// user's? Only by a name in it: a relation, a type or a function is
+    /// found by its own, and its columns, arguments and array type through
+    /// it. So not when no word of `query`, in an identifier or a string, is
+    /// in any such name -- except what analysis finds by the types of its
+    /// arguments (an operator, a cast, an operator class), or under a name
+    /// derived from another (a multirange), of which there must be none.
+    fn may_name_user_object(&self, query: &str) -> bool {
+        // An identifier written in escapes, or cut short.
+        const LONG: usize = 60;
+        let words = |text: &str| -> Vec<String> {
+            text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        if query.contains("U&") || query.contains("u&") {
+            return true;
+        }
+        let mut named: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for w in words(query) {
+            if w.len() >= LONG {
+                return true;
+            }
+            let lower = w.to_lowercase();
+            // `_name`, the array type of `name`.
+            named.insert(lower.trim_start_matches('_').to_string());
+            named.insert(w.trim_start_matches('_').to_string());
+            named.insert(lower);
+            named.insert(w);
+        }
+        let hit = |name: &str| {
+            let words = words(name);
+            words.is_empty() || words.iter().any(|w| named.contains(w))
+        };
+        let none = |collection: &'static str| {
+            self.type_catalog_docs(collection)
+                .is_ok_and(|docs| docs.is_empty())
+        };
+        let unnamed = |collection: &'static str| {
+            self.type_catalog_docs(collection)
+                .is_ok_and(|docs| docs.iter().all(|d| d.get_str("_id").is_ok_and(|n| !hit(n))))
+        };
+        let apart = [
+            crate::casts::CAST_COLLECTION,
+            crate::catalog_objects::OPERATOR_COLLECTION,
+            crate::collations::COLLATION_COLLECTION,
+            crate::opclasses::OPCLASS_COLLECTION,
+            crate::opclasses::OPFAMILY_COLLECTION,
+            crate::opclasses::AMOP_COLLECTION,
+            crate::opclasses::AMPROC_COLLECTION,
+            Self::AGGREGATE_COLLECTION,
+            Self::BASE_TYPE_COLLECTION,
+            Self::EXTENSION_COLLECTION,
+            Self::RANGE_COLLECTION,
+        ]
+        .into_iter()
+        .all(none);
+        let apart = apart
+            && [
+                Self::COMPOSITE_COLLECTION,
+                Self::DOMAIN_COLLECTION,
+                Self::ENUM_COLLECTION,
+                Self::FUNCTION_COLLECTION,
+                Self::MATVIEW_COLLECTION,
+                Self::VIEW_COLLECTION,
+                secantus_pgcatalog::SEQUENCE_COLLECTION,
+            ]
+            .into_iter()
+            .all(unnamed)
+            && self
+                .shared_table_defs()
+                .is_ok_and(|defs| defs.iter().all(|t| !hit(&t.name)));
+        !apart
+    }
+
+    /// [`Self::shared_rule_catalog`] of PostgreSQL's own objects alone, made
+    /// once for a database.
+    fn system_only_catalog(&self) -> PgWireResult<Arc<Catalog>> {
+        /// As many databases as are kept.
+        const KEPT: usize = 4;
+        static CACHE: std::sync::Mutex<Vec<(String, Arc<Catalog>)>> =
+            std::sync::Mutex::new(Vec::new());
+        let cache = || CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, c)) = cache().iter().find(|(db, _)| db == self.db()) {
+            return Ok(Arc::clone(c));
+        }
+        let mut d = self.system_rule_catalog()?.clone();
+        d.database = self.db().to_string();
+        let made = Arc::new(Catalog::new(d));
+        let mut kept = cache();
+        if kept.len() >= KEPT {
+            kept.remove(0);
+        }
+        kept.push((self.db().to_string(), Arc::clone(&made)));
+        Ok(made)
+    }
+
     /// PostgreSQL's own objects' rows, read once per process for the
     /// system rules' trees and every analysis after: reading them is most
     /// of what either costs.
@@ -777,7 +875,14 @@ impl PgHandler {
         if !recursive {
             return Ok(());
         }
-        let Ok(cat) = self.shared_rule_catalog() else {
+        // A client's catalog query names none of the user's objects, and
+        // the system's alone are read once, not after each DDL.
+        let cat = if self.may_name_user_object(query) {
+            self.shared_rule_catalog()
+        } else {
+            self.system_only_catalog()
+        };
+        let Ok(cat) = cat else {
             return Ok(());
         };
         let ctx = secantus_pgplan::nodetostring::AnalysisContext {

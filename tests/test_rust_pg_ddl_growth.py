@@ -90,8 +90,11 @@ SELECT name, depth FROM tree ORDER BY depth, name
 
 
 def _look_up_type(conn: Any, name: str) -> float:
+    """The lookup's second run: the first after any DDL builds every type's
+    row, for every session, and does grow with their number."""
     conn.execute(f"CREATE TYPE {name} AS (x int, y text)")
     query = LOOKUP.replace("{name}", name)
+    conn.execute(query)
     start = time.perf_counter()
     rows = conn.execute(query).fetchall()
     elapsed = time.perf_counter() - start
