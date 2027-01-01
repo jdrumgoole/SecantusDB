@@ -393,6 +393,8 @@ fn a_change_of_mode_keeps_the_counts_without_a_walk() {
             home.to_str().unwrap(),
             &StorageOptions {
                 replica_set: Some(member),
+                // A member's data is recovered from its oplog.
+                oplog_nonlogged: Some(false),
                 durable: Some(true),
                 ..StorageOptions::default()
             },

@@ -25,6 +25,7 @@ from tests.backlog.test_rm_storage_model import (
     _stop_mongod,
     _store_contents,
 )
+from tests.server_pipes import watch_server
 
 _J = pymongo.WriteConcern(j=True)
 _ALONE = ("--standalone",)
@@ -166,6 +167,7 @@ def test_a_killed_store_opens_whatever_options_its_indexes_have(
     with log.open("w") as out:
         args = [str(RS_BINARY), "--port", "0", "--storage-path", str(again), *mode]
         proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT, **SPAWN_KWARGS)
+        watch_server(proc, again)
         try:
             deadline = time.monotonic() + 30
             while "listening on" not in log.read_text() and time.monotonic() < deadline:
