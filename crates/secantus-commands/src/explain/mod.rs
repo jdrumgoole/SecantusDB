@@ -2091,7 +2091,13 @@ fn hinted_distinct(
         trial: None,
     };
     let Kind::Distinct(key) = &asked.kind else {
-        return Ok((Node::Eof(""), Vec::new()));
+        // A plan the `$group`'s scans are tried against.
+        let read = Query {
+            sort: asked.sort.as_ref(),
+            projection: asked.projection.as_ref(),
+            ..q
+        };
+        return Ok((plan::plan(&read, catalog), Vec::new()));
     };
     // What a trial would have listed: `distinct_group_with` tries them.
     let choices = plan::distinct_choices(&q, catalog, key)
@@ -2354,10 +2360,18 @@ fn distinct_group_with(
                     Node::DistinctScan(ix, ..) if serving.contains(&ix.index.name) => {
                         grouped(r.plan.clone()).map(|(n, _)| n)
                     }
-                    // A DISTINCT_SCAN that does not give the sort, or a plan
-                    // that would have to sort: not modelled.
+                    // An index that does not give the sort is read as any
+                    // query reads it, and sorted (measured 8.2.11,
+                    // 2027-01-01).
+                    read if s.sort.is_some() => match index_read(&read) {
+                        Some(name) => {
+                            let mut hinted = s.clone();
+                            hinted.hint = Some(Bson::String(name.to_string()));
+                            Some(plan(&hinted)?.0)
+                        }
+                        None => None,
+                    },
                     Node::DistinctScan(..) => None,
-                    _ if s.sort.is_some() => None,
                     _ => Some(projected(r.plan.clone())),
                 };
                 plans = plans.zip(tried).map(|(mut v, n)| {
