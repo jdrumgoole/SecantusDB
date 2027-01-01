@@ -81,6 +81,13 @@ create table par (id int, a int, b text);
 create table chi (d date) inherits (par);
 insert into par values (1, 1, 'a'), (2, null, 'b');
 insert into chi values (3, 2, 'c', '2024-03-10'), (4, null, null, null);
+create table t4 (id int, a int, b varchar(4), c varchar(7), n numeric(6,3), ts timestamp(0),
+  tz timestamptz(1), iv interval hour to minute, tm time(0), bt bit(4), vb varbit(6), ch char(3));
+insert into t4 select nullif(i, 2), i % 3, nullif(chr(97 + i % 4), 'c'), 'v' || i % 2, i * 1.125,
+  timestamp '2024-03-10 01:30' + i * interval '45 minutes',
+  timestamptz '2024-03-10 06:00+00' + i * interval '30 minutes', make_interval(hours => i * 9),
+  time '23:10' + i * interval '30 minutes', (i % 5)::bit(4),
+  nullif((i % 4)::bit(4), '0010')::varbit, 'x' || i % 3 from generate_series(0, 6) i;
 create view v_plain as select id, a + 1 as a, upper(b) as b, d from t1 where id > 1;
 create view v_const as select id, 7 as a, 'k'::text as b, coalesce(f, true) as f from t2;
 create view v_agg as select a, count(*) as k, sum(n) as n, max(b) as b from t1 group by a;
@@ -91,6 +98,8 @@ create view v_sub as select id, (select max(t2.b) from t2 where t2.a = t1.a) as 
 create view v_dist as select distinct a, f from t1;
 create view v_nest as select p.id, p.a, v.b from v_plain p join v_outer v on v.id = p.id
   where p.a is not null;
+create view v_mod as select id, coalesce(b, 'q'::varchar(4)) as b, n, tz, iv, bt,
+  (select max(x.a) from t2 x where x.id = t4.id) as a, ch from t4;
 """
 INDEXES = """
 create index t1_a on t1 (a);
@@ -112,6 +121,8 @@ RELS = {
     "part": "id int a int b text d date",
     "par": "id int a int b text",
     "chi": "id int a int b text d date",
+    "t4": "id int a int b text c text n numeric ts timestamp tz timestamptz iv interval tm time "
+    "bt bit vb bit ch bpchar",
     "v_plain": "id int a int b text d date",
     "v_const": "id int a int b text f bool",
     "v_agg": "a int k bigint n numeric b text",
@@ -120,9 +131,10 @@ RELS = {
     "v_sub": "id int b text a int",
     "v_dist": "a int f bool",
     "v_nest": "id int a int b text",
+    "v_mod": "id int b text n numeric tz timestamptz iv interval bt bit a int ch bpchar",
 }
 RELS = {k: list(zip(v.split()[::2], v.split()[1::2], strict=True)) for k, v in RELS.items()}
-BIG = ["t1", "t1", "t1", "t2", "t2", "t2", "t3", "t3"]
+BIG = ["t1", "t1", "t1", "t2", "t2", "t2", "t3", "t3", "t4", "t4"]
 OID = {
     "int": 23,
     "bigint": 20,
@@ -136,6 +148,8 @@ OID = {
     "float8": 701,
     "jsonb": 3802,
     "int[]": 1007,
+    "time": 1083,
+    "bit": 1560,
 }
 CONST = {
     "int": ["0", "1", "2", "3", "5", "-1", "7"],
@@ -152,9 +166,11 @@ CONST = {
     "float8": ["0.5", "1.5", "0", "2"],
     "int[]": ["{1,2}", "{}", "{1,NULL,1}", "{0,2}"],
     "jsonb": ['{"a": 1}', "[1, null]", "null", "2"],
+    "time": ["23:40:00", "00:10:00", "12:00:00"],
+    "bit": ["0010", "0000", "1111"],
 }
 TYPES = list(CONST)
-SQL = {"bpchar": "char(5)", "bool": "boolean"}
+SQL = {"bpchar": "char(5)", "bool": "boolean", "bit": "bit(4)"}
 
 # What makes a value of a type, one way a line: a {t} hole is filled with a
 # value of the type t.
@@ -195,6 +211,7 @@ nullif({bigint}, 0)
     "numeric": """
 ({numeric} + {int})
 round({numeric}, 1)
+({numeric})::numeric(7,1)
 coalesce({numeric}, 0)
 {scalar:numeric}
 ({numeric} * 2)
@@ -212,6 +229,7 @@ coalesce({text}, {text})
 {scalar:text}
 concat({text}, {int})
 nullif({text}, 'a')
+({text})::varchar(3)
 ({date})::text
 ({timestamptz})::text
 ({bool})::text
@@ -297,6 +315,7 @@ greatest({date}, {date})
 """,
     "timestamp": """
 ({timestamp} + {interval})
+({timestamp})::timestamp(0)
 ({date})::timestamp
 ({timestamptz})::timestamp
 ({date} + {interval})
@@ -306,6 +325,7 @@ coalesce({timestamp}, {timestamp})
 """,
     "timestamptz": """
 ({timestamptz} + {interval})
+({timestamptz})::timestamptz(2)
 ({date})::timestamptz
 ({timestamp})::timestamptz
 date_trunc('day', {timestamptz})
@@ -313,7 +333,23 @@ date_trunc('day', {timestamptz})
 coalesce({timestamptz}, {timestamptz})
 {scalar:timestamptz}
 """,
+    "time": """
+coalesce({time}, {time})
+({time})::time(0)
+({timestamp})::time
+(case when {bool} then {time} end)
+""",
+    "bit": """
+coalesce({bit}, {bit})
+({bit})::varbit(6)
+({bit})::bit(4)
+({int})::bit(4)
+(case when {bool} then {bit} end)
+(~ {bit})
+""",
     "interval": """
+({interval})::interval minute to second
+({interval})::interval(1)
 ({interval} + {interval})
 ({timestamp} - {timestamp})
 ({timestamptz} - {timestamptz})
@@ -396,6 +432,8 @@ max({date})
 min({date})
 """,
     "timestamp": "max({timestamp})",
+    "time": "max({time})",
+    "bit": "(array_agg({bit} order by {same}))[1]",
     "timestamptz": "min({timestamptz})",
     "interval": """
 max({interval})
