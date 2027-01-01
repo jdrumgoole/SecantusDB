@@ -339,7 +339,7 @@ pub fn decode_row(bytes: &[u8]) -> Result<Document> {
             let (name, value) = field.ok()?;
             twice |= !names.insert(name.to_string());
             let value = bson::Bson::try_from(value.to_raw_bson()).ok()?;
-            match (&*name, value) {
+            match (name, value) {
                 ("$and", bson::Bson::Array(items)) => clauses.extend(items),
                 (_, value) => clauses.push(bson::Bson::Document(
                     std::iter::once((name.to_string(), value)).collect(),

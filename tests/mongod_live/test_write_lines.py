@@ -17,12 +17,16 @@ from .conftest import same
 from .test_command_options import _raw
 
 SET = {"$set": {"meta": 7}}
+# Each writes something: one that matches nothing reads the latest write's time
+# under one more lock or not, on both servers, as another write comes just
+# before it (measured: 149 of 150 one way on an idle server, 150 of 150 the
+# other beside six writers).
 COMMANDS: list[dict[str, Any]] = [
     {"insert": "", "documents": [{"meta": 5}]},
     {"update": "", "updates": [{"q": {"meta": 1}, "u": SET}]},
-    {"delete": "", "deletes": [{"q": {"meta": 99}, "limit": 0}]},
-    {"findAndModify": "", "query": {"meta": 99}, "update": SET},
-    {"findAndModify": "", "query": {"meta": 99}, "remove": True},
+    {"findAndModify": "", "query": {"meta": 7}, "update": {"$set": {"meta": 8}}},
+    {"findAndModify": "", "query": {"meta": 8}, "remove": True},
+    {"delete": "", "deletes": [{"q": {"meta": 2}, "limit": 0}]},
 ]
 FIELDS = ("type", "ns", "collectionType", "planSummary", "planCacheKey", "locks")
 
@@ -61,9 +65,9 @@ def test_the_lines_of_writes(rust_mongo: Any, mongod_rs: Any, kind: str) -> None
         db = client[name]
         if kind == "raw":
             db.command("create", "ts", timeseries={"timeField": "t", "metaField": "m"})
-            db.ts.insert_one({"t": datetime(2026, 1, 1), "m": 1})
+            db.ts.insert_many([{"t": datetime(2026, 1, 1), "m": m} for m in (1, 2)])
         else:
-            db[coll].insert_one({"_id": "f", "meta": 1, "value": 1})
+            db[coll].insert_many([{"_id": str(m), "meta": m, "value": 1} for m in (1, 2)])
         try:
             return _lines(client, name, commands)
         finally:
