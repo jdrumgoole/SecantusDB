@@ -1554,6 +1554,13 @@ pub trait Storage: Send + Sync {
         None
     }
 
+    /// `serverStatus.indexBulkBuilder`: what sorting the keys of the index
+    /// builds has done since the server started, in mongod's order. Default:
+    /// `None`, a backend that builds no index over documents.
+    fn index_bulk_builder(&self) -> Option<Document> {
+        None
+    }
+
     /// What ends a batch of a batched delete. Default: mongod's defaults.
     fn batched_delete_targets(&self) -> BatchedDeleteTargets {
         BatchedDeleteTargets::default()

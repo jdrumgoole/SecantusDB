@@ -1720,6 +1720,23 @@ impl CmdStorage for StorageAdapter {
         Some((m.sleep_secs, m.enabled, m.passes, m.deleted))
     }
 
+    fn index_bulk_builder(&self) -> Option<Document> {
+        let s = self.inner.bulk_builder();
+        Some(bson::doc! {
+            "count": s.count,
+            // A build cut short by a restart starts again from its scan.
+            "resumed": 0_i64,
+            "filesOpenedForExternalSort": s.files_opened,
+            "filesClosedForExternalSort": s.files_closed,
+            "spilledRanges": s.spilled_ranges,
+            "bytesSpilledUncompressed": s.bytes_spilled,
+            "bytesSpilled": s.bytes_spilled,
+            "numSorted": s.num_sorted,
+            "bytesSorted": s.bytes_sorted,
+            "memUsage": s.mem_usage,
+        })
+    }
+
     fn batched_deletes(&self) -> Option<[i64; 5]> {
         let s = self.inner.batched_deletes();
         Some([

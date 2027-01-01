@@ -6545,6 +6545,8 @@ pub struct Storage {
     /// The counters of mongod's `serverStatus.batchedDeletes`, which the
     /// batched deleteMany keeps (`BatchedDeleteStage`).
     batched_deletes: BatchedDeletes,
+    /// What the index builds' sorters have done.
+    bulk_builder: Arc<index_build::BulkBuilder>,
     /// What ends its batches, as `setParameter` left it (RM-896).
     batched_delete_targets: Mutex<BatchedDeleteTargets>,
     /// The replica set's election term (`local.replset.election`'s `term`),
@@ -9927,6 +9929,7 @@ impl Storage {
             op_observer: OnceLock::new(),
             sql_rows: opts.sql_rows,
             batched_deletes: BatchedDeletes::default(),
+            bulk_builder: Arc::default(),
             batched_delete_targets: Mutex::new(BatchedDeleteTargets::default()),
             term: AtomicI64::new(1),
             initiated_now: AtomicBool::new(false),
