@@ -5,7 +5,7 @@
 //! filled in after the catalog's own columns, so a row the builder already
 //! set is left alone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bson::{Bson, Document};
@@ -306,38 +306,105 @@ impl PgHandler {
     /// [`Self::type_owner_oids`], where a standalone composite's is.
     fn row_type_owners(&self, type_owners: &[(String, i64)]) -> HashMap<i64, i64> {
         let roles = self.roles().unwrap_or_default();
-        let owner_oid = |owner: Option<&str>| -> i64 {
-            owner
-                .and_then(|o| roles.iter().find(|r| r.name == o))
-                .map_or(10, |r| r.oid)
-        };
         let defs = self.shared_table_defs().unwrap_or_default();
         let tables: HashMap<&str, &TableDef> =
             defs.iter().map(|t| (t.name.as_str(), &**t)).collect();
         let docs = |collection| self.type_catalog_docs(collection).unwrap_or_default();
         let mut out = HashMap::new();
         for d in docs(Self::COMPOSITE_COLLECTION).iter() {
-            let (Ok(key), Some(oid)) = (d.get_str("_id"), d.get("oid").and_then(bson_i64)) else {
-                continue;
-            };
-            let owner = if d.get_bool("relation").unwrap_or(false) {
-                owner_oid(tables.get(key).and_then(|t| t.extra.get_str("owner").ok()))
-            } else {
-                let bare = secantus_pgplan::schemas::split_type_key(key).1;
-                type_owners
-                    .iter()
-                    .find(|(n, _)| *n == bare || n == key)
-                    .map_or(10, |(_, o)| *o)
-            };
-            out.insert(oid, owner);
+            if let Some(oid) = Self::composite_type_oid(d) {
+                let table = |key: &str| tables.get(key).copied();
+                out.insert(oid, Self::composite_owner(d, table, &roles, type_owners));
+            }
         }
         for d in docs(Self::VIEW_COLLECTION).iter() {
             if let Ok(view) = d.get_str("view").or_else(|_| d.get_str("_id")) {
-                let owner = owner_oid(d.get_str("owner").ok());
+                let owner = Self::role_oid(&roles, d.get_str("owner").ok());
                 out.entry(self.view_type_relid(view)).or_insert(owner);
             }
         }
         out
+    }
+
+    /// [`Self::row_type_owners`]' answer for the one type `oid`, found
+    /// through the type oid's index and the relation's name rather than by
+    /// listing every relation, as PostgreSQL reads one `pg_type` row.
+    fn row_type_owner(&self, oid: i64, type_owners: &[(String, i64)]) -> Option<i64> {
+        let roles = self.roles().unwrap_or_default();
+        let comps = self
+            .type_catalog_docs(Self::COMPOSITE_COLLECTION)
+            .unwrap_or_default();
+        if let Some(d) = self
+            .composite_docs_by(&comps, Self::composite_type_oid, oid)
+            .last()
+        {
+            let defs = self.shared_table_defs().unwrap_or_default();
+            let table = |key: &str| self.table_def_named(&defs, key).map(|t| &**t);
+            return Some(Self::composite_owner(d, table, &roles, type_owners));
+        }
+        let views = self
+            .type_catalog_docs(Self::VIEW_COLLECTION)
+            .unwrap_or_default();
+        views.iter().find_map(|d| {
+            let view = d.get_str("view").or_else(|_| d.get_str("_id")).ok()?;
+            (self.view_type_relid(view) == oid)
+                .then(|| Self::role_oid(&roles, d.get_str("owner").ok()))
+        })
+    }
+
+    /// The tables the documents of the grant stores `collections` name.
+    fn tables_named_in(&self, collections: &[&'static str]) -> HashSet<String> {
+        collections
+            .iter()
+            .flat_map(|c| {
+                // A relation's ACL is kept under its name.
+                let field = if *c == Self::RELATION_ACL_COLLECTION {
+                    "_id"
+                } else {
+                    "table"
+                };
+                self.storage
+                    .find_matching(self.db(), c, &Document::new())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|b| crate::decode_doc(&b).ok())
+                    .filter_map(move |d| d.get_str(field).ok().map(str::to_string))
+            })
+            .collect()
+    }
+
+    /// A composite type's oid.
+    pub(crate) fn composite_type_oid(d: &Document) -> Option<i64> {
+        d.get("oid").and_then(bson_i64)
+    }
+
+    /// The oid of the role `owner`, the bootstrap superuser's for none.
+    fn role_oid(roles: &[crate::RoleInfo], owner: Option<&str>) -> i64 {
+        owner
+            .and_then(|o| roles.iter().find(|r| r.name == o))
+            .map_or(10, |r| r.oid)
+    }
+
+    /// The owner of a composite's document: a relation's row type is the
+    /// relation's owner's.
+    fn composite_owner<'a>(
+        d: &Document,
+        table: impl Fn(&str) -> Option<&'a TableDef>,
+        roles: &[crate::RoleInfo],
+        type_owners: &[(String, i64)],
+    ) -> i64 {
+        let key = d.get_str("_id").unwrap_or_default();
+        if d.get_bool("relation").unwrap_or(false) {
+            return Self::role_oid(
+                roles,
+                table(key).and_then(|t| t.extra.get_str("owner").ok()),
+            );
+        }
+        let bare = secantus_pgplan::schemas::split_type_key(key).1;
+        type_owners
+            .iter()
+            .find(|(n, _)| *n == bare || n == key)
+            .map_or(10, |(_, o)| *o)
     }
 
     /// `pg_depend`'s rows: `initdb`'s (RP-1329), `plpgsql`'s extension
@@ -1454,6 +1521,46 @@ impl PgHandler {
                     .get_or_init(|| self.names_with_acl("type"))
                     .contains(type_name)
         };
+        // Likewise the tables a column grant, a relation's ACL or a rule
+        // names: each was looked for in the store once a row.
+        let (column_acls, relation_acls, ruled) = (
+            std::cell::OnceCell::new(),
+            std::cell::OnceCell::new(),
+            std::cell::OnceCell::new(),
+        );
+        let has_column_acl = |table: &str| -> bool {
+            !many
+                || column_acls
+                    .get_or_init(|| self.tables_named_in(&[Self::COLUMN_GRANT_COLLECTION]))
+                    .contains(table)
+        };
+        let has_relation_acl = |relation: &str| -> bool {
+            !many
+                || relation_acls
+                    .get_or_init(|| {
+                        self.tables_named_in(&[
+                            Self::GRANT_COLLECTION,
+                            Self::RELATION_ACL_COLLECTION,
+                        ])
+                    })
+                    .contains(relation)
+        };
+        let has_rules = |table: &str| -> bool {
+            if !many {
+                return self.has_rules(table);
+            }
+            ruled
+                .get_or_init(|| {
+                    self.rule_docs()
+                        .iter()
+                        .filter_map(|d| d.get_str("table").ok().map(str::to_string))
+                        .collect::<HashSet<String>>()
+                })
+                .contains(table)
+        };
+        // The tables a foreign key references, and those with a trigger.
+        let referenced: std::cell::OnceCell<HashSet<&str>> = std::cell::OnceCell::new();
+        let triggered: std::cell::OnceCell<HashSet<String>> = std::cell::OnceCell::new();
         // Each index's access method, by its oid: `relam` (RP-285). Read,
         // from every table's index list, when an index's row first needs it.
         let index_methods_once = std::cell::OnceCell::new();
@@ -1712,17 +1819,32 @@ impl PgHandler {
                             // A view is its `_RETURN` rule, and a materialized
                             // view has one too.
                             "relhasrules" => Bson::Boolean(
-                                matches!(kind.as_str(), "v" | "m") || self.has_rules(&relname),
+                                matches!(kind.as_str(), "v" | "m") || has_rules(&relname),
                             ),
                             // A FOREIGN KEY is enforced by RI triggers on
                             // BOTH tables, so either side has triggers --
                             // which is what makes psql print its FK footers.
                             "relhastriggers" => Bson::Boolean(table.is_some_and(|t| {
                                 !t.foreign_keys.is_empty()
-                                    || tables.iter().any(|(_, o)| {
-                                        o.foreign_keys.iter().any(|k| k.ref_table == t.name)
-                                    })
-                                    || self.has_triggers(&relname).unwrap_or(false)
+                                    || referenced
+                                        .get_or_init(|| {
+                                            tables
+                                                .iter()
+                                                .flat_map(|(_, o)| &o.foreign_keys)
+                                                .map(|k| k.ref_table.as_str())
+                                                .collect()
+                                        })
+                                        .contains(t.name.as_str())
+                                    || triggered
+                                        .get_or_init(|| {
+                                            self.trigger_docs()
+                                                .unwrap_or_default()
+                                                .iter()
+                                                .filter_map(|d| d.get_str("table").ok())
+                                                .map(str::to_string)
+                                                .collect()
+                                        })
+                                        .contains(&relname)
                             })),
                             "relhassubclass" => Bson::Boolean(parents.contains(&relname)),
                             "relreplident" => {
@@ -1752,6 +1874,7 @@ impl PgHandler {
                                     _ => 0,
                                 })
                             }
+                            "relacl" if kind != "S" && !has_relation_acl(&relname) => Bson::Null,
                             "relacl" => self.relation_acl(&relname, &kind),
                             // `system_views.sql` creates these three
                             // `WITH (security_barrier)`.
@@ -1919,7 +2042,10 @@ impl PgHandler {
                             }
                             "attcompression" => Bson::String(String::new()),
                             "attacl" => match table_by_oid(int(get(row, "attrelid"))) {
-                                Some(t) => self.column_acl(t, &text(get(row, "attname"))),
+                                Some(t) if has_column_acl(&t.name) => {
+                                    self.column_acl(t, &text(get(row, "attname")))
+                                }
+                                Some(_) => Bson::Null,
                                 // A system column: initdb's.
                                 None => crate::system_catalogs::initial_acl(
                                     1259,
@@ -2016,9 +2142,14 @@ impl PgHandler {
                                 .find(|(n, _)| *n == name)
                                 .map(|(_, o)| *o)
                                 .or_else(|| {
+                                    // No row type: nothing to read.
+                                    let oid = row_type?;
+                                    if !many {
+                                        return self.row_type_owner(oid, &type_owners);
+                                    }
                                     row_type_owners
                                         .get_or_init(|| self.row_type_owners(&type_owners))
-                                        .get(&row_type?)
+                                        .get(&oid)
                                         .copied()
                                 })
                                 .unwrap_or(10),
