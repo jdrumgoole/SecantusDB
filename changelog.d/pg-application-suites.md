@@ -1,0 +1,33 @@
+### PostgreSQL server: queries of LangGraph, LangChain, DBOS, Keyv and Feathers
+
+Found by running the unchanged test suites of these applications against
+PostgreSQL and then against this server.
+
+#### Fixed
+
+- PL/pgSQL substitutes a variable for a column reference only, as
+  PostgreSQL's parser hook does. A parameter that shared its name with a
+  column an `INSERT` or an `UPDATE` writes, an alias, a `WITH` item, a window
+  or a type made the function fail with `syntax error at or near "$1"`.
+- A `UNION`, `INTERSECT` or `EXCEPT` whose first side aggregates: refused in
+  the extended protocol, and `ORDER BY` did not find its columns.
+- `DROP DATABASE ... WITH (FORCE)` ends the sessions on the database, as
+  `TerminateOtherDBBackends` does, instead of waiting five seconds and
+  refusing; and a role that does not own the database is refused (42501), with
+  or without it.
+- A `WITH` item's subqueries read the items before it: `with i as (insert ...
+  returning 1), l as (select ... where exists (select 1 from i)) ...` was
+  `relation "i" does not exist`. Of two items of one name the nearest is read.
+- A FROM function over an outer row's column inside a subquery, joined to
+  another item or in a derived table (`from jsonb_each_text(c->'v') join ...`),
+  and one addressed by its own name where it has no alias.
+- `pg_notify(...)` over a FROM list and inside an expression: one
+  notification a row.
+- `string_agg` over a computed `name`, `varchar` or `char(n)`.
+- A literal or a parameter longer than 63 bytes compared with a `name` column
+  is cut as `namein` cuts it, so a table with a long name is found again; a
+  binary one is refused (42622).
+- `COMMENT` and `CREATE INDEX` from several sessions at once on one table no
+  longer fail with a duplicate key in `__sql_relstats__`.
+- `pg_stat_activity` shows what a session waits for when it is idle
+  (`Client`, `ClientRead`) or in `pg_sleep` (`Timeout`, `PgSleep`).
