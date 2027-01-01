@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
-from bson import Binary, Code, Decimal128, Int64, Regex, decode, encode
+from bson import Binary, Code, Decimal128, Int64, Regex, Timestamp, decode, encode
 
 from tests.mongod_live.conftest import same
 
@@ -456,3 +456,43 @@ def test_the_name_of_an_internal_session(rust_mongo: Any, mongod_rs: Any) -> Non
             return out
 
     same(run(rust_mongo), run(mongod_rs))
+
+
+def test_a_read_concern_is_refused_by_the_check_mongod_makes_first(
+    rust_mongo: Any, mongod_rs: Any
+) -> None:
+    """A level, an ``afterClusterTime`` and an ``atClusterTime`` that do not go
+    together, each good, null, too old or too new: which one mongod names."""
+    times = [None, Timestamp(0, 0), Timestamp(1, 1), Timestamp(4000000000, 1), 5]
+    levels = [None, "local", "available", "majority", "linearizable", "snapshot", "x"]
+    commands = [{"find": "c"}, {"count": "c"}, {"ping": 1}, {"insert": "c", "documents": []}]
+    db = "read_concern_order"
+
+    def answers(client: Any) -> list[Any]:
+        client[db].c.insert_one({"_id": 1})
+        found = []
+        with _raw(client) as send:
+            for level, after, at in itertools.product(levels, times, times):
+                concern = {
+                    k: v
+                    for k, v in (
+                        ("level", level),
+                        ("afterClusterTime", after),
+                        ("atClusterTime", at),
+                    )
+                    if v is not None
+                }
+                for command in commands:
+                    reply = send({**command, "readConcern": concern}, db)
+                    if isinstance(reply, list):
+                        reply = [*reply[:2], re.sub(r"Timestamp\(\d+, \d+\)", "T", reply[2])]
+                    else:
+                        reply = "ok"
+                    found.append((command, concern, reply))
+        return found
+
+    try:
+        same(answers(rust_mongo), answers(mongod_rs))
+    finally:
+        for client in (rust_mongo, mongod_rs):
+            client.drop_database(db)
