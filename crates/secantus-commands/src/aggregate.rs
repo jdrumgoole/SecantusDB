@@ -1112,6 +1112,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         collation: collation.as_ref(),
                         direct: c == asked,
                         kept: 0,
+                        reads: None,
                         in_union: false,
                     };
                     if let Some(opened) = crate::agg_stream::open(ctx, &ask)? {
@@ -1341,6 +1342,20 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 .is_some_and(|s| stage_name(s) == "$sort"),
                     )? {
                         crate::opdebug::note_examined(keys, docs, None);
+                    } else if crate::ts_store::layout_of(storage, &ctx.db_name, c).is_some()
+                        && !crate::explain::order::is_uncounted()
+                    {
+                        if let Some((keys, docs)) = crate::foreign_reads::time_series_front(
+                            storage,
+                            &ctx.db_name,
+                            c,
+                            &read_pipeline,
+                            hint,
+                            &vars,
+                            collation.as_ref(),
+                        ) {
+                            crate::opdebug::note_examined(keys, docs, None);
+                        }
                     }
                     let sort = sort.filter(|_| window.is_none());
                     crate::explain::order::find(
@@ -1426,6 +1441,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         collation: collation.as_ref(),
                         direct: c == asked,
                         kept: 0,
+                        reads: None,
                         in_union: false,
                     };
                     if let Some((examined, open)) = crate::agg_stream::examined_by(storage, &ask) {
@@ -5438,7 +5454,7 @@ fn apply_storage_stage(
             if let Some(e) = fault.flatten() {
                 return Err(e);
             }
-            apply_lookup(spec, docs, db, vars, storage, collation)
+            apply_lookup(spec, docs, db, coll, vars, storage, collation)
         }
         "$graphLookup" => apply_graph_lookup(spec, docs, db, vars, storage, collation),
         "$facet" => apply_facet(spec, docs, db, coll, vars, storage, collation),
@@ -5588,6 +5604,7 @@ fn apply_lookup(
     spec: Option<&Bson>,
     docs: Vec<Document>,
     db: &str,
+    coll: Option<&str>,
     vars: &Vars,
     storage: &dyn crate::storage::Storage,
     collation: Option<&Collation>,
@@ -5627,6 +5644,7 @@ fn apply_lookup(
                 Some(&Bson::Document(local)),
                 docs,
                 &on_db,
+                coll,
                 vars,
                 storage,
                 collation,
@@ -5807,7 +5825,10 @@ fn apply_lookup(
             .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
         let leading = foreign_field_has_leading_index(storage, db, from, ff)?;
         let direct = leading && crate::foreign_reads::one_plain_index(storage, db, from, ff)?;
-        if let Some(strategy) = strategy {
+        // Nothing is read for the documents of a collection that is not there.
+        let nothing_there = docs.is_empty()
+            && coll.is_some_and(|c| !storage.collection_exists(db, c).unwrap_or(true));
+        if let Some(strategy) = strategy.filter(|_| !nothing_there) {
             crate::foreign_reads::scanned(storage, db, from, strategy, docs.len());
         }
         for doc in docs {
@@ -6328,7 +6349,7 @@ fn apply_union_with(
         unlocked_foreign_read()?;
     }
     let stages = sub_pipeline.map_or(&[][..], Vec::as_slice);
-    crate::foreign_reads::read(storage, db, from, stages, &sys, collation, false)?;
+    let front = crate::foreign_reads::read_front(storage, db, from, stages, &sys, collation)?;
     // Its read counts the indexes its plan uses, once (RM-966).
     count_foreign_read(
         storage,
@@ -6346,8 +6367,19 @@ fn apply_union_with(
             collation,
         ),
     );
-    let mut foreign: Vec<Document> =
-        collection_documents(storage, db, from, &Document::new(), collation)?;
+    // The documents its query reads, in the order of its plan: which ones a
+    // `$limit` keeps, and what a `$group` finds first, follow from it.
+    let fronted;
+    let (from, sub_pipeline, mut foreign) = match front {
+        Some((base, stages, rows)) => {
+            fronted = (base, stages);
+            (fronted.0.as_str(), Some(&fronted.1), rows)
+        }
+        None => {
+            let all = collection_documents(storage, db, from, &Document::new(), collation)?;
+            (from, sub_pipeline, all)
+        }
+    };
     if let Some(sub) = sub_pipeline {
         let _sub = InSubPipeline::enter(SubPipeline::UnionWith);
         // A `$sort` in the sub-pipeline sets the sort key its own

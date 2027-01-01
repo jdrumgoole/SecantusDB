@@ -735,7 +735,18 @@ pub(crate) fn sbe_pushdown(
         .iter()
         .position(shape::is_exclusion_stage)
         .is_some_and(|at| deps::takes_exclusion(&stages[at + 1..]) == Some(true));
-    secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine, takes_exclusion)
+    let end =
+        secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine, takes_exclusion)?;
+    // A pipeline over a time-series collection runs its `$lookup`s in the
+    // classic engine, each row's join a read of its own, behind a `$group`
+    // too (measured 8.2.11, 2027-01-01).
+    let joins = stages.iter().position(|s| s.contains_key("$lookup"));
+    match joins.filter(|at| *at < end) {
+        Some(at) if crate::ts_store::layout_of(storage, db, coll).is_some() => {
+            (at > 0).then_some(at)
+        }
+        _ => Some(end),
+    }
 }
 
 /// Whether a hinted `$group` runs in the classic engine: one a DISTINCT_SCAN

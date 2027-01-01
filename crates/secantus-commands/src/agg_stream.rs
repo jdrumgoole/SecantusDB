@@ -1583,6 +1583,9 @@ pub(crate) struct Ask<'a> {
     /// (r8.2.11, `$unionWith`'s debug lines; the same pipeline over a
     /// collection that may hold mixed data counts the same at the top level).
     pub in_union: bool,
+    /// The fields the stages behind these read, where the read is planned for
+    /// them too.
+    pub(crate) reads: Option<&'a Document>,
 }
 
 /// An opened cursor: the reply, and the first batch that goes in it.
@@ -1744,6 +1747,7 @@ fn build(
         collation: ask.collation,
         direct: ask.direct,
         kept: 0,
+        reads: None,
         in_union: false,
     };
     build_read(storage, &ask, buffered)
@@ -1938,6 +1942,7 @@ fn group_over_lookups(
     if pushed != Some(hoisted.len()) || hoisted.last().map(stage_name) != Some("$group") {
         return Ok(None);
     }
+    let reads = crate::explain::pipeline_canonical(ask.coll, ask.pipeline).projection;
     let inner = Ask {
         pipeline: head,
         db: ask.db,
@@ -1950,6 +1955,7 @@ fn group_over_lookups(
         collation: ask.collation,
         direct: ask.direct,
         kept: 0,
+        reads: reads.as_ref(),
         in_union: false,
     };
     let Some((mut cursor, indexes)) = build_read(storage, &inner, false)? else {
@@ -1991,6 +1997,7 @@ fn blocking_behind_lookups(
     {
         return Ok(None);
     }
+    let reads = crate::explain::pipeline_canonical(ask.coll, ask.pipeline).projection;
     let head = Ask {
         pipeline: front,
         db: ask.db,
@@ -2003,6 +2010,7 @@ fn blocking_behind_lookups(
         collation: ask.collation,
         direct: ask.direct,
         kept: 0,
+        reads: reads.as_ref(),
         in_union: false,
     };
     let Some((mut cursor, indexes)) = build_read(storage, &head, false)? else {
@@ -2154,6 +2162,7 @@ fn build_read(
     }
     let per_batch = !buffered && (query.rest.is_empty() || (sbe && !mixed));
     let limit = query.limit;
+    let projection = query.projection.as_ref().or(ask.reads);
     // A plan two or more indexes contest is chosen by mongod's trial, run
     // through its plan cache when the command runs (RM-363, as a `find`'s
     // since RM-349): the pipeline's own read in the classic engine. The
@@ -2176,7 +2185,7 @@ fn build_read(
             skip: query.skip,
             limit,
             sort: query.sort.as_ref(),
-            projection: query.projection.as_ref(),
+            projection,
             cached: tries,
             with_stages: sbe,
             ..Default::default()
@@ -2193,23 +2202,11 @@ fn build_read(
     };
     let planned = if tries {
         crate::explain::order::stream_tried(
-            storage,
-            &order,
-            query.skip,
-            limit,
-            query.projection.as_ref(),
-            false,
-            flags,
+            storage, &order, query.skip, limit, projection, false, flags,
         )
     } else {
         crate::explain::order::stream_plan(
-            storage,
-            &order,
-            query.skip,
-            limit,
-            query.projection.as_ref(),
-            false,
-            flags,
+            storage, &order, query.skip, limit, projection, false, flags,
         )
         .map(|plan| plan.map(|plan| (plan, None)))
     };
@@ -5449,6 +5446,7 @@ impl AggStream {
             collation: self.collation.as_ref(),
             direct: false,
             kept: 0,
+            reads: None,
             in_union: false,
         };
         // A `$group` an index's keys answer reads one document for each group,
@@ -5768,6 +5766,7 @@ impl AggStream {
             collation: self.collation.as_ref(),
             direct: false,
             kept: 0,
+            reads: None,
             in_union: false,
         };
         let mut inner = AggStream::new(Feed::Read(docs), Some(FIRST_BUFFER), front.to_vec(), &ask);
@@ -6112,6 +6111,7 @@ impl AggStream {
             collation: self.collation.as_ref(),
             direct: false,
             kept: 0,
+            reads: None,
             in_union: false,
         };
         let mut inner = if !union.exists {
@@ -6248,6 +6248,7 @@ impl AggStream {
                     collation: self.collation.as_ref(),
                     direct: false,
                     kept: 0,
+                    reads: None,
                     in_union: false,
                 };
                 let queue = crate::util::encode_docs(vec![Document::new()])?;
@@ -6308,6 +6309,7 @@ impl AggStream {
                     collation: self.collation.as_ref(),
                     direct: false,
                     kept,
+                    reads: None,
                     in_union: classic,
                 };
                 crate::explain::plans_again();
@@ -6395,6 +6397,7 @@ impl AggStream {
                 collation: self.collation.as_ref(),
                 direct: false,
                 kept: 0,
+                reads: None,
                 in_union: false,
             };
             let counted =
@@ -7091,6 +7094,22 @@ impl AggStream {
         if docs.is_empty() || stages.is_empty() {
             return Ok(docs);
         }
+        self.run_taken(storage, docs, stages, from)
+    }
+
+    /// Run `stages` over no document, for what they read all the same.
+    fn run_empty(&self, storage: &dyn Storage, stages: &mut Vec<Bson>) -> Result<(), CommandError> {
+        self.run_taken(storage, Vec::new(), std::mem::take(stages), 0)
+            .map(drop)
+    }
+
+    fn run_taken(
+        &self,
+        storage: &dyn Storage,
+        docs: Vec<Document>,
+        stages: Vec<Bson>,
+        from: usize,
+    ) -> Result<Vec<Document>, CommandError> {
         // The stages run here are the pipeline's from `from`: what came
         // before decides the document a run-time error names (RM-809).
         let _behind = secantus_core::aggregate::behind_stages(&self.stages[..from]);
@@ -7354,6 +7373,17 @@ impl StreamCursor for AggStream {
             let (k, d) = self.close_unions();
             keys += k;
             examined += d;
+        }
+        // The slot-based engine scans for a hash join though no row comes to
+        // it, unless the collection is not there.
+        if eof && self.sbe && !self.nothing_there && self.ran.borrow().is_empty() {
+            let mut joins: Vec<Bson> = (self.stages.iter())
+                .filter(|s| matches!(stage_name(s), "$lookup" | secantus_core::sbe::ENGINE_STAGE))
+                .cloned()
+                .collect();
+            if joins.iter().any(|s| stage_name(s) == "$lookup") {
+                self.run_empty(storage, &mut joins)?;
+            }
         }
         if eof {
             self.tick(self.calls_at_eof() as usize)?;
