@@ -371,6 +371,28 @@ const CASES: &[(&str, Expected)] = &[
     ("select schemaname, tablename from pg_tables where tablename = 't'", Rows("schemaname name, tablename name", &["public | t"])),
     ("select table_name from information_schema.tables where table_name = 'u' and table_schema = 'public'", Rows("table_name name", &["u"])),
     ("select column_name from information_schema.columns where table_name = 'u' order by ordinal_position", Rows("column_name name", &["id", "t_id", "d", "e"])),
+    // A LIMIT reading the rows outside its level.
+    ("select o.id, l.id from t o cross join lateral (select id from t order by id limit o.id) l order by 1,2", Rows("id int4, id int4", &["1 | 1", "2 | 1", "2 | 2", "3 | 1", "3 | 2", "3 | 3", "4 | 1", "4 | 2", "4 | 3", "4 | 4"])),
+    ("select o.id, l.id from t o cross join lateral (select id from t order by id limit least(2, o.id)) l order by 1,2", Rows("id int4, id int4", &["1 | 1", "2 | 1", "2 | 2", "3 | 1", "3 | 2", "4 | 1", "4 | 2"])),
+    ("select o.id, l.id from t o cross join lateral (select id from t order by id offset o.id - 1 limit 1) l order by 1,2", Rows("id int4, id int4", &["1 | 1", "2 | 2", "3 | 3", "4 | 4"])),
+    ("select o.id, l.id from (select distinct id, id + 1 as lim, a from t) o cross join lateral (select id from t order by id limit o.lim) l order by 1,2", Rows("id int4, id int4", &["1 | 1", "1 | 2", "2 | 1", "2 | 2", "2 | 3", "3 | 1", "3 | 2", "3 | 3", "3 | 4", "4 | 1", "4 | 2", "4 | 3", "4 | 4"])),
+    ("with o as (select id, case when id = 1 then null else id - 1 end as remaining from t) select o.id, l.id from o cross join lateral (select q.id from (select id from t order by id limit least(2, o.remaining)) q order by 1 limit least(2, o.remaining)) l order by 1,2", Rows("id int4, id int4", &["1 | 1", "1 | 2", "2 | 1", "3 | 1", "3 | 2", "4 | 1", "4 | 2"])),
+    ("select o.id, l.id from t o left join lateral (select id from t order by id limit o.id - 1) l on true order by 1,2", Rows("id int4, id int4", &["1 | ~", "2 | 1", "3 | 1", "3 | 2", "4 | 1", "4 | 2", "4 | 3"])),
+    ("select o.id, l.id from t o cross join lateral (select id from t order by id limit o.id - 2) l", Error("2201W", "LIMIT must not be negative")),
+    ("select o.id, l.id from t o cross join lateral (select id from t union all select 9 order by 1 limit o.id) l order by 1,2", Rows("id int4, id int4", &["1 | 1", "2 | 1", "2 | 2", "3 | 1", "3 | 2", "3 | 3", "4 | 1", "4 | 2", "4 | 3", "4 | 4"])),
+    ("select o.id, l.n from t o cross join lateral (select count(*) n from (select 1 from t limit o.id) q) l order by 1", Rows("id int4, n int8", &["1 | 1", "2 | 2", "3 | 3", "4 | 4"])),
+    ("select o.id, l.x from t o cross join lateral (select distinct a x from t order by a limit o.id) l order by 1,2", Rows("id int4, x int4", &["1 | 10", "2 | 10", "2 | 20", "3 | 10", "3 | 20", "3 | ~", "4 | 10", "4 | 20", "4 | ~"])),
+    ("select o.id, l.x from t o cross join lateral (select row_number() over (order by id) x from t limit o.id) l order by 1,2", Rows("id int4, x int8", &["1 | 1", "2 | 1", "2 | 2", "3 | 1", "3 | 2", "3 | 3", "4 | 1", "4 | 2", "4 | 3", "4 | 4"])),
+    ("select o.id, (select b.id from t b order by 1 limit 1 offset o.id - 1) from t o order by 1", Rows("id int4, id int4", &["1 | 1", "2 | 2", "3 | 3", "4 | 4"])),
+    ("select o.id, (select b.id from t b order by 1 limit o.id) from t o", Error("21000", "more than one row returned by a subquery used as an expression")),
+    ("select o.id, (select b.id from t b order by 1 limit 1 offset id - 1) from t o", Error("42P10", "argument of OFFSET must not contain variables")),
+    ("select o.id from t o where exists (select 1 from t limit o.id - 1) order by 1", Rows("id int4", &["2", "3", "4"])),
+    ("select o.id from t o where o.id in (select b.id from t b order by b.id desc limit o.id) order by 1", Rows("id int4", &["3", "4"])),
+    ("select array(select b.id from t b order by 1 limit o.id) from t o order by 1", Rows("array _int4", &["{1}", "{1,2}", "{1,2,3}", "{1,2,3,4}"])),
+    ("select o.id, l.id from t o cross join lateral (select id from t limit o.b) l", Error("42804", "argument of LIMIT must be type bigint, not type text")),
+    ("select o.id, l.id from t o cross join (select id from t limit o.id) l", Error("42P01", r#"invalid reference to FROM-clause entry for table "o""#)),
+    ("select id from t limit id", Error("42P10", "argument of LIMIT must not contain variables")),
+    ("select o.id from t o cross join lateral (select id from t x limit x.id) l", Error("42P10", "argument of LIMIT must not contain variables")),
 ];
 
 #[test]
@@ -416,7 +438,7 @@ fn a_merged_subquery_answers_as_postgresql_does() {
 
 /// A merged view's tables are still read with its owner's rights, a
 /// subquery's with the reader's, and a table's policies still hold
-/// (PostgreSQL 16's answers, the same in 15).
+/// (PostgreSQL 16's answers).
 #[test]
 fn a_merged_view_keeps_its_owners_rights_and_policies() {
     let dir = TempDir::new().expect("tempdir");
@@ -493,6 +515,85 @@ fn a_merged_view_keeps_its_owners_rights_and_policies() {
             assert_eq!(&answer(&owner, sql).await, expected, "{sql}");
         }
         drop(owner);
+        connection.await.expect("join").expect("connection");
+    });
+    server.stop();
+}
+
+/// An untyped `$1` beside `IS DISTINCT FROM`, in `NULLIF`, and among an
+/// aggregate's alternatives in `COALESCE` or `CASE` takes the type
+/// PostgreSQL 15.20 describes it with: pgqueuer's queries describe the
+/// first, and asyncpg encodes what it is told.
+#[test]
+fn an_untyped_parameter_is_described_with_its_partners_type() {
+    let cases = [
+        (
+            "select a from m1 where u is distinct from $1",
+            "uuid",
+            "int4",
+        ),
+        (
+            "select a from m1 where $1 is not distinct from d",
+            "timestamptz",
+            "int4",
+        ),
+        (
+            "select a from m1 where v is distinct from $1",
+            "text",
+            "int4",
+        ),
+        (
+            "select a from m1 where b is distinct from $1",
+            "bpchar",
+            "int4",
+        ),
+        (
+            "select a from m1 where s is distinct from $1",
+            "int2",
+            "int4",
+        ),
+        (
+            "select a from m1 where r is distinct from $1",
+            "_int4",
+            "int4",
+        ),
+        ("select nullif(a, $1) from m1", "int4", "int4"),
+        ("select nullif($1, a) from m1", "int4", "int4"),
+        ("select nullif($1, 1)", "int4", "int4"),
+        ("select coalesce(min(a), $1) from m1", "int4", "int4"),
+        ("select coalesce(max(v), $1) from m1", "text", "text"),
+        ("select coalesce(max(n), $1) from m1", "text", "text"),
+        ("select coalesce(max(r), $1) from m1", "_int4", "_int4"),
+        ("select coalesce(max(s), $1) from m1", "int2", "int2"),
+        ("select coalesce(count(*), $1) from m1", "int8", "int8"),
+        (
+            "select case when a = 1 then $1 else max(d) end from m1 group by a",
+            "timestamptz",
+            "timestamptz",
+        ),
+    ];
+    let dir = TempDir::new().expect("tempdir");
+    let mut server = start(dir.path());
+    let rt = Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let dsn = server.dsn();
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        let connection = tokio::spawn(connection);
+        client
+            .batch_execute(
+                "create table m1 (a int, u uuid, d timestamptz, v varchar(5), n name, r int[],
+                 b bpchar(3), s smallint)",
+            )
+            .await
+            .expect("setup");
+        for (sql, parameter, column) in cases {
+            let statement = client.prepare(sql).await.expect(sql);
+            assert_eq!(statement.params()[0].name(), parameter, "$1 of {sql}");
+            assert_eq!(statement.columns()[0].type_().name(), column, "{sql}");
+        }
+        drop(client);
         connection.await.expect("join").expect("connection");
     });
     server.stop();

@@ -400,6 +400,10 @@ fn overlay_for(db: &str, coll: &str) -> Option<Arc<TableOverlay>> {
     Some(Arc::new(out))
 }
 
+/// A collection's indexes as a transaction reads them, with the number of
+/// the catalog change they were read at.
+type StampedIndexes = (u64, Arc<Vec<Document>>);
+
 /// Opaque handle for a multi-document transaction. Owns a **dedicated** WT
 /// session (NOT the calling thread's per-call session) so the transaction's
 /// statements and its retryable commit can run on different connection threads
@@ -518,7 +522,7 @@ pub struct UserTransactionHandle {
     /// relation cache too, until the next change of it. Read from the
     /// catalog on every lookup, a block's own tables made each further
     /// statement of the block slower.
-    own_index_lists: HashMap<(String, String), (u64, Arc<Vec<Document>>)>,
+    own_index_lists: HashMap<(String, String), StampedIndexes>,
     own_index_names: Option<(u64, u64, Arc<IndexNameIndex>)>,
     /// The `(db, collection, index)`es it built over rows its snapshot does
     /// not see, which it does not read through ([`latest_rows`]).

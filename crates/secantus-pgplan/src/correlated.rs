@@ -200,6 +200,9 @@ pub(crate) fn walk_select(
     for n in [
         s.where_clause.as_deref_mut(),
         s.having_clause.as_deref_mut(),
+        // A level's LIMIT reads the rows outside it, never its own.
+        s.limit_count.as_deref_mut(),
+        s.limit_offset.as_deref_mut(),
     ]
     .into_iter()
     .flatten()
@@ -516,6 +519,9 @@ pub(crate) fn walk_select_scoped(
     for n in [
         s.where_clause.as_deref_mut(),
         s.having_clause.as_deref_mut(),
+        // A level's LIMIT reads the rows outside it, never its own.
+        s.limit_count.as_deref_mut(),
+        s.limit_offset.as_deref_mut(),
     ]
     .into_iter()
     .flatten()
@@ -1763,6 +1769,8 @@ pub(crate) fn outer_field_selections(
         .chain(s.distinct_clause.iter_mut())
         .chain(s.where_clause.as_deref_mut())
         .chain(s.having_clause.as_deref_mut())
+        .chain(s.limit_count.as_deref_mut())
+        .chain(s.limit_offset.as_deref_mut())
     {
         walk_expr(n, &mut rewrite)?;
     }

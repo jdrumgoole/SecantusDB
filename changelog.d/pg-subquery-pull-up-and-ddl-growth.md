@@ -1,6 +1,6 @@
 ### The PostgreSQL server merges subqueries into the query over them, and its DDL costs the same beside any number of tables
 
-Two things slowed real applications. The first value of an enum, composite or domain type on an asyncpg connection ran a query over the type catalog that took seconds: the query reads one type from a subquery that, for every type in the database, aggregates the type's columns, and the subquery was computed whole. And each `CREATE INDEX`, `ALTER TABLE` and `DROP TABLE` read the whole catalog, so that they slowed with every table a schema had, and a block that made or dropped hundreds of tables took minutes.
+Two things slowed real applications. The first value of an enum, composite or domain type on an asyncpg connection ran a query over the type catalog that took seconds: the query reads one type from a subquery that, for every type in the database, aggregates the type's columns, and the subquery was computed whole. And each `CREATE INDEX`, `ALTER TABLE` and `DROP TABLE` read the whole catalog, so that they slowed with every table a schema had, and a block that made 400 tables took 40 seconds.
 
 A subquery in FROM, a view or a CTE read once is now merged into the query, as PostgreSQL's planner merges it: only the rows its conditions keep and the outputs it reads are computed. Conditions on a subquery that cannot be merged -- one with GROUP BY, DISTINCT, a window function or a UNION -- move inside it where PostgreSQL moves them. So `SELECT * FROM a_view WHERE id = 77` reads one row by the primary key rather than every row of the view. And a DDL statement reads what it names: the indexes, types and dependents of its own table.
 
@@ -16,5 +16,6 @@ A subquery in FROM, a view or a CTE read once is now merged into the query, as P
 
 #### Fixed
 
-- `secantusd-pg`: `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE` and `DROP` cost the same however many tables there are, in autocommit and inside a block. They listed every table's indexes, every type, every relation's page model or every dependency.
+- `secantusd-pg`: `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE` and `DROP` cost the same however many tables there are; inside a block that has made hundreds itself, a little more. They listed every table's indexes, every type, every relation's page model or every dependency.
 - `secantusd-pg`: an alias list with more names than its table has columns answers 42P10, as PostgreSQL does, and a grouping error over a subquery names the column by the subquery's alias.
+- `secantusd-pg`: a `LIMIT` or `OFFSET` in a LATERAL or correlated subquery may read the outer row (it answered 42P10), and an untyped parameter beside `IS DISTINCT FROM`, in `NULLIF`, or beside `min`, `max` or `count` in `COALESCE` or `CASE` is described with its partner's type, not `text`. Both stopped pgqueuer's dequeue.

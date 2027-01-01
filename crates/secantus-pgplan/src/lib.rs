@@ -45322,11 +45322,12 @@ pub fn defer_user_types(
 /// it cannot tell, and then the list does.
 pub struct FindType<T> {
     /// The type of a resolution name.
-    pub by_name: Box<dyn Fn(&str) -> Option<(i64, T)>>,
+    pub by_name: FindByName<T>,
     /// The resolution name of a type's oid.
     pub by_oid: Box<dyn Fn(i64) -> Option<String>>,
 }
 
+type FindByName<T> = Box<dyn Fn(&str) -> Option<(i64, T)>>;
 type FindTypeSlot<T> = std::cell::RefCell<Option<std::rc::Rc<FindType<T>>>>;
 
 thread_local! {
@@ -49869,6 +49870,26 @@ pub fn catalog_param_types_opt(
                 None => subselect_column_type(&parsed, &bare),
             }
         };
+        // `count`'s is a bigint, and `min`'s and `max`'s the type of the
+        // column they are over, as the aggregate takes it.
+        let aggregate_type = |f: &pg_query::protobuf::FuncCall| -> Option<String> {
+            match (func_name(f)?.as_str(), f.args.as_slice()) {
+                ("count", _) => Some("int8".to_string()),
+                ("min" | "max", [a]) => match a.node.as_ref() {
+                    Some(N::ColumnRef(c)) => {
+                        named_column_type(c).map(|t| {
+                            match without_typmod(&domain_base(t)).as_str() {
+                                // `min(text)` is the one these have.
+                                "varchar" | "name" => "text".to_string(),
+                                t => t.to_string(),
+                            }
+                        })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
         for (node, _, _, _) in parsed.nodes() {
             match node {
                 pg_query::NodeRef::AExpr(e) => {
@@ -49883,7 +49904,15 @@ pub fn catalog_param_types_opt(
                     };
                     // `col = any($1)`: the parameter is an array, which
                     // the column's type is not.
-                    let plain = e.kind == pg_query::protobuf::AExprKind::AexprOp as i32;
+                    // `IS DISTINCT FROM` and `NULLIF` resolve their `=` as a
+                    // comparison does (`make_distinct_op`, `make_op`).
+                    let plain = matches!(
+                        pg_query::protobuf::AExprKind::try_from(e.kind),
+                        Ok(pg_query::protobuf::AExprKind::AexprOp
+                            | pg_query::protobuf::AExprKind::AexprDistinct
+                            | pg_query::protobuf::AExprKind::AexprNotDistinct
+                            | pg_query::protobuf::AExprKind::AexprNullif)
+                    );
                     let of_array = e.kind == pg_query::protobuf::AExprKind::AexprOpAny as i32
                         || e.kind == pg_query::protobuf::AExprKind::AexprOpAll as i32;
                     if let (true, Some(N::ColumnRef(c)), Some(N::ParamRef(p))) = (of_array, l, r) {
@@ -50037,6 +50066,7 @@ pub fn catalog_param_types_opt(
                         Some(N::AConst(c)) => numeric_const_type(c),
                         Some(N::ColumnRef(c)) => named_column_type(c),
                         Some(N::TypeCast(tc)) => tc.type_name.as_ref().map(type_name_of),
+                        Some(N::FuncCall(f)) => aggregate_type(f),
                         _ => None,
                     });
                     let Some(t) = typed else {
@@ -50066,6 +50096,7 @@ pub fn catalog_param_types_opt(
                         Some(N::AConst(c)) => numeric_const_type(c),
                         Some(N::ColumnRef(c)) => named_column_type(c),
                         Some(N::TypeCast(tc)) => tc.type_name.as_ref().map(type_name_of),
+                        Some(N::FuncCall(f)) => aggregate_type(f),
                         _ => None,
                     });
                     let Some(t) = typed else {
