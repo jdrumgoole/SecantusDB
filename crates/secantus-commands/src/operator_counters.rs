@@ -807,40 +807,6 @@ pub(crate) fn aggregation(
     found.count();
 }
 
-/// The `count` or `distinct` of a time-series collection, if `coll` is one:
-/// a `$match` of the query, then stages of mongod's own. (That of a view is
-/// run as an aggregation, which counts it.)
-fn of_time_series(
-    storage: &dyn Storage,
-    db: &str,
-    coll: &str,
-    query: &Document,
-    then: &[Document],
-) {
-    if crate::explain::order::is_uncounted()
-        || crate::ts_store::layout_of(storage, db, coll).is_none()
-    {
-        return;
-    }
-    let matched = (!query.is_empty()).then(|| bson::doc! { "$match": query.clone() });
-    let pipeline: Vec<Bson> = matched
-        .into_iter()
-        .chain(then.iter().cloned())
-        .map(Bson::Document)
-        .collect();
-    aggregation(Some(storage), db, Some(coll), &pipeline);
-}
-
-pub(crate) fn count_of_time_series(storage: &dyn Storage, db: &str, coll: &str, query: &Document) {
-    of_time_series(
-        storage,
-        db,
-        coll,
-        query,
-        &[bson::doc! { "$count": "count" }],
-    );
-}
-
 /// An `update` command was read: the stages of its statements that are
 /// pipelines count at once, whatever becomes of the statements. (Those of a
 /// `findAndModify` or an `explain` do not.)

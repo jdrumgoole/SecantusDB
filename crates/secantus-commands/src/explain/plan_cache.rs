@@ -587,11 +587,15 @@ thread_local! {
 }
 
 /// The key of a query's shape as a read outside a `$lookup` has it.
-pub(crate) fn joined_shape(filter: &Document, sort: Option<&Document>) -> Option<u128> {
+pub(crate) fn joined_shape(
+    filter: &Document,
+    sort: Option<&Document>,
+    projection: Option<&Document>,
+) -> Option<u128> {
     let query = super::PipelineQuery {
         filter: filter.clone(),
         sort: sort.filter(|s| !s.is_empty()).cloned(),
-        projection: None,
+        projection: projection.filter(|p| !p.is_empty()).cloned(),
         skip: 0,
         limit: 0,
         rest: Vec::new(),
@@ -613,10 +617,10 @@ pub(crate) fn forced_active(
             .and_then(|m| m.get(&(store, ask.db.to_string(), ask.coll.to_string())))
             .is_some_and(|c| c.forced.values().any(|e| e.active))
     };
-    if !any || ask.asked.projection.is_some_and(|p| !p.is_empty()) || ask.collation.is_some() {
+    if !any || ask.collation.is_some() {
         return false;
     }
-    let Some(shape) = joined_shape(ask.filter, ask.sort) else {
+    let Some(shape) = joined_shape(ask.filter, ask.sort, ask.asked.projection) else {
         return false;
     };
     holds_active(storage, ask.db, ask.coll, shape)
@@ -645,7 +649,12 @@ pub(crate) fn note_forced(
     let contested = super::order::take_joined();
     let everything = query.filter.is_empty() && query.sort.as_ref().is_none_or(|s| s.is_empty());
     let there = storage.collection_exists(db, coll).unwrap_or(true);
-    let shape = joined_shape(&query.filter, query.sort.as_ref()).unwrap_or(0);
+    let shape = joined_shape(
+        &query.filter,
+        query.sort.as_ref(),
+        query.projection.as_ref(),
+    )
+    .unwrap_or(0);
     let expr = query
         .filter
         .contains_key("$expr")

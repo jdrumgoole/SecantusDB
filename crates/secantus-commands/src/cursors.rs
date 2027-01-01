@@ -480,8 +480,8 @@ impl GroupLoads {
             }
             let taken = self.total.saturating_sub(self.loaded).min(self.asked);
             let found_end = taken < self.asked;
-            self.loaded += self.asked;
-            self.asked *= 2;
+            self.loaded = self.loaded.saturating_add(self.asked);
+            self.asked = self.asked.saturating_mul(2);
             self.ended = self.loaded > self.total;
             loads += 1;
             if self.pings {

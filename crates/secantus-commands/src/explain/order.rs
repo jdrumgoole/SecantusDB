@@ -957,7 +957,7 @@ fn consult<'a>(
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
-        projected: false,
+        projected: projected(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
@@ -1346,6 +1346,25 @@ fn estimated_size(q: &Query, winner: &Node, catalog: &[Arc<super::IndexInfo>]) -
     i64::try_from(size).ok()
 }
 
+/// A `$lookup`'s query of the shape of `ask` left an active entry in the
+/// plan cache, which gives `ask` its plan: its planning checks are a cached
+/// plan's (measured 8.2.11, 2027-01-01).
+fn planned_by_join(storage: &dyn Storage, ask: &Ask) {
+    let hinted = ask
+        .hint
+        .is_some_and(|h| !matches!(h, Bson::Document(d) if d.is_empty()));
+    if !ask.asked.with_stages
+        && plan::checks_owed()
+        && !is_uncounted()
+        && !hinted
+        && !ask.asked.sbe
+        && ask.asked.distinct.is_none()
+        && super::plan_cache::forced_active(storage, ask)
+    {
+        plan::plan_is_cached();
+    }
+}
+
 /// A command that reads no rows in order (`count`, an `update` of many
 /// documents, a `delete` of many) still plans its query as mongod does, and
 /// so consults and writes the plan cache: the read is planned here and its
@@ -1376,7 +1395,7 @@ pub(crate) fn through_cache(storage: &dyn Storage, ask: &Ask) -> Result<(), Stor
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
-        projected: projects(ask),
+        projected: projected(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
@@ -1532,12 +1551,6 @@ pub(crate) fn stream_tried(
     )
 }
 
-/// Whether the query has a projection, for the planner alone: the documents
-/// are read whole.
-fn projects(ask: &Ask) -> bool {
-    ask.asked.projection.is_some_and(|p| !p.is_empty())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn planned_stream(
     storage: &dyn Storage,
@@ -1549,6 +1562,7 @@ fn planned_stream(
     flags: StreamFlags,
     tries: bool,
 ) -> Result<Option<(Node, Option<TrialBuffer>)>, StorageError> {
+    planned_by_join(storage, ask);
     if !storage.can_stream(ask.db, ask.coll)? {
         return Ok(None);
     }
@@ -1584,7 +1598,7 @@ fn planned_stream(
         batch_size,
         keys_only: false,
         no_fields: ask.asked.no_fields,
-        projected: projects(ask),
+        projected: projection.is_some_and(|p| !p.is_empty()) || projected(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
@@ -1683,6 +1697,7 @@ pub(super) fn tried(
     canonical: &Document,
     lazy: bool,
 ) -> Result<Option<(Node, Option<TrialBuffer>)>, StorageError> {
+    planned_by_join(storage, ask);
     // A trial that can run the filters itself reads only what its plans
     // reach, as mongod's does (RM-610); otherwise it is given every match.
     // (`lazy`: the collection offers no matched set, as a time-series
@@ -1873,6 +1888,7 @@ fn in_text_index_order(
 /// `None`: the store does not offer the matched set for this collection, or
 /// the sort is one this does not read; the caller reads as it did before.
 pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Rows>, StorageError> {
+    planned_by_join(storage, ask);
     // `local.oplog.rs` is read in the oplog's own order, which its read path
     // gives, `$natural: -1` reversed: no plan stands behind it, and ordering
     // its entries here lost the reversal (`find().sort({$natural: -1})`
@@ -2052,7 +2068,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
-        projected: projects(ask),
+        projected: projected(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
@@ -2395,7 +2411,7 @@ fn untried_plan(storage: &dyn Storage, ask: &Ask) -> Option<Node> {
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
-        projected: projects(ask),
+        projected: projected(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
@@ -2751,6 +2767,9 @@ pub(crate) enum Uses<'a> {
 /// the cursor left open over it; `None` where nothing was contested, and
 /// the plan is [`plan_indexes`]'.
 pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> Option<Vec<String>> {
+    if !matches!(uses, Uses::Front { sbe: true, .. }) {
+        planned_by_join(storage, ask);
+    }
     if UNCOUNTED.with(std::cell::Cell::get) {
         return None;
     }
@@ -2831,7 +2850,7 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
-        projected: false,
+        projected: projected(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
@@ -3006,6 +3025,15 @@ fn distinct_scans(storage: &dyn Storage, ask: &Ask, key: &str) -> bool {
     scans(&node)
 }
 
+/// Whether the read has a projection (`plan::Query::projected`), as the
+/// branches of a `distinct`'s rooted `$or` are planned (measured 8.2.11,
+/// 2027-01-01: `{$or: [{_id: 3, a: 3}, {k: 1}]}` over `a_1` and `k_1` counts
+/// 11, a `find` 8).
+pub(super) fn projected(ask: &Ask) -> bool {
+    ask.asked.projection.is_some_and(|p| !p.is_empty())
+        || (ask.asked.distinct.is_some() && ask.filter.len() == 1 && ask.filter.contains_key("$or"))
+}
+
 /// `ask` as the planner takes it, with nothing asked of the results.
 fn plain_query<'q>(
     ask: &'q Ask,
@@ -3028,7 +3056,7 @@ fn plain_query<'q>(
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
-        projected: false,
+        projected: projected(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,
@@ -3660,6 +3688,7 @@ fn counted_tried(
     ask: &Ask,
     planned: Planned,
 ) -> Result<Option<(Node, Option<TrialBuffer>)>, StorageError> {
+    planned_by_join(storage, ask);
     if !storage.can_stream(ask.db, ask.coll)? {
         return Ok(None);
     }
@@ -3740,7 +3769,7 @@ fn counted_tried(
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
-        projected: false,
+        projected: matches!(planned, Planned::Distinct(_)) && projected(ask),
         read_behind: false,
         wanted: None,
         sbe: ask.asked.sbe,

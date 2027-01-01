@@ -1094,6 +1094,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         .ok()
                         .filter(|p| !p.is_empty()),
                     cached: true,
+                    with_stages: false,
                     distinct: None,
                     sbe,
                     pipeline: false,

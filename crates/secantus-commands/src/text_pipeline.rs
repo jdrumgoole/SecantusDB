@@ -329,6 +329,7 @@ pub(crate) fn read(
                 cached: true,
                 distinct: None,
                 sbe: false,
+                with_stages: false,
                 pipeline: true,
                 no_fields: false,
             },

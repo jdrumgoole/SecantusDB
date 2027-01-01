@@ -57,6 +57,7 @@ def _expr(e: Any) -> dict[str, Any]:
 _EQ_B = _expr({"$eq": ["$b", "$$z"]})
 _LET = {"let": {"z": "$k"}}
 
+_ORDER: dict[str, Any] = {"$sort": {"_id": 1}}
 JOINS: dict[str, list[dict[str, Any]]] = {
     "index": [_lookup("f", "k", "b")],
     "no index": [_lookup("f", "k", "n")],
@@ -104,6 +105,21 @@ JOINS: dict[str, list[dict[str, Any]]] = {
     "graph of a missing collection": [_graph(**{"from": "missing"})],
     "union": [{"$unionWith": {"coll": "f", "pipeline": [{"$match": {"b": 1}}]}}],
     "union of a join": [{"$unionWith": {"coll": "o", "pipeline": [_lookup("f", "k", "b")]}}],
+    "union of a scanned join": [
+        {"$unionWith": {"coll": "o", "pipeline": [_lookup("f", "k", "n")]}}
+    ],
+    "union of a group": [
+        {"$unionWith": {"coll": "f", "pipeline": [{"$group": {"_id": "$n"}}, _ORDER]}}
+    ],
+    "union of a count": [{"$unionWith": {"coll": "f", "pipeline": [{"$count": "n"}]}}],
+    "union of a grouped join": [
+        {
+            "$unionWith": {
+                "coll": "o",
+                "pipeline": [_lookup("f", "k", "b"), {"$group": {"_id": "$k"}}, _ORDER],
+            }
+        }
+    ],
 }
 FACETS: dict[str, list[dict[str, Any]]] = {
     "index": [_lookup("f", "k", "b")],
