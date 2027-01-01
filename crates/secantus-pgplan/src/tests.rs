@@ -9237,9 +9237,15 @@ fn filtered_join_is_only_the_planners_own_select() {
     let own = filtered(&format!("select count(*) {join} where length(e.b) > 1"));
     assert!(matches!(own, Some((_, true))), "{own:?}");
     assert!(filtered("select count(*) from e, k where e.a = k.a").is_some());
+    // A subquery merged into the query is the query's own join.
+    let merged = filtered(&format!(
+        "select count(*) from (select e.b {join} where length(e.b) > 1) s"
+    ));
+    assert!(matches!(merged, Some((_, true))), "{merged:?}");
     for sql in [
         format!("select count(*) {join} where e.a = 3"),
-        format!("select count(*) from (select e.b {join} where length(e.b) > 1) s"),
+        // One that stays whole.
+        format!("select count(*) from (select e.b {join} where length(e.b) > 1 offset 0) s"),
         "select count(*) from e where length(b) > 1".to_string(),
     ] {
         assert_eq!(filtered(&sql), None, "{sql}");

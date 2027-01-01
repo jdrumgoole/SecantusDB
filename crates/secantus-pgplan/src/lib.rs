@@ -32326,6 +32326,8 @@ fn foreign_qualifier(s: &pg_query::protobuf::SelectStmt) -> Option<String> {
     for clause in [
         s.where_clause.as_deref_mut(),
         s.having_clause.as_deref_mut(),
+        s.limit_count.as_deref_mut(),
+        s.limit_offset.as_deref_mut(),
     ]
     .into_iter()
     .flatten()

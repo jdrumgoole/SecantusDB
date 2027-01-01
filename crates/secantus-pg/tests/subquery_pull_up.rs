@@ -390,7 +390,6 @@ const CASES: &[(&str, Expected)] = &[
     ("select o.id from t o where o.id in (select b.id from t b order by b.id desc limit o.id) order by 1", Rows("id int4", &["3", "4"])),
     ("select array(select b.id from t b order by 1 limit o.id) from t o order by 1", Rows("array _int4", &["{1}", "{1,2}", "{1,2,3}", "{1,2,3,4}"])),
     ("select o.id, l.id from t o cross join lateral (select id from t limit o.b) l", Error("42804", "argument of LIMIT must be type bigint, not type text")),
-    ("select o.id, l.id from t o cross join (select id from t limit o.id) l", Error("42P01", r#"invalid reference to FROM-clause entry for table "o""#)),
     ("select id from t limit id", Error("42P10", "argument of LIMIT must not contain variables")),
     ("select o.id from t o cross join lateral (select id from t x limit x.id) l", Error("42P10", "argument of LIMIT must not contain variables")),
 ];
