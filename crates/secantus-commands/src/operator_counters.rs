@@ -841,20 +841,6 @@ pub(crate) fn count_of_time_series(storage: &dyn Storage, db: &str, coll: &str, 
     );
 }
 
-pub(crate) fn distinct_of_time_series(
-    storage: &dyn Storage,
-    db: &str,
-    coll: &str,
-    query: &Document,
-) {
-    let own = [
-        bson::doc! { "$replaceRoot": { "newRoot": { "$_internalFindAllValuesAtPath": "" } } },
-        bson::doc! { "$unwind": "" },
-        bson::doc! { "$group": { "_id": Bson::Null, "distinct": { "$addToSet": "" } } },
-    ];
-    of_time_series(storage, db, coll, query, &own);
-}
-
 /// An `update` command was read: the stages of its statements that are
 /// pipelines count at once, whatever becomes of the statements. (Those of a
 /// `findAndModify` or an `explain` do not.)

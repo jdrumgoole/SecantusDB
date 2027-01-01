@@ -204,8 +204,14 @@ pub(crate) struct Pipe {
     pub(crate) begun: Vec<Vec<u8>>,
     /// What its `$lookup`s' queries found in the plan cache is counted.
     pub(crate) joins: crate::agg_stream::JoinNotes,
+    /// The places of the `$lookup`s run already, for documents before: what
+    /// one reads once has been read.
+    pub(crate) ran: Ran,
     ended: bool,
 }
+
+/// See [`Pipe::ran`].
+pub(crate) type Ran = std::cell::RefCell<BTreeSet<usize>>;
 
 fn name_of(stage: &Bson) -> &str {
     stage
@@ -406,6 +412,7 @@ impl Pipe {
             ready: VecDeque::new(),
             begun: Vec::new(),
             joins: Default::default(),
+            ran: Default::default(),
             ended: false,
         }
     }
@@ -430,6 +437,7 @@ impl Pipe {
         Cx {
             env: &self.env,
             stages: &self.stages,
+            ran: &self.ran,
             storage,
             source: Some(source),
             given: None,
@@ -485,6 +493,7 @@ impl Pipe {
             let mut cx = Cx {
                 env: &self.env,
                 stages: &self.stages,
+                ran: &self.ran,
                 storage,
                 source: Some(source),
                 given: None,
@@ -511,6 +520,7 @@ impl Pipe {
 struct Cx<'a, 's> {
     env: &'a Env,
     stages: &'a [Bson],
+    ran: &'a Ran,
     storage: &'a dyn Storage,
     /// `None`: there is no more than `given`.
     source: Option<Source<'s>>,
@@ -575,13 +585,10 @@ impl<'e> Cx<'e, '_> {
                 let ran = docs.len();
                 let again = docs.clone();
                 crate::aggregate::take_joined();
-                let joins = crate::agg_stream::joins_run();
-                let limit = secantus_core::memlimit::limit_made(4 * MADE_AT_ONCE);
-                let result = self.run(docs, stores, at.clone(), *keep);
-                let hit = limit.hit();
-                drop(limit);
-                if result.is_err() && hit {
-                    crate::agg_stream::joins_run_again(&joins);
+                let made = self.within(4 * MADE_AT_ONCE, || {
+                    self.run(docs, stores, at.clone(), *keep)
+                })?;
+                let Some((docs, stores)) = made else {
                     if ran == 1 {
                         parts.push((Parts::Docs(again.into()), at.start));
                     } else {
@@ -590,8 +597,7 @@ impl<'e> Cx<'e, '_> {
                         *n = (ran / 8).max(1);
                     }
                     continue;
-                }
-                let (docs, stores) = result?;
+                };
                 let made: usize = docs.iter().map(secantus_core::memlimit::bson_len).sum();
                 let each = made.max(crate::aggregate::take_joined()) / ran.max(1);
                 *n = (MADE_AT_ONCE / each.max(1)).clamp(1, ran.max(1) * 2);
@@ -1042,6 +1048,7 @@ impl<'e> Cx<'e, '_> {
     ) -> R<(Vec<Document>, Option<Vec<Stored>>)> {
         let env = self.env;
         let _behind = engine::behind_stages(&self.stages[..at.start]);
+        let _again = self.joining(at.clone());
         let _keep = keep.then(engine::keep_left_stores);
         engine::set_left_stores(None);
         engine::carry_stores(stores);
@@ -1059,6 +1066,33 @@ impl<'e> Cx<'e, '_> {
         )?;
         let stores = engine::take_left_stores().filter(|st| keep && st.len() == docs.len());
         Ok((docs, stores))
+    }
+
+    /// The stages at `at` are about to run, its `$lookup`s for the first time
+    /// or for more documents.
+    fn joining(&self, at: Range<usize>) -> crate::foreign_reads::Flag {
+        let mut joins = at.filter(|i| name_of(&self.stages[*i]) == "$lookup").peekable();
+        let any = joins.peek().is_some();
+        let mut ran = self.ran.borrow_mut();
+        // Each is noted.
+        let new = joins.filter(|i| ran.insert(*i)).count();
+        crate::foreign_reads::continued(any && new == 0)
+    }
+
+    /// What `run` makes; `None` when that is more than `most` bytes, and its
+    /// stages are to run again over the same documents.
+    fn within<T>(&self, most: usize, run: impl FnOnce() -> R<T>) -> R<Option<T>> {
+        let joins = crate::agg_stream::joins_run();
+        let (ran, read) = (self.ran.borrow().clone(), crate::foreign_reads::so_far());
+        let limit = secantus_core::memlimit::limit_made(most);
+        let made = run();
+        if made.is_ok() || !limit.hit() {
+            return made.map(Some);
+        }
+        crate::agg_stream::joins_run_again(&joins);
+        self.ran.replace(ran);
+        crate::foreign_reads::back_to(read);
+        Ok(None)
     }
 
     /// Take the next of `parts` through the stages up to `end`: what they
@@ -1145,14 +1179,9 @@ impl<'e> Cx<'e, '_> {
         let Some(split) = split else {
             return run(vec![doc], from..end).map(some);
         };
-        {
-            let joins = crate::agg_stream::joins_run();
-            let limit = secantus_core::memlimit::limit_made(4 * MADE_AT_ONCE);
-            let ran = run(vec![doc.clone()], from..end);
-            if ran.is_ok() || !limit.hit() {
-                return ran.map(some);
-            }
-            crate::agg_stream::joins_run_again(&joins);
+        let whole = self.within(4 * MADE_AT_ONCE, || run(vec![doc.clone()], from..end))?;
+        if let Some(docs) = whole {
+            return Ok(some(docs));
         }
         if split > from {
             let docs = run(vec![doc], from..split)?;
@@ -1193,6 +1222,7 @@ impl<'e> Cx<'e, '_> {
             });
         }
         let as_field = spec.as_document().and_then(|d| d.get_str("as").ok());
+        let _again = self.joining(at..at + 1);
         let (outer, nested) = crate::aggregate::open_lookup(
             spec,
             outer,
@@ -1301,11 +1331,17 @@ impl Cx<'_, '_> {
             let facet = &mut facets[i];
             let before = secantus_core::memlimit::sorted_so_far();
             let Pipe {
-                env, stages, ops, ..
+                env,
+                stages,
+                ops,
+                ran,
+                ..
             } = &mut facet.pipe;
+            let _nested = crate::foreign_reads::nested();
             let mut cx = Cx {
                 env,
                 stages,
+                ran,
                 storage: self.storage,
                 source: None,
                 given: None,
@@ -1360,24 +1396,29 @@ impl Cx<'_, '_> {
         let mut sides = Vec::with_capacity(facets.len());
         for facet in facets.iter_mut() {
             let Pipe {
-                env, stages, ops, ..
+                env,
+                stages,
+                ops,
+                ran,
+                ..
             } = &mut facet.pipe;
-            let (env, stages) = (&*env, &stages[..]);
+            let at = (&*env, &stages[..], &*ran);
             let (before, from) = ops.split_at_mut(facet.blocks);
-            sides.push((env, stages, before, from.first_mut(), &mut facet.docs));
+            sides.push((at, before, from.first_mut(), &mut facet.docs));
         }
-        let cx = |env, stages, given| Cx {
+        let cx = |(env, stages, ran), given| Cx {
             env,
             stages,
+            ran,
             storage,
             source: None,
             given,
             more: true,
         };
         let mut orders = Vec::with_capacity(sides.len());
-        for (env, stages, _, block, _) in &sides {
+        for (at, _, block, _) in &sides {
             orders.push(match block {
-                Some(op) => cx(env, stages, None).order(op.at.start, None, op.sbe)?,
+                Some(op) => cx(*at, None).order(op.at.start, None, op.sbe)?,
                 None => Order::None,
             });
         }
@@ -1387,11 +1428,11 @@ impl Cx<'_, '_> {
             .collect();
         let mut intakes = Vec::with_capacity(sides.len());
         for ((side, order), compare) in sides.iter().zip(&orders).zip(&compares) {
-            let (env, stages, _, block, _) = side;
+            let (at, _, block, _) = side;
             intakes.push(match block {
                 Some(op) => {
-                    let stage = &stages[op.at.start];
-                    Some(cx(env, stages, None).intake(stage, order, compare)?)
+                    let stage = &at.1[op.at.start];
+                    Some(cx(*at, None).intake(stage, order, compare)?)
                 }
                 None => None,
             });
@@ -1426,13 +1467,14 @@ impl Cx<'_, '_> {
                     if done[i] {
                         continue;
                     }
-                    let (env, stages, before, block, docs) = &mut sides[i];
+                    let (at, before, block, docs) = &mut sides[i];
+                    let _nested = crate::foreign_reads::nested();
                     let given = if nth + 1 == turns.len() {
                         chunk.take()
                     } else {
                         chunk.clone()
                     };
-                    let mut cx = cx(env, stages, given);
+                    let mut cx = cx(*at, given);
                     let mut fed = || -> R<()> {
                         while let Some(chunk) = cx.pull(before)? {
                             match (block.as_ref(), &mut intakes[i]) {
@@ -1440,7 +1482,7 @@ impl Cx<'_, '_> {
                                     held[i].extend(cx.decoded(chunk, op.reads.as_ref())?.0);
                                 }
                                 (Some(op), Some(intake)) => {
-                                    let stage = &stages[op.at.start];
+                                    let stage = &at.1[op.at.start];
                                     cx.take(intake, chunk, stage, op.reads.as_ref(), None, None)?;
                                 }
                                 _ => {
@@ -1495,11 +1537,11 @@ impl Cx<'_, '_> {
             }
         }
         let mut taken = Vec::with_capacity(sides.len());
-        for (i, ((env, stages, _, block, _), intake)) in sides.iter().zip(intakes).enumerate() {
+        for (i, ((at, _, block, _), intake)) in sides.iter().zip(intakes).enumerate() {
             let before = secantus_core::memlimit::sorted_so_far();
             taken.push(match (block, intake) {
                 (Some(op), Some(intake)) => {
-                    Some(cx(env, stages, None).taken(intake, op.at.clone(), None)?)
+                    Some(cx(*at, None).taken(intake, op.at.clone(), None)?)
                 }
                 _ => None,
             });
@@ -1511,12 +1553,12 @@ impl Cx<'_, '_> {
         }
         drop(compares);
         for (((side, taken), order), held) in sides.iter_mut().zip(taken).zip(orders).zip(held) {
-            let (env, stages, _, Some(op), _) = side else {
+            let (side, _, Some(op), _) = side else {
                 continue;
             };
             let at = op.at.start;
             if let (Some(taken), Kind::Blocking { made, .. }) = (taken, &mut op.kind) {
-                let mut now = cx(env, stages, None).made(taken, order, at);
+                let mut now = cx(*side, None).made(taken, order, at);
                 if let Made::Window(_, Input::Ahead(from)) = &mut now {
                     *from = held;
                 }
@@ -1653,6 +1695,8 @@ pub(crate) struct Nested {
     read: Reading,
     /// Its query's plan is a candidate on trial.
     pub(crate) trial: bool,
+    /// What it examines is the command's too ([`crate::foreign_reads`]).
+    counts: bool,
 }
 
 impl Nested {
@@ -1689,14 +1733,14 @@ impl Nested {
             budgets: secantus_core::memlimit::budgets(),
             facet: None,
         };
-        let reading = |docs: Vec<Vec<u8>>, stream: Option<Box<Stream>>| Reading {
+        let reading = |docs: Vec<Vec<u8>>, stream: Option<Box<Stream>>, (keys, examined)| Reading {
             docs: docs.into(),
             ended: stream.is_none(),
             stream,
             sbe: false,
             ns: ns.clone(),
-            keys: 0,
-            examined: 0,
+            keys,
+            examined,
         };
         let none = Vars::new();
         let front = Self::sorted_front(storage, (db, &base), &all, vars, collation);
@@ -1708,11 +1752,13 @@ impl Nested {
                 Some(input) if counted.rest.is_none() => (input, true),
                 _ => (counted.docs, counted.unsorted),
             };
+            let examined = (counted.keys_examined, counted.docs_examined);
             let env = env(base);
             return Ok(Nested {
                 pipe: Pipe::new(env, &all, Some((blocking, false)), counted.project),
-                read: reading(docs, counted.rest),
+                read: reading(docs, counted.rest, examined),
                 trial: false,
+                counts: false,
             });
         }
         let counted = crate::explain::order::find_counted(
@@ -1733,20 +1779,31 @@ impl Nested {
             true,
         )
         .map_err(read_error)?;
-        let (docs, stream) = match counted {
-            Some(counted) => (counted.docs, counted.rest),
-            None => (
-                storage
+        let (docs, stream, examined) = match counted {
+            Some(counted) => {
+                let examined = (counted.keys_examined, counted.docs_examined);
+                (counted.docs, counted.rest, examined)
+            }
+            None => {
+                let docs = storage
                     .find_collated(db, &base, filter, None, None, comparing, &none)
-                    .map_err(read_error)?,
-                None,
-            ),
+                    .map_err(read_error)?;
+                let found = docs.len() as i64;
+                (docs, None, (found, found))
+            }
         };
         Ok(Nested {
             pipe: Pipe::new(env(base), &all, None, None),
-            read: reading(docs, stream),
+            read: reading(docs, stream, examined),
             trial: false,
+            counts: false,
         })
+    }
+
+    /// The same, whose read mongod counts where `counts`.
+    pub(crate) fn counting(mut self, counts: bool) -> Nested {
+        self.counts = counts;
+        self
     }
 
     /// The read of a pipeline that begins with a `$sort`, behind any
@@ -1805,8 +1862,17 @@ impl Nested {
     fn chunk(&mut self, storage: &dyn Storage) -> R<Option<Chunk>> {
         let _trial = secantus_core::sorter::on_trial(self.trial);
         let read = &mut self.read;
-        self.pipe
-            .next_nested(storage, &mut |storage| read.next(storage, None))
+        let chunk = self
+            .pipe
+            .next_nested(storage, &mut |storage| read.next(storage, None));
+        let examined = (
+            std::mem::take(&mut self.read.keys),
+            std::mem::take(&mut self.read.examined),
+        );
+        if self.counts {
+            crate::foreign_reads::note(examined.0, examined.1);
+        }
+        chunk
     }
 
     pub(crate) fn next(&mut self, storage: &dyn Storage) -> R<Option<Vec<Document>>> {

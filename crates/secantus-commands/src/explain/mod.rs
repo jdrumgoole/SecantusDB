@@ -5824,28 +5824,46 @@ pub(crate) fn lookup_hash_pings(
     plan.hash_join_pings(rows.unwrap_or(local), demand)
 }
 
-/// Whether the slot-based engine joins by `spec` with a hash table, as
-/// [`lookup_joins`] finds it, of a foreign collection it need not read.
-pub(crate) fn joins_by_hash(
+/// How the slot-based engine joins a `$lookup` on a foreign field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinStrategy {
+    /// The collection is not there: nothing is read.
+    Missing,
+    /// Each local document seeks an index.
+    Seek,
+    /// Each seeks an index whose collation is not the query's, or scans for
+    /// a key the collation changes.
+    Dynamic,
+    Hash,
+    Nested,
+}
+
+/// How mongod 8.2.11 joins `db.from` on `foreign` ([`lookup_joins`]).
+pub(crate) fn join_strategy(
     storage: &dyn crate::storage::Storage,
     db: &str,
-    spec: &Document,
+    from: &str,
+    foreign: &str,
+    allow_disk_use: bool,
     collation: Option<&Collation>,
-) -> bool {
-    let (Ok(from), Ok(foreign)) = (spec.get_str("from"), spec.get_str("foreignField")) else {
-        return false;
-    };
-    let (Ok(t), Ok(sizes)) = (
-        target_in(storage, db, from),
-        storage.collection_sizes(db, from),
-    ) else {
-        return false;
-    };
-    t.exists
-        && !spec.contains_key("pipeline")
-        && !lookup_index(&t.catalog, foreign, collation).is_some_and(|ix| ix.seekable)
-        && sizes.records <= 10_000
-        && sizes.data_size < 100 * 1024 * 1024
+) -> JoinStrategy {
+    if !storage.collection_exists(db, from).unwrap_or(false) {
+        return JoinStrategy::Missing;
+    }
+    let index = catalog_of_collection(storage, db, from)
+        .ok()
+        .and_then(|catalog| lookup_index(&catalog, foreign, collation));
+    if index.as_ref().is_some_and(|ix| ix.seekable) {
+        return JoinStrategy::Seek;
+    }
+    let small = storage
+        .collection_sizes(db, from)
+        .is_ok_and(|s| s.records <= 10_000 && s.data_size < 100 * 1024 * 1024);
+    match index {
+        _ if allow_disk_use && small => JoinStrategy::Hash,
+        Some(_) => JoinStrategy::Dynamic,
+        None => JoinStrategy::Nested,
+    }
 }
 
 /// The index an indexed loop join of a `$lookup` on `foreign` seeks, as

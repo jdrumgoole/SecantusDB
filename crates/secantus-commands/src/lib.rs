@@ -87,6 +87,7 @@ pub use generic::db_field_problem;
 pub mod failpoints;
 pub mod find;
 pub mod findandmodify;
+mod foreign_reads;
 pub mod ftdc;
 pub mod ftdc_file;
 pub mod handshake;
@@ -1078,6 +1079,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     let planning = explain::planning_scope();
     let cpu_started = opdebug::thread_cpu_nanos();
     opdebug::take_examined();
+    foreign_reads::take();
     opdebug::take_planned();
     explain::order::forget_ran();
     opdebug::take_resolved_views();
@@ -1278,6 +1280,13 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
             examined.exhausted = examined.cursor_id == 0;
         }
         ctx.exec_stats = Some(examined);
+    }
+    // A pipeline's reads of its other collections are the command's too.
+    let (keys, docs) = foreign_reads::take();
+    if (keys, docs) != (0, 0) {
+        let examined = ctx.exec_stats.get_or_insert_with(Default::default);
+        examined.keys_examined += keys;
+        examined.docs_examined += docs;
     }
     let sorted = secantus_core::memlimit::report().has_sort_stage
         || ctx.exec_stats.as_ref().is_some_and(|e| e.has_sort_stage);

@@ -30,7 +30,7 @@ use secantus_core::pulled::{gkey, GKey, Pages};
 use secantus_core::vars::Vars;
 use secantus_core::{all_values_at_path, memlimit};
 
-use crate::aggregate::{bad_value, budget_error, set_field_path, JoinIndex};
+use crate::aggregate::{bad_value, budget_error, running_error, set_field_path, JoinIndex};
 use crate::storage::Storage;
 use crate::CommandError;
 
@@ -183,8 +183,12 @@ pub(crate) struct Searches<'a> {
     vars: &'a Vars,
     collation: Option<&'a Collation>,
     spec: Spec<'a>,
-    /// The collection, where it is small enough to be held.
+    /// The collection is too large to be held.
+    large: bool,
+    /// The collection, once a search has needed it whole.
     pool: Option<Pool>,
+    /// An index of it leads with the field searched.
+    leading: bool,
     cache: HashMap<GKey, Vec<Rc<Document>>>,
     cached: usize,
 }
@@ -198,27 +202,22 @@ impl<'a> Searches<'a> {
         collation: Option<&'a Collation>,
     ) -> R<Searches<'a>> {
         let spec = Spec::of(spec)?;
-        let pool = match crate::aggregate::too_large_to_pool(storage, db, spec.from)? {
-            true => None,
-            false => {
-                let held = crate::aggregate::pool_of(storage, db, spec.from, None)?;
-                let index = JoinIndex::of(
-                    (db, spec.from),
-                    &held,
-                    spec.connect_to,
-                    usize::MAX,
-                    collation,
-                );
-                Some((held, index))
-            }
-        };
+        let large = crate::aggregate::too_large_to_pool(storage, db, spec.from)?;
+        let leading = crate::aggregate::foreign_field_has_leading_index(
+            storage,
+            db,
+            spec.from,
+            spec.connect_to,
+        )?;
         Ok(Searches {
             storage,
             db,
             vars,
             collation,
             spec,
-            pool,
+            large,
+            pool: None,
+            leading,
             cache: HashMap::new(),
             cached: 0,
         })
@@ -234,10 +233,7 @@ impl<'a> Searches<'a> {
                 Field::Value(v) => Some(v),
                 Field::Missing => None,
             })
-            .map_err(|f| match f.as_mongo() {
-                Some(_) => budget_error(f),
-                None => bad_value("$graphLookup startWith expression not supported"),
-            })
+            .map_err(|f| running_error(crate::ts_store::match_error(f)))
     }
 
     /// The query of the first depth, refused where the server has no index
@@ -321,31 +317,62 @@ impl<'a> Searches<'a> {
         Ok(walk.found)
     }
 
+    /// `restrict` is one clause of each search's `$and`, and a constant
+    /// expression of it that fails does so before the first.
+    fn check_restriction(&self) -> R<()> {
+        let Some(restrict) = self.spec.restrict else {
+            return Ok(());
+        };
+        let clause = doc! { "$and": [restrict.clone()] };
+        let fault =
+            secantus_core::expr_rewrite::constant_expr_error_in_filter_with(&clause, self.vars);
+        let Some((code, msg)) = fault else {
+            return Ok(());
+        };
+        let msg = crate::aggregate::wrap_pipeline_error(msg, true, None);
+        Err(running_error(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            msg,
+        )))
+    }
+
+    /// The query mongod makes for the values `asked` for. A search for no
+    /// value is one that no document can match, and reads none.
+    fn query(&self, asked: &HashMap<GKey, Bson>) -> Document {
+        let field = self.spec.connect_to;
+        let values: Vec<Bson> = asked.values().cloned().collect();
+        // A regular expression matches strings (measured 8.2.11, 2027-01-01).
+        let as_listed = (values.iter()).any(|v| matches!(v, Bson::RegularExpression(_)));
+        let wanted = match values.is_empty() || as_listed {
+            true => doc! { field: { "$in": values } },
+            false => crate::aggregate::equal_to_any(field, values),
+        };
+        match self.spec.restrict {
+            Some(restrict) => doc! { "$and": [wanted, restrict.clone()] },
+            None => wanted,
+        }
+    }
+
     /// Count the indexes the query for `asked` reads (one use for each
     /// search, measured 8.2.11, 2027-01-01) and what it finds in the plan
     /// cache.
     fn note_search(&self, asked: &HashMap<GKey, Bson>) {
-        let spec = &self.spec;
-        let mut values: Vec<Bson> = asked.values().cloned().collect();
-        let wanted = match values.len() {
-            0 | 1 => doc! { spec.connect_to: values.pop().unwrap_or(Bson::Null) },
-            _ => doc! { spec.connect_to: { "$in": values } },
-        };
-        let filter = match spec.restrict {
-            Some(restrict) => doc! { "$and": [wanted, restrict.clone()] },
-            None => wanted,
-        };
+        let (from, filter) = (self.spec.from, self.query(asked));
+        crate::explain::plan_cache::note_search(self.storage, self.db, from, &filter);
+        if crate::foreign_reads::is_modelled() {
+            return;
+        }
         crate::aggregate::count_foreign_query(
             self.storage,
             self.db,
-            spec.from,
+            from,
             &filter,
             None,
             self.vars,
             self.collation,
             crate::explain::order::Uses::Joined,
         );
-        crate::explain::plan_cache::note_search(self.storage, self.db, spec.from, &filter);
     }
 
     /// Query for the documents that have one of the values `asked` for.
@@ -354,7 +381,7 @@ impl<'a> Searches<'a> {
             return Ok(());
         }
         let values = || asked.values().cloned().collect::<Vec<Bson>>();
-        let Some((held, index)) = self.pool.clone() else {
+        if self.large {
             let mut found = crate::pipe::Nested::open(
                 self.storage,
                 (self.db, self.spec.from),
@@ -362,20 +389,59 @@ impl<'a> Searches<'a> {
                 &[],
                 self.vars,
                 self.collation,
-            )?;
+            )?
+            .counting(true);
             while let Some(docs) = found.next(self.storage)? {
                 for doc in docs {
                     self.take(Rc::new(doc), asked, walk)?;
                 }
             }
             return Ok(());
+        }
+        // Those its plan reads through an index, in the plan's order.
+        let query = self.query(asked);
+        let stages = [Bson::Document(doc! { "$match": query.clone() })];
+        let read = crate::foreign_reads::read(
+            self.storage,
+            self.db,
+            self.spec.from,
+            &stages,
+            self.vars,
+            self.collation,
+            false,
+        )
+        .map_err(running_error)?;
+        if let Some(restrict) = self.spec.restrict.filter(|_| !self.leading) {
+            if read.rows.as_ref().is_none_or(Vec::is_empty) {
+                let (db, from) = (self.db, self.spec.from);
+                crate::foreign_reads::ruled_out(self.storage, db, from, &query, restrict);
+            }
+        }
+        if let Some(rows) = read.rows {
+            for doc in rows {
+                // A null is not joined with a field that is not there.
+                if secantus_core::has_path(&doc, self.spec.connect_to) {
+                    self.take(Rc::new(doc), asked, walk)?;
+                }
+            }
+            return Ok(());
+        }
+        let (held, index) = match &self.pool {
+            Some(pool) => pool.clone(),
+            None => {
+                let (db, from) = (self.db, self.spec.from);
+                let held = crate::aggregate::pool_of(self.storage, db, from, None)?;
+                let to = self.spec.connect_to;
+                let index = JoinIndex::of((db, from), &held, to, usize::MAX, self.collation);
+                self.pool.insert((held, index)).clone()
+            }
         };
         let filter = self.spec.filter(values());
         let in_sets = secantus_core::query::InSets::prepare(&filter);
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         let matches = |doc: &Document, filter: &Document| {
             secantus_core::query::matches(doc, filter, self.vars, self.collation)
-                .map_err(crate::ts_store::match_error)
+                .map_err(|f| running_error(crate::ts_store::match_error(f)))
         };
         // Those at the places of an index have the value: the others are
         // compared.
@@ -487,6 +553,7 @@ pub(crate) fn apply(
     };
     let mut searches = Searches::of(spec, db, vars, storage, collation)?;
     searches.check_scan(first)?;
+    searches.check_restriction()?;
     let most = memlimit::budgets().graph_document;
     let mut out = Vec::with_capacity(docs.len());
     for mut doc in docs {

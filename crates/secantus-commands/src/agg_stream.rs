@@ -4973,6 +4973,9 @@ enum Feed {
 /// on each document as the cursor is read.
 struct AggStream {
     feed: Feed,
+    /// The stages run for an earlier batch, or an earlier document of this
+    /// one, by position: what such a stage reads once has been read.
+    ran: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// The next cursor-stage buffer, in documents; `None`: the read is the
     /// batch's own, as many as the batch asks.
     buffer: Option<usize>,
@@ -5283,6 +5286,7 @@ impl AggStream {
             })
             .collect();
         AggStream {
+            ran: Default::default(),
             feed,
             buffer,
             loaded: false,
@@ -5432,6 +5436,7 @@ impl AggStream {
         doc: &Document,
         lazy: bool,
     ) -> Result<(), CommandError> {
+        let _model = crate::foreign_reads::modelled();
         // The one before it, of the same `$lookup`, is read to its end.
         self.close_sub_pipeline(storage, at)?;
         // The `$lookup` the plan runs in the slot-based engine, ahead of
@@ -5446,6 +5451,10 @@ impl AggStream {
         else {
             return Ok(());
         };
+        let written = self.stages[at].as_document().and_then(|d| d.get("$lookup"));
+        if let Some(e) = crate::aggregate::lookup_fold_error(written, &self.ns) {
+            return Err(e);
+        }
         // Only the calls the stages make are taken from this run, which holds
         // what it reads: over a collection the join itself does not hold,
         // they are not counted.
@@ -5789,6 +5798,7 @@ impl AggStream {
         docs: Vec<Vec<u8>>,
         vars: &Vars,
     ) -> Result<(), CommandError> {
+        let _model = crate::foreign_reads::modelled();
         let (front, blocks) = split_blocking(suffix);
         let ask = Ask {
             db: &self.db,
@@ -5828,6 +5838,7 @@ impl AggStream {
     /// its checker going on from where it left off; at its end the
     /// sub-pipeline is closed.
     fn step_sub_pipeline(&mut self, storage: &dyn Storage, at: usize) -> Result<(), CommandError> {
+        let _model = crate::foreign_reads::modelled();
         let Some(k) = self.live.iter().position(|(a, _)| *a == at) else {
             return Ok(());
         };
@@ -5849,6 +5860,7 @@ impl AggStream {
     /// Read the open sub-pipeline of the `$lookup` at `at` to its end, as the
     /// cursor does when it moves on to the next document.
     fn close_sub_pipeline(&mut self, storage: &dyn Storage, at: usize) -> Result<(), CommandError> {
+        let _model = crate::foreign_reads::modelled();
         // What the cursor never asked for is not pinged: the executor ran
         // only the loads its stage was asked to fill.
         if let Some((_, inner)) = self.live.iter_mut().find(|(a, _)| *a == at) {
@@ -5885,6 +5897,7 @@ impl AggStream {
         from: &str,
         joins: Option<(String, String)>,
     ) -> Result<(), CommandError> {
+        let _model = crate::foreign_reads::modelled();
         let Some((local, foreign)) = joins else {
             return Ok(());
         };
@@ -6764,7 +6777,8 @@ impl AggStream {
                             if lazy {
                                 t.subs.push((i, doc.clone()));
                             } else {
-                                self.run_sub_pipeline(storage, i, doc, false)?;
+                                self.run_sub_pipeline(storage, i, doc, false)
+                                    .map_err(|e| crate::aggregate::joined_error(e, &self.ns))?;
                             }
                         }
                     }
@@ -7042,6 +7056,9 @@ impl AggStream {
             })
             .collect();
         let mut pipe = Pipe::new(env, &stages, None, None);
+        if !self.ran.borrow().is_empty() {
+            pipe.ran = (0..stages.len()).collect::<std::collections::BTreeSet<_>>().into();
+        }
         pipe.joins = JoinNotes {
             read: self.joins_read.take(),
             found: std::mem::take(&mut self.joins_found),
@@ -7100,7 +7117,8 @@ impl AggStream {
     /// document it takes, or the results it takes of one's.
     fn run_pull(&mut self, storage: &dyn Storage, pull: &Pull) -> Result<(), CommandError> {
         for (at, doc) in &pull.subs {
-            self.run_sub_pipeline(storage, *at, doc, false)?;
+            self.run_sub_pipeline(storage, *at, doc, false)
+                .map_err(|e| crate::aggregate::joined_error(e, &self.ns))?;
         }
         for (at, doc) in &pull.steps {
             match doc {
@@ -7109,7 +7127,8 @@ impl AggStream {
                 // whether more follow; each result it returns takes the
                 // next.
                 Some(doc) => {
-                    self.run_sub_pipeline(storage, *at, doc, true)?;
+                    self.run_sub_pipeline(storage, *at, doc, true)
+                        .map_err(|e| crate::aggregate::joined_error(e, &self.ns))?;
                     self.step_sub_pipeline(storage, *at)?;
                 }
                 None => self.step_sub_pipeline(storage, *at)?,
@@ -7150,6 +7169,8 @@ impl AggStream {
         let joins = note_joins(&mut notes);
         // The engine markers switch to SBE and back.
         let _engine = secantus_core::sbe::enter(false);
+        let again = !self.ran.borrow_mut().insert(from);
+        let _again = crate::foreign_reads::continued(again);
         let _disk_use = secantus_core::memlimit::allow_disk_use(
             self.command.get_bool("allowDiskUse").unwrap_or(true),
         );
@@ -7291,7 +7312,9 @@ impl StreamCursor for AggStream {
                         );
                         self.tick(ends + cursor as usize)?;
                         self.paid = Some(at);
-                        self.feed = self.open_union(storage, at)?;
+                        self.feed = self
+                            .open_union(storage, at)
+                            .map_err(|e| crate::aggregate::joined_error(e, &self.ns))?;
                         self.start = at + 1;
                         self.source_done = false;
                     }
@@ -7356,6 +7379,7 @@ impl StreamCursor for AggStream {
                 }
                 self.joins_found.clear();
                 self.joins_read.take();
+                let before = (self.ran.borrow().clone(), crate::foreign_reads::so_far());
                 let ran = match (self.ticking(), self.blocking) {
                     (true, Some(at)) => self.drain_blocking(storage, all, at),
                     _ => self
@@ -7373,6 +7397,8 @@ impl StreamCursor for AggStream {
                 match (ran, kept) {
                     (Err(_), Some((read, counts))) if hit => {
                         (self.read, self.counts) = (read, counts);
+                        self.ran.replace(before.0);
+                        crate::foreign_reads::back_to(before.1);
                         self.pull();
                         (self.large_read.0, self.large_read.1) = (keys, examined);
                         return self.next_large(storage, want, max_bytes);
@@ -7402,6 +7428,7 @@ impl StreamCursor for AggStream {
             let docs = crate::util::decode_docs(chunk)?;
             self.joins_found.clear();
             self.joins_read.take();
+            let before = (self.ran.borrow().clone(), crate::foreign_reads::so_far());
             let ran = if self.ticking() {
                 self.run_counted(storage, docs)
             } else {
@@ -7413,6 +7440,8 @@ impl StreamCursor for AggStream {
             let ran = match (ran, kept) {
                 (Err(_), Some((chunk, counts))) if hit => {
                     self.counts = counts;
+                    self.ran.replace(before.0);
+                    crate::foreign_reads::back_to(before.1);
                     for blob in chunk.into_iter().rev() {
                         self.read.push_front(blob);
                     }

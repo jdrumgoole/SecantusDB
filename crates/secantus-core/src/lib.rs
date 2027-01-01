@@ -84,6 +84,7 @@ mod explain;
 pub mod expr_rewrite;
 pub mod fill;
 mod group;
+pub use group::{gkey, GKey};
 mod group_spill;
 pub mod hashed;
 pub mod hashed_key;
