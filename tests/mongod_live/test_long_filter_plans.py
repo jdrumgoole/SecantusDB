@@ -112,13 +112,20 @@ def test_clauses_are_sorted_and_deduplicated_as_mongod_does(
     same(ours, theirs)
 
 
-def _took(db: Any, filter: dict) -> float:
-    """The server's CPU time, the least of three. A query over `slowms` is planned once more for its
+def _took(db: Any, filter: dict, times: int = 10) -> float:
+    """The server's CPU time for `times` of the query, the least of three: Linux
+    counts it in steps of 10 ms, and one short query took one step (CI,
+    2027-01-01). A query over `slowms` is planned once more for its
     log line, which doubles its time and falls between the two lengths these
     tests compare: no query here is slow enough to be logged."""
     before = db.command("profile", 0, slowms=600_000)["slowms"]
     try:
-        return cost(db.client, lambda: db.command("find", "c", filter=filter)).cpu
+
+        def run() -> None:
+            for _ in range(times):
+                db.command("find", "c", filter=filter)
+
+        return cost(db.client, run).cpu
     finally:
         db.command("profile", 0, slowms=before)
 
@@ -127,7 +134,9 @@ def _took(db: Any, filter: dict) -> float:
 def test_a_long_filter_costs_in_step_with_its_length(rust_mongo: Any, indexes: tuple):
     """Four times the clauses cost four times as much, not sixteen."""
     db = _fresh(rust_mongo, "long_cost", indexes)
-    small, large = (_took(db, _ors(n)) for n in (500, 2000))
+    # Planned over two indexes, one query takes long enough to measure.
+    times = 1 if indexes else 10
+    small, large = (_took(db, _ors(n), times) for n in (500, 2000))
     assert large < 9 * small, (small, large)
 
 
