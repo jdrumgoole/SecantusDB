@@ -6155,6 +6155,10 @@ def test_a_transactions_create_indexes_counts_its_interrupt_checks(
             (next(iter(a["command"])), a.get("numInterruptChecks"), a.get("queues"))
             for _, a in lines
             if next(iter(a.get("command", {})), "") in ("create", "createIndexes", "insert")
+            # mongod's index builder logs the seed's build itself, from its
+            # own thread and sometimes only once the operation has begun
+            # (8.2.11, 2027-01-01). No client sent it, so nothing admitted it.
+            and not (is_mongod and a.get("queues", {}).get("ingress") == {})
         ]
     assert answers["rust"] == answers["mongod"]
     assert all(checks is not None for _, checks, _ in answers["mongod"])
