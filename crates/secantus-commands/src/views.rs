@@ -381,7 +381,11 @@ pub(crate) fn definition_problem(
             format!("Invalid pipeline for view {ns} :: caused by :: {why}"),
         )
     };
-    for (i, stage) in pipeline.unwrap_or_default().iter().enumerate() {
+    let stages = pipeline.unwrap_or_default();
+    if let Err(e) = crate::aggregate::lite_parse_pipeline(stages, db) {
+        return Some(e);
+    }
+    for (i, stage) in stages.iter().enumerate() {
         let name = stage
             .as_document()
             .and_then(|s| s.keys().next())
@@ -393,7 +397,7 @@ pub(crate) fn definition_problem(
                      used in the view definition of {ns} because it writes to disk"
                 )))
             }
-            Some("$changeStream") => {
+            Some("$changeStream") if i == 0 => {
                 return Some(invalid(
                     "$changeStream cannot be used in a view definition".to_string(),
                 ))
@@ -401,33 +405,36 @@ pub(crate) fn definition_problem(
             _ => {}
         }
     }
-    if let Some(pipeline) = pipeline {
-        if let Err(e) = crate::aggregate::validate_stage_names(pipeline, db) {
-            return Some(e);
-        }
-        if let Err(e) = crate::pipeline_limits::check(pipeline) {
-            return Some(CommandError::new(
-                e.code,
-                e.code_name,
-                format!(
-                    "Invalid pipeline for view {ns} :: caused by :: {}",
-                    e.errmsg
-                ),
-            ));
-        }
-        // A view reads a collection, so a `$queryStats` anywhere in it is not
-        // `{aggregate: 1}` on `admin`; mongod keeps that refusal's code (73)
-        // under the view's wrapper (8.2.11, 2026-11-08).
-        if let Some(e) = crate::aggregate::query_stats_in(pipeline, "view", db, true) {
-            return Some(CommandError::new(
-                e.code,
-                e.code_name,
-                format!(
-                    "Invalid pipeline for view {ns} :: caused by :: {}",
-                    e.errmsg
-                ),
-            ));
-        }
+    if let Err(e) = crate::hybrid::place_problem(stages, Some(view_on)) {
+        return Some(e);
+    }
+    if crate::hybrid::holds(stages, &["$score"]) {
+        return Some(CommandError::new(
+            167,
+            "OptionNotSupportedOnView",
+            "$score is currently unsupported in a view definition",
+        ));
+    }
+    if crate::hybrid::holds(stages, &["$rankFusion", "$scoreFusion"]) {
+        return Some(CommandError::new(
+            167,
+            "OptionNotSupportedOnView",
+            "$rankFusion and $scoreFusion is currently unsupported in a view definition",
+        ));
+    }
+    let parsed = crate::pipeline_limits::check(stages)
+        .and_then(|()| crate::aggregate::validate_stage_specs(stages, db))
+        .and_then(|_| crate::stage_parse::view(stages, db, view_on))
+        .and_then(|()| crate::aggregate::contents_problem(stages, &[]));
+    if let Err(e) = parsed {
+        return Some(CommandError::new(
+            e.code,
+            e.code_name,
+            format!(
+                "Invalid pipeline for view {ns} :: caused by :: {}",
+                e.errmsg
+            ),
+        ));
     }
     // A view defined, directly or through other views, on itself. mongod
     // prints the view and then the path that returns to it.

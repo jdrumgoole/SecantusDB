@@ -299,6 +299,68 @@ pub(crate) fn parse(
     Ok(coll)
 }
 
+/// What mongod refuses of the stages' expressions, filters, projections and
+/// sorts as it parses them, `let_names` being the variables in scope.
+pub(crate) fn contents_problem(
+    pipeline: &[Bson],
+    let_names: &[String],
+) -> Result<(), CommandError> {
+    // `$where` in a `$match` is refused with the aggregation-context code on
+    // every mongod, script engine or not -- and it must be refused before the
+    // leading-`$match` lift hands the filter to the query matcher.
+    validate_no_where_in_match(pipeline)?;
+    // A missing REQUIRED argument is a parse error too, and mongod names the
+    // stage the same way. Must precede the check below, which only knows about
+    // unknown operator names.
+    // Every expression and projection is parsed as mongod parses it, before
+    // any document is read; the checks after this one are narrower.
+    validate_parse_in(pipeline, Some(let_names))?;
+    validate_stage_expr_args(pipeline)?;
+    if let Some(e) = pushed_project_sort_key_problem(pipeline) {
+        return Err(e);
+    }
+    // A genuinely unknown expression operator inside a `$project` spec is
+    // mongod's stage-specific Location31325, not the generic BadValue the
+    // engine fallback produces. Parse-time, like the stage-name check.
+    validate_project_exprs(pipeline)?;
+    // Everywhere the projection parser does NOT own, an unknown operator is
+    // mongod's 168 with that position's envelope -- not the blanket "not
+    // supported by the Rust server", which told the client the server cannot do
+    // `$addFields` when the operator inside it was the problem.
+    validate_unknown_exprs(pipeline)?;
+    // An undefined `$$variable` is a PARSE error for mongod: it fires on an
+    // EMPTY collection, where nothing is ever evaluated, so no amount of engine
+    // work could produce it. Checked here, once, before the pipeline runs.
+    {
+        if let Some((code, msg, stage)) =
+            argtypes::expression_problem_in_pipeline(pipeline, let_names)
+        {
+            let errmsg = argtypes::wrap_expression_problem(&msg, &stage);
+            return Err(CommandError::new(
+                code,
+                crate::util::error_code_name(code),
+                errmsg,
+            ));
+        }
+    }
+    // A wrong-TYPED stage spec: name it with mongod's own code rather than
+    // letting the engine's generic `Fallback` surface as BadValue (2). Seven
+    // stages, seven codes -- see `crate::argtypes::stage_spec_error`.
+    if let Some((code, errmsg)) = argtypes::stage_spec_error(pipeline) {
+        // `error_code_name` knows 9 is FailedToParse; the rest are mongod's
+        // anonymous `Location<n>` codes.
+        let code_name = crate::util::error_code_name(code);
+        return Err(CommandError::new(code, code_name, errmsg));
+    }
+    // Every `$sort` spec is valid by now; hand the engine plain 1 / -1, which
+    // is all it reads (a decimal or fractional direction was "unsupported").
+    if let Some((code, errmsg)) = argtypes::nested_sort_problem(pipeline) {
+        let code_name = crate::util::error_code_name(code);
+        return Err(CommandError::new(code, code_name, errmsg));
+    }
+    Ok(())
+}
+
 /// `aggregate` — run a pipeline and return a cursor over the results.
 pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // The stages the engine ran for an earlier command on this thread, whose
@@ -318,13 +380,30 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // stages up to that `$facet`, and the facet's refusal is answered once
     // they have parsed.
     let facet_cutoff = pipeline.iter().position(|stage| {
-        stage_name(stage) == "$facet" && nested_stage_problem(std::slice::from_ref(stage)).is_some()
+        stage_name(stage) == "$facet"
+            && crate::stage_parse::nested(
+                stage,
+                crate::stage_parse::Source {
+                    db: &ctx.db_name,
+                    coll: coll.as_deref(),
+                    view: false,
+                },
+            )
+            .is_err()
     });
     let pipeline = match facet_cutoff {
         Some(k) => pipeline[..=k].to_vec(),
         None => pipeline,
     };
 
+    // Where a fusion stage may stand is part of the first pass.
+    if let Err(e) = crate::hybrid::place_problem(&pipeline, coll.as_deref()) {
+        return Ok(e.into_reply());
+    }
+    // The collation and then `let` are read after the first pass over the
+    // stages (`stage_lite`) and before what the other stages hold.
+    crate::util::requested_collation(doc)?;
+    argtypes::require_let(doc)?;
     // Validate stage names up-front (mongod parses before running): an
     // unrecognised stage is Location40324, an Atlas-only stage is
     // CommandNotSupported (115) — not the generic "unsupported" BadValue.
@@ -362,31 +441,22 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     } else {
         pipeline
     };
-    if let Err(e) = crate::list_catalog::spec_problem(&pipeline) {
-        return Ok(e.into_reply());
-    }
-    // The stages have names: the collation and then `let` are read before
-    // what the stages hold, save the collections two of them name (mongod
-    // 8.2.11).
-    for stage in &pipeline {
-        if matches!(stage_name(stage), "$merge" | "$graphLookup") {
-            if let Some((code, m)) = argtypes::stage_spec_error(std::slice::from_ref(stage)) {
-                if m.contains("into' is missing") || m.starts_with("missing 'from' option") {
-                    let name = crate::util::error_code_name(code);
-                    return Ok(CommandError::new(code, name, m).into_reply());
-                }
-            }
-        }
-    }
-    crate::util::requested_collation(doc)?;
-    argtypes::require_let(doc)?;
-    if let Err(e) = source_stage_problem(&pipeline, &ctx.db_name, coll.as_deref()) {
-        return Ok(e.into_reply());
-    }
-    if let Err(e) = crate::list_catalog::place_problem(&pipeline, &ctx.db_name, coll.as_deref()) {
-        return Ok(e.into_reply());
-    }
+    let db_name = ctx.db_name.clone();
+    let source = crate::stage_parse::Source {
+        db: &db_name,
+        coll: coll.as_deref(),
+        view: false,
+    };
+    // Each stage is parsed in turn: what the ones ahead of it hold is refused
+    // before where it may run (measured 8.2.11, 2027-01-01).
+    let refused = pipeline.iter().enumerate().find_map(|(at, stage)| {
+        let e = crate::stage_parse::stage(stage, source).err()?;
+        Some((at, e))
+    });
     crate::list_catalog::set_member(ctx.replica_set_name.is_some());
+    crate::explain::plan_cache::serving_on(
+        ctx.server_address.as_ref().map_or(27017, |(_, port)| *port),
+    );
     let seen = ctx
         .server_params
         .as_ref()
@@ -396,95 +466,39 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     SESSIONS.with(|sessions| *sessions.borrow_mut() = (seen, caller));
     crate::cluster_params::set_current(ctx.cluster_params.clone());
     crate::query_stats::set_current(ctx.server_params.as_ref().map(|p| p.query_stats().clone()));
-    // `$where` in a `$match` is refused with the aggregation-context code on
-    // every mongod, script engine or not -- and it must be refused before the
-    // leading-`$match` lift hands the filter to the query matcher.
-    if let Err(e) = validate_no_where_in_match(&pipeline) {
-        return Ok(e.into_reply());
-    }
-    // A missing REQUIRED argument is a parse error too, and mongod names the
-    // stage the same way. Must precede the check below, which only knows about
-    // unknown operator names.
-    // Every expression and projection is parsed as mongod parses it, before
-    // any document is read; the checks after this one are narrower.
     let let_names: Vec<String> = match doc.get("let") {
         Some(Bson::Document(d)) => d.keys().cloned().collect(),
         _ => Vec::new(),
     };
-    if let Err(e) = validate_parse_in(&pipeline, Some(&let_names)) {
+    let parsed = refused.as_ref().map_or(pipeline.len(), |(at, _)| *at);
+    if let Err(e) = contents_problem(&pipeline[..parsed], &let_names) {
         return Ok(e.into_reply());
     }
-    if let Err(e) = validate_stage_expr_args(&pipeline) {
-        return Ok(e.into_reply());
+    if let Some((_, e)) = refused {
+        return Err(e);
     }
-    if let Some(e) = pushed_project_sort_key_problem(&pipeline) {
-        return Ok(e.into_reply());
-    }
-    // A genuinely unknown expression operator inside a `$project` spec is
-    // mongod's stage-specific Location31325, not the generic BadValue the
-    // engine fallback produces. Parse-time, like the stage-name check.
-    if let Err(e) = validate_project_exprs(&pipeline) {
-        return Ok(e.into_reply());
-    }
-    // Everywhere the projection parser does NOT own, an unknown operator is
-    // mongod's 168 with that position's envelope -- not the blanket "not
-    // supported by the Rust server", which told the client the server cannot do
-    // `$addFields` when the operator inside it was the problem.
-    if let Err(e) = validate_unknown_exprs(&pipeline) {
-        return Ok(e.into_reply());
-    }
-    // An undefined `$$variable` is a PARSE error for mongod: it fires on an
-    // EMPTY collection, where nothing is ever evaluated, so no amount of engine
-    // work could produce it. Checked here, once, before the pipeline runs.
-    {
-        let bound: Vec<String> = match doc.get("let") {
-            Some(Bson::Document(d)) => d.keys().cloned().collect(),
-            _ => Vec::new(),
-        };
-        if let Some((code, msg, stage)) =
-            argtypes::expression_problem_in_pipeline(&pipeline, &bound)
-        {
-            let errmsg = argtypes::wrap_expression_problem(&msg, &stage);
-            return Ok(
-                CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
-            );
-        }
-    }
-    // A wrong-TYPED stage spec: name it with mongod's own code rather than
-    // letting the engine's generic `Fallback` surface as BadValue (2). Seven
-    // stages, seven codes -- see `crate::argtypes::stage_spec_error`.
-    if let Some((code, errmsg)) = argtypes::stage_spec_error(&pipeline) {
-        // `error_code_name` knows 9 is FailedToParse; the rest are mongod's
-        // anonymous `Location<n>` codes.
-        let code_name = crate::util::error_code_name(code);
-        return Ok(CommandError::new(code, code_name, errmsg).into_reply());
-    }
-    // Every `$sort` spec is valid by now; hand the engine plain 1 / -1, which
-    // is all it reads (a decimal or fractional direction was "unsupported").
-    if let Some((code, errmsg)) = argtypes::nested_sort_problem(&pipeline) {
-        let code_name = crate::util::error_code_name(code);
-        return Ok(CommandError::new(code, code_name, errmsg).into_reply());
-    }
-    // Every stage has parsed; a `$queryStats` nested in one is refused now.
-    if let Some(e) = nested_query_stats_problem(&pipeline, &ctx.db_name, coll.is_some()) {
-        return Ok(e.into_reply());
+    // What the stages hold has parsed; the pipelines they hold, and then
+    // where each stage stands, are checked now.
+    for stage in &pipeline {
+        crate::stage_parse::nested(stage, source)?;
     }
     // A `$facet` refused as it parsed: nothing after it was parsed, and
     // nothing is optimized or run (RM-652).
-    if facet_cutoff.is_some() {
-        if let Some(problem) = nested_stage_problem(&pipeline) {
-            return Ok(problem.into_reply());
-        }
-    }
+    crate::stage_parse::order(&pipeline, source)?;
     // An `explain` counts what it explains itself.
     let explained =
         crate::explain::order::is_uncounted() || doc.get("explain") == Some(&Bson::Boolean(true));
+    if explained {
+        if let Some(refused) = unnamed_union_explained(&ctx.db_name, &pipeline) {
+            return Err(refused);
+        }
+    }
     let misplaced = pipeline
         .iter()
         .rev()
         .skip(1)
         .any(|s| matches!(stage_name(s), "$out" | "$merge"));
-    let counted = !explained && !misplaced && nested_stage_problem(&pipeline).is_none();
+    let counted = !explained && !misplaced;
     let mut pipeline = pipeline;
     argtypes::normalise_pipeline_sorts(&mut pipeline);
     // Every `$sort` has parsed: one a later `$sort` overrides goes, as
@@ -601,13 +615,6 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // `explain` above lists the stages it made of them.
     let pipeline = crate::hybrid::expand(pipeline);
 
-    // The stages that hold pipelines are parsed, and refuse what those
-    // pipelines hold, before the pipeline itself is checked as a whole
-    // (mongod 8.2.11: `[{$out: "x"}, {$facet: {a: [{$out: "y"}]}}]` is 40600).
-    if let Some(problem) = nested_stage_problem(&pipeline) {
-        return Ok(problem.into_reply());
-    }
-
     // `$out` / `$merge` may only be the final pipeline stage — mongod rejects a
     // non-terminal write stage with Location40601 before executing anything
     // (mongo-cxx-driver "out fails when not last").
@@ -652,6 +659,19 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let has_output_stage = pipeline
             .iter()
             .any(|s| matches!(stage_name(s), "$out" | "$merge"));
+        if level != "local" && first_stage_has(&pipeline, crate::cluster_catalog::STAGE) {
+            return Ok(CommandError::new(
+                72,
+                "InvalidOptions",
+                format!(
+                    "Command aggregate does not support {{ readConcern: {{ level: \"{level}\", \
+                     provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage \
+                     $listClusterCatalog cannot run with a readConcern other than 'local'. \
+                     Current readConcern: {level}"
+                ),
+            )
+            .into_reply());
+        }
         if level == "linearizable" && has_output_stage {
             let stage = pipeline.last().map(stage_name).unwrap_or("$out");
             return Ok(CommandError::new(
@@ -826,6 +846,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut faceted: Option<FacetShape> = None;
     // A `$unionWith` of a collection that closes the pipeline: the
     // collection it reads (RM-1101).
+    let mut unions_ahead = None;
     let mut unioned: Option<String> = None;
     // The pipeline is mongod's EOF plan whole (see [`reads_or_writes_beside`]).
     let mut over_nothing = false;
@@ -871,23 +892,25 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             // A view's own stages go in front of the caller's, so a
             // `$indexStats` through a view with a pipeline is no longer the
             // first stage: mongod answers 40602 (measured 8.2.11).
-            if pipeline
+            if let Some(stage) = pipeline
                 .iter()
                 .skip(1)
-                .filter_map(Bson::as_document)
-                .any(|d| d.contains_key("$indexStats"))
+                .find(|s| matches!(stage_name(s), "$indexStats" | "$planCacheStats"))
             {
-                return Err(CommandError::new(
-                    40602,
-                    "Location40602",
-                    "$indexStats is only valid as the first stage in a pipeline",
-                ));
+                return Err(crate::stage_parse::not_first(stage_name(stage)));
+            }
+            if first_stage_has(&pipeline, "$planCacheStats")
+                && storage
+                    .get_collection_options(&ctx.db_name, c)
+                    .is_ok_and(|o| o.contains_key("timeseries"))
+            {
+                return Err(crate::stage_parse::not_first("$planCacheStats"));
             }
             if base_coll != asked && first_stage_has(&pipeline, "$indexStats") {
                 index_stats_base = Some(base_coll.clone());
             }
             // A view's stages go in front of a `$listCatalog`.
-            crate::list_catalog::place_problem(&pipeline, &ctx.db_name, Some(c))?;
+            crate::list_catalog::place_problem(&pipeline)?;
             // Stages that generate / read their own input start from no docs.
             if first_stage_has_any(
                 &pipeline,
@@ -912,8 +935,6 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     .run
                     .as_ref()
                     .and_then(|m| m.get_document("$match").ok());
-                let port = ctx.server_address.as_ref().map_or(27017, |(_, p)| *p);
-                let host = format!("{}:{port}", crate::dbhash::host_name());
                 let matched =
                     |entry: &Document| match absorbed {
                         None => Ok(true),
@@ -933,7 +954,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     storage,
                     &ctx.db_name,
                     c,
-                    &host,
+                    &format!("{}.{c}", ctx.db_name),
                     &matched,
                 )?;
                 (ns, entries, taken.rest)
@@ -1111,6 +1132,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         collation: collation.as_ref(),
                         direct: c == asked,
                         kept: 0,
+                        reads: None,
                         in_union: false,
                     };
                     if let Some(opened) = crate::agg_stream::open(ctx, &ask)? {
@@ -1340,6 +1362,20 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 .is_some_and(|s| stage_name(s) == "$sort"),
                     )? {
                         crate::opdebug::note_examined(keys, docs, None);
+                    } else if crate::ts_store::layout_of(storage, &ctx.db_name, c).is_some()
+                        && !crate::explain::order::is_uncounted()
+                    {
+                        if let Some((keys, docs)) = crate::foreign_reads::time_series_front(
+                            storage,
+                            &ctx.db_name,
+                            c,
+                            &read_pipeline,
+                            hint,
+                            &vars,
+                            collation.as_ref(),
+                        ) {
+                            crate::opdebug::note_examined(keys, docs, None);
+                        }
                     }
                     let sort = sort.filter(|_| window.is_none());
                     crate::explain::order::find(
@@ -1408,6 +1444,31 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     Some(input) => input,
                     None => bytes,
                 };
+                // Unions a `$limit` cuts short ahead of the first stage that
+                // waits examine only what a cursor over them would.
+                if let Some(ahead) = crate::union_reads::cut_short(&read_pipeline)
+                    .filter(|_| !crate::explain::order::is_uncounted())
+                {
+                    let ask = crate::agg_stream::Ask {
+                        db: &ctx.db_name,
+                        coll: c,
+                        ns: &ns,
+                        pipeline: ahead,
+                        hint,
+                        vars: &vars,
+                        batch_size: 0,
+                        command: doc,
+                        collation: collation.as_ref(),
+                        direct: c == asked,
+                        kept: 0,
+                        reads: None,
+                        in_union: false,
+                    };
+                    if let Some((examined, open)) = crate::agg_stream::examined_by(storage, &ask) {
+                        crate::opdebug::set_examined(examined);
+                        unions_ahead = Some(open);
+                    }
+                }
                 // A pipeline mongod's query layer runs whole checks as its
                 // `find` does, which this read has counted (RM-360).
                 if crate::explain::query_layer_takes_whole(
@@ -1756,6 +1817,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             (stops && places.len() == many.len())
                 .then(|| secantus_core::passed::watch(start, places, Vec::new()))
         });
+    crate::union_reads::batched(unions_ahead);
     let result = run_segmented(
         input,
         &working_pipeline,
@@ -1815,6 +1877,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     crate::util::check_results(&result, &ns)?;
     let (first_batch, mut cursor_id) =
         split_docs_into_cursor_checked(result, batch_size, &ns, cursors, false, Some(&prefix))?;
+    let mut unions_later = crate::union_reads::later();
+    let wanted = usize::try_from(batch_size).unwrap_or(DEFAULT_BATCH_SIZE as usize);
+    let (keys, docs) =
+        crate::union_reads::take_due(&mut unions_later, 0, first_batch.len(), wanted);
+    crate::foreign_reads::note(keys, docs);
     let mut sbe_groups = None;
     let mut loads_pinged = false;
     if sbe_front {
@@ -2261,6 +2328,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // Every document was read for the first batch: the cursor's `getMore`s
     // name the command that opened it and repeat its plan (RM-400).
     if cursor_id != 0 {
+        let returned = first_batch.len();
         let has_sort_stage = secantus_core::memlimit::report().has_sort_stage;
         let plan_summary = crate::explain::summary::plan_summary(doc, ctx);
         let counted_checks = secantus_core::deadline::is_pipeline_counted();
@@ -2275,6 +2343,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 .unwrap_or_else(|| sorted_after_sbe.as_ref().map_or(1, |a| a.passing + 1));
             c.tail = tail.or(group_tail);
             c.group_loads = group_loads;
+            c.unions = unions_later;
+            c.returned = returned;
         });
         // Its `getMore`s read the documents the cursor stage loaded, and
         // take no lock of their own (RM-360).
@@ -2711,175 +2781,10 @@ fn is_storage_backed(name: &str) -> bool {
     )
 }
 
-/// Where the stages that read no collection may stand, and what each takes
-/// (mongod 8.2.11): `{aggregate: 1}` needs a first stage that makes its own
-/// documents; `$currentOp` runs only so, against `admin`; `$listLocalSessions`
-/// only so; `$listSessions` only over `config.system.sessions`; each is first
-/// or not at all, and takes a document of the options it knows.
-fn source_stage_problem(
-    pipeline: &[Bson],
-    db: &str,
-    coll: Option<&str>,
-) -> Result<(), CommandError> {
-    let namespace = |message: String| CommandError::new(73, "InvalidNamespace", message);
-    let first = pipeline
-        .first()
-        .and_then(Bson::as_document)
-        .and_then(|stage| stage.keys().next())
-        .map(String::as_str);
-    if coll.is_none() {
-        match first {
-            None => {
-                return Err(namespace(
-                    "{aggregate: 1} is not valid for an empty pipeline.".into(),
-                ))
-            }
-            Some(
-                "$currentOp"
-                | "$listLocalSessions"
-                | "$documents"
-                | "$changeStream"
-                | "$listCatalog"
-                | "$queryStats"
-                | "$querySettings"
-                | "$listSampledQueries",
-            ) => {}
-            Some(other) => {
-                return Err(namespace(format!(
-                    "{{aggregate: 1}} is not valid for '{other}'; a collection is required."
-                )))
-            }
-        }
-    }
-    for (i, stage) in pipeline.iter().enumerate() {
-        let Some((name, spec)) = stage.as_document().and_then(|d| d.iter().next()) else {
-            continue;
-        };
-        if name == "$listSampledQueries" {
-            list_sampled_queries_problem(spec, db, coll, i)?;
-            continue;
-        }
-        if name == "$querySettings" {
-            if coll.is_some() {
-                return Err(namespace(
-                    "'$querySettings' can only be run with {aggregate: 1}".into(),
-                ));
-            }
-            if i > 0 {
-                return Err(CommandError::new(
-                    40602,
-                    "Location40602",
-                    "$querySettings is only valid as the first stage in a pipeline",
-                ));
-            }
-            continue;
-        }
-        if name == "$queryStats" {
-            // Its argument parsed with the stage (`validate_query_stats`);
-            // mongod 8.2.11 then checks the namespace before the position.
-            if db != "admin" || coll.is_some() {
-                return Err(namespace(
-                    "$queryStats must be run against the 'admin' database with {aggregate: 1}"
-                        .into(),
-                ));
-            }
-            if i > 0 {
-                return Err(CommandError::new(
-                    40602,
-                    "Location40602",
-                    "$queryStats is only valid as the first stage in a pipeline",
-                ));
-            }
-            continue;
-        }
-        let known: &[&str] = match name.as_str() {
-            "$currentOp" => &[
-                "allUsers",
-                "idleConnections",
-                "idleCursors",
-                "idleSessions",
-                "localOps",
-                "truncateOps",
-                "targetAllNodes",
-            ],
-            "$listLocalSessions" | "$listSessions" => &["allUsers", "users", "$_internalPredicate"],
-            _ => continue,
-        };
-        let Bson::Document(options) = spec else {
-            return Err(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "{name} options must be specified in an object, but found: {}",
-                    secantus_core::query::bson_type_name(spec)
-                ),
-            ));
-        };
-        match (name.as_str(), coll) {
-            ("$currentOp", Some(_)) => {
-                return Err(namespace(
-                    "$currentOp must be run against the 'admin' database with {aggregate: 1}"
-                        .into(),
-                ))
-            }
-            ("$currentOp", None) if db != "admin" => {
-                return Err(namespace(
-                    "$currentOp must be run against the 'admin' database with {aggregate: 1}"
-                        .into(),
-                ))
-            }
-            ("$listLocalSessions", Some(_)) => {
-                return Err(namespace(
-                    "$listLocalSessions must be run against the database with {aggregate: 1}, \
-                     not a collection"
-                        .into(),
-                ))
-            }
-            ("$listSessions", _) if (db, coll) != ("config", Some("system.sessions")) => {
-                return Err(namespace(
-                    "$listSessions may only be run against config.system.sessions".into(),
-                ))
-            }
-            _ => {}
-        }
-        if i > 0 {
-            return Err(CommandError::new(
-                40602,
-                "Location40602",
-                format!("{name} is only valid as the first stage in a pipeline"),
-            ));
-        }
-        for (option, value) in options {
-            if !known.contains(&option.as_str()) {
-                return Err(CommandError::new(
-                    40415,
-                    "IDLUnknownField",
-                    format!("BSON field '{name}.{option}' is an unknown field."),
-                ));
-            }
-            if name == "$currentOp" && !matches!(value, Bson::Boolean(_)) {
-                return Err(CommandError::new(
-                    14,
-                    "TypeMismatch",
-                    format!(
-                        "The '{option}' parameter of the $currentOp stage must be a boolean \
-                         value, but found: {}",
-                        secantus_core::query::bson_type_name(value)
-                    ),
-                ));
-            }
-        }
-        if name != "$currentOp" {
-            check_session_spec(name, options)?;
-        }
-    }
-    Ok(())
-}
-
 /// `$listSessions` and `$listLocalSessions` take `{allUsers: bool, users:
 /// [{user, db}]}`, one or the other (measured 8.2.12, 2026-12-29). A list of
 /// the wrong shape was read as naming nobody.
-fn check_session_spec(stage: &str, spec: &Document) -> Result<(), CommandError> {
+pub(crate) fn check_session_spec(stage: &str, spec: &Document) -> Result<(), CommandError> {
     let missing = |field: &str| {
         CommandError::new(
             40414,
@@ -3066,11 +2971,10 @@ fn is_source_stage(name: &str) -> bool {
 /// checks them (measured 2026-10-20): `admin` with `{aggregate: 1}`, a
 /// document, a string `namespace` naming a valid namespace; any other field
 /// is ignored.
-fn list_sampled_queries_problem(
+pub(crate) fn list_sampled_queries_problem(
     spec: &Bson,
     db: &str,
     coll: Option<&str>,
-    at: usize,
 ) -> Result<(), CommandError> {
     let invalid = |m: &str| CommandError::new(73, "InvalidNamespace", m);
     let Bson::Document(options) = spec else {
@@ -3109,13 +3013,6 @@ fn list_sampled_queries_problem(
                 ),
             ))
         }
-    }
-    if at > 0 {
-        return Err(CommandError::new(
-            40602,
-            "Location40602",
-            "$listSampledQueries is only valid as the first stage in a pipeline",
-        ));
     }
     Ok(())
 }
@@ -3220,7 +3117,7 @@ pub fn search_not_enabled(msg: &str) -> CommandError {
     CommandError::new(31082, "SearchNotEnabled", msg)
 }
 
-fn atlas_stage_error(name: &str) -> CommandError {
+pub(crate) fn atlas_stage_error(name: &str) -> CommandError {
     search_not_enabled(if name == "$listSearchIndexes" {
         SEARCH_INDEX_ATLAS_MSG
     } else {
@@ -3254,6 +3151,8 @@ pub(crate) fn recognized_stage(name: &str) -> bool {
             | "$indexStats"
             | "$limit"
             | "$listCatalog"
+            | crate::cluster_catalog::STAGE
+            | "$shardedDataDistribution"
             | "$listLocalSessions"
             | "$listSampledQueries"
             | "$listSessions"
@@ -3740,7 +3639,7 @@ fn validate_no_where_in_match(pipeline: &[Bson]) -> Result<(), CommandError> {
 /// after; measured 8.2.11 with `$sample`, `$unwind`, `$bucket`,
 /// `$setWindowFields`, `$densify`, `$fill`, `$querySettings` and the Atlas
 /// stages, RM-386).
-fn lite_parse_pipeline(pipeline: &[Bson], db: &str) -> Result<(), CommandError> {
+pub(crate) fn lite_parse_pipeline(pipeline: &[Bson], db: &str) -> Result<(), CommandError> {
     for stage in pipeline {
         let Some(d) = stage.as_document() else {
             return Err(CommandError::new(14, "TypeMismatch", PIPELINE_ELEMENT_MSG));
@@ -3749,6 +3648,9 @@ fn lite_parse_pipeline(pipeline: &[Bson], db: &str) -> Result<(), CommandError> 
             return Err(CommandError::new(40323, "Location40323", STAGE_ARITY_MSG));
         }
         let name = stage_name(stage);
+        if let Some(spec) = d.get(name) {
+            crate::stage_lite::check(name, spec, db)?;
+        }
         // mongod knows the Atlas stages; it refuses them as they run.
         if ATLAS_STAGES.contains(&name) {
             continue;
@@ -3765,9 +3667,6 @@ fn lite_parse_pipeline(pipeline: &[Bson], db: &str) -> Result<(), CommandError> 
         }
         if name == "$lookup" {
             lookup_lite_parse(d.get(name), db)?;
-        }
-        if name == "$unionWith" {
-            union_with_lite_parse(d.get(name))?;
         }
         // `$facet`'s lite parse reads its spec's shape first (40169-40171),
         // so a facet element that is not a stage is named, not the bare 14
@@ -3789,7 +3688,7 @@ fn lite_parse_pipeline(pipeline: &[Bson], db: &str) -> Result<(), CommandError> 
 /// `pipeline` that is not an array of documents (14). It used to be read
 /// only where it was an array, and `pipeline: 1` ran the union with no
 /// sub-pipeline (RM-603, measured 8.2.11).
-fn union_with_lite_parse(spec: Option<&Bson>) -> Result<(), CommandError> {
+pub(crate) fn union_with_lite_parse(spec: Option<&Bson>) -> Result<(), CommandError> {
     let Some(Bson::Document(spec)) = spec else {
         return Ok(());
     };
@@ -3808,6 +3707,17 @@ fn union_with_lite_parse(spec: Option<&Bson>) -> Result<(), CommandError> {
 }
 
 pub(crate) fn validate_stage_names(pipeline: &[Bson], db: &str) -> Result<(), CommandError> {
+    match validate_stage_specs(pipeline, db)? {
+        Some(name) => Err(atlas_stage_error(name)),
+        None => Ok(()),
+    }
+}
+
+/// The stages' own fields, and the first Atlas stage met.
+pub(crate) fn validate_stage_specs<'a>(
+    pipeline: &'a [Bson],
+    db: &str,
+) -> Result<Option<&'a str>, CommandError> {
     // An Atlas stage parses and is refused as it runs, after the rest of the
     // pipeline has parsed (RM-605).
     let mut atlas: Option<&str> = None;
@@ -3866,10 +3776,7 @@ pub(crate) fn validate_stage_names(pipeline: &[Bson], db: &str) -> Result<(), Co
         lookups_lite_parse(std::slice::from_ref(stage), db)?;
         nested_query_stats_specs(stage)?;
     }
-    match atlas {
-        Some(name) => Err(atlas_stage_error(name)),
-        None => Ok(()),
-    }
+    Ok(atlas)
 }
 
 /// What mongod's `$lookup` refuses as it first reads the stage, before any
@@ -3994,72 +3901,13 @@ fn nested_query_stats_specs(stage: &Bson) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// Where a `$queryStats` inside another stage's pipeline is refused, once
-/// the whole pipeline has parsed (mongod 8.2.11, measured 2026-11-08): a
-/// sub-pipeline that reads a collection, or any outside `admin`, is not
-/// `{aggregate: 1}` on `admin` (73); a collectionless one on `admin` meets
-/// the nesting stage's own refusal.
-fn nested_query_stats_problem(
-    pipeline: &[Bson],
-    db: &str,
-    reads_collection: bool,
-) -> Option<CommandError> {
-    pipeline.iter().find_map(|stage| {
-        sub_pipelines(stage)
-            .into_iter()
-            .find_map(|(kind, stages, reads)| {
-                query_stats_in(stages, kind, db, reads.unwrap_or(reads_collection))
-            })
-    })
-}
-
-/// The refusal of the first `$queryStats` in `stages`, the pipeline `kind`
-/// runs over a collection when `reads`, or under them.
-pub(crate) fn query_stats_in(
-    stages: &[Bson],
-    kind: &str,
-    db: &str,
-    reads: bool,
-) -> Option<CommandError> {
-    for stage in stages {
-        if stage_name(stage) == "$queryStats" {
-            if db != "admin" || reads {
-                return Some(CommandError::new(
-                    73,
-                    "InvalidNamespace",
-                    "$queryStats must be run against the 'admin' database with {aggregate: 1}",
-                ));
-            }
-            let (code, errmsg) = match kind {
-                "$facet" => (
-                    40600,
-                    "$queryStats is not allowed to be used within a $facet stage",
-                ),
-                "$lookup" => (
-                    51047,
-                    "$queryStats is not allowed within a $lookup's sub-pipeline",
-                ),
-                _ => (
-                    31441,
-                    "$queryStats is not allowed within a $unionWith's sub-pipeline",
-                ),
-            };
-            return Some(CommandError::new(code, format!("Location{code}"), errmsg));
-        }
-        if let Some(problem) = nested_query_stats_problem(std::slice::from_ref(stage), db, reads) {
-            return Some(problem);
-        }
-    }
-    None
-}
-
 /// `$queryStats`'s argument, parsed as mongod 8.2.11's IDL parses it
 /// (measured 2026-11-08): a document whose fields are read in order, each
 /// checked as it is read -- `transformIdentifiers` a document of `algorithm`
 /// (`"hmac-sha-256"` or `"none"`) and `hmacKey` (sensitive binData of 32
 /// bytes or more) -- then the required `algorithm`, then the pairing of the
 /// two. A null field is an absent one. Where the stage may stand is
-/// `source_stage_problem`'s, checked after every stage has parsed.
+/// `stage_parse`'s, checked after every stage has parsed.
 fn validate_query_stats(spec: Option<&Bson>) -> Result<(), CommandError> {
     let Some(spec) = spec else { return Ok(()) };
     let Bson::Document(spec) = spec else {
@@ -4522,6 +4370,8 @@ pub(crate) fn run_segmented(
         .any(|s| stage_name(s) == "$unionWith")
         .then(secantus_core::aggregate::keep_left_stores);
     let mut buffer: Vec<Bson> = Vec::new();
+    // What its unions examined, by the stages behind them.
+    let mut unions = crate::union_reads::Tally::of(pipeline);
     // Whether the stage now at is one the slot-based engine runs, as the
     // markers [`secantus_core::sbe::mark`] put in the pipeline say.
     let mut in_sbe = false;
@@ -4570,6 +4420,21 @@ pub(crate) fn run_segmented(
                 buffer.clear();
             }
             docs = crate::list_catalog::entries(storage, db, coll)?;
+            carried = None;
+        } else if name == "$planCacheStats" {
+            docs = crate::explain::plan_cache::stats_stage(
+                storage,
+                db,
+                coll.unwrap_or_default(),
+                &ns,
+                &|_| Ok(true),
+            )?;
+            carried = None;
+        } else if name == crate::cluster_catalog::STAGE {
+            let member = crate::list_catalog::is_set_member();
+            let spec = stage.as_document().and_then(|d| d.get(name));
+            docs =
+                crate::cluster_catalog::entries(storage, db, spec.unwrap_or(&Bson::Null), member)?;
             carried = None;
         } else if is_source_stage(name) {
             // Source stages (e.g. `$currentOp` / `$listLocalSessions`) ignore the
@@ -4623,7 +4488,11 @@ pub(crate) fn run_segmented(
                 // The stages from this one on run after the buffered ones.
                 let _after = secantus_core::aggregate::downstream(&pipeline[at..]);
                 secantus_core::aggregate::carry_stores(carried.take());
+                let input = docs.len();
                 docs = core_run(docs, &buffer, vars, collation, Some(&ns))?;
+                if let Some(unions) = unions.as_mut() {
+                    unions.ran(&buffer, input, docs.len());
+                }
                 carried = secantus_core::aggregate::take_left_stores();
                 buffer.clear();
             }
@@ -4635,18 +4504,39 @@ pub(crate) fn run_segmented(
                 (name == "$facet").then(|| secantus_core::aggregate::facet_ahead(&pipeline[..at]));
             let before = docs.len();
             secantus_core::aggregate::set_left_stores(None);
-            docs = apply_storage_stage(
-                name,
-                spec.as_ref(),
-                docs,
-                db,
-                coll,
-                vars,
-                storage,
-                collation,
-                bypass,
-            )
-            .map_err(|e| match name {
+            if let Some(unions) = unions.as_mut() {
+                if name == "$facet" {
+                    let facets =
+                        crate::union_reads::facets(spec.as_ref().and_then(Bson::as_document));
+                    unions.facet(&facets, before);
+                } else if crate::union_reads::waits(name) {
+                    unions.take_all();
+                }
+            }
+            let run = || {
+                apply_storage_stage(
+                    name,
+                    spec.as_ref(),
+                    docs,
+                    db,
+                    coll,
+                    vars,
+                    storage,
+                    collation,
+                    bypass,
+                )
+            };
+            let ran = match unions.as_mut().filter(|_| name == "$unionWith") {
+                Some(unions) => {
+                    let (ran, read) = crate::foreign_reads::apart(run);
+                    if let Ok(made) = &ran {
+                        unions.union(read, made.len());
+                    }
+                    ran
+                }
+                None => run(),
+            };
+            docs = ran.map_err(|e| match name {
                 "$lookup" | "$graphLookup" | "$unionWith" => joined_error(e, &ns),
                 _ => e,
             })?;
@@ -4722,7 +4612,14 @@ pub(crate) fn run_segmented(
     if !buffer.is_empty() {
         let _after = secantus_core::aggregate::downstream(&[]);
         secantus_core::aggregate::carry_stores(carried.take());
+        let input = docs.len();
         docs = core_run(docs, &buffer, vars, collation, Some(&ns))?;
+        if let Some(unions) = unions.as_mut() {
+            unions.ran(&buffer, input, docs.len());
+        }
+    }
+    if let Some(unions) = unions {
+        unions.end();
     }
     Ok(docs)
 }
@@ -4902,79 +4799,10 @@ fn core_run(
     })
 }
 
-/// What mongod refuses in the pipelines a stage holds, as it parses that
-/// stage and so before it runs anything (measured 8.2.11, 2026-10-13 and
-/// 2026-11-14). A sub-pipeline's own stages are parsed first, so whatever
-/// they refuse comes first; then a `$lookup` or `$unionWith` refuses a
-/// writing stage in its pipeline (51047 / 31441), and a `$facet`, once its
-/// spec has the right shape and every facet has parsed, refuses the first
-/// stage of each facet in turn that may not run inside one (40600,
-/// `facet_pipeline_problem`). These
-/// RAN: a `$facet` wrote to the target, and ran a `$documents` (RM-530).
-fn nested_stage_problem(pipeline: &[Bson]) -> Option<CommandError> {
-    fn writer(stages: &[Bson]) -> Option<&str> {
-        stages
-            .iter()
-            .map(stage_name)
-            .find(|name| matches!(*name, "$out" | "$merge"))
-    }
-    for stage in pipeline {
-        let Some((name, spec)) = stage.as_document().and_then(|d| d.iter().next()) else {
-            continue;
-        };
-        match (name.as_str(), spec) {
-            ("$facet", _) => {
-                let facets = match facet_pipelines(Some(spec)) {
-                    Ok(facets) => facets,
-                    Err(e) => return Some(e),
-                };
-                // Every facet is parsed before any is checked: `{a: [<a
-                // $documents in a $unionWith>], b: [{$facet: {}}]}` is b's 40169.
-                let parsed = facets
-                    .iter()
-                    .find_map(|(_, stages)| nested_stage_problem(stages));
-                if parsed.is_some() {
-                    return parsed;
-                }
-                let checked = facets
-                    .iter()
-                    .find_map(|(_, stages)| facet_pipeline_problem(stages));
-                if checked.is_some() {
-                    return checked;
-                }
-            }
-            ("$lookup" | "$unionWith", Bson::Document(spec)) => {
-                let Ok(stages) = spec.get_array("pipeline") else {
-                    continue;
-                };
-                if let Some(problem) = nested_stage_problem(stages) {
-                    return Some(problem);
-                }
-                if let Some(found) = writer(stages) {
-                    let (code, errmsg) = if name == "$lookup" {
-                        (
-                            51047,
-                            format!("{found} is not allowed within a $lookup's sub-pipeline"),
-                        )
-                    } else {
-                        (
-                            31441,
-                            format!("{found} is not allowed within a $unionWith's sub-pipeline"),
-                        )
-                    };
-                    return Some(CommandError::new(code, format!("Location{code}"), errmsg));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 /// A `$facet` spec's pipelines, in order, once the whole spec has the shape
 /// mongod reads before it parses any of them: a non-empty object (40169),
 /// each value an array (40170) of objects (40171, which names the element).
-fn facet_pipelines(spec: Option<&Bson>) -> Result<Vec<(&str, &[Bson])>, CommandError> {
+pub(crate) fn facet_pipelines(spec: Option<&Bson>) -> Result<Vec<(&str, &[Bson])>, CommandError> {
     let s = spec
         .and_then(Bson::as_document)
         .filter(|d| !d.is_empty())
@@ -5029,33 +4857,12 @@ fn facet_pipelines(spec: Option<&Bson>) -> Result<Vec<(&str, &[Bson])>, CommandE
     Ok(facets)
 }
 
-/// The first stage of a facet's pipeline that may not run inside a
-/// `$facet` (40600, mongod 8.2.11): one that writes, reads an index or a
-/// catalog of its own, another `$facet`, or a `$documents` -- named as
-/// itself, or as "`$documents` inside of" the `$lookup` / `$unionWith`
-/// reading no collection that holds one, however deep (RM-530).
-fn facet_pipeline_problem(stages: &[Bson]) -> Option<CommandError> {
-    stages.iter().find_map(|stage| {
-        let name = stage_name(stage);
-        let found = match name {
-            "$out" | "$merge" | "$geoNear" | "$facet" | "$documents" => name.to_string(),
-            crate::list_catalog::STAGE => name.to_string(),
-            _ => format!("$documents inside of {}", documents_holder(stage)?),
-        };
-        Some(CommandError::new(
-            40600,
-            "Location40600",
-            format!("{found} is not allowed to be used within a $facet stage"),
-        ))
-    })
-}
-
 /// The `$lookup` or `$unionWith`, in `stage` or the pipelines it holds, that
 /// reads no collection and runs a `$documents`: the outermost such stage
 /// that holds one itself, as mongod 8.2.11 names it. A `$documents` under a
 /// stage that reads a collection is refused there first (73), and one in a
 /// nested `$facet` by that `$facet`.
-fn documents_holder(stage: &Bson) -> Option<&str> {
+pub(crate) fn documents_holder(stage: &Bson) -> Option<&str> {
     sub_pipelines(stage)
         .into_iter()
         .filter(|(kind, _, _)| *kind != "$facet")
@@ -5370,7 +5177,7 @@ fn apply_storage_stage(
             if let Some(e) = fault.flatten() {
                 return Err(e);
             }
-            apply_lookup(spec, docs, db, vars, storage, collation)
+            apply_lookup(spec, docs, db, coll, vars, storage, collation)
         }
         "$graphLookup" => apply_graph_lookup(spec, docs, db, vars, storage, collation),
         "$facet" => apply_facet(spec, docs, db, coll, vars, storage, collation),
@@ -5520,6 +5327,7 @@ fn apply_lookup(
     spec: Option<&Bson>,
     docs: Vec<Document>,
     db: &str,
+    coll: Option<&str>,
     vars: &Vars,
     storage: &dyn crate::storage::Storage,
     collation: Option<&Collation>,
@@ -5559,6 +5367,7 @@ fn apply_lookup(
                 Some(&Bson::Document(local)),
                 docs,
                 &on_db,
+                coll,
                 vars,
                 storage,
                 collation,
@@ -5739,7 +5548,10 @@ fn apply_lookup(
             .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
         let leading = foreign_field_has_leading_index(storage, db, from, ff)?;
         let direct = leading && crate::foreign_reads::one_plain_index(storage, db, from, ff)?;
-        if let Some(strategy) = strategy {
+        // Nothing is read for the documents of a collection that is not there.
+        let nothing_there = docs.is_empty()
+            && coll.is_some_and(|c| !storage.collection_exists(db, c).unwrap_or(true));
+        if let Some(strategy) = strategy.filter(|_| !nothing_there) {
             crate::foreign_reads::scanned(storage, db, from, strategy, docs.len());
         }
         for doc in docs {
@@ -5815,6 +5627,7 @@ fn apply_lookup(
         )?;
     }
 
+    let read_from = sub_source(storage, db, from, sub)?;
     // The stages that come to the same for every outer document run once,
     // and what they made is kept, as mongod's sub-pipeline cache does.
     let once = runs_once(sub, let_spec, docs.len());
@@ -5848,7 +5661,7 @@ fn apply_lookup(
                 input,
                 stages,
                 db,
-                Some(from),
+                Some(&read_from),
                 &sub_vars,
                 storage,
                 collation,
@@ -6128,9 +5941,7 @@ fn apply_facet(
     let input = docs.len();
     let passes = crate::foreign_reads::Passes::over(&pipelines, input);
     for (i, (name, written)) in facets.into_iter().enumerate() {
-        if let Some(problem) = facet_pipeline_problem(written) {
-            return Err(problem);
-        }
+        crate::stage_parse::facet_problem(written, false)?;
         let sub_pipeline = &pipelines[i];
         let examined = crate::foreign_reads::so_far();
         // Each sub-pipeline runs over its own copy of the input docs.
@@ -6171,6 +5982,52 @@ fn apply_facet(
 /// `let` of its own, 8.2.11), and the union docs
 /// are appended after the input docs (no dedup). Mirrors
 /// `aggregate._stage_union_with`.
+/// The refusal of a `$unionWith` of the collection named "". mongod renders
+/// the namespace with the collection half empty, so the database name runs
+/// straight into "is" (the message really has no space).
+fn unnamed_union(db: &str, spec: &Bson) -> Option<CommandError> {
+    let coll = match spec {
+        Bson::String(coll) => coll.as_str(),
+        Bson::Document(d) => d.get_str("coll").ok()?,
+        _ => return None,
+    };
+    coll.is_empty().then(|| {
+        CommandError::new(
+            73,
+            "InvalidNamespace",
+            format!("Namespace {db}is not a valid collection name"),
+        )
+    })
+}
+
+/// An `explain` prepares every union but those a `$lookup` holds, where a
+/// command refuses one when its turn to be read comes (measured 8.2.11,
+/// 2027-01-01).
+fn unnamed_union_explained(db: &str, pipeline: &[Bson]) -> Option<CommandError> {
+    pipeline.iter().find_map(|stage| match stage_name(stage) {
+        "$lookup" => None,
+        name => stage
+            .as_document()
+            .and_then(|d| d.get(name))
+            .filter(|_| name == "$unionWith")
+            .and_then(|spec| unnamed_union(db, spec))
+            .or_else(|| {
+                sub_pipelines(stage)
+                    .iter()
+                    .find_map(|(_, held, _)| unnamed_union_explained(db, held))
+            }),
+    })
+}
+
+/// `error` as a command on `ns` reports one its execution met.
+pub(crate) fn executor_error(ns: &str, mut error: CommandError) -> CommandError {
+    error.errmsg = format!(
+        "Executor error during aggregate command on namespace: {ns} :: caused by :: {}",
+        error.errmsg
+    );
+    error
+}
+
 fn apply_union_with(
     spec: Option<&Bson>,
     mut docs: Vec<Document>,
@@ -6183,19 +6040,14 @@ fn apply_union_with(
     // command's `let`, `$$NOW` and `$$CLUSTER_TIME` (RM-655), and an
     // enclosing `$lookup`'s `let`, MISSING ones MISSING (RM-763; probed
     // 8.2.11, which gives `$unionWith` no `let` of its own).
+    if let Some(refused) = spec.and_then(|spec| unnamed_union(db, spec)) {
+        let ns = COMMAND_NS
+            .with(|n| n.borrow().clone())
+            .unwrap_or_else(|| db.to_string());
+        return Err(executor_error(&ns, refused));
+    }
     let sys = vars.clone();
     let (from, sub_pipeline): (Option<&str>, Option<&Vec<Bson>>) = match spec {
-        // An EMPTY collection name is not a namespace. This used to return the
-        // outer documents unchanged -- a wrong ANSWER. mongod renders the
-        // namespace with the collection half empty, so the database name runs
-        // straight into "is" (probed 8.2.11 -- the message really has no space).
-        Some(Bson::String(s)) if s.is_empty() => {
-            return Err(CommandError::new(
-                73,
-                "InvalidNamespace",
-                format!("Namespace {db}is not a valid collection name"),
-            ));
-        }
         Some(Bson::String(s)) => (Some(s.as_str()), None),
         Some(Bson::Document(d)) => {
             // No `coll` when the pipeline makes its own documents (RM-179,
@@ -6239,6 +6091,12 @@ fn apply_union_with(
         secantus_core::aggregate::set_left_stores(None);
         return Ok(docs);
     };
+    let read_from = sub_source(
+        storage,
+        db,
+        from,
+        sub_pipeline.map_or(&[][..], Vec::as_slice),
+    )?;
     if let Some(sub) = sub_pipeline {
         let (filter, sort) = crate::explain::pipeline_query(from, sub);
         crate::notablescan::check_foreign(
@@ -6259,12 +6117,8 @@ fn apply_union_with(
     if command_holds_no_lock() {
         unlocked_foreign_read()?;
     }
-    // The command's own pipeline counts what its unions read; one within a
-    // `$facet` or a `$lookup` is counted here.
-    if crate::foreign_reads::is_nested() {
-        let stages = sub_pipeline.map_or(&[][..], Vec::as_slice);
-        crate::foreign_reads::read(storage, db, from, stages, &sys, collation, false)?;
-    }
+    let stages = sub_pipeline.map_or(&[][..], Vec::as_slice);
+    let front = crate::foreign_reads::read_front(storage, db, from, stages, &sys, collation)?;
     // Its read counts the indexes its plan uses, once (RM-966).
     count_foreign_read(
         storage,
@@ -6282,8 +6136,19 @@ fn apply_union_with(
             collation,
         ),
     );
-    let mut foreign: Vec<Document> =
-        collection_documents(storage, db, from, &Document::new(), collation)?;
+    // The documents its query reads, in the order of its plan: which ones a
+    // `$limit` keeps, and what a `$group` finds first, follow from it.
+    let fronted;
+    let (from, sub_pipeline, mut foreign) = match front {
+        Some((base, stages, rows)) => {
+            fronted = (base, stages);
+            (fronted.0.as_str(), Some(&fronted.1), rows)
+        }
+        None => {
+            let all = collection_documents(storage, db, from, &Document::new(), collation)?;
+            (from, sub_pipeline, all)
+        }
+    };
     if let Some(sub) = sub_pipeline {
         let _sub = InSubPipeline::enter(SubPipeline::UnionWith);
         // A `$sort` in the sub-pipeline sets the sort key its own
@@ -6313,7 +6178,7 @@ fn apply_union_with(
             foreign,
             &sub,
             db,
-            Some(from),
+            Some(&read_from),
             &sys,
             storage,
             collation,
@@ -6658,6 +6523,35 @@ pub(crate) fn text_match_problem(
         )));
     }
     Ok(crate::crud::text_query_problem(storage, db, &base, filter))
+}
+
+/// The collection a sub-pipeline over `from` runs its first stage on. One
+/// that reads the catalog or a cache, not the documents, reads those of the
+/// collection beneath a view, and is not the first stage behind a view's own
+/// or a time-series collection's unpacking (measured 8.2.11, 2027-01-01).
+fn sub_source(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    from: &str,
+    pipeline: &[Bson],
+) -> Result<String, CommandError> {
+    const OWN: &[&str] = &[
+        "$collStats",
+        "$indexStats",
+        "$planCacheStats",
+        crate::list_catalog::STAGE,
+    ];
+    if !first_stage_has_any(pipeline, OWN) {
+        return Ok(from.to_string());
+    }
+    let (base, whole) = resolve_view(storage, db, from, pipeline.to_vec())?;
+    let series = storage
+        .get_collection_options(db, &base)
+        .is_ok_and(|o| o.contains_key("timeseries"));
+    if series || whole.len() > pipeline.len() {
+        return Err(crate::stage_parse::not_first(stage_name(&pipeline[0])));
+    }
+    Ok(base)
 }
 
 /// The documents of `db.coll` matching `filter` -- a collection's own, or a
@@ -7738,14 +7632,28 @@ fn apply_coll_stats(
 ) -> Result<Vec<Document>, CommandError> {
     let coll = coll.ok_or_else(|| bad_value("$collStats requires a collection"))?;
     let spec = coll_stats_spec(spec)?;
-    let spec = Some(&spec);
     let ns_text = format!("{db}.{coll}");
+    let command_ns = COMMAND_NS
+        .with(|n| n.borrow().clone())
+        .unwrap_or_else(|| ns_text.clone());
+    // A field mongod reads and then knows nothing about, on one node.
+    if matches!(spec.get("operationStats"), Some(Bson::Document(_))) {
+        return Err(CommandError::new(
+            9,
+            "FailedToParse",
+            format!(
+                "Executor error during aggregate command on namespace: {command_ns} :: caused by :: \
+                 BSON field '$collStats.operationStats' is an unknown field."
+            ),
+        ));
+    }
+    let spec = Some(&spec);
     let missing = |what: &str| {
         CommandError::new(
             26,
             "NamespaceNotFound",
             format!(
-                "Executor error during aggregate command on namespace: {ns_text} :: caused by \
+                "Executor error during aggregate command on namespace: {command_ns} :: caused by \
                  :: Unable to retrieve {what} in $collStats stage :: caused by :: Collection \
                  [{ns_text}] not found."
             ),
@@ -7811,7 +7719,7 @@ fn apply_coll_stats(
 /// A `$collStats` specification, checked as mongod's parser checks it
 /// (8.2.11): a document of the sections it knows, each a document, with a
 /// `storageStats.scale` of 1 or more and a boolean `histograms`.
-fn coll_stats_spec(spec: Option<&Bson>) -> Result<Document, CommandError> {
+pub(crate) fn coll_stats_spec(spec: Option<&Bson>) -> Result<Document, CommandError> {
     let wrong = |path: &str, value: &Bson, expected: &str| {
         CommandError::new(
             14,
@@ -7840,12 +7748,8 @@ fn coll_stats_spec(spec: Option<&Bson>) -> Result<Document, CommandError> {
             (
                 "latencyStats" | "storageStats" | "count" | "queryExecStats" | "operationStats",
                 Bson::Document(section),
-            ) => match (
-                key.as_str(),
-                section.get("scale"),
-                section.get("histograms"),
-            ) {
-                ("storageStats", Some(scale), _) if !matches!(scale, Bson::Null) => {
+            ) => match (key.as_str(), section.get("scale")) {
+                ("storageStats", Some(scale)) if !matches!(scale, Bson::Null) => {
                     let Some(n) = crate::util::as_i64(scale).filter(|_| {
                         matches!(
                             scale,
@@ -7864,17 +7768,7 @@ fn coll_stats_spec(spec: Option<&Bson>) -> Result<Document, CommandError> {
                         )));
                     }
                 }
-                ("latencyStats", _, Some(flag)) if !matches!(flag, Bson::Boolean(_)) => {
-                    return Err(CommandError::new(
-                        14,
-                        "TypeMismatch",
-                        format!(
-                            "Field 'histograms' should be a boolean value, but found: {}",
-                            secantus_core::query::bson_type_name(flag)
-                        ),
-                    ));
-                }
-                _ => {}
+                _ => crate::stage_parse::coll_stats_section(key, section)?,
             },
             (
                 "latencyStats" | "storageStats" | "count" | "queryExecStats" | "operationStats",
@@ -7884,7 +7778,17 @@ fn coll_stats_spec(spec: Option<&Bson>) -> Result<Document, CommandError> {
                 "latencyStats" | "storageStats" | "count" | "queryExecStats" | "operationStats",
                 v,
             ) => return Err(wrong(&path, v, "type 'object'")),
-            ("targetAllNodes" | "$_requestOnTimeseriesView", _) => {}
+            ("targetAllNodes", Bson::Boolean(_)) | ("$_requestOnTimeseriesView", _) => {}
+            ("targetAllNodes", v) => {
+                return Err(CommandError::new(
+                    14,
+                    "TypeMismatch",
+                    format!(
+                        "Field 'targetAllNodes' should be a boolean value, but found: {}",
+                        secantus_core::query::bson_type_name(v)
+                    ),
+                ))
+            }
             _ => {
                 return Err(CommandError::new(
                     40415,
@@ -8019,6 +7923,9 @@ fn apply_out(
     bypass_validation: bool,
 ) -> Result<Vec<Document>, CommandError> {
     let (out_db, out_coll) = out_target(spec, db)?;
+    if let Some(refused) = out_cannot_create(&out_db, &out_coll) {
+        return Err(refused);
+    }
     // What an insert refuses about a document, `$out` refuses too, and
     // leaves the target as it was.
     if let Some((code, errmsg)) = docs.iter().find_map(crate::crud::insert_document_error) {
@@ -8282,13 +8189,7 @@ pub(crate) fn out_target(spec: Option<&Bson>, db: &str) -> Result<(String, Strin
 /// A `$out` target mongod will not write: a name no collection can have, or
 /// one of the system's own. These were written.
 fn out_name(db: String, coll: String) -> Result<(String, String), CommandError> {
-    if coll.starts_with('.') {
-        return Err(CommandError::new(
-            73,
-            "InvalidNamespace",
-            format!("Collection names cannot start with '.': {coll}"),
-        ));
-    }
+    target_name(&coll)?;
     if coll.starts_with("system.") {
         return Err(CommandError::new(
             17385,
@@ -8303,25 +8204,64 @@ fn out_name(db: String, coll: String) -> Result<(String, String), CommandError> 
             format!("Can't $out to internal database: {db}"),
         ));
     }
+    Ok((db, coll))
+}
+
+/// A `$out` target no collection can be created as, which mongod finds when
+/// it comes to write to it (measured 8.2.11, 2027-01-01).
+fn out_cannot_create(db: &str, coll: &str) -> Option<CommandError> {
     let refused = if coll.contains('$') {
         Some(format!("Invalid collection name: {coll}"))
     } else {
-        crate::admin::invalid_write_namespace(&db, &coll).map(|e| e.errmsg)
+        crate::admin::invalid_write_namespace(db, coll).map(|e| e.errmsg)
     };
-    match refused {
-        Some(reason) => Err(CommandError::new(
+    refused.map(|reason| {
+        CommandError::new(
             20,
             "IllegalOperation",
             format!("error with target namespace: {reason}"),
-        )),
-        None => Ok((db, coll)),
-    }
+        )
+    })
 }
 
 /// mongod's `NamespaceString::isOnInternalDb`: `$out` and `$merge` refuse
 /// to write to these databases (31321 / 31320, measured 8.2.11).
 fn is_internal_db(db: &str) -> bool {
     matches!(db, "admin" | "local" | "config")
+}
+
+/// A name no target of `$out` or `$merge` can have, refused in the first
+/// pass over the stages, as the name is read.
+pub(crate) fn target_name(coll: &str) -> Result<(), CommandError> {
+    if coll.starts_with('.') {
+        return Err(CommandError::new(
+            73,
+            "InvalidNamespace",
+            format!("Collection names cannot start with '.': {coll}"),
+        ));
+    }
+    Ok(())
+}
+
+/// The collections `$merge` refuses to write to.
+fn merge_target(db: &str, coll: &str) -> Result<(), CommandError> {
+    // mongod checks the target's namespace as it parses the stage, so these
+    // refuse a pipeline that produces no document (measured 8.2.11).
+    if coll.starts_with("system.") {
+        return Err(CommandError::new(
+            31319,
+            "Location31319",
+            format!("Cannot $merge to special collection: {}", coll),
+        ));
+    }
+    if is_internal_db(db) {
+        return Err(CommandError::new(
+            31320,
+            "Location31320",
+            format!("Cannot $merge to internal database: {}", db),
+        ));
+    }
+    Ok(())
 }
 
 /// `$merge` — write the pipeline's documents into the target collection.
@@ -8360,22 +8300,6 @@ fn apply_merge(
     bypass_validation: bool,
 ) -> Result<Vec<Document>, CommandError> {
     let merge = merge_spec(spec, db)?;
-    // mongod checks the target's namespace as it parses the stage, so these
-    // refuse a pipeline that produces no document (measured 8.2.11).
-    if merge.coll.starts_with("system.") {
-        return Err(CommandError::new(
-            31319,
-            "Location31319",
-            format!("Cannot $merge to special collection: {}", merge.coll),
-        ));
-    }
-    if is_internal_db(&merge.db) {
-        return Err(CommandError::new(
-            31320,
-            "Location31320",
-            format!("Cannot $merge to internal database: {}", merge.db),
-        ));
-    }
     // A `let` that names a variable nobody defined.
     if let Some(bindings) = &merge.let_vars {
         let bound: Vec<String> = vars.keys().cloned().collect();
@@ -8408,13 +8332,6 @@ fn apply_merge(
     // mongod requires a unique index covering a non-`_id` `on` so the match is
     // guaranteed to hit at most one target doc.
     merge_validate_on(storage, &merge.db, &merge.coll, &merge.on, collation)?;
-    if merge.coll.starts_with('.') {
-        return Err(CommandError::new(
-            73,
-            "InvalidNamespace",
-            format!("Collection names cannot start with '.': {}", merge.coll),
-        ));
-    }
     if docs.is_empty() {
         return Ok(Vec::new());
     }
@@ -8778,6 +8695,10 @@ struct MergeSpec {
 /// Parse `$merge`'s spec, refusing what mongod refuses in the order it
 /// refuses it (measured 8.2.11, 2026-10-13): each field as the document has
 /// it, then `whenNotMatched`'s value, the pair of modes, and `let`.
+pub(crate) fn merge_problem(spec: &Bson, db: &str) -> Result<(), CommandError> {
+    merge_spec(Some(spec), db).map(drop)
+}
+
 fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> {
     let located = |code: i32, msg: String| CommandError::new(code, format!("Location{code}"), msg);
     let wrong_type = |path: &str, value: &Bson, expected: &str| {
@@ -8801,6 +8722,8 @@ fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> 
             ));
         }
         Some(Bson::String(c)) => {
+            target_name(c)?;
+            merge_target(db, c)?;
             return Ok(MergeSpec {
                 db: db.to_string(),
                 coll: c.clone(),
@@ -8808,10 +8731,19 @@ fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> 
                 matched: WhenMatched::Mode("merge".to_string()),
                 not_matched: "insert".to_string(),
                 let_vars: None,
-            })
+            });
         }
         Some(Bson::Document(d)) => d,
-        _ => return Err(bad_value("$merge requires a string or document spec")),
+        other => {
+            return Err(CommandError::new(
+                14,
+                "TypeMismatch",
+                format!(
+                    "$merge requires a string or object argument, but found {}",
+                    other.map_or("missing", secantus_core::query::bson_type_name)
+                ),
+            ))
+        }
     };
     let mut target: Option<(String, String)> = None;
     let mut on = vec!["_id".to_string()];
@@ -8827,7 +8759,10 @@ fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> 
                         "$merge 'into' field cannot be an empty string".to_string(),
                     ))
                 }
-                Bson::String(c) => target = Some((db.to_string(), c.clone())),
+                Bson::String(c) => {
+                    target_name(c)?;
+                    target = Some((db.to_string(), c.clone()));
+                }
                 Bson::Document(into) => {
                     let (mut out_db, mut out_coll) = (None, None);
                     for (name, part) in into {
@@ -8858,6 +8793,7 @@ fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> 
                                 .to_string(),
                         ));
                     };
+                    target_name(&out_coll)?;
                     let out_db = out_db.filter(|d| !d.is_empty());
                     target = Some((out_db.unwrap_or_else(|| db.to_string()), out_coll));
                 }
@@ -9000,6 +8936,7 @@ fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> 
             "BSON field '$merge.into' is missing but a required field",
         ));
     };
+    merge_target(&out_db, &out_coll)?;
     let mode_name = match &matched {
         WhenMatched::Mode(mode) => Some(mode.as_str()),
         WhenMatched::Pipeline(_) => None,
@@ -9141,7 +9078,7 @@ struct LeadingSort {
 /// The `$sort` mongod puts in front of a leading `$setWindowFields`: `None`
 /// when the pipeline does not start with one that sorts, `Some(None)` when
 /// it sorts by a computed partition, else its partition field and `sortBy`.
-fn window_sort(rest: &[Bson]) -> Option<Option<Document>> {
+pub(crate) fn window_sort(rest: &[Bson]) -> Option<Option<Document>> {
     let spec = rest
         .iter()
         .find(|s| stage_name(s) != secantus_core::sbe::ENGINE_STAGE)?
@@ -9906,21 +9843,33 @@ mod query_stats_tests {
     fn it_stands_first_in_a_collectionless_admin_pipeline() {
         let q = || Bson::Document(doc! {"$queryStats": {}});
         let code = |r: Result<(), CommandError>| r.err().map(|e| e.code);
-        assert_eq!(code(source_stage_problem(&[q()], "admin", None)), None);
-        assert_eq!(code(source_stage_problem(&[q()], "t", None)), Some(73));
-        assert_eq!(
-            code(source_stage_problem(&[q()], "admin", Some("c"))),
-            Some(73)
-        );
+        fn source<'a>(db: &'a str, coll: Option<&'a str>) -> crate::stage_parse::Source<'a> {
+            crate::stage_parse::Source {
+                db,
+                coll,
+                view: false,
+            }
+        }
+        let top = |stages: &[Bson], db: &str, coll: Option<&str>| {
+            let source = source(db, coll);
+            stages
+                .iter()
+                .try_for_each(|s| crate::stage_parse::stage(s, source))
+                .and_then(|()| crate::stage_parse::order(stages, source))
+        };
+        assert_eq!(code(top(&[q()], "admin", None)), None);
+        assert_eq!(code(top(&[q()], "t", None)), Some(73));
+        assert_eq!(code(top(&[q()], "admin", Some("c"))), Some(73));
         let second = [Bson::Document(doc! {"$documents": []}), q()];
-        assert_eq!(
-            code(source_stage_problem(&second, "admin", None)),
-            Some(40602)
-        );
-        assert_eq!(code(source_stage_problem(&second, "t", None)), Some(73));
+        assert_eq!(code(top(&second, "admin", None)), Some(40602));
+        assert_eq!(code(top(&second, "t", None)), Some(73));
 
         let nested = |stage: Document, db: &str, reads: bool| {
-            nested_query_stats_problem(&[Bson::Document(stage)], db, reads).map(|e| e.code)
+            let coll = reads.then_some("c");
+            code(crate::stage_parse::nested(
+                &Bson::Document(stage),
+                source(db, coll),
+            ))
         };
         let facet = doc! {"$facet": {"f": [q()]}};
         assert_eq!(nested(facet.clone(), "admin", false), Some(40600));
@@ -9951,7 +9900,15 @@ mod nested_stage_tests {
         let Bson::Array(stages) = pipeline else {
             panic!("a pipeline is an array");
         };
-        nested_stage_problem(&stages).map(|e| (e.code, e.errmsg))
+        let source = crate::stage_parse::Source {
+            db: "db",
+            coll: Some("c"),
+            view: false,
+        };
+        let refused = stages
+            .iter()
+            .find_map(|s| crate::stage_parse::nested(s, source).err());
+        refused.map(|e| (e.code, e.errmsg))
     }
 
     fn not_in_facet(what: &str) -> Option<(i32, String)> {
@@ -9991,9 +9948,9 @@ mod nested_stage_tests {
             problem(facet(both)),
             not_in_facet("$documents inside of $unionWith")
         );
-        // Under a stage that reads a collection it is that stage's 73, later.
+        // Under a stage that reads a collection it is that stage's 73.
         let reads = bson!([{"$lookup": {"from": "c", "pipeline": [d.clone()], "as": "z"}}]);
-        assert_eq!(problem(facet(reads)), None);
+        assert_eq!(problem(facet(reads)).map(|p| p.0), Some(73));
         // A nested `$facet` refuses its own first.
         let inner =
             bson!([{"$unionWith": {"pipeline": [d.clone(), {"$facet": {"x": [d.clone()]}}]}}]);
