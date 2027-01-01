@@ -46,6 +46,10 @@ pub const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 /// flag and at the client between steps.
 pub const STEP: Duration = Duration::from_millis(100);
 
+/// The most events one `getMore` brings: each is rendered for a browser, and
+/// without a size a burst of writes would bring up to 16 MB of them.
+const BATCH: i32 = 101;
+
 /// What a `getMore` on a change stream is told to wait for an event
 /// (`maxTimeMS`, the awaitData wait): one [`STEP`].
 const AWAIT_MILLIS: i32 = 100;
@@ -485,6 +489,7 @@ impl ChangesFeed {
         let more = doc! {
             "getMore": cursor.id,
             "collection": cursor.collection.as_str(),
+            "batchSize": BATCH,
             "maxTimeMS": AWAIT_MILLIS,
         };
         let mut events = Vec::new();

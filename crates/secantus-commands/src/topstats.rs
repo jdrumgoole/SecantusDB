@@ -373,7 +373,7 @@ pub struct TopStats {
     /// delete, getmore, command.
     ops: [std::sync::atomic::AtomicI64; 6],
     /// `serverStatus.network`: requests read, bytes read, bytes written.
-    net: [std::sync::atomic::AtomicI64; 3],
+    net: [std::sync::atomic::AtomicI64; 5],
     /// `serverStatus.network.compression`, per compressor in
     /// [`COMPRESSORS`] order: compressor bytesIn / bytesOut, then
     /// decompressor bytesIn / bytesOut.
@@ -431,20 +431,31 @@ impl TopStats {
         self.ops[slot].fetch_add(by, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// One message read off a connection, of `bytes` with its header.
+    /// `bytes` came off a connection: a whole message, as it was sent.
+    pub fn count_received(&self, bytes: usize) {
+        self.net[3].fetch_add(bytes as i64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One message read, of `bytes` with its header once decompressed. One
+    /// that cannot be decompressed is not read.
     pub fn count_request(&self, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         self.net[0].fetch_add(1, Relaxed);
         self.net[1].fetch_add(bytes as i64, Relaxed);
     }
 
-    /// One message written to a connection.
-    pub fn count_reply(&self, bytes: usize) {
-        self.net[2].fetch_add(bytes as i64, std::sync::atomic::Ordering::Relaxed);
+    /// One message written to a connection: `bytes` before it was
+    /// compressed, `sent` as it went out.
+    pub fn count_reply(&self, bytes: usize, sent: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.net[2].fetch_add(bytes as i64, Relaxed);
+        self.net[4].fetch_add(sent as i64, Relaxed);
     }
 
-    /// Requests read, bytes read and bytes written since the server started.
-    pub fn network(&self) -> [i64; 3] {
+    /// Requests read, bytes read and bytes written since the server started,
+    /// then the bytes that came in and went out on the wire, which differ
+    /// where a message was compressed.
+    pub fn network(&self) -> [i64; 5] {
         std::array::from_fn(|i| self.net[i].load(std::sync::atomic::Ordering::Relaxed))
     }
 

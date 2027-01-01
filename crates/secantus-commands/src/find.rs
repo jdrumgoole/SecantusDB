@@ -70,7 +70,7 @@ struct TailableFindProducer {
 }
 
 impl CursorProducer for TailableFindProducer {
-    fn produce(&mut self) -> Vec<Vec<u8>> {
+    fn produce(&mut self, _want: usize) -> Vec<Vec<u8>> {
         if self.fatal.is_some() {
             return Vec::new();
         }

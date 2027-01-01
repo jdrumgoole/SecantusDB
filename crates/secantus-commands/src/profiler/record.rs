@@ -20,6 +20,7 @@
 
 use crate::util::ReplyOk;
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Instant;
 
 use bson::{doc, Bson, Document};
@@ -463,6 +464,23 @@ fn decide(
     matched.unwrap_or(false)
 }
 
+/// The profile entries written, and the operations whose entry could not be,
+/// since the server started; and the entries being written now.
+static WRITES: AtomicI64 = AtomicI64::new(0);
+static ABANDONED: AtomicI64 = AtomicI64::new(0);
+static WRITERS: AtomicI64 = AtomicI64::new(0);
+
+/// `serverStatus.profiler`, in mongod's order.
+pub(crate) fn server_status() -> Document {
+    doc! {
+        "totalWrites": WRITES.load(Relaxed),
+        "activeWriters": WRITERS.load(Relaxed),
+        "totalAbandonedWrites": ABANDONED.load(Relaxed),
+        // No number of writers makes a database's entries be dropped here.
+        "dbsPastThreshold": 0_i64,
+    }
+}
+
 /// Write `entry` to its database's `system.profile`, creating it (capped,
 /// 1 MB) when it is missing. A failure is logged, never the client's error:
 /// the operation already succeeded or failed on its own.
@@ -473,6 +491,7 @@ fn write(ctx: &CommandContext, db: &str, entry: &Document) {
     // `system.profile` is not replicated: mongod logs no entry for it and
     // writes it untimestamped (RM-746).
     let _unreplicated = storage.unreplicated();
+    WRITERS.fetch_add(1, Relaxed);
     let result = (|| -> Result<(), String> {
         if !storage
             .collection_exists(db, PROFILE_COLLECTION)
@@ -493,8 +512,15 @@ fn write(ctx: &CommandContext, db: &str, entry: &Document) {
             None => Ok(()),
         }
     })();
-    if let Err(e) = result {
-        warn(ctx, entry, &e);
+    WRITERS.fetch_sub(1, Relaxed);
+    match result {
+        Ok(()) => {
+            WRITES.fetch_add(1, Relaxed);
+        }
+        Err(e) => {
+            ABANDONED.fetch_add(1, Relaxed);
+            warn(ctx, entry, &e);
+        }
     }
 }
 

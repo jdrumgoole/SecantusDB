@@ -19,6 +19,7 @@
 use secantus_commands::catalog_stats::{Features, INDEX_FEATURES};
 use secantus_commands::storage::Pull;
 use secantus_commands::vars::Vars;
+use secantus_commands::MAX_GETMORE_BATCH_BYTES;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -164,6 +165,7 @@ impl StorageAdapter {
     ) -> Result<ChangeStreamBatch, StorageError> {
         let wt_scope = to_wt_scope(scope);
         let mut events: Vec<Vec<u8>> = Vec::new();
+        let (mut counted, mut read) = (0, 0);
         let mut new_position = after_seq;
         let mut invalidated = false;
         let mut fatal: Option<(i32, String)> = None;
@@ -233,7 +235,12 @@ impl StorageAdapter {
                     }
                 }
             }
-            if fatal.is_some() || invalidated {
+            // An event can be far larger than its entry: a batch of them is
+            // enough, and the next read goes on from here.
+            let bytes: usize = events[counted..].iter().map(Vec::len).sum();
+            counted = events.len();
+            read += bytes;
+            if fatal.is_some() || invalidated || read >= MAX_GETMORE_BATCH_BYTES {
                 break;
             }
         }
@@ -580,7 +587,7 @@ impl CmdStorage for StorageAdapter {
         // delivers only what a crash cannot take back.
         let rows = self
             .inner
-            .read_majority_oplog(after_seq + 1, limit)
+            .read_majority_oplog(after_seq + 1, limit, MAX_GETMORE_BATCH_BYTES)
             .map_err(map_err)?;
         // `updateLookup` reads the document as majority-committed: at a
         // point no older than the entries just read.
@@ -1766,6 +1773,23 @@ impl CmdStorage for StorageAdapter {
     fn ttl_monitor(&self) -> Option<(i64, bool, u64, u64)> {
         let m = self.inner.ttl_monitor();
         Some((m.sleep_secs, m.enabled, m.passes, m.deleted))
+    }
+
+    fn index_bulk_builder(&self) -> Option<Document> {
+        let s = self.inner.bulk_builder();
+        Some(bson::doc! {
+            "count": s.count,
+            // A build cut short by a restart starts again from its scan.
+            "resumed": 0_i64,
+            "filesOpenedForExternalSort": s.files_opened,
+            "filesClosedForExternalSort": s.files_closed,
+            "spilledRanges": s.spilled_ranges,
+            "bytesSpilledUncompressed": s.bytes_spilled,
+            "bytesSpilled": s.bytes_spilled,
+            "numSorted": s.num_sorted,
+            "bytesSorted": s.bytes_sorted,
+            "memUsage": s.mem_usage,
+        })
     }
 
     fn batched_deletes(&self) -> Option<[i64; 5]> {

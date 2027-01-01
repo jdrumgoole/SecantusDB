@@ -27,9 +27,7 @@ use bson::{doc, Bson, Document};
 use crate::argtypes;
 use crate::snapshot::ReadPoint;
 use crate::util::as_i64;
-use crate::{
-    CommandContext, CommandError, HandlerResult, DEFAULT_BATCH_SIZE, MAX_GETMORE_BATCH_BYTES,
-};
+use crate::{CommandContext, CommandError, HandlerResult, MAX_GETMORE_BATCH_BYTES};
 
 /// Idle TTL for ordinary cursors — MongoDB's 10-minute default.
 pub const DEFAULT_IDLE_TTL_SECONDS: f64 = 600.0;
@@ -104,9 +102,10 @@ pub struct StreamedBatch {
 /// Invoked by the change-stream getMore handler; the registry stores it and
 /// calls `produce` when the buffered events run out.
 pub trait CursorProducer: Send {
-    /// Poll for new events, advancing the producer's internal oplog position.
+    /// Read new events, advancing the producer's internal oplog position, until
+    /// there are `want` of them, a batch of them by size, or no more to read.
     /// Returns the projected event documents (`bson::encode` bytes).
-    fn produce(&mut self) -> Vec<Vec<u8>>;
+    fn produce(&mut self, want: usize) -> Vec<Vec<u8>>;
     /// The producer's current oplog position (seq of the last entry consumed) —
     /// for the `postBatchResumeToken` and the next `awaitData` wait.
     fn position(&self) -> i64;
@@ -218,13 +217,13 @@ struct Entry {
     /// opened: only a session of the same users may read or kill it.
     users: Vec<(String, String)>,
     /// A streaming cursor's read: taken out while a `getMore` reads it
-    /// (`stream_busy`), put back after.
+    /// (`busy`), put back after.
     stream: Option<Box<dyn StreamCursor>>,
     streaming: bool,
     /// The stream's [`StreamCursor::locks_internally`], fixed when it was
     /// registered.
     locks_internally: bool,
-    stream_busy: bool,
+    busy: bool,
     /// What the cursor's operations have reported of its plan (RM-400).
     counts: CursorCounts,
     /// Run when the cursor leaves the registry, however it leaves: its
@@ -258,6 +257,26 @@ const LIFESPANS: [(f64, &str); 7] = [
     (600.0, "lessThan10Minutes"),
     (f64::INFINITY, "greaterThanOrEqual10Minutes"),
 ];
+
+/// One `getMore`'s claim on a tailable cursor ([`CursorRegistry::claim`]).
+pub struct Claim {
+    registry: Arc<CursorRegistry>,
+    cursor_id: i64,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut inner = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = inner.cursors.get_mut(&self.cursor_id) {
+            e.busy = false;
+            e.last_access = (self.registry.clock)();
+        }
+    }
+}
 
 /// An open cursor's count, made when it closes, however it closes. One that
 /// timed out is counted as that and has no lifespan.
@@ -889,7 +908,7 @@ impl CursorRegistry {
                 stream: None,
                 streaming: false,
                 locks_internally: false,
-                stream_busy: false,
+                busy: false,
                 counts: CursorCounts::default(),
                 on_close: None,
                 listing: CursorListing::new(),
@@ -946,7 +965,7 @@ impl CursorRegistry {
                 stream: None,
                 streaming: false,
                 locks_internally: false,
-                stream_busy: false,
+                busy: false,
                 counts: CursorCounts::default(),
                 on_close: None,
                 listing: CursorListing::new(),
@@ -1040,11 +1059,11 @@ impl CursorRegistry {
         if !e.streaming {
             return Ok(None);
         }
-        if e.stream_busy {
+        if e.busy {
             return Err(CursorError::InUse(cursor_id));
         }
         e.last_access = now;
-        e.stream_busy = true;
+        e.busy = true;
         Ok(e.stream.take())
     }
 
@@ -1059,9 +1078,31 @@ impl CursorRegistry {
         }
         if let Some(e) = inner.cursors.get_mut(&cursor_id) {
             e.stream = Some(stream);
-            e.stream_busy = false;
+            e.busy = false;
             e.last_access = now;
         }
+    }
+
+    /// Claim a tailable cursor for one `getMore`, until the claim is dropped.
+    pub fn claim(self: &Arc<Self>, cursor_id: i64) -> Result<Claim, CursorError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let e = inner
+            .cursors
+            .get_mut(&cursor_id)
+            .ok_or(CursorError::NotFound(cursor_id))?;
+        if std::mem::replace(&mut e.busy, true) {
+            return Err(CursorError::InUse(cursor_id));
+        }
+        Ok(Claim {
+            registry: self.clone(),
+            cursor_id,
+        })
+    }
+
+    /// Whether a `getMore` is reading cursor `cursor_id`.
+    pub fn in_use(&self, cursor_id: i64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cursors.get(&cursor_id).is_some_and(|e| e.busy)
     }
 
     /// What cursor `cursor_id`'s operations have reported (RM-400).
@@ -1227,8 +1268,8 @@ impl CursorRegistry {
     }
 
     /// Drain the next batch for a TAILABLE (change-stream) cursor. R3b-a is
-    /// non-blocking: when the buffer is empty the producer is polled once, then
-    /// up to `batch_size` events are drained. Returns `(batch, position, closed)`
+    /// non-blocking: a buffer short of a batch is topped up by the producer,
+    /// then up to `batch_size` events are drained. Returns `(batch, position, closed)`
     /// — `position` is the producer's current oplog seq (for the resume token)
     /// and `closed` is true once an invalidating event (or a `killCursors` /
     /// drop-driven invalidation) has been delivered AND the buffer is empty, at
@@ -1238,6 +1279,10 @@ impl CursorRegistry {
         cursor_id: i64,
         batch_size: i64,
     ) -> Result<TailableBatch, CursorError> {
+        let wanted = usize::try_from(batch_size)
+            .ok()
+            .filter(|n| *n > 0)
+            .unwrap_or(usize::MAX);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.prune_locked(&mut inner);
         let now = (self.clock)();
@@ -1246,26 +1291,37 @@ impl CursorRegistry {
             .get_mut(&cursor_id)
             .ok_or(CursorError::NotFound(cursor_id))?;
         e.last_access = now;
-        // Poll the producer once when nothing is buffered and the cursor hasn't
-        // been invalidated (by an oplog drop/rename or a concurrent killCursors).
-        if e.remaining.is_empty() && !e.invalidated && e.fatal_error.is_none() {
-            if let Some(p) = e.producer.as_mut() {
-                let events = p.produce();
-                e.position_seq = p.position();
-                if p.invalidated() {
-                    e.invalidated = true;
-                }
-                if let Some(err) = p.fatal_error() {
-                    e.fatal_error = Some(err);
-                }
-                e.remaining.extend(events);
-            }
+        // Read on when what is buffered does not fill a batch and the stream
+        // hasn't ended. The read runs outside the registry's lock, which every
+        // other cursor's operations need.
+        let buffered = e.remaining.len();
+        let short = buffered < wanted
+            && e.remaining.iter().map(Vec::len).sum::<usize>() < MAX_GETMORE_BATCH_BYTES
+            && !e.invalidated
+            && e.fatal_error.is_none();
+        if let Some(mut p) = e.producer.take_if(|_| short) {
+            drop(inner);
+            let events = p.produce(wanted - buffered);
+            inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let e = inner
+                .cursors
+                .get_mut(&cursor_id)
+                .ok_or(CursorError::NotFound(cursor_id))?;
+            e.position_seq = p.position();
+            e.invalidated |= p.invalidated();
+            e.fatal_error = p.fatal_error();
+            e.remaining.extend(events);
+            e.producer = Some(p);
         }
-        let want = if batch_size <= 0 {
-            e.remaining.len()
+        let e = inner
+            .cursors
+            .get_mut(&cursor_id)
+            .ok_or(CursorError::NotFound(cursor_id))?;
+        let want = wanted.min(if batch_size > 0 {
+            usize::MAX
         } else {
-            batch_size as usize
-        };
+            e.remaining.len()
+        });
         let take = fitting(e.remaining.iter().take(want));
         let batch: Vec<Vec<u8>> = e.remaining.drain(..take).collect();
         let position = e.position_seq;
@@ -1544,7 +1600,7 @@ impl CursorRegistry {
             for e in inner.cursors.values() {
                 total += 1;
                 no_timeout += i64::from(e.no_cursor_timeout);
-                pinned += i64::from(e.stream_busy);
+                pinned += i64::from(e.busy);
             }
         }
         let m = &self.metrics;
@@ -1659,7 +1715,8 @@ impl CursorRegistry {
         inner.cursors.retain(|_cid, e| {
             // A session's cursor lives as long as its session: the logical
             // session cache closes it when that ends or expires.
-            if e.no_cursor_timeout || e.owner.is_some() || idle <= 0.0 {
+            // One a `getMore` is reading is not idle.
+            if e.no_cursor_timeout || e.owner.is_some() || e.busy || idle <= 0.0 {
                 return true;
             }
             let keep = e.last_access >= now - idle;
@@ -1768,8 +1825,7 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let coll = doc.get("collection").and_then(Bson::as_str).unwrap_or("");
     // Tri-state like `find`'s, but the absent-default differs: mongod's 101
     // applies only to the FIRST batch — an unspecified getMore batchSize means
-    // "fill up to 16MB". Only the tailable path keeps the small default (its
-    // events arrive incrementally off the oplog).
+    // "fill up to 16MB", for a tailable cursor too.
     let batch_size = doc.get("batchSize").and_then(as_i64).filter(|&b| b > 0);
     let ns = format!("{}.{}", ctx.db_name, coll);
     let cursors = ctx.cursors()?;
@@ -1828,6 +1884,15 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         return Ok(CommandError::new(175, "QueryPlanKilled", reason).into_reply());
     }
     if info.tailable {
+        let registry = ctx.cursors.clone();
+        let claim = registry.map_or(Err(CursorError::NotFound(cursor_id)), |r| {
+            r.claim(cursor_id)
+        });
+        let _claim = match claim {
+            Ok(claim) => claim,
+            Err(CursorError::InUse(_)) => return Ok(cursor_in_use(cursor_id)),
+            Err(_) => return Ok(cursor_not_found(cursor_id)),
+        };
         let storage = ctx.storage()?;
         // awaitData: block until an event arrives or maxTimeMS elapses, instead
         // of busy-polling. pymongo doesn't always send maxTimeMS on change-stream
@@ -1846,10 +1911,7 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // A change stream's poll is of the committed oplog by itself.
         let committed = cursors.read_point(cursor_id) == Some(ReadPoint::Majority);
         loop {
-            let next = || {
-                cursors
-                    .tailable_next_batch(cursor_id, batch_size.unwrap_or(DEFAULT_BATCH_SIZE as i64))
-            };
+            let next = || cursors.tailable_next_batch(cursor_id, batch_size.unwrap_or(0));
             let next = if committed && !info.change_stream {
                 crate::snapshot::at_majority(storage, next)?
             } else {
@@ -1862,7 +1924,8 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     closed = c;
                     fatal = f;
                 }
-                Err(_) => return Ok(cursor_not_found(cursor_id)),
+                // Killed since this `getMore` claimed it.
+                Err(_) => return Ok(cursor_killed()),
             }
             // A fatal projection error (e.g. the user pipeline stripped the
             // resume-token `_id`) ends the stream immediately — don't block.
@@ -1902,7 +1965,10 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             crate::lock_manager::without_ticket(|| ());
             crate::lock_manager::without_ticket(|| loop {
                 let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() || crate::ops::current_killed() {
+                if left.is_zero()
+                    || crate::ops::current_killed()
+                    || cursors.info(cursor_id).is_err()
+                {
                     break;
                 }
                 let slice = left.min(Duration::from_millis(100));
@@ -1954,9 +2020,8 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // A batch that was not filled read on to `position`, and its token is
         // a mark there when that is past its last event; one filled to the
         // size asked for stops at its last event (measured 8.2.11).
-        let wanted = batch_size.unwrap_or(DEFAULT_BATCH_SIZE as i64);
         let read_on = !closed
-            && batch.len() as i64 != wanted
+            && Some(batch.len() as i64) != batch_size
             && cursors
                 .info(cursor_id)
                 .is_ok_and(|info| !info.has_remaining);
@@ -2089,6 +2154,29 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 
 /// A `getMore` on a streaming cursor: the next batch read now, from where
 /// the last one stopped, outside the registry's lock.
+/// Another `getMore` is reading the cursor.
+fn cursor_in_use(cursor_id: i64) -> Document {
+    in_use_error(cursor_id).into_reply()
+}
+
+pub(crate) fn in_use_error(cursor_id: i64) -> CommandError {
+    CommandError::new(
+        143,
+        "CursorInUse",
+        format!("cursor id {cursor_id} is already in use"),
+    )
+}
+
+/// The cursor was killed while this `getMore` read it or waited on it.
+fn cursor_killed() -> Document {
+    CommandError::new(
+        237,
+        "CursorKilled",
+        "Executor error during getMore :: caused by :: operation was interrupted",
+    )
+    .into_reply()
+}
+
 fn stream_get_more(
     cursor_id: i64,
     batch_size: Option<i64>,
@@ -2105,12 +2193,7 @@ fn stream_get_more(
         Ok(Some(s)) => s,
         Ok(None) | Err(CursorError::NotFound(_)) => return Ok(cursor_not_found(cursor_id)),
         Err(_) => {
-            return Ok(CommandError::new(
-                292,
-                "CursorInUse",
-                format!("Cursor already in use (namespace: '{ns}', id: {cursor_id})."),
-            )
-            .into_reply())
+            return Ok(cursor_in_use(cursor_id));
         }
     };
     // Dropped under it: a cursor stage still returns what it buffered.
@@ -2611,7 +2694,7 @@ mod tests {
     fn tailable_ids_above_2_pow_32_and_persist_on_empty() {
         struct Noop;
         impl CursorProducer for Noop {
-            fn produce(&mut self) -> Vec<Vec<u8>> {
+            fn produce(&mut self, _want: usize) -> Vec<Vec<u8>> {
                 vec![]
             }
             fn position(&self) -> i64 {
@@ -2641,7 +2724,7 @@ mod tests {
             calls: u32,
         }
         impl CursorProducer for Two {
-            fn produce(&mut self) -> Vec<Vec<u8>> {
+            fn produce(&mut self, _want: usize) -> Vec<Vec<u8>> {
                 self.calls += 1;
                 if self.calls == 1 {
                     vec![enc(&doc! {"_id": "a", "operationType": "insert"})]
@@ -2680,12 +2763,54 @@ mod tests {
         assert_eq!(reg.len(), 1);
     }
 
+    /// A read of the oplog can be long: every other cursor's operations go on
+    /// meanwhile, and the cursor itself is refused to a second `getMore`.
+    #[test]
+    fn a_producer_reads_outside_the_registrys_lock() {
+        struct Slow {
+            reading: std::sync::mpsc::Sender<()>,
+            go: std::sync::mpsc::Receiver<()>,
+        }
+        impl CursorProducer for Slow {
+            fn produce(&mut self, _want: usize) -> Vec<Vec<u8>> {
+                self.reading.send(()).unwrap();
+                self.go.recv_timeout(Duration::from_secs(20)).unwrap();
+                vec![enc(&doc! {"_id": 1})]
+            }
+            fn position(&self) -> i64 {
+                0
+            }
+            fn invalidated(&self) -> bool {
+                false
+            }
+        }
+        let (reading, is_reading) = std::sync::mpsc::channel();
+        let (go_on, go) = std::sync::mpsc::channel();
+        let reg = Arc::new(CursorRegistry::new());
+        let slow = Box::new(Slow { reading, go });
+        let id = reg
+            .register_tailable("d.c", slow, TailableOptions::default())
+            .unwrap();
+        let other = reg.register("d.o", vec![enc(&doc! {"_id": 1})]).unwrap();
+        let reader = reg.clone();
+        let read = std::thread::spawn(move || {
+            let _claim = reader.claim(id).unwrap();
+            reader.tailable_next_batch(id, 10).unwrap().0.len()
+        });
+        is_reading.recv().unwrap();
+        assert_eq!(reg.next_batch(other, 1, usize::MAX).unwrap().0.len(), 1);
+        assert!(matches!(reg.claim(id), Err(CursorError::InUse(_))));
+        go_on.send(()).unwrap();
+        assert_eq!(read.join().unwrap(), 1);
+        assert!(reg.claim(id).is_ok());
+    }
+
     #[test]
     fn tailable_closes_after_invalidation_drains() {
         // Producer flags invalidated immediately, yielding one final event.
         struct Inv;
         impl CursorProducer for Inv {
-            fn produce(&mut self) -> Vec<Vec<u8>> {
+            fn produce(&mut self, _want: usize) -> Vec<Vec<u8>> {
                 vec![enc(&doc! {"_id": "x", "operationType": "invalidate"})]
             }
             fn position(&self) -> i64 {
@@ -2869,7 +2994,7 @@ mod drop_tombstone_tests {
 
     struct Noop;
     impl CursorProducer for Noop {
-        fn produce(&mut self) -> Vec<Vec<u8>> {
+        fn produce(&mut self, _want: usize) -> Vec<Vec<u8>> {
             vec![]
         }
         fn position(&self) -> i64 {

@@ -166,35 +166,39 @@ impl ChangeStreamProducer {
 
     fn pass(&self, events: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, CommandError> {
         let internal = |e: String| during_get_more(1, &e);
-        let mut docs = Vec::with_capacity(events.len());
-        for event in events {
-            docs.push(
-                secantus_core::bsondoc::from_bytes(event).map_err(|e| internal(e.to_string()))?,
-            );
-        }
-        if !self.pipeline.is_empty() {
-            docs = apply_event_pipeline(docs, &self.pipeline)?;
-        }
-        let mut out = Vec::with_capacity(docs.len());
-        let mut push = |doc: &Document| {
+        let decode = |e: &Vec<u8>| {
+            secantus_core::bsondoc::from_bytes(e).map_err(|e| internal(e.to_string()))
+        };
+        let encode = |doc: &Document| {
             let mut bytes = Vec::new();
             crate::bsondoc::write(doc, &mut bytes).map_err(|e| internal(e.to_string()))?;
-            out.push(bytes);
-            Ok::<(), CommandError>(())
+            Ok::<_, CommandError>(bytes)
         };
+        let whole = if self.pipeline.is_empty() {
+            events.to_vec()
+        } else {
+            let docs = events.iter().map(decode).collect::<Result<_, _>>()?;
+            let docs = apply_event_pipeline(docs, &self.pipeline)?;
+            docs.iter().map(encode).collect::<Result<_, _>>()?
+        };
+        if !self.split {
+            return Ok(whole);
+        }
+        let mut out = Vec::with_capacity(whole.len());
         let mut splits = 0;
-        for doc in docs {
-            if !self.split {
-                push(&doc)?;
+        for event in whole {
+            // Its token is part of it, so this is under the limit with both.
+            if event.len() <= crate::MAX_GETMORE_BATCH_BYTES / 2 {
+                out.push(event);
                 continue;
             }
             let fragments = self
                 .storage
-                .split_change_event(doc)
+                .split_change_event(decode(&event)?)
                 .map_err(storage_failure)?;
             splits += usize::from(fragments.len() > 1);
             for fragment in &fragments {
-                push(fragment)?;
+                out.push(encode(fragment)?);
             }
         }
         if let Some(stats) = &self.stats {
@@ -226,8 +230,9 @@ fn storage_failure(error: StorageError) -> CommandError {
     }
 }
 
-impl CursorProducer for ChangeStreamProducer {
-    fn produce(&mut self) -> Vec<Vec<u8>> {
+impl ChangeStreamProducer {
+    /// The events of one read of the oplog.
+    fn poll(&mut self) -> Vec<Vec<u8>> {
         match self
             .storage
             .change_stream_poll(&self.scope, &self.opts, self.position, self.limit)
@@ -304,6 +309,30 @@ impl CursorProducer for ChangeStreamProducer {
                 Vec::new()
             }
         }
+    }
+}
+
+impl CursorProducer for ChangeStreamProducer {
+    fn produce(&mut self, want: usize) -> Vec<Vec<u8>> {
+        // The end as it is now: writes that keep coming do not hold the batch.
+        let end = self.storage.majority_tail_seq();
+        let mut events = self.poll();
+        let mut bytes: usize = events.iter().map(Vec::len).sum();
+        let mut from = None;
+        while events.len() < want
+            && bytes < crate::MAX_GETMORE_BATCH_BYTES
+            && self.position < end
+            && from != Some(self.position)
+            && !self.invalidated
+            && self.fatal_error.is_none()
+            && !crate::ops::current_killed()
+        {
+            from = Some(self.position);
+            let more = self.poll();
+            bytes += more.iter().map(Vec::len).sum::<usize>();
+            events.extend(more);
+        }
+        events
     }
 
     fn position(&self) -> i64 {
@@ -586,20 +615,7 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
     // producer advances its position past whatever it returns; the overflow
     // beyond `batchSize` is buffered for the first getMore.
     let start_position = producer.position();
-    let mut initial = producer.produce();
-    // A start far back in the oplog scans forward until something is found
-    // or the tail is reached, as mongod's first batch does.
-    let mut polls = 0;
-    let tail = tail.min(storage.majority_tail_seq());
-    while initial.is_empty()
-        && !producer.invalidated()
-        && producer.fatal_error().is_none()
-        && producer.position() < tail
-        && polls < 10_000
-    {
-        initial = producer.produce();
-        polls += 1;
-    }
+    let mut initial = producer.produce(batch_size.max(1));
     let fits = crate::cursors::fitting(initial.iter().take(batch_size));
     let remainder = initial.split_off(fits);
     let first_batch_bytes = initial;
@@ -969,9 +985,12 @@ fn apply_event_pipeline(
         Some((code, message)) => during_get_more(code, message),
         None => during_get_more(2, "the pipeline failed on a change event"),
     })?;
+    // The stages allowed keep the events in order, so each is looked for after
+    // the last one found.
+    let mut left = tokens.iter();
     for (at, doc) in out.iter().enumerate() {
         let found = doc.get("_id");
-        if found.is_none() || !tokens.iter().any(|t| t.as_ref() == found) {
+        if found.is_none() || !left.any(|t| t.as_ref() == found) {
             return Err(token_changed(
                 tokens.get(at).cloned().flatten(),
                 found.cloned(),

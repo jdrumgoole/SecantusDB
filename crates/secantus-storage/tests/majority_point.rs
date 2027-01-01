@@ -64,7 +64,7 @@ fn has(st: &Storage, id: i32) -> bool {
 }
 
 fn committed_ids(st: &Storage) -> Vec<i32> {
-    st.read_majority_oplog(0, 100_000)
+    st.read_majority_oplog(0, 100_000, usize::MAX)
         .unwrap()
         .into_iter()
         .filter_map(|(_, blob)| {

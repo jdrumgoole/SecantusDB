@@ -2416,6 +2416,7 @@ fn read_oplog_table(
     table: &str,
     start_seq: i64,
     limit: usize,
+    max_bytes: usize,
 ) -> Result<Vec<(i64, Vec<u8>)>> {
     let cur = session.open_cursor(table, None)?;
     cur.set_key_q(start_seq);
@@ -2432,10 +2433,12 @@ fn read_oplog_table(
         Err(e) => return Err(e.into()),
     };
     let mut out = Vec::new();
-    while more && out.len() < limit {
+    let mut bytes = 0usize;
+    while more && out.len() < limit && bytes < max_bytes {
         let seq = cur.get_key_q()?;
         let blob = cur.get_value_u()?;
         if !blob.is_empty() {
+            bytes += blob.len();
             out.push((seq, blob));
         }
         more = cur.next()?;
@@ -6544,6 +6547,8 @@ pub struct Storage {
     /// The counters of mongod's `serverStatus.batchedDeletes`, which the
     /// batched deleteMany keeps (`BatchedDeleteStage`).
     batched_deletes: BatchedDeletes,
+    /// What the index builds' sorters have done.
+    bulk_builder: Arc<index_build::BulkBuilder>,
     /// What ends its batches, as `setParameter` left it (RM-896).
     batched_delete_targets: Mutex<BatchedDeleteTargets>,
     /// The replica set's election term (`local.replset.election`'s `term`),
@@ -9721,7 +9726,13 @@ impl Storage {
             // mongod's restart replays it first (RM-756). Only a store whose
             // data is recovered by replaying the oplog replays it.
             let replayed = if !in_memory && stored_mode.unwrap_or(data_create_mode) {
-                let rows = read_oplog_table(&boot, &oplog.uri, replay_from as i64 + 1, usize::MAX)?;
+                let rows = read_oplog_table(
+                    &boot,
+                    &oplog.uri,
+                    replay_from as i64 + 1,
+                    usize::MAX,
+                    usize::MAX,
+                )?;
                 adopt::Replayed::from_entries(rows.iter().map(|(_, b)| b.as_slice()))
             } else {
                 adopt::Replayed::default()
@@ -9929,6 +9940,7 @@ impl Storage {
             op_observer: OnceLock::new(),
             sql_rows: opts.sql_rows,
             batched_deletes: BatchedDeletes::default(),
+            bulk_builder: Arc::default(),
             batched_delete_targets: Mutex::new(BatchedDeleteTargets::default()),
             term: AtomicI64::new(1),
             initiated_now: AtomicBool::new(false),
@@ -11442,6 +11454,17 @@ impl Storage {
     /// Mirrors `storage.read_oplog` (ns filtering / projection are a higher
     /// layer's job).
     pub fn read_oplog(&self, start_seq: i64, limit: usize) -> Result<Vec<(i64, Vec<u8>)>> {
+        self.read_oplog_within(start_seq, limit, usize::MAX)
+    }
+
+    /// [`Self::read_oplog`], stopping after the entry that takes the rows to
+    /// `max_bytes`.
+    pub fn read_oplog_within(
+        &self,
+        start_seq: i64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(i64, Vec<u8>)>> {
         // Visibility clamp: never serve a row above the visible tail. A
         // committed row past a still-in-flight lower mint is real data, but a
         // consumer that advanced its position over it would permanently skip
@@ -11461,7 +11484,7 @@ impl Storage {
         // change-stream getMore path, so serialising it against every write
         // would needlessly throttle throughput.
         let session = self.conn.open_session()?;
-        let mut rows = read_oplog_table(&session, &self.oplog_uri, start_seq, limit)?;
+        let mut rows = read_oplog_table(&session, &self.oplog_uri, start_seq, limit, max_bytes)?;
         if let Some(cut) = rows.iter().position(|(seq, _)| *seq > max_seq) {
             rows.truncate(cut);
         }
@@ -14084,7 +14107,7 @@ fn prune_pre_images(ctx: &PruneCtx, now: Option<i64>) -> Result<usize> {
     let expire = ctx.pre_image_expire_after_seconds.load(Ordering::Relaxed);
     let session = ctx.conn.open_session()?;
     // The oldest entry the oplog holds: nothing earlier can be read back.
-    let oldest = read_oplog_table(&session, &ctx.oplog_uri, 0, 1)?
+    let oldest = read_oplog_table(&session, &ctx.oplog_uri, 0, 1, usize::MAX)?
         .first()
         .and_then(|(pos, _)| u64::try_from(*pos).ok());
     let committed = {
@@ -14375,7 +14398,9 @@ impl Storage {
         let session = self.conn.open_session()?;
         // (A position is a timestamp as `i64`; the largest timestamps clamp.)
         let at = ts_u64(ts).min(i64::MAX as u64) as i64;
-        if let Some((seq, _)) = read_oplog_table(&session, &self.oplog_uri, at, 1)?.first() {
+        if let Some((seq, _)) =
+            read_oplog_table(&session, &self.oplog_uri, at, 1, usize::MAX)?.first()
+        {
             return Ok(*seq);
         }
         Ok(self
