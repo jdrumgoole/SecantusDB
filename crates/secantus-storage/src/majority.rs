@@ -189,14 +189,19 @@ impl Storage {
         self.majority_tail_seq()
     }
 
-    /// [`Self::read_oplog`] up to the majority-commit point.
-    pub fn read_majority_oplog(&self, start_seq: i64, limit: usize) -> Result<Vec<(i64, Vec<u8>)>> {
+    /// [`Self::read_oplog_within`] up to the majority-commit point.
+    pub fn read_majority_oplog(
+        &self,
+        start_seq: i64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(i64, Vec<u8>)>> {
         // Read first: the entries it covers are all visible.
         let tail = self.majority_tail_seq();
         if start_seq > tail {
             return Ok(Vec::new());
         }
-        let mut rows = self.read_oplog(start_seq, limit)?;
+        let mut rows = self.read_oplog_within(start_seq, limit, max_bytes)?;
         if let Some(cut) = rows.iter().position(|(seq, _)| *seq > tail) {
             rows.truncate(cut);
         }
