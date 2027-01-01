@@ -5,6 +5,13 @@ PostgreSQL and then against this server.
 
 #### Fixed
 
+- An aggregate over a subquery that joins two tables and has a `GROUP BY`, a
+  `HAVING` or a `DISTINCT` and no aggregate that is read: `select count(*)
+  from (select a.id from a left join b on ... group by a.id) s` counted the
+  joined rows, not the groups.
+- `WHERE n = abs(n)`, `WHERE t = date_trunc('day', t)` and `HAVING sum(a) =
+  sum(b)`, a column or an aggregate on the left of a function of a column, were
+  refused as `function abs(text) does not exist`.
 - A `timestamp` or a `date` compared with a `timestamptz` is an instant of the
   session's time zone, as `timestamptz_eq_timestamp` and its kind read it. It
   was taken for UTC's, so with `TimeZone` anything else an equality found

@@ -839,6 +839,112 @@ fn a_timestamp_beside_a_timestamptz_is_of_the_sessions_zone() {
     });
 }
 
+/// An aggregate over a grouped or DISTINCT subquery over a join reads its
+/// groups, not the joined rows (Django's `.count()` of an annotated query).
+#[test]
+fn an_aggregate_over_a_grouped_join_reads_the_groups() {
+    with_server(async |dsn| {
+        let client = connect(&dsn).await;
+        client
+            .batch_execute(
+                "create table a(id int primary key, n int);
+                 create table b(id int primary key, aid int);
+                 insert into a values (1, 10), (2, 20), (3, 30);
+                 insert into b values (1, 1), (2, 1), (3, 2)",
+            )
+            .await
+            .unwrap();
+        for (sql, expected) in [
+            (
+                "select count(*) from
+                 (select a.id from a left join b on a.id = b.aid group by a.id) s",
+                "3",
+            ),
+            (
+                "select count(*) from
+                 (select a.id as c from a left join b on a.id = b.aid group by 1) s",
+                "3",
+            ),
+            (
+                "select max(n), sum(n) from
+                 (select a.n from a join b on a.id = b.aid group by a.n) s",
+                "20|30",
+            ),
+            (
+                "select count(id) from
+                 (select a.id, max(b.id) m from a left join b on a.id = b.aid group by a.id) s",
+                "3",
+            ),
+            (
+                "select count(*) from
+                 (select distinct a.id from a left join b on a.id = b.aid) s",
+                "3",
+            ),
+            (
+                "select count(*) from
+                 (select a.id from a left join b on a.id = b.aid group by a.id
+                  having count(*) > 1) s",
+                "1",
+            ),
+            (
+                "select count(*) from
+                 (select a.id from a left join b on a.id = b.aid group by a.id
+                  having a.id > 1) s",
+                "2",
+            ),
+            (
+                "with s as (select a.id from a left join b on a.id = b.aid group by a.id)
+                 select count(*) from s",
+                "3",
+            ),
+            (
+                "select count(*) from
+                 (select a.id from a left join b on a.id = b.aid) s",
+                "4",
+            ),
+        ] {
+            assert_eq!(rows(&client, sql).await, [expected], "{sql}");
+        }
+    });
+}
+
+/// A column compared with a function of a column: the function's argument
+/// is the column's type, not `text`.
+#[test]
+fn a_column_is_compared_with_a_function_of_a_column() {
+    with_server(async |dsn| {
+        let client = connect(&dsn).await;
+        client
+            .batch_execute(
+                "create table b(id int primary key, r float8, t timestamp, n int);
+                 insert into b values (1, 1.5, '2024-01-01', 5), (2, 1, '2024-02-02', -5)",
+            )
+            .await
+            .unwrap();
+        for (sql, expected) in [
+            ("select id from b where t = date_trunc('year', t)", "1"),
+            ("select id from b where t <> date_trunc('year', t)", "2"),
+            ("select id from b where n = abs(n)", "1"),
+            ("select id from b where r = sqrt(r)", "2"),
+            (
+                "select id from b where id = 1 group by id having sum(r) = sum(r)",
+                "1",
+            ),
+            (
+                "select id from b group by id having sum(r) < sum(n) order by id",
+                "1",
+            ),
+        ] {
+            assert_eq!(rows(&client, sql).await, [expected], "{sql}");
+        }
+        let error = client
+            .batch_execute("select id from b where n = upper(n)")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code().unwrap().code(), "42883");
+    });
+}
+
 /// A trigger that compares OLD with NEW whole runs for the operations that
 /// leave one of them unassigned (pgqueuer's notifications).
 #[test]
