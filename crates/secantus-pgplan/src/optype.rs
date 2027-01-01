@@ -1431,18 +1431,7 @@ fn operand_type_declared(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<
         }
         // CASE / COALESCE / GREATEST / LEAST: their branches' common type,
         // untyped literals taking it.
-        N::CaseExpr(c) => {
-            let mut parts: Vec<&pg_query::protobuf::Node> = c
-                .args
-                .iter()
-                .filter_map(|w| match w.node.as_ref() {
-                    Some(N::CaseWhen(cw)) => cw.result.as_deref(),
-                    _ => None,
-                })
-                .collect();
-            parts.extend(c.defresult.as_deref());
-            common_type(&parts, scope)
-        }
+        N::CaseExpr(c) => common_type(&case_results(c), scope),
         N::CoalesceExpr(c) => common_type(&c.args.iter().collect::<Vec<_>>(), scope),
         N::MinMaxExpr(m) => common_type(&m.args.iter().collect::<Vec<_>>(), scope),
         N::AExpr(e)
@@ -1932,6 +1921,134 @@ fn trigram_operator(op: &str, ty: &str) -> bool {
         && crate::extension_visible("pg_trgm")
 }
 
+/// The results a CASE chooses among, its ELSE last.
+fn case_results(c: &pg_query::protobuf::CaseExpr) -> Vec<&pg_query::protobuf::Node> {
+    let whens = c.args.iter().filter_map(|w| match w.node.as_ref() {
+        Some(N::CaseWhen(cw)) => cw.result.as_deref(),
+        _ => None,
+    });
+    whens.chain(c.defresult.as_deref()).collect()
+}
+
+/// Note the members of a COALESCE, a GREATEST, a LEAST or a CASE at
+/// `location` to read in the session's time zone, as [`zone_operands`] does:
+/// `select_common_type` makes a local time beside a `timestamptz` one.
+fn zone_members(location: i32, parts: &[&pg_query::protobuf::Node], scope: &Scope) {
+    if location < 0 || crate::session_zone_is_utc() {
+        return;
+    }
+    let types: Vec<Option<String>> = parts
+        .iter()
+        .map(|p| operand_type(p, scope).map(crate::domain_base))
+        .collect();
+    if types.iter().any(|t| t.as_deref() == Some("timestamptz")) {
+        let local: Vec<bool> = types
+            .iter()
+            .map(|t| matches!(t.as_deref(), Some("date" | "timestamp")))
+            .collect();
+        if local.contains(&true) {
+            ZONED_OPERANDS.with(|z| z.borrow_mut().push((location, false, local)));
+        }
+    }
+}
+
+/// Note the fields of two rows compared with each other to read in the
+/// session's time zone, as [`zone_operands`] does.
+fn zone_fields(
+    left: &pg_query::protobuf::RowExpr,
+    right: &pg_query::protobuf::RowExpr,
+    scope: &Scope,
+) {
+    if left.args.len() != right.args.len() {
+        return;
+    }
+    let (mut l, mut r) = (Vec::new(), Vec::new());
+    for (a, b) in left.args.iter().zip(&right.args) {
+        let ty = |n| operand_type(n, scope).map(crate::domain_base);
+        let (a, b) = (ty(a), ty(b));
+        let local = |t: &Option<String>, other: &Option<String>| {
+            matches!(t.as_deref(), Some("date" | "timestamp"))
+                && other.as_deref() == Some("timestamptz")
+        };
+        l.push(local(&a, &b));
+        r.push(local(&b, &a));
+    }
+    for (at, local) in [(left.location, l), (right.location, r)] {
+        if at >= 0 && local.contains(&true) {
+            ZONED_OPERANDS.with(|z| z.borrow_mut().push((at, false, local)));
+        }
+    }
+}
+
+/// Note the operands of `e` to read in the session's time zone: a date or a
+/// timestamp beside a `timestamptz` is an instant only there
+/// (`timestamp2timestamptz_opt_overflow`, under `timestamptz_eq_timestamp`
+/// and its kind). Compared as they are stored, a local time is taken for
+/// UTC's -- the same one where the session is in UTC, and no cast is needed.
+fn zone_operands(
+    e: &pg_query::protobuf::AExpr,
+    kind: Option<pg_query::protobuf::AExprKind>,
+    op: &str,
+    scope: &Scope,
+) {
+    use pg_query::protobuf::AExprKind as K;
+    if e.location < 0
+        || !matches!(
+            op,
+            "=" | "<>"
+                | "!="
+                | "<"
+                | "<="
+                | ">"
+                | ">="
+                | "BETWEEN"
+                | "NOT BETWEEN"
+                | "BETWEEN SYMMETRIC"
+                | "NOT BETWEEN SYMMETRIC"
+        )
+        || crate::session_zone_is_utc()
+    {
+        return;
+    }
+    let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else {
+        return;
+    };
+    // Between rows each pair of fields is an operator of its own
+    // (`make_row_comparison_op`); `IN` has a row per item.
+    if let Some(N::RowExpr(left)) = l.node.as_ref() {
+        let rows = match r.node.as_ref() {
+            Some(N::List(items)) => items.items.as_slice(),
+            _ => std::slice::from_ref(r),
+        };
+        for right in rows {
+            if let Some(N::RowExpr(right)) = right.node.as_ref() {
+                zone_fields(left, right, scope);
+            }
+        }
+        return;
+    }
+    let base = |t: Option<String>| t.map(crate::domain_base);
+    let rights: Vec<Option<String>> = match (kind, r.node.as_ref()) {
+        (Some(K::AexprOpAny | K::AexprOpAll), _) => vec![any_element_type(r, scope)],
+        (_, Some(N::List(items))) => items
+            .items
+            .iter()
+            .map(|i| base(operand_type(i, scope)))
+            .collect(),
+        _ => vec![base(operand_type(r, scope))],
+    };
+    let left = base(operand_type(l, scope));
+    let zoned = |t: &Option<String>| t.as_deref() == Some("timestamptz");
+    let local = |t: &Option<String>| matches!(t.as_deref(), Some("date" | "timestamp"));
+    if !zoned(&left) && !rights.iter().any(zoned) {
+        return;
+    }
+    let rights: Vec<bool> = rights.iter().map(local).collect();
+    if local(&left) || rights.contains(&true) {
+        ZONED_OPERANDS.with(|z| z.borrow_mut().push((e.location, local(&left), rights)));
+    }
+}
+
 /// What the left and the right operand of an operator are cast to.
 type OperandCasts = (Option<&'static str>, Option<&'static str>);
 
@@ -2293,6 +2410,7 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
         }
     }
     type_unknown_operands(e, kind, &op, scope)?;
+    zone_operands(e, kind, &op, scope);
     if kind == Some(K::AexprOp) && e.location >= 0 {
         let side = |n: Option<&pg_query::protobuf::Node>| n.and_then(|n| operand_type(n, scope));
         let casts = operand_casts(
@@ -3006,6 +3124,7 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             let parts = c.args.iter().collect::<Vec<_>>();
             common_type_check("COALESCE", &parts, scope)?;
             literals_fit(&parts, scope)?;
+            zone_members(c.location, &parts, scope);
             for a in &c.args {
                 walk(a, scope, cx)?;
             }
@@ -3021,11 +3140,13 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             let parts = m.args.iter().collect::<Vec<_>>();
             common_type_check(label, &parts, scope)?;
             literals_fit(&parts, scope)?;
+            zone_members(m.location, &parts, scope);
             for a in &m.args {
                 walk(a, scope, cx)?;
             }
         }
         N::CaseExpr(c) => {
+            zone_members(c.location, &case_results(c), scope);
             // A searched CASE coerces each WHEN to boolean as it is
             // transformed, before the results' common type is chosen.
             if c.arg.is_none() {
@@ -4041,6 +4162,11 @@ thread_local! {
     /// an operand to cast (`operand_casts`).
     static OPERAND_CASTS: std::cell::RefCell<Vec<(i32, OperandCasts)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// While `check` walks a statement: each comparison, by its location,
+    /// whose left operand or whose right ones are local times to read in the
+    /// session's time zone (`zone_operands`).
+    static ZONED_OPERANDS: std::cell::RefCell<Vec<(i32, bool, Vec<bool>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// One pair of a row comparison, its operator resolved as `make_op`
@@ -4084,11 +4210,13 @@ pub(crate) fn check_and_type_row_literals(
     ROW_LITERALS.with(|r| r.borrow_mut().clear());
     UNKNOWN_PARAMS.with(|p| p.borrow_mut().clear());
     OPERAND_CASTS.with(|c| c.borrow_mut().clear());
+    ZONED_OPERANDS.with(|z| z.borrow_mut().clear());
     let checked = check(node, lookup);
     let casts = OPERAND_CASTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let found = ROW_LITERALS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let zoned = ZONED_OPERANDS.with(|z| std::mem::take(&mut *z.borrow_mut()));
     checked?;
-    if found.is_empty() && casts.is_empty() {
+    if found.is_empty() && casts.is_empty() && zoned.is_empty() {
         return Ok(());
     }
     let cast = |n: &mut pg_query::protobuf::Node, ty: &str| {
@@ -4107,8 +4235,45 @@ pub(crate) fn check_and_type_row_literals(
     // FuncCall) are boxed, so one that is moved stays where it was.
     unsafe {
         for (n, _, _) in node.nodes_mut() {
+            let members: Option<(i32, Vec<&mut pg_query::protobuf::Node>)> = match n {
+                _ if zoned.is_empty() => None,
+                pg_query::NodeMut::CoalesceExpr(c) => {
+                    Some(((*c).location, (*c).args.iter_mut().collect()))
+                }
+                pg_query::NodeMut::MinMaxExpr(m) => {
+                    Some(((*m).location, (*m).args.iter_mut().collect()))
+                }
+                pg_query::NodeMut::CaseExpr(c) => {
+                    let c = &mut *c;
+                    let whens = c.args.iter_mut().filter_map(|w| match w.node.as_mut() {
+                        Some(N::CaseWhen(cw)) => cw.result.as_deref_mut(),
+                        _ => None,
+                    });
+                    Some((
+                        c.location,
+                        whens.chain(c.defresult.as_deref_mut()).collect(),
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((at, members)) = members {
+                if let Some((_, _, local)) = zoned.iter().find(|(l, ..)| *l == at) {
+                    for (n, _) in members.into_iter().zip(local).filter(|(_, l)| **l) {
+                        cast(n, "timestamptz");
+                    }
+                }
+                continue;
+            }
             let operands: Vec<&mut pg_query::protobuf::Node> = match n {
-                pg_query::NodeMut::RowExpr(row) => (*row).args.iter_mut().collect(),
+                pg_query::NodeMut::RowExpr(row) => {
+                    let row = &mut *row;
+                    if let Some((_, _, local)) = zoned.iter().find(|(at, ..)| *at == row.location) {
+                        for (n, _) in row.args.iter_mut().zip(local).filter(|(_, l)| **l) {
+                            cast(n, "timestamptz");
+                        }
+                    }
+                    row.args.iter_mut().collect()
+                }
                 pg_query::NodeMut::AExpr(e) => {
                     let e = &mut *e;
                     if let Some((_, (l, r))) = casts.iter().find(|(at, _)| *at == e.location) {
@@ -4116,6 +4281,36 @@ pub(crate) fn check_and_type_row_literals(
                             if let (Some(n), Some(ty)) = (n.as_deref_mut(), ty) {
                                 cast(n, ty);
                             }
+                        }
+                    }
+                    if let Some((_, l, rs)) = zoned.iter().find(|(at, ..)| *at == e.location) {
+                        if let (Some(n), true) = (e.lexpr.as_deref_mut(), l) {
+                            cast(n, "timestamptz");
+                        }
+                        use pg_query::protobuf::AExprKind as K;
+                        let array =
+                            matches!(K::try_from(e.kind), Ok(K::AexprOpAny | K::AexprOpAll));
+                        match e.rexpr.as_deref_mut() {
+                            Some(pg_query::protobuf::Node {
+                                node: Some(N::List(items)),
+                            }) if !array => {
+                                for (n, local) in items.items.iter_mut().zip(rs) {
+                                    if *local {
+                                        cast(n, "timestamptz");
+                                    }
+                                }
+                            }
+                            Some(n) if rs.contains(&true) => {
+                                cast(
+                                    n,
+                                    if array {
+                                        "timestamptz[]"
+                                    } else {
+                                        "timestamptz"
+                                    },
+                                );
+                            }
+                            _ => {}
                         }
                     }
                     e.lexpr

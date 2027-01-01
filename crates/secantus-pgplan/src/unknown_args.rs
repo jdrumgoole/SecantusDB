@@ -218,7 +218,13 @@ pub(crate) fn resolved_param_refs(
     let Some(arg_types) = f.args.iter().map(arg_type).collect::<Option<Vec<_>>>() else {
         return Vec::new();
     };
-    let Some(params) = funcsig::resolved_args(&name, &arg_types)
+    // `pg_terminate_backend(pid, timeout bigint DEFAULT 0)` is found with its
+    // timeout left out too (`FuncnameGetCandidates` expands defaults).
+    let mut named = arg_types.clone();
+    if name == "pg_terminate_backend" && named.len() == 1 {
+        named.push("int8".to_string());
+    }
+    let Some(params) = funcsig::resolved_args(&name, &named)
         .or_else(|| funcsig::polymorphic_args(&name, &arg_types))
     else {
         return Vec::new();

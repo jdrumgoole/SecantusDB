@@ -1029,10 +1029,11 @@ pub enum Statement {
         rename: Option<String>,
         owner: Option<String>,
     },
-    /// `DROP DATABASE [IF EXISTS] <name>`.
+    /// `DROP DATABASE [IF EXISTS] <name> [WITH (FORCE)]`.
     DropDatabase {
         name: String,
         if_exists: bool,
+        force: bool,
     },
     /// `SHOW name` -- one row, one text column named canonically.
     Show(String),
@@ -1836,13 +1837,19 @@ impl UntypedTargets {
 impl SetOpSelect {
     /// The output column names -- the left side's, as PostgreSQL has it.
     pub fn output_names(&self) -> Vec<String> {
-        match self.left.as_ref() {
-            Statement::Select(sel) => sel.columns.iter().map(|(out, _)| out.clone()).collect(),
-            Statement::SelectConstant(sc) => sc.columns.iter().map(|(n, ..)| n.clone()).collect(),
-            Statement::ValuesConstant(vc) => vc.names.clone(),
-            Statement::SetOp(inner) => inner.output_names(),
-            _ => Vec::new(),
-        }
+        set_op_side_names(&self.left)
+    }
+}
+
+/// The output column names of a query that is a side of a set operation.
+fn set_op_side_names(side: &Statement) -> Vec<String> {
+    match side {
+        Statement::Select(sel) => sel.columns.iter().map(|(out, _)| out.clone()).collect(),
+        Statement::Aggregate(agg) => agg.select.iter().map(|(out, _)| out.clone()).collect(),
+        Statement::SelectConstant(sc) => sc.columns.iter().map(|(n, ..)| n.clone()).collect(),
+        Statement::ValuesConstant(vc) => vc.names.clone(),
+        Statement::SetOp(inner) => inner.output_names(),
+        _ => Vec::new(),
     }
 }
 
@@ -2714,6 +2721,16 @@ pub enum AlterTableAction {
         always: bool,
         options: SequenceOptions,
     },
+    /// `ALTER COLUMN c SET GENERATED { ALWAYS | BY DEFAULT }`.
+    SetIdentity {
+        column: String,
+        always: bool,
+    },
+    /// `ALTER COLUMN c DROP IDENTITY [IF EXISTS]`.
+    DropIdentity {
+        column: String,
+        missing_ok: bool,
+    },
     /// `VALIDATE CONSTRAINT name`: every constraint here is validated when
     /// added, so only its existence is checked.
     ValidateConstraint(String),
@@ -3086,6 +3103,36 @@ thread_local! {
     /// planning pass registers its WITH afresh. Cleared per statement.
     static MATERIALIZED_CTES: std::cell::RefCell<Vec<MaterializedCte>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A statement planned from its text inside another -- a correlated
+/// subquery's run for one row, a function's body -- has CTEs of its own.
+/// Two runs of one text differ in their parameters' values alone, which a
+/// body does not show: read as the earlier run's, its CTEs gave that run's
+/// rows. The statement's around it are back when this is dropped.
+struct StatementCtes(Option<Vec<MaterializedCte>>);
+
+impl StatementCtes {
+    fn enter() -> Self {
+        let outer = MATERIALIZED_CTES.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        let depth = STATEMENT_DEPTH.with(|d| d.replace(d.get() + 1));
+        // The outermost statement's stay, for what asks once it is planned.
+        Self((depth > 0).then_some(outer))
+    }
+}
+
+impl Drop for StatementCtes {
+    fn drop(&mut self) {
+        STATEMENT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if let Some(outer) = self.0.take() {
+            MATERIALIZED_CTES.with(|m| *m.borrow_mut() = outer);
+        }
+    }
+}
+
+thread_local! {
+    /// How many statements' texts are being planned, one inside another.
+    static STATEMENT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 static NEXT_CTE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -7592,6 +7639,7 @@ fn plan_with_subqueries_parsed(
     params: &[Bson],
     run: SubqueryRunner<'_>,
 ) -> Result<Statement> {
+    let _ctes = StatementCtes::enter();
     from_fn_args::check(&node)?;
     explicit_collate::check(sql, &node)?;
     // A cursor's query is a statement of its own: subqueries, views and
@@ -7784,7 +7832,6 @@ fn plan_query_node_inner(
     }
     if DEPTH.with(|d| d.replace(d.get() + 1)) == 0 {
         EXPANDED_VIEWS.with(|e| e.borrow_mut().clear());
-        MATERIALIZED_CTES.with(|e| e.borrow_mut().clear());
         EXPANDED_SYSTEM_VIEWS.with(|e| e.borrow_mut().clear());
         ALIASED_TABLES.with(|e| e.borrow_mut().clear());
     }
@@ -8404,9 +8451,11 @@ fn plan_node(
                 options,
             })
         }
+        // FORCE is the one option the grammar takes.
         N::DropdbStmt(d) => Ok(Statement::DropDatabase {
             name: d.dbname.clone(),
             if_exists: d.missing_ok,
+            force: !d.options.is_empty(),
         }),
         // `CREATE TYPE name AS (field type, ...)` -- a composite type.
         N::CompositeTypeStmt(ct) => {
@@ -11936,6 +11985,40 @@ fn plan_alter_action(
                 options: plan_sequence_options(&k.options)?,
             })
         }
+        Ok(AT::AtDropIdentity) => Ok(AlterTableAction::DropIdentity {
+            column: cmd.name.clone(),
+            missing_ok: cmd.missing_ok,
+        }),
+        Ok(AT::AtSetIdentity) => {
+            let Some(N::List(l)) = cmd.def.as_deref().and_then(|d| d.node.as_ref()) else {
+                return Err(Error::Parse("SET GENERATED without an option".into()));
+            };
+            let mut always = None;
+            for item in &l.items {
+                match item.node.as_ref() {
+                    Some(N::DefElem(d)) if d.defname == "generated" => {
+                        let Some(N::Integer(when)) = d.arg.as_deref().and_then(|a| a.node.as_ref())
+                        else {
+                            return Err(Error::Parse("SET GENERATED without a word".into()));
+                        };
+                        if always.is_some() {
+                            return Err(Error::Parse("conflicting or redundant options".into()));
+                        }
+                        always = Some(when.ival == i32::from(b'a'));
+                    }
+                    // The rest is an ALTER SEQUENCE of the column's own.
+                    _ => {
+                        return Err(Error::Unsupported(
+                            "SET of an identity column's sequence options".into(),
+                        ))
+                    }
+                }
+            }
+            Ok(AlterTableAction::SetIdentity {
+                column: cmd.name.clone(),
+                always: always.unwrap_or_default(),
+            })
+        }
         Ok(AT::AtEnableRowSecurity) => Ok(AlterTableAction::RowSecurity {
             enable: Some(true),
             force: None,
@@ -12586,6 +12669,27 @@ fn split_added_column_constraints(
             return true;
         };
         let mut k = (**k).clone();
+        // `DEFERRABLE INITIALLY DEFERRED` after the constraint are entries of
+        // their own in the list, and say how the one before them is checked
+        // (`transformConstraintAttrs`).
+        let attribute = match CT::try_from(k.contype) {
+            Ok(CT::ConstrAttrDeferrable) => Some((true, None)),
+            Ok(CT::ConstrAttrNotDeferrable) => Some((false, None)),
+            Ok(CT::ConstrAttrDeferred) => Some((true, Some(true))),
+            Ok(CT::ConstrAttrImmediate) => Some((false, Some(false))),
+            _ => None,
+        };
+        if let Some((deferrable, deferred)) = attribute {
+            let Some(pg_query::protobuf::AlterTableCmd { def: Some(d), .. }) = extra.last_mut()
+            else {
+                return true;
+            };
+            if let Some(N::Constraint(on)) = d.node.as_mut() {
+                on.deferrable |= deferrable;
+                on.initdeferred = deferred.unwrap_or(on.initdeferred);
+            }
+            return false;
+        }
         match CT::try_from(k.contype) {
             Ok(CT::ConstrUnique) | Ok(CT::ConstrPrimary) => k.keys = vec![string(&column)],
             Ok(CT::ConstrForeign) => k.fk_attrs = vec![string(&column)],
@@ -13383,6 +13487,18 @@ pub fn apply_alter_to_def(def: &mut TableDef, action: &AlterTableAction) {
                         .clone()
                         .unwrap_or_else(|| format!("{table}_{column}_seq")),
                 );
+            }
+        }
+        AlterTableAction::SetIdentity { column, always } => {
+            if let Some(c) = def.columns.iter_mut().find(|c| c.name == *column) {
+                c.identity = Some(if *always { "always" } else { "by_default" }.to_string());
+            }
+        }
+        // The column stays NOT NULL.
+        AlterTableAction::DropIdentity { column, .. } => {
+            if let Some(c) = def.columns.iter_mut().find(|c| c.name == *column) {
+                c.identity = None;
+                c.sequence = None;
             }
         }
         AlterTableAction::ClusterOn(index) => match index {
@@ -20188,7 +20304,7 @@ fn window_sort_key(
         field: format!("__wkey{}", *keys - 1),
         ascending,
         nulls,
-        jsonb: false,
+        jsonb: column_expr_type(&expr) == "jsonb",
         bpchar: false,
         expr: Some(expr),
     })
@@ -22435,10 +22551,7 @@ fn srf_rows(
                 let mut lists = Vec::new();
                 for a in &call.args {
                     let value = arrays::strip(&const_value(a, params)?);
-                    let element = static_type(a, &value)
-                        .strip_suffix("[]")
-                        .map(str::to_owned)
-                        .ok_or_else(|| Error::Unsupported("unnest() over a non-array".into()))?;
+                    let element = unnested_element(&static_type(a, &value), &value)?;
                     let list = match value {
                         Bson::Null => Vec::new(),
                         v @ Bson::Array(_) => arrays::flatten(&v),
@@ -22512,22 +22625,7 @@ fn srf_rows(
                 };
                 return Ok(Some(one(values, &member)));
             }
-            let element = match arg_type.strip_suffix("[]") {
-                Some(e) => e.to_owned(),
-                // `int2vector` / `oidvector` (`pg_index.indkey`) are arrays
-                // of int2 / oid.
-                None if arg_type == "int2vector" => "int2".to_string(),
-                None if arg_type == "oidvector" => "oid".to_string(),
-                None => match &value {
-                    Bson::Null => "text".to_string(),
-                    Bson::Array(items) => items
-                        .iter()
-                        .find(|v| **v != Bson::Null)
-                        .map_or("text", inferred_type)
-                        .to_string(),
-                    _ => return Err(Error::Unsupported("unnest() over a non-array".into())),
-                },
-            };
+            let element = unnested_element(&arg_type, &value)?;
             // A multidimensional array unnests to its LEAVES, in row-major
             // order -- `unnest(ARRAY[[1,2],[3,4]])` is four rows, not two.
             let values = match value {
@@ -25728,13 +25826,7 @@ fn plan_set_operation(
 
     // The output columns are the left side's, so an ORDER BY term resolves
     // against them -- by position (`ORDER BY 1`) or by output name.
-    let names: Vec<String> = match &left {
-        Statement::Select(sel) => sel.columns.iter().map(|(out, _)| out.clone()).collect(),
-        Statement::SelectConstant(sc) => sc.columns.iter().map(|(n, ..)| n.clone()).collect(),
-        Statement::ValuesConstant(vc) => vc.names.clone(),
-        Statement::SetOp(inner) => inner.output_names(),
-        _ => Vec::new(),
-    };
+    let names = set_op_side_names(&left);
     let mut order = Vec::new();
     for item in &s.sort_clause {
         let Some(N::SortBy(sb)) = item.node.as_ref() else {
@@ -26424,12 +26516,30 @@ fn plan_aggregate_item(
     // An expression whose type only planning it gives (`sum(r - r)` over a
     // range): the aggregate must take it.
     if let (Some(ColumnExpr::Row { .. }), Some(t), true) = (&expr, &ty, func != AggFunc::User) {
-        if t != "text" && funcsig::resolves(&name, std::slice::from_ref(t)) == Some(false) {
-            set_error_location(f.location);
-            return Err(Error::UndefinedFunction(format!(
-                "function {name}({}) does not exist",
-                display_type(t)
-            )));
+        if t != "text" {
+            // With every argument's type: `string_agg(i::varchar, ',')`.
+            let mut types = vec![t.clone()];
+            for (i, (arg, lit)) in f
+                .args
+                .iter()
+                .zip(call_arg_types(f, params))
+                .enumerate()
+                .skip(1)
+            {
+                let typed = match lit.as_str() {
+                    "unknown" => None,
+                    _ => resolve(arg, format!("__agg{index}_arg{i}"))?.1,
+                };
+                types.push(typed.unwrap_or_else(|| "unknown".to_string()));
+            }
+            if funcsig::resolves(&name, &types) == Some(false) {
+                set_error_location(f.location);
+                let types: Vec<String> = types.iter().map(|t| display_type(t)).collect();
+                return Err(Error::UndefinedFunction(format!(
+                    "function {name}({}) does not exist",
+                    types.join(", ")
+                )));
+            }
         }
     }
     item.field = Some(field);
@@ -26504,7 +26614,7 @@ fn plan_aggregate_item(
         // FUNCTION, not an unsupported one.
         return Err(Error::UndefinedFunction(format!(
             "function string_agg({}, unknown) does not exist",
-            item.source_type.as_deref().unwrap_or("unknown")
+            display_type(item.source_type.as_deref().unwrap_or("unknown"))
         )));
     }
     // PostgreSQL 15 has no `min` / `max` over these types (none of them is
@@ -27043,7 +27153,10 @@ fn plan_aggregate_order(
         };
         keys.push(OrderKey {
             junk: false,
-            jsonb: jsonb_field(def, &field),
+            jsonb: expr.as_ref().map_or_else(
+                || jsonb_field(def, &field),
+                |e| column_expr_type(e) == "jsonb",
+            ),
             bpchar: bpchar_field(def, &field),
             field,
             ascending,
@@ -28416,6 +28529,20 @@ fn materialize_recursive_with(
     params: &mut Vec<Bson>,
     run: SubqueryRunner<'_>,
 ) -> Result<()> {
+    // Each item run is in scope for the subqueries of the items after it.
+    let depth = VISIBLE_CTES.with(|v| v.borrow().len());
+    let out = run_recursive_with_items(with, budgets, lookup, params, run);
+    VISIBLE_CTES.with(|v| v.borrow_mut().truncate(depth));
+    out
+}
+
+fn run_recursive_with_items(
+    with: &mut pg_query::protobuf::WithClause,
+    budgets: &[(String, usize)],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &mut Vec<Bson>,
+    run: SubqueryRunner<'_>,
+) -> Result<()> {
     #[allow(clippy::type_complexity)]
     let mut done: Vec<(
         String,
@@ -28551,6 +28678,8 @@ fn materialize_recursive_with(
             node: Some(N::SelectStmt(Box::new(table))),
         }));
         c.aliascolnames = names;
+        let ran = cte.clone();
+        VISIBLE_CTES.with(|v| v.borrow_mut().push(ran));
     }
     with.recursive = false;
     Ok(())
@@ -29981,27 +30110,11 @@ fn resolve_sublinks_in_select_scoped(
     // the lowering as an unresolved `SubLink` and be refused for the wrong
     // reason.
     if let Some(with) = s.with_clause.as_mut() {
-        for cte in &mut with.ctes {
-            if let Some(N::CommonTableExpr(c)) = cte.node.as_mut() {
-                if let Some(N::SelectStmt(body)) =
-                    c.ctequery.as_deref_mut().and_then(|q| q.node.as_mut())
-                {
-                    resolve_sublinks_in_select(body, lookup, params, run)?;
-                }
-            }
-        }
-        // Visible to the subqueries in the rest of this statement -- pushed
-        // now, with their bodies RESOLVED, so a subquery that copies them in
-        // never resolves them a second time.
+        resolve_cte_bodies(with, lookup, params, run)?;
         if !with.recursive {
             if let Ok(defs) = cte_defs(with) {
                 register_materialized_ctes(s, &defs);
             }
-            let Some(with) = s.with_clause.as_ref() else {
-                return Ok(());
-            };
-            let ctes = with.ctes.clone();
-            VISIBLE_CTES.with(|v| v.borrow_mut().extend(ctes));
         }
     }
     // The WITH items this query's FROM may name, its own included: a
@@ -30997,10 +31110,26 @@ fn call_arg_types(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Vec<Stri
 
 /// A function the PostgreSQL this server reports (15) does not have,
 /// answered as PostgreSQL answers it: 42883 naming the argument types.
+///
+/// Not one with an argument that reads a column where there is no row: such
+/// an argument has no type here, and the caller, trying the expression as a
+/// constant, is to learn from its evaluation that it is none
+/// (`where n = abs(n)`).
 fn function_absent_in_reference(
     f: &pg_query::protobuf::FuncCall,
     params: &[Bson],
 ) -> Option<Error> {
+    let absent = call_absent_in_reference(f, params)?;
+    // A row's evaluation has put its values where the columns stood.
+    let rowless = f.args.iter().filter_map(|a| a.node.as_ref()).any(|a| {
+        a.nodes()
+            .iter()
+            .any(|(n, ..)| matches!(n, pg_query::NodeRef::ColumnRef(_)))
+    });
+    (!rowless).then_some(absent)
+}
+
+fn call_absent_in_reference(f: &pg_query::protobuf::FuncCall, params: &[Bson]) -> Option<Error> {
     if let Some(e) = text_function_mismatch(f, &call_arg_types(f, params)) {
         return Some(e);
     }
@@ -31438,6 +31567,38 @@ fn resolve_one_sublink(
     });
     ENCLOSING_COLUMNS.with(|e| e.borrow_mut().truncate(enclosing));
     resolved?;
+    // A WITH RECURSIVE is run first, as the statement's is; one a term of
+    // which reads the outer row is run for each, with the subquery.
+    if inner.with_clause.as_ref().is_some_and(|w| w.recursive) {
+        let scoped = with_visible_ctes(&inner)?;
+        let flat = unrolling(|| inline_ctes(&scoped))?;
+        let reads_outer = foreign_qualifier(&flat).is_some()
+            || correlated::fromless_outer_ref(&flat, outer)
+            || correlated::function_arg_outer_ref(&flat, outer, lookup)
+            || matches!(
+                correlated::without_side_effects(|| plan_select(&flat, lookup, params)),
+                Err(Error::UndefinedColumn(name))
+                    if outer.contains(&name) || outer_whole_row(&name)
+            );
+        if reads_outer {
+            let mut sl = if shape.sub_link_type == SubLinkType::RowcompareSublink as i32 {
+                shape.clone()
+            } else {
+                sl.clone()
+            };
+            if let Some(t) = sl.testexpr.as_deref_mut() {
+                resolve_sublinks_in_expr(t, lookup, params, run, Outer::Names(outer))?;
+            }
+            return unrolling(|| correlated::correlate(&sl, shape, &scoped, lookup, params, outer));
+        }
+        let mut node = pg_query::protobuf::Node {
+            node: Some(N::SelectStmt(Box::new(scoped))),
+        };
+        materialize_recursive_ctes(&mut node, lookup, params, run)?;
+        if let Some(N::SelectStmt(ran)) = node.node {
+            inner = *ran;
+        }
+    }
     // The enclosing statements' CTEs are in scope, as an outer scope its own
     // WITH items see and hide (`under_visible_ctes`). Added AFTER the
     // subquery's own resolution: they are already resolved.
@@ -32797,11 +32958,7 @@ fn collect_from_names(item: &pg_query::protobuf::Node, out: &mut Vec<String>) {
                 out.push(a.aliasname.clone());
             }
         }
-        Some(N::RangeFunction(rf)) => {
-            if let Some(a) = rf.alias.as_ref() {
-                out.push(a.aliasname.clone());
-            }
-        }
+        Some(N::RangeFunction(rf)) => out.extend(correlated::range_function_visible_name(rf)),
         Some(N::JoinExpr(j)) => {
             for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
                 collect_from_names(side, out);
@@ -32873,6 +33030,9 @@ fn inline_ctes(s: &pg_query::protobuf::SelectStmt) -> Result<pg_query::protobuf:
         return Ok(s.clone());
     };
     if with.recursive {
+        if UNROLLING.with(|u| u.get()) {
+            return inline_ctes(&unrolled_recursive_with(s)?);
+        }
         return Err(Error::Unsupported("WITH RECURSIVE".into()));
     }
     // (name, body, column aliases). Built in declared order, because a CTE may
@@ -32884,6 +33044,87 @@ fn inline_ctes(s: &pg_query::protobuf::SelectStmt) -> Result<pg_query::protobuf:
     let mut bare = s.clone();
     bare.with_clause = None;
     Ok(substitute_ctes(&bare, &defs))
+}
+
+thread_local! {
+    /// A WITH RECURSIVE is planned unrolled (`unrolled_recursive_with`): set
+    /// while a correlated subquery holding one is checked and typed.
+    static UNROLLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with each WITH RECURSIVE it plans unrolled.
+fn unrolling<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNROLLING.with(|u| u.set(self.0));
+        }
+    }
+    let _restore = Restore(UNROLLING.with(|u| u.replace(true)));
+    f()
+}
+
+/// `s` with its WITH RECURSIVE unrolled once: an item that reads itself reads
+/// its non-recursive term instead. Never run -- it has the types and the
+/// references of the query, which is what analysing a subquery asks, where
+/// the outer row that a term may read is not there yet to run it for.
+fn unrolled_recursive_with(
+    s: &pg_query::protobuf::SelectStmt,
+) -> Result<pg_query::protobuf::SelectStmt> {
+    let mut out = s.clone();
+    let Some(with) = out.with_clause.as_mut() else {
+        return Ok(out);
+    };
+    let order = {
+        let ctes: Vec<&pg_query::protobuf::CommonTableExpr> = with
+            .ctes
+            .iter()
+            .filter_map(|n| match n.node.as_ref() {
+                Some(N::CommonTableExpr(c)) => Some(&**c),
+                _ => None,
+            })
+            .collect();
+        nodetostring::with_recursive_order(&ctes).filter(|_| ctes.len() == with.ctes.len())
+    };
+    if let Some(order) = order {
+        with.ctes = order.iter().map(|&i| with.ctes[i].clone()).collect();
+    }
+    for cte in &mut with.ctes {
+        let Some(N::CommonTableExpr(c)) = cte.node.as_mut() else {
+            continue;
+        };
+        c.cterecursive = c.cterecursive || reads_relation_node(c);
+        search_cycle::rewrite(c)?;
+        let (name, aliases) = (c.ctename.clone(), c.aliascolnames.clone());
+        let Some(N::SelectStmt(body)) = c.ctequery.as_deref_mut().and_then(|q| q.node.as_mut())
+        else {
+            continue;
+        };
+        if !reads_relation(body, &name) {
+            continue;
+        }
+        let refused = || {
+            Error::Sqlstate(
+                "42P19",
+                format!(
+                    "recursive query \"{name}\" does not have the form non-recursive-term UNION \
+                     [ALL] recursive-term"
+                ),
+            )
+        };
+        if body.op != pg_query::protobuf::SetOperation::SetopUnion as i32 {
+            return Err(refused());
+        }
+        let (Some(base), Some(step)) = (body.larg.as_deref(), body.rarg.as_deref_mut()) else {
+            return Err(refused());
+        };
+        if reads_relation(base, &name) {
+            return Err(refused());
+        }
+        *step = substitute_ctes(step, &[(name.clone(), base.clone(), aliases)]);
+    }
+    with.recursive = false;
+    Ok(out)
 }
 
 /// A non-recursive WITH's CTEs as `(name, flat body, column aliases)`, in
@@ -33134,6 +33375,34 @@ fn with_visible_ctes(s: &pg_query::protobuf::SelectStmt) -> Result<pg_query::pro
     Ok(substitute_ctes(s, &defs))
 }
 
+/// Resolve the subqueries of each of a WITH's items, in order. An item is
+/// pushed onto `VISIBLE_CTES` once its own are RESOLVED, so the subqueries
+/// of the items after it see it (`with i as (...), l as (select ... where
+/// exists (select 1 from i)) ...`), as do those of the statement, and one
+/// that copies it in never resolves it a second time. A recursive WITH's
+/// items are not pushed: they are run before the statement is planned. The
+/// caller truncates.
+fn resolve_cte_bodies(
+    with: &mut pg_query::protobuf::WithClause,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &mut Vec<Bson>,
+    run: SubqueryRunner<'_>,
+) -> Result<()> {
+    for cte in &mut with.ctes {
+        if let Some(N::CommonTableExpr(c)) = cte.node.as_mut() {
+            if let Some(N::SelectStmt(body)) =
+                c.ctequery.as_deref_mut().and_then(|q| q.node.as_mut())
+            {
+                resolve_sublinks_in_select(body, lookup, params, run)?;
+            }
+        }
+        if !with.recursive {
+            VISIBLE_CTES.with(|v| v.borrow_mut().push(cte.clone()));
+        }
+    }
+    Ok(())
+}
+
 /// Push a WITH's items onto `VISIBLE_CTES` for the subqueries resolved
 /// next; `resolve` resolves their bodies' own subqueries first, which a
 /// caller that has already resolved them skips. The caller truncates.
@@ -33151,15 +33420,7 @@ fn push_visible_ctes(
         return Ok(());
     }
     if resolve {
-        for cte in &mut with.ctes {
-            if let Some(N::CommonTableExpr(c)) = cte.node.as_mut() {
-                if let Some(N::SelectStmt(body)) =
-                    c.ctequery.as_deref_mut().and_then(|q| q.node.as_mut())
-                {
-                    resolve_sublinks_in_select(body, lookup, params, run)?;
-                }
-            }
-        }
+        return resolve_cte_bodies(with, lookup, params, run);
     }
     let ctes = with.ctes.clone();
     VISIBLE_CTES.with(|v| v.borrow_mut().extend(ctes));
@@ -33263,7 +33524,9 @@ fn substitute_in_from(
             if !r.schemaname.is_empty() || !r.catalogname.is_empty() {
                 return;
             }
-            let Some((name, body, colnames)) = defs.iter().find(|(n, _, _)| *n == r.relname) else {
+            // The nearest of two of one name: `defs` has the outermost first.
+            let Some((name, body, colnames)) = defs.iter().rev().find(|(n, _, _)| *n == r.relname)
+            else {
                 return;
             };
             // The reference's own alias wins (`from c as x`); without one the
@@ -35983,7 +36246,10 @@ fn plan_select_rest(
             Some(N::CollateClause(cc)) if own_collate_column(cc, &def).is_some());
         order.push(OrderKey {
             junk,
-            jsonb: jsonb_field(&def, &field),
+            jsonb: expr.as_ref().map_or_else(
+                || jsonb_field(&def, &field),
+                |e| column_expr_type(e) == "jsonb",
+            ),
             bpchar: bpchar_field(&def, &field),
             field,
             ascending,
@@ -36377,9 +36643,19 @@ fn plan_aggregate_direct(
         // A LIMIT or OFFSET on the inner select also goes to the materialised
         // source: `JoinSelect` has neither, so the clause was dropped and
         // `count(*)` over `(... join ... limit 3)` counted every joined row.
-        let limited = inner.limit_count.is_some() || inner.limit_offset.is_some();
-        let joined = if limited {
-            Err(Error::Unsupported("a LIMIT on a joined subquery".into()))
+        // Nor has it a GROUP BY, HAVING or DISTINCT: `count(*)` over
+        // `(select a.id ... join ... group by a.id)` counted the joined rows,
+        // not the groups.
+        let more_than_a_join = inner.limit_count.is_some()
+            || inner.limit_offset.is_some()
+            || !inner.group_clause.is_empty()
+            || inner.having_clause.is_some()
+            || !inner.distinct_clause.is_empty()
+            || inner.with_clause.is_some();
+        let joined = if more_than_a_join {
+            Err(Error::Unsupported(
+                "a clause of its own on a joined subquery".into(),
+            ))
         } else {
             plan_join_select(inner, lookup, params)
         };
@@ -40645,6 +40921,27 @@ fn plan_select_srf(
         order_targets: Vec::new(),
         junk_keys: Vec::new(),
     })))
+}
+
+/// The type of an `unnest` argument's elements: its declared type's, or what
+/// a value with no static type holds.
+fn unnested_element(arg_type: &str, value: &Bson) -> Result<String> {
+    Ok(match arg_type.strip_suffix("[]") {
+        Some(e) => e.to_owned(),
+        // `int2vector` / `oidvector` (`pg_index.indkey`) are arrays of
+        // int2 / oid.
+        None if arg_type == "int2vector" => "int2".to_string(),
+        None if arg_type == "oidvector" => "oid".to_string(),
+        None => match value {
+            Bson::Null => "text".to_string(),
+            Bson::Array(items) => items
+                .iter()
+                .find(|v| **v != Bson::Null)
+                .map_or("text", inferred_type)
+                .to_string(),
+            _ => return Err(Error::Unsupported("unnest() over a non-array".into())),
+        },
+    })
 }
 
 /// `select <set-returning function>(...)` with no FROM: one row per value the
@@ -46364,6 +46661,16 @@ fn session_timezone() -> TimeZoneSetting {
     PLAN_TIMEZONE.with(|t| t.borrow().clone())
 }
 
+/// A local time and its instant in the session's zone are the same number.
+pub(crate) fn session_zone_is_utc() -> bool {
+    PLAN_TIMEZONE.with(|t| {
+        matches!(
+            *t.borrow(),
+            TimeZoneSetting::Utc | TimeZoneSetting::Named(chrono_tz::Tz::UTC)
+        )
+    })
+}
+
 thread_local! {
     static PLAN_DATESTYLE: std::cell::Cell<DateStyle> = std::cell::Cell::new(DateStyle::default());
 }
@@ -51596,6 +51903,16 @@ fn coerce_unknown_operand(
                 (coerced, rhs)
             });
         }
+    }
+    // Beside a `name` an unknown is one too, read by `namein`.
+    if op != "||" && text.len() > 63 && typed_node.is_some_and(|n| static_type(n, typed) == "name")
+    {
+        let coerced = Bson::String(name_in(text.clone()));
+        return Ok(if r_bare {
+            (lhs, coerced)
+        } else {
+            (coerced, rhs)
+        });
     }
     // Beside a NULL array an unknown is that array type: `null::int[] ||
     // '{3}'` is array_cat's `{3}`.
@@ -60194,6 +60511,19 @@ fn lower_scalar_array(
     } else {
         rhs
     };
+    // An untyped array beside a `name` column is a `name[]` (`name_operand`).
+    let rhs = match rhs {
+        Bson::Array(items) if elem_type == "name" && unknown_operand(rexpr) => Bson::Array(
+            items
+                .into_iter()
+                .map(|i| match i {
+                    Bson::String(s) => Bson::String(name_in(s)),
+                    other => other,
+                })
+                .collect(),
+        ),
+        other => other,
+    };
     // A vector column meets each vector as the int array it is stored as,
     // not as the text it is carried as inside the array (RP-575).
     let rhs = if vectors::is_vector(elem_type) {
@@ -60751,16 +61081,19 @@ fn lower_in(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
     // comparison: against `text` it is `texteq` over the `rtrim`med column,
     // so `f in ('xy  '::text)` finds nothing (RP-793).
     let text_wins = items.len() == 1;
+    // A list with a `text` member is a list of `text`, so its untyped
+    // members are no `name`s either.
+    let untyped = items.iter().all(|i| unknown_operand(Some(i)));
     let mut values = Vec::new();
     let mut saw_null = false;
     for item in items {
-        let v = bpchar_operand(
-            def,
-            &field,
-            Some(item),
-            const_value(item, params)?,
-            text_wins,
-        );
+        let v = const_value(item, params)?;
+        let v = if untyped {
+            name_operand(def, &field, Some(item), v)
+        } else {
+            v
+        };
+        let v = bpchar_operand(def, &field, Some(item), v, text_wins);
         let v = coerce_to_column(def, &field, reg_oid_operand(v))?;
         if v == Bson::Null {
             saw_null = true;
@@ -60863,6 +61196,25 @@ fn bpchar_operand(
         value
     } else {
         Bson::String(text.trim_end_matches(' ').to_string())
+    }
+}
+
+/// The constant a `name` column meets: an untyped literal or parameter is a
+/// `name` too, read by `namein`, which keeps 63 bytes. So `indexname =
+/// '<the 70 characters it was created with>'` finds the index, whose name
+/// was cut when it was made. One declared `text` or `varchar` is compared
+/// whole, by `nameeqtext`.
+fn name_operand(
+    def: &TableDef,
+    field: &str,
+    node: Option<&pg_query::protobuf::Node>,
+    value: Bson,
+) -> Bson {
+    match value {
+        Bson::String(s) if field_type(def, field) == Some("name") && unknown_operand(node) => {
+            Bson::String(name_in(s))
+        }
+        other => other,
     }
 }
 
@@ -60994,6 +61346,7 @@ fn comparison_operand(
     node: Option<&pg_query::protobuf::Node>,
     value: Bson,
 ) -> Result<Bson> {
+    let value = name_operand(def, field, node, value);
     let value = bpchar_operand(def, field, node, value, true);
     let value = match regtype_oid(&value).or_else(|| regclass_oid(&value)) {
         Some(oid) => Bson::Int64(oid),
@@ -61025,7 +61378,8 @@ fn lower_between(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document>
         }
     }
     let bound = |n: &pg_query::protobuf::Node| -> Result<Bson> {
-        let v = bpchar_operand(def, &field, Some(n), const_value(n, params)?, true);
+        let v = name_operand(def, &field, Some(n), const_value(n, params)?);
+        let v = bpchar_operand(def, &field, Some(n), v, true);
         coerce_to_column(def, &field, v)
     };
     let lo = bound(&bounds[0])?;

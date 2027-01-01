@@ -612,22 +612,43 @@ pub(crate) fn derived_outer_qualifier(s: &pg_query::protobuf::SelectStmt) -> Opt
     found
 }
 
-/// The bare column names in the arguments of the subquery's FROM functions.
+/// The bare column names in the arguments of the subquery's FROM functions,
+/// one joined to another item (`f(x) join t on ...`) and one in a derived
+/// table (`from (select ... from f(x)) s`) included.
 fn function_arg_names(s: &pg_query::protobuf::SelectStmt) -> Vec<String> {
-    let mut out = Vec::new();
-    for item in &s.from_clause {
-        let Some(rf @ N::RangeFunction(_)) = item.node.as_ref() else {
-            continue;
-        };
-        for (n, _, _, _) in rf.nodes() {
-            if let pg_query::NodeRef::ColumnRef(c) = n {
-                if let Some([name]) = parts_of(c).as_deref() {
-                    if !out.contains(name) {
-                        out.push(name.clone());
+    fn from_item(item: &pg_query::protobuf::Node, out: &mut Vec<String>) {
+        match item.node.as_ref() {
+            Some(rf @ N::RangeFunction(_)) => {
+                for (n, _, _, _) in rf.nodes() {
+                    if let pg_query::NodeRef::ColumnRef(c) = n {
+                        if let Some([name]) = parts_of(c).as_deref() {
+                            if !out.contains(name) {
+                                out.push(name.clone());
+                            }
+                        }
                     }
                 }
             }
+            Some(N::JoinExpr(j)) => {
+                for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
+                    from_item(side, out);
+                }
+            }
+            Some(N::RangeSubselect(rs)) => {
+                if let Some(N::SelectStmt(sel)) =
+                    rs.subquery.as_deref().and_then(|q| q.node.as_ref())
+                {
+                    for item in &sel.from_clause {
+                        from_item(item, out);
+                    }
+                }
+            }
+            _ => {}
         }
+    }
+    let mut out = Vec::new();
+    for item in &s.from_clause {
+        from_item(item, &mut out);
     }
     out
 }
@@ -1304,7 +1325,9 @@ pub(crate) fn from_item_def(
 }
 
 /// The name a FROM function answers to: its alias, or the function's name.
-fn range_function_visible_name(rf: &pg_query::protobuf::RangeFunction) -> Option<String> {
+pub(crate) fn range_function_visible_name(
+    rf: &pg_query::protobuf::RangeFunction,
+) -> Option<String> {
     rf.alias
         .as_ref()
         .map(|a| a.aliasname.clone())
@@ -2768,6 +2791,8 @@ pub(crate) const SEQUENCE_FUNCTIONS: &[&str] = &[
     // `set_config` over a row's values (`set_config(name, v, false) FROM
     // pg_settings`, which pg_dump sends) writes the session's settings.
     "set_config",
+    // `pg_notify('channel', p) from unnest(...) p`: one a row.
+    "pg_notify",
     "pg_my_temp_schema",
     "pg_get_serial_sequence",
     // An object's description reads every catalog (RP-199), and so does
@@ -2886,7 +2911,7 @@ pub fn executor_function_type(name: &str) -> Option<&'static str> {
         | "lo_truncate" | "lo_truncate64" => "int4",
         "lo_lseek64" | "lo_tell64" => "int8",
         "loread" | "lo_get" => "bytea",
-        "lo_put" => "void",
+        "lo_put" | "pg_notify" => "void",
         "pg_current_wal_lsn" | "pg_current_wal_insert_lsn" | "pg_current_wal_flush_lsn" => "pg_lsn",
         "pg_walfile_name" | "pg_relation_filepath" => "text",
         "pg_wal_lsn_diff" => "numeric",

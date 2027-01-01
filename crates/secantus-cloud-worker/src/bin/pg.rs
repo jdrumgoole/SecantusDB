@@ -19,7 +19,12 @@ impl Server for Pg {
     }
 }
 
+/// The one user of a database the gateway knows (its `api::OWNER`).
+const OWNER: &str = "app";
+
 fn main() -> ExitCode {
+    // As `initdb --username app`: the owner is a role its catalogues list.
+    secantus_pg::name_bootstrap_superuser(OWNER);
     let prepare = || secantus_pg::prepare().map_err(|e| e.to_string());
     run(prepare, secantus_pg::just_forked, |start: Start| {
         secantus_pg::PgServer::builder()
