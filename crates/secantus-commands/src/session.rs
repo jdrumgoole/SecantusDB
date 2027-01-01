@@ -808,7 +808,11 @@ fn cursor_problem(doc: &Document, ctx: &CommandContext, env: &Envelope) -> Optio
     if let Some(e) = crate::cursors::user_problem(id, ctx) {
         return Some(e);
     }
-    let opened_by = ctx.cursors.as_ref()?.owner(id)?;
+    let cursors = ctx.cursors.as_ref()?;
+    if cursors.in_use(id) {
+        return Some(crate::cursors::in_use_error(id));
+    }
+    let opened_by = cursors.owner(id)?;
     // With a user logged in, mongod checks the session as a privilege before
     // it checks how the cursor was opened (measured 8.2.11, 2026-12-29).
     let opened_in = opened_by.as_ref().map(|o| &o.lsid);

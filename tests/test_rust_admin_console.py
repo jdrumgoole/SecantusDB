@@ -3542,7 +3542,10 @@ def test_killing_the_consoles_own_feed_ends_that_feed_and_nothing_else(console: 
         # The feed says so, in the server's words, and ends.
         ended = _read_to_the_end(events)
         assert [name for name, _ in ended] == ["failed"], ended
-        assert "ursor" in ended[0][1]["message"], ended
+        # Killed as it waited, which it does all but a moment of the time, or
+        # between two waits.
+        message = ended[0][1]["message"]
+        assert "operation was interrupted" in message or "not found" in message, ended
     wait_for_cursors(console.client, before)
     # The console is none the worse: its pages, and a new feed.
     assert page(console, "/").status == 200

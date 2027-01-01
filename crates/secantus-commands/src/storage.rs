@@ -707,8 +707,9 @@ pub trait Storage: Send + Sync {
         Ok(vec![event])
     }
 
-    /// Poll the majority-committed oplog from `after_seq` (exclusive) for up
-    /// to `limit` change events matching `scope`, projecting each. Returns the event bytes, the
+    /// Read up to `limit` majority-committed entries of the oplog from
+    /// `after_seq` (exclusive), fewer where they are large, and project the change events that match
+    /// `scope`. Returns the event bytes, the
     /// new position consumed, and whether an invalidating event was produced.
     /// Default: an empty batch at the same position (no oplog to tail).
     fn change_stream_poll(
@@ -1780,6 +1781,13 @@ pub trait Storage: Send + Sync {
     /// has done since the server started. Default: `None`, a backend with
     /// no batched delete.
     fn batched_deletes(&self) -> Option<[i64; 5]> {
+        None
+    }
+
+    /// `serverStatus.indexBulkBuilder`: what sorting the keys of the index
+    /// builds has done since the server started, in mongod's order. Default:
+    /// `None`, a backend that builds no index over documents.
+    fn index_bulk_builder(&self) -> Option<Document> {
         None
     }
 

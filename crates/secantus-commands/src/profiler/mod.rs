@@ -20,7 +20,7 @@
 //! - `system.profile` cannot be dropped while the level is not 0 (20).
 
 pub mod filter;
-mod record;
+pub(crate) mod record;
 
 pub(crate) use record::{
     begin, finish, mark_reached, note_examined_more, note_modified, note_namespace,

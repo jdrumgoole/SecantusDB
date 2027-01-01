@@ -34,7 +34,7 @@
 //! side rows and logs `abortIndexBuild` with the cause.
 
 use super::*;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 
 /// Each in-progress build's record: its namespace and indexes, kept from
 /// set-up until the build commits or aborts.
@@ -61,6 +61,9 @@ pub const DEFAULT_BUILD_MEMORY_BYTES: usize = 200 * 1024 * 1024;
 /// What a sorter counts against its budget for one key beyond its bytes:
 /// the vector that holds it.
 const SORTER_ENTRY_OVERHEAD: usize = 32;
+
+/// The length [`encode_entry`] ends an entry with.
+const ENTRY_TRAILER: usize = 4;
 
 /// The error a build returns when it stopped because an abort was asked
 /// for; the cause is [`Storage::index_build_abort_cause`].
@@ -418,7 +421,7 @@ fn encode_entry(e: &EntryKey) -> Vec<u8> {
 
 fn decode_entry(bytes: &[u8]) -> Result<EntryKey> {
     let bad = || StorageError::Internal("index build: an entry too short to read".into());
-    let split = bytes.len().checked_sub(4).ok_or_else(bad)?;
+    let split = bytes.len().checked_sub(ENTRY_TRAILER).ok_or_else(bad)?;
     let tb_len = u32::from_be_bytes(bytes[split..].try_into().map_err(|_| bad())?) as usize;
     let key_len = split.checked_sub(tb_len).ok_or_else(bad)?;
     Ok(EntryKey {
@@ -476,37 +479,148 @@ fn uuid_text(uuid: &[u8; 16]) -> String {
     )
 }
 
+/// What the sorters of the index builds have done since the server started
+/// (`serverStatus.indexBulkBuilder`).
+#[derive(Default)]
+pub(crate) struct BulkBuilder {
+    count: AtomicI64,
+    files_opened: AtomicI64,
+    files_closed: AtomicI64,
+    spilled_ranges: AtomicI64,
+    bytes_spilled: AtomicI64,
+    num_sorted: AtomicI64,
+    bytes_sorted: AtomicI64,
+    mem_usage: AtomicI64,
+}
+
+/// [`BulkBuilder`], as [`Storage::bulk_builder`] reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BulkBuilderStatus {
+    /// Indexes whose keys a build began to sort.
+    pub count: i64,
+    pub files_opened: i64,
+    pub files_closed: i64,
+    /// Sorted runs written to those files.
+    pub spilled_ranges: i64,
+    /// What the runs take on disk, which is not compressed.
+    pub bytes_spilled: i64,
+    /// Keys of the sorts that ended, and their bytes: a scan that stops at
+    /// a document has sorted nothing.
+    pub num_sorted: i64,
+    pub bytes_sorted: i64,
+    /// What the sorts going on hold in memory.
+    pub mem_usage: i64,
+}
+
+impl BulkBuilder {
+    fn status(&self) -> BulkBuilderStatus {
+        let n = |c: &AtomicI64| c.load(Ordering::Relaxed);
+        BulkBuilderStatus {
+            count: n(&self.count),
+            files_opened: n(&self.files_opened),
+            files_closed: n(&self.files_closed),
+            spilled_ranges: n(&self.spilled_ranges),
+            bytes_spilled: n(&self.bytes_spilled),
+            num_sorted: n(&self.num_sorted),
+            bytes_sorted: n(&self.bytes_sorted),
+            mem_usage: n(&self.mem_usage),
+        }
+    }
+}
+
+fn add(counter: &AtomicI64, by: usize) {
+    counter.fetch_add(by as i64, Ordering::Relaxed);
+}
+
+/// The file a sorter spills its runs to, one after the other. It goes when
+/// this does.
+struct RunFile {
+    path: std::path::PathBuf,
+    counters: Arc<BulkBuilder>,
+}
+
+impl Drop for RunFile {
+    fn drop(&mut self) {
+        add(&self.counters.files_closed, 1);
+        // A run file left by an error is only space: the next open's
+        // `_tmp` sweep removes it too.
+        if let Err(e) = std::fs::remove_file(&self.path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "secantus-storage: index build: could not remove {}: {e}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
 /// An external sorter (mongod's `Sorter`): keys are held in memory up to
-/// `limit` bytes, then sorted and written to a run file; the runs are
-/// merged at the end.
+/// `limit` bytes, then sorted and written as a run of its file; the runs
+/// are merged at the end.
 struct ExtSorter {
     buf: Vec<Vec<u8>>,
     bytes: usize,
     limit: usize,
     dir: std::path::PathBuf,
     prefix: String,
-    runs: Vec<std::path::PathBuf>,
+    /// The file and its writer, from the first spill on.
+    file: Option<(RunFile, std::fs::File)>,
+    /// Where each run starts and ends in it.
+    runs: Vec<(u64, u64)>,
+    counters: Arc<BulkBuilder>,
+    /// What `counters.mem_usage` has of this sorter's.
+    reported: usize,
+    /// The keys pushed, and their bytes.
+    keys: usize,
+    key_bytes: usize,
+    /// Whether their bytes are in `bytesSorted`.
+    sizes_counted: bool,
 }
 
 impl ExtSorter {
-    fn new(limit: usize, dir: std::path::PathBuf, prefix: String) -> Self {
+    fn new(
+        limit: usize,
+        dir: std::path::PathBuf,
+        prefix: String,
+        counters: Arc<BulkBuilder>,
+        sizes_counted: bool,
+    ) -> Self {
+        add(&counters.count, 1);
         ExtSorter {
             buf: Vec::new(),
             bytes: 0,
             limit,
             dir,
             prefix,
+            file: None,
             runs: Vec::new(),
+            counters,
+            reported: 0,
+            keys: 0,
+            key_bytes: 0,
+            sizes_counted,
         }
     }
 
-    fn push(&mut self, key: Vec<u8>) -> Result<()> {
-        self.bytes += key.len() + SORTER_ENTRY_OVERHEAD;
-        self.buf.push(key);
+    /// Add `entry`, as [`encode_entry`] wrote it.
+    fn push(&mut self, entry: Vec<u8>) -> Result<()> {
+        let size = entry.len().saturating_sub(ENTRY_TRAILER);
+        self.keys += 1;
+        self.key_bytes += size;
+        self.bytes += size + SORTER_ENTRY_OVERHEAD;
+        self.buf.push(entry);
         if self.bytes > self.limit {
             self.spill()?;
         }
         Ok(())
+    }
+
+    /// Bring `memUsage` up to what this sorter holds now.
+    fn report_memory(&mut self) {
+        let change = self.bytes as i64 - self.reported as i64;
+        self.counters.mem_usage.fetch_add(change, Ordering::Relaxed);
+        self.reported = self.bytes;
     }
 
     fn spill(&mut self) -> Result<()> {
@@ -514,21 +628,38 @@ impl ExtSorter {
             return Ok(());
         }
         self.buf.sort_unstable();
-        std::fs::create_dir_all(&self.dir).map_err(io_error)?;
-        let path = self
-            .dir
-            .join(format!("extsort-index.{}-{}", self.prefix, self.runs.len()));
-        let file = secantus_core::memlimit::create_spill_file(&path).map_err(io_error)?;
-        // Before it is written, so that one cut short is removed too.
-        self.runs.push(path);
+        let file = match &mut self.file {
+            Some((_, file)) => file,
+            none => {
+                std::fs::create_dir_all(&self.dir).map_err(io_error)?;
+                let path = self.dir.join(format!("extsort-index.{}", self.prefix));
+                let file = secantus_core::memlimit::create_spill_file(&path).map_err(io_error)?;
+                add(&self.counters.files_opened, 1);
+                // Held before it is written, so that one cut short is
+                // removed too.
+                let held = RunFile {
+                    path,
+                    counters: self.counters.clone(),
+                };
+                &mut none.insert((held, file)).1
+            }
+        };
+        let start = self.runs.last().map_or(0, |(_, end)| *end);
+        let mut end = start;
         let mut w = BufWriter::new(file);
         for k in self.buf.drain(..) {
             w.write_all(&(k.len() as u32).to_be_bytes())
                 .map_err(io_error)?;
             w.write_all(&k).map_err(io_error)?;
+            end += 4 + k.len() as u64;
         }
         w.flush().map_err(io_error)?;
+        drop(w);
+        self.runs.push((start, end));
+        add(&self.counters.spilled_ranges, 1);
+        add(&self.counters.bytes_spilled, (end - start) as usize);
         self.bytes = 0;
+        self.report_memory();
         Ok(())
     }
 
@@ -540,16 +671,26 @@ impl ExtSorter {
     /// Every key, in order: the merged runs, or the buffer sorted in
     /// memory when nothing spilled.
     fn finish(mut self) -> Result<SortedKeys> {
-        if self.runs.is_empty() {
+        if !self.runs.is_empty() {
+            self.spill()?;
+        }
+        add(&self.counters.num_sorted, self.keys);
+        if self.sizes_counted {
+            add(&self.counters.bytes_sorted, self.key_bytes);
+        }
+        let Some((held, file)) = self.file.take() else {
             self.buf.sort_unstable();
             let keys = std::mem::take(&mut self.buf);
             return Ok(SortedKeys::Memory(keys.into_iter()));
-        }
-        self.spill()?;
+        };
+        drop(file);
         let mut readers = Vec::with_capacity(self.runs.len());
         let mut heap = std::collections::BinaryHeap::new();
-        for (i, path) in self.runs.iter().enumerate() {
-            let mut r = BufReader::new(std::fs::File::open(path).map_err(io_error)?);
+        for (i, (start, end)) in self.runs.iter().enumerate() {
+            let mut file = std::fs::File::open(&held.path).map_err(io_error)?;
+            file.seek(std::io::SeekFrom::Start(*start))
+                .map_err(io_error)?;
+            let mut r = BufReader::new(file.take(end - start));
             if let Some(k) = read_run_key(&mut r)? {
                 heap.push(std::cmp::Reverse((k, i)));
             }
@@ -558,29 +699,21 @@ impl ExtSorter {
         Ok(SortedKeys::Merge {
             readers,
             heap,
-            paths: std::mem::take(&mut self.runs),
+            _file: held,
         })
     }
 }
 
 impl Drop for ExtSorter {
     fn drop(&mut self) {
-        for path in &self.runs {
-            // A run file left by an error is only space: the next open's
-            // `_tmp` sweep removes it too.
-            if let Err(e) = std::fs::remove_file(path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!(
-                        "secantus-storage: index build: could not remove {}: {e}",
-                        path.display()
-                    );
-                }
-            }
-        }
+        self.bytes = 0;
+        self.report_memory();
     }
 }
 
-fn read_run_key(r: &mut BufReader<std::fs::File>) -> Result<Option<Vec<u8>>> {
+type RunReader = BufReader<std::io::Take<std::fs::File>>;
+
+fn read_run_key(r: &mut RunReader) -> Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len) {
         Ok(()) => {}
@@ -599,9 +732,10 @@ fn io_error(e: std::io::Error) -> StorageError {
 enum SortedKeys {
     Memory(std::vec::IntoIter<Vec<u8>>),
     Merge {
-        readers: Vec<BufReader<std::fs::File>>,
+        // Closed before the file is removed, which Windows asks for.
+        readers: Vec<RunReader>,
         heap: std::collections::BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize)>>,
-        paths: Vec<std::path::PathBuf>,
+        _file: RunFile,
     },
 }
 
@@ -617,23 +751,6 @@ impl SortedKeys {
                     heap.push(std::cmp::Reverse((next, i)));
                 }
                 Ok(Some(k))
-            }
-        }
-    }
-}
-
-impl Drop for SortedKeys {
-    fn drop(&mut self) {
-        if let SortedKeys::Merge { paths, .. } = self {
-            for path in paths.iter() {
-                if let Err(e) = std::fs::remove_file(path) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!(
-                            "secantus-storage: index build: could not remove {}: {e}",
-                            path.display()
-                        );
-                    }
-                }
             }
         }
     }
@@ -1181,6 +1298,11 @@ impl Storage {
         }
     }
 
+    /// What `serverStatus.indexBulkBuilder` reports.
+    pub fn bulk_builder(&self) -> BulkBuilderStatus {
+        self.bulk_builder.status()
+    }
+
     /// Phase 1 and 2: read every document in batches, key it into each
     /// index's sorter, then write the sorted keys to the entries table.
     fn scan_and_load(&self, b: &ActiveBuild, memory_limit: usize) -> Result<()> {
@@ -1206,7 +1328,17 @@ impl Storage {
             }
         }
         let mut sorters: Vec<ExtSorter> = (0..b.indexes.len())
-            .map(|i| ExtSorter::new(per_index, dir.clone(), format!("{prefix}-{i}")))
+            .map(|i| {
+                ExtSorter::new(
+                    per_index,
+                    dir.clone(),
+                    format!("{prefix}-{i}"),
+                    self.bulk_builder.clone(),
+                    // mongod 8.2.11 counts a 2dsphere index's keys and not
+                    // their bytes, with other fields beside it or without.
+                    b.indexes[i].desc.geo_sphere.is_none(),
+                )
+            })
             .collect();
         let mut after: Option<RecordId> = None;
         let mut scanned = 0usize;
@@ -1294,6 +1426,9 @@ impl Storage {
                 if scanned.is_multiple_of(SCAN_YIELD_EVERY) {
                     deadline::count_build_yield();
                 }
+            }
+            for sorter in &mut sorters {
+                sorter.report_memory();
             }
         }
         deadline::count_build_checks(key_checks);
@@ -1966,7 +2101,8 @@ mod tests {
     #[test]
     fn the_sorter_merges_its_spilled_runs_in_order() {
         let dir = std::env::temp_dir().join(format!("secantus-sorter-{}", std::process::id()));
-        let mut s = ExtSorter::new(200, dir.clone(), "t".into());
+        let counters = Arc::new(BulkBuilder::default());
+        let mut s = ExtSorter::new(200, dir.clone(), "t".into(), counters.clone(), true);
         let mut want: Vec<Vec<u8>> = (0..500u32)
             .map(|i| {
                 (i.wrapping_mul(2_654_435_761) % 1000)
@@ -1978,13 +2114,18 @@ mod tests {
             s.push(k.clone()).unwrap();
         }
         assert!(s.spilled() > 10, "{} runs", s.spilled());
-        // They hold the collection's values: only the server's user reads them.
+        // One file, holding the collection's values: only the server's user
+        // reads it.
         #[cfg(unix)]
-        for run in &s.runs {
+        {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(run).unwrap().permissions().mode();
+            let path = &s.file.as_ref().unwrap().0.path;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        s.report_memory();
+        assert!(counters.status().mem_usage > 0);
+        assert_eq!(counters.status().num_sorted, 0);
         let mut keys = s.finish().unwrap();
         let mut got = Vec::new();
         while let Some(k) = keys.next_key().unwrap() {
@@ -1993,6 +2134,12 @@ mod tests {
         want.sort();
         assert_eq!(got, want);
         drop(keys);
+        let n = counters.status();
+        assert_eq!((n.count, n.num_sorted, n.mem_usage), (1, 500, 0));
+        assert_eq!((n.files_opened, n.files_closed), (1, 1));
+        assert!(n.spilled_ranges > 10);
+        // Each of the 500 four-byte entries behind its length.
+        assert_eq!(n.bytes_spilled, 500 * 8);
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert!(left.is_empty(), "run files left behind: {left:?}");
         let _ = std::fs::remove_dir_all(&dir);

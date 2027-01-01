@@ -6275,6 +6275,9 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
         reply.insert("globalLock", global_lock(status, up_millis, ctx));
     }
     reply.insert("indexBuilds", crate::index_build_counts::section());
+    if let Some(sorts) = ctx.storage().ok().and_then(|s| s.index_bulk_builder()) {
+        reply.insert("indexBulkBuilder", sorts);
+    }
     if let Some(indexes) = index_stats {
         reply.insert("indexStats", indexes);
     }
@@ -6325,6 +6328,8 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
         doc! {
             "bytesIn": Bson::Int64(network[1]),
             "bytesOut": Bson::Int64(network[2]),
+            "physicalBytesIn": Bson::Int64(network[3]),
+            "physicalBytesOut": Bson::Int64(network[4]),
             "numRequests": Bson::Int64(network[0]),
             "compression": compression,
         },
@@ -6343,6 +6348,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
         .collect();
     reply.insert("opcounters", opcounters);
     reply.insert("opcountersRepl", applied);
+    reply.insert("profiler", crate::profiler::record::server_status());
     reply.insert(
         "querySettings",
         crate::query_settings::server_status_section(ctx),
