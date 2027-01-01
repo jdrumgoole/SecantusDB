@@ -7816,13 +7816,47 @@ fn apply_index_stats(
         ));
     }
     let coll = coll.ok_or_else(|| bad_value("$indexStats requires a collection"))?;
+    // A time-series collection's buckets have its indexes, keyed on them.
+    if let Some((base, options)) = crate::ts_buckets::bucketed(storage, db, coll) {
+        if let Some(layout) = crate::ts_buckets::Layout::of(&options) {
+            let stats = apply_index_stats(spec, db, Some(&base), storage)?;
+            let listed = crate::ts_bucket_ns::bucket_indexes(storage, db, &base, &layout)?;
+            return Ok(stats
+                .into_iter()
+                .map(|mut stat| {
+                    let on_buckets = listed.iter().find(|ix| ix.get("name") == stat.get("name"));
+                    let Some(ix) = on_buckets else { return stat };
+                    let mut out = Document::new();
+                    for field in ["name", "key", "host", "accesses", "spec", "building"] {
+                        let value = match field {
+                            "key" => ix.get("key").cloned(),
+                            "spec" => Some(crate::admin::held_spec(ix.clone()).into()),
+                            _ => stat.remove(field),
+                        };
+                        if let Some(value) = value {
+                            out.insert(field, value);
+                        }
+                    }
+                    out
+                })
+                .collect());
+        }
+    }
     let mut indexes = storage.list_indexes(db, coll).map_err(command_error)?;
     // A time-series collection has no `_id` index.
-    if storage
+    let time_series = storage
         .get_collection_options(db, coll)
-        .is_ok_and(|o| o.contains_key("timeseries"))
-    {
+        .is_ok_and(|o| o.contains_key("timeseries"));
+    if time_series {
         indexes.retain(|ix| ix.get_str("name") != Ok("_id_"));
+        // Keyed as it was asked for.
+        for ix in &mut indexes {
+            let asked = (ix.get_document(crate::admin::TS_ORIGINAL_SPEC).ok())
+                .and_then(|original| original.get("key").cloned());
+            if let Some(key) = asked {
+                ix.insert("key", key);
+            }
+        }
     }
     // An index still being built is listed too, `building: true` (mongod
     // 8.2.11, RM-321).
@@ -7846,6 +7880,7 @@ fn apply_index_stats(
                     spec.insert(option.clone(), value.clone());
                 }
             }
+            let spec = crate::admin::held_spec(spec);
             let name = ix.get_str("name").unwrap_or("").to_string();
             // Each plan that read the index, since it was made or this
             // process began, whichever was later.
@@ -7860,6 +7895,12 @@ fn apply_index_stats(
                 },
                 "spec": spec,
             };
+            // mongod puts a time-series collection's own key back last.
+            if time_series {
+                if let Some(key) = out.remove("key") {
+                    out.insert("key", key);
+                }
+            }
             if is_building {
                 out.insert("building", true);
             }

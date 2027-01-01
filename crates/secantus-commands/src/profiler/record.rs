@@ -328,8 +328,10 @@ pub(crate) fn finish(
         }
     }
     // A time-series collection's DDL is filed under its buckets (RM-484).
+    // And a `rawData` command's.
     if let Some((db, coll)) = pending.ns.split_once('.') {
-        if let Some(buckets) = crate::opdebug::buckets_of(ctx, name, db, coll) {
+        let raw = crate::raw_data::line_collection(ctx, name);
+        if let Some(buckets) = raw.or_else(|| crate::opdebug::buckets_of(ctx, name, db, coll)) {
             pending.ns = format!("{db}.{buckets}");
         }
     }

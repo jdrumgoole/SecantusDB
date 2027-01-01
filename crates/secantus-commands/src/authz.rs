@@ -474,7 +474,21 @@ pub(crate) fn check(name: &str, doc: &Document, db: &str, az: &Authz) -> Result<
     finish(c, db, doc)
 }
 
-fn finish(c: Check<'_>, db: &str, doc: &Document) -> Result<(), CommandError> {
+fn finish(mut c: Check<'_>, db: &str, doc: &Document) -> Result<(), CommandError> {
+    let name = crate::command_name(doc);
+    // An `explain`'s own check is the explained command's.
+    if crate::raw_data::asked(doc) && crate::generic::takes_raw_data(name) {
+        // Raw data takes `performRawDataOperations`, or `internal`, on what
+        // the command names, and nothing on the other collections a pipeline
+        // reads or writes; listing it takes `internal` on the cluster too
+        // (measured 8.2.11, 2027-01-01).
+        let named = target(doc, name, db);
+        c.allowed &= c.az.is_authorized(&named, &["performRawDataOperations"])
+            || c.az.is_authorized(&named, &["internal"]);
+        if name == "listCollections" {
+            c.cluster("internal");
+        }
+    }
     if c.allowed {
         Ok(())
     } else {

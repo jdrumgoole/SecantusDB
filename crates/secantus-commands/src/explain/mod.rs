@@ -6163,7 +6163,7 @@ pub fn explain(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let Some(shape) = doc
         .get_document("explain")
         .ok()
-        .and_then(|inner| crate::query_shape::hash(&ctx.db_name, inner))
+        .and_then(|inner| crate::raw_data::shape_hash(ctx, inner))
     else {
         return Ok(reply);
     };
@@ -6387,6 +6387,11 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     } = parse(doc, &ctx.db_name)?;
     let db = ctx.db_name.clone();
     let echo = shape::echo(&inner, &db);
+    let on_buckets = match ctx.storage() {
+        Ok(storage) => crate::raw_data::routed(storage, &db, &inner),
+        Err(_) => None,
+    };
+    let inner = on_buckets.unwrap_or(inner);
     // The views the explained read resolves are on the explain's line
     // (RM-362, measured 8.2.1). mongod resolves them for a `count` or an
     // `aggregate` before it parses the command, and for a `find` or a

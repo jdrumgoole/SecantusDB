@@ -2342,6 +2342,18 @@ pub fn json_schema_keyword_error(schema: &Bson) -> Option<(i32, &'static str, St
     Some((code, name, msg.to_string()))
 }
 
+/// What mongod says of a type name it does not take; `missing`, which its own
+/// `$type` expression answers with, has a hint (measured 8.2.11, 2027-01-01).
+pub(crate) fn unknown_type_name(name: &str) -> String {
+    if name == "missing" {
+        "'missing' is not a legal type name. To query for non-existence of a field, use \
+         {$exists:false}."
+            .to_string()
+    } else {
+        format!("Unknown type name alias: {name}")
+    }
+}
+
 /// A valid mongod $type argument: a known alias, or a numeric code in
 /// {-1, 1..19, 127} (a whole double counts). Anything else -> defer so Python
 /// raises the exact error (BadValue / TypeMismatch).
@@ -2381,7 +2393,7 @@ fn type_spec_valid(spec: &Bson) -> Result<(), Fallback> {
             Fallback::mongo(14, "type must be represented as a number or a string"),
         ),
         Bson::String(s) if ALIASES.contains(&s.as_str()) => Ok(()),
-        Bson::String(s) => Err(Fallback::mongo(2, format!("Unknown type name alias: {s}"))),
+        Bson::String(s) => Err(Fallback::mongo(2, unknown_type_name(s))),
         Bson::Double(d) if d.fract() != 0.0 => Err(Fallback::mongo(
             2,
             // The numeric-code message uses the %g form, unlike the parse

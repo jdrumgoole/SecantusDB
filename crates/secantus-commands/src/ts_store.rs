@@ -1116,47 +1116,11 @@ pub fn create_missing_buckets(storage: &dyn Storage) -> Result<usize, CommandErr
     Ok(created)
 }
 
-/// A partial filter whose bucket form this server's planner can test a
-/// read against: comparisons (`$eq`, `$gt`, `$gte`, `$lt`, `$lte`, or a bare
-/// equality) of fields with a scalar, as top-level fields or in `$and`.
-fn plain_partial(filter: &Document) -> bool {
-    !filter.is_empty()
-        && filter.iter().all(|(k, v)| match (k.as_str(), v) {
-            ("$and", Bson::Array(items)) => items
-                .iter()
-                .all(|i| i.as_document().is_some_and(plain_partial)),
-            (k, _) if k.starts_with('$') => false,
-            (_, Bson::Document(ops)) if ops.keys().next().is_some_and(|o| o.starts_with('$')) => {
-                ops.iter().all(|(op, arg)| match op.as_str() {
-                    "$eq" | "$gt" | "$gte" | "$lt" | "$lte" => scalar(arg),
-                    "$exists" => crate::util::truthy(arg),
-                    _ => false,
-                })
-            }
-            (_, arg) => scalar(arg),
-        })
-}
-
-fn scalar(v: &Bson) -> bool {
-    !matches!(
-        v,
-        Bson::Null
-            | Bson::Undefined
-            | Bson::Array(_)
-            | Bson::Document(_)
-            | Bson::RegularExpression(_)
-            | Bson::MinKey
-            | Bson::MaxKey
-    )
-}
-
 /// Whether collection index `ix` of a time-series collection is built over
-/// its buckets as well: an ascending or descending key on measurement
-/// and meta fields (a `hashed` one too, which only the meta field takes,
-/// `timeseries.rs`: mongod keeps it on the buckets as `meta`, so a bucket
-/// whose meta is an array is refused with 16766, RM-769), with no expiry (a collation is kept), and a partial filter only
-/// of the comparisons [`plain_partial`] reads (the ones the planner of this
-/// server reads over the buckets, RM-701).
+/// its buckets as well, as mongod builds it: every ascending, descending or
+/// `hashed` key (which only the meta field takes, `timeseries.rs`: a bucket
+/// whose meta is an array is refused with 16766, RM-769), partial, collated
+/// and expiring ones too. A `2dsphere` one is not yet.
 pub(crate) fn built_on_buckets(ix: &Document) -> bool {
     ix.get_str("name").is_ok_and(|n| n != "_id_")
         && ix.get_document("key").is_ok_and(|k| {
@@ -1166,19 +1130,16 @@ pub(crate) fn built_on_buckets(ix: &Document) -> bool {
                         || secantus_core::hashed::is_hashed_spec(d)
                 })
         })
-        && !ix.contains_key("expireAfterSeconds")
-        && match ix.get("partialFilterExpression") {
-            None => true,
-            Some(Bson::Document(filter)) => plain_partial(filter),
-            Some(_) => false,
-        }
 }
+
+const EXPIRE: &str = "expireAfterSeconds";
 
 /// Make the indexes over the buckets of time-series collection `db.coll`
 /// the ones mongod keeps there: each index of the collection that
 /// [`built_on_buckets`] has its copy, keyed as mongod keys it on the buckets
 /// (`{control.min.v: 1, control.max.v: 1}`), and a copy whose index is gone
-/// is dropped (mongod keeps the one index, on the buckets). `hidden` follows.
+/// is dropped (mongod keeps the one index, on the buckets). `hidden` and
+/// `expireAfterSeconds` follow.
 /// Idempotent; run after every command that changes the indexes.
 pub(crate) fn sync_bucket_indexes(
     storage: &dyn Storage,
@@ -1211,49 +1172,41 @@ pub(crate) fn sync_bucket_indexes(
         }
     }
     for ix in on_collection.iter().filter(|ix| built_on_buckets(ix)) {
-        let (Ok(name), Ok(key)) = (ix.get_str("name"), ix.get_document("key")) else {
+        let Ok(name) = ix.get_str("name") else {
             continue;
         };
-        let hidden = ix.get_bool("hidden").unwrap_or(false);
         let held = on_buckets.iter().find(|b| b.get_str("name") == Ok(name));
-        match held {
-            Some(copy) => {
-                if copy.get_bool("hidden").unwrap_or(false) != hidden {
-                    storage
-                        .set_index_options(db, &ns, name, &doc! { "hidden": hidden })
-                        .map_err(command_error)?;
-                }
+        if let Some(copy) = held {
+            // What `collMod` changes.
+            let hidden = ix.get_bool("hidden").unwrap_or(false);
+            let mut changed = Document::new();
+            if copy.get_bool("hidden").unwrap_or(false) != hidden {
+                changed.insert("hidden", hidden);
             }
-            None => {
-                let on_buckets_key = crate::ts_buckets::bucket_key(key, &layout);
-                let mut spec = doc! { "key": on_buckets_key.clone(), "name": name };
-                // A partial index's filter over the buckets, as mongod
-                // keeps it there (`timeseries::index_bucket_filter`).
-                if let Ok(filter) = ix.get_document("partialFilterExpression") {
-                    let over_buckets = crate::timeseries::index_bucket_filter(
-                        filter,
-                        &layout.time,
-                        layout.meta.as_deref(),
-                        layout.span_ms,
-                    )?;
-                    if over_buckets.is_empty() {
-                        continue;
-                    }
-                    spec.insert("partialFilterExpression", over_buckets);
-                }
-                // A collated index keeps its collation over the buckets
-                // (measured 8.2.11: `collation` beside the key).
-                if let Some(collation) = ix.get("collation") {
-                    spec.insert("collation", collation.clone());
-                }
-                if hidden {
-                    spec.insert("hidden", true);
-                }
+            if let Some(expire) = ix.get(EXPIRE).filter(|e| copy.get(EXPIRE) != Some(e)) {
+                changed.insert(EXPIRE, expire.clone());
+            }
+            if !changed.is_empty() {
                 storage
-                    .create_index(db, &ns, name, &on_buckets_key, &spec)
+                    .set_index_options(db, &ns, name, &changed)
                     .map_err(command_error)?;
             }
+            continue;
         }
+        let mut spec = crate::ts_bucket_ns::listed_on_buckets(ix.clone(), &layout);
+        let on_buckets_key = spec.get_document("key").cloned().unwrap_or_default();
+        if let Ok(filter) = spec.get_document("partialFilterExpression") {
+            // A filter of shapes, which this server does not test on a bucket.
+            if !crate::ts_partial::tests_on_buckets(filter) {
+                continue;
+            }
+        }
+        if crate::util::as_i64(spec.get("v").unwrap_or(&Bson::Null)) != Some(1) {
+            spec.remove("v");
+        }
+        storage
+            .create_index(db, &ns, name, &on_buckets_key, &spec)
+            .map_err(command_error)?;
     }
     Ok(())
 }
@@ -1263,7 +1216,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_plain_indexes_are_built_over_the_buckets() {
+    fn every_index_but_id_and_geo_is_built_over_the_buckets() {
         assert!(built_on_buckets(&doc! { "name": "v_1", "key": { "v": 1 } }));
         assert!(built_on_buckets(
             &doc! { "name": "m_1_v_-1", "key": { "m": 1, "v": -1 } }
@@ -1280,11 +1233,11 @@ mod tests {
         assert!(built_on_buckets(
             &doc! { "name": "mh", "key": { "m": "hashed" } }
         ));
+        assert!(built_on_buckets(
+            &doc! { "name": "ttl", "key": { "t": 1 }, "expireAfterSeconds": 10 }
+        ));
         for spec in [
             doc! { "name": "_id_", "key": { "_id": 1 } },
-            doc! { "name": "p", "key": { "v": 1 }, "partialFilterExpression": { "v": { "$type": "int" } } },
-            doc! { "name": "p", "key": { "v": 1 }, "partialFilterExpression": { "v": { "$exists": false } } },
-            doc! { "name": "ttl", "key": { "t": 1 }, "expireAfterSeconds": 10 },
             doc! { "name": "g", "key": { "loc": "2dsphere" } },
         ] {
             assert!(!built_on_buckets(&spec), "{spec}");

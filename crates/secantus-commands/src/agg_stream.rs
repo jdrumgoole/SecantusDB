@@ -148,6 +148,10 @@ fn staged_union(
         ),
         _ => return None,
     };
+    // Refused where it is read whole.
+    if from.is_empty() {
+        return None;
+    }
     let (base, mut pipeline) = resolve_from(storage, db, from)?;
     pipeline.extend(user.iter().cloned());
     if metas_or_sort_keys(&pipeline) {
@@ -1699,19 +1703,21 @@ pub(crate) fn examined_by(
     let (made, _) = crate::foreign_reads::apart(|| {
         secantus_core::memlimit::captured(|| {
             secantus_core::deadline::without_counting(|| {
-                crate::explain::order::uncounted(|| {
-                    let (mut cursor, _) = build(storage, ask, false).ok()??;
-                    let read = cursor
-                        .next_batch(storage, 0, usize::MAX / 2)
-                        .ok()
-                        .filter(|b| b.exhausted)?;
-                    Some((
-                        (read.keys_examined, read.docs_examined),
-                        crate::union_reads::Ahead {
-                            open: cursor.unions_read,
-                            last: cursor.union_ended,
-                        },
-                    ))
+                crate::lock_manager::untaken(|| {
+                    crate::explain::order::uncounted(|| {
+                        let (mut cursor, _) = build(storage, ask, false).ok()??;
+                        let read = cursor
+                            .next_batch(storage, 0, usize::MAX / 2)
+                            .ok()
+                            .filter(|b| b.exhausted)?;
+                        Some((
+                            (read.keys_examined, read.docs_examined),
+                            crate::union_reads::Ahead {
+                                open: cursor.unions_read,
+                                last: cursor.union_ended,
+                            },
+                        ))
+                    })
                 })
             })
         })

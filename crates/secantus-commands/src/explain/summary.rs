@@ -190,6 +190,8 @@ fn plan_info_with(
     request: &Document,
     hashes: bool,
 ) -> PlanInfo {
+    let on_buckets = crate::raw_data::routed(storage, db, request);
+    let request = on_buckets.as_ref().unwrap_or(request);
     let name = request.keys().next().map(String::as_str).unwrap_or("");
     let mut out = PlanInfo::default();
     // A read of a view is the view's pipeline over its collection, with the

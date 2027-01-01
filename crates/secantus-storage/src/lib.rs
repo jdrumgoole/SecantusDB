@@ -17272,6 +17272,13 @@ impl Storage {
         if let Some(pruned) = self.prune_ttl_time_series(db, coll, now)? {
             return Ok(pruned);
         }
+        if let Some(base) = coll.strip_prefix(secantus_core::viewdefs::BUCKETS_PREFIX) {
+            let session = self.conn.open_session()?;
+            if coll_options(&session, db, base)?.is_some_and(|o| o.contains_key("timeseries")) {
+                // Done with the collection's own name.
+                return Ok(0);
+            }
+        }
         {
             let session = self.conn.open_session()?;
             // A clustered collection's own `expireAfterSeconds` expires a

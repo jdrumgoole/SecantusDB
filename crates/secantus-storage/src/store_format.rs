@@ -319,6 +319,9 @@ const SERVED_INDEX_OPTIONS: &[&str] = &[
     "collation",
     "hidden",
     "2dsphereIndexVersion",
+    // The spec a time-series collection's index was asked for with, beside
+    // the one on its buckets.
+    "originalSpec",
     "textIndexVersion",
     "weights",
     "default_language",
@@ -498,6 +501,15 @@ pub(crate) fn catalog_findings_after(
             if key.values().any(|v| v.as_str() == Some("2dsphere")) {
                 if let Some(e) = crate::unsupported_index_type(key, spec) {
                     out.push(format!("{ns}'s index {name} ({e})"));
+                }
+            }
+            // mongod's own test of a bucket that may hold a shape of a region
+            // (a time-series index partial on a `$geoWithin`).
+            if let Ok(filter) = spec.get_document("partialFilterExpression") {
+                if filter.to_string().contains("$_internalBucketGeoWithin") {
+                    out.push(format!(
+                        "{ns}'s index {name}'s $geoWithin filter on buckets"
+                    ));
                 }
             }
             for (option, _) in spec {

@@ -271,16 +271,30 @@ pub fn changed_timeseries(current: &Document, change: &Document) -> Document {
     }
 }
 
+/// The option under which the registry keeps, beside a time-series
+/// collection's index, the spec it was asked for with: what mongod keeps as
+/// `originalSpec` in the index on the buckets.
+pub const TS_ORIGINAL_SPEC: &str = "timeseriesOriginalSpec";
+
 /// The spec of an index of a time-series collection with the `timeseries`
 /// options `ts`, from the spec mongod 8.2.11 keeps for it on the buckets
-/// (`bucket_spec`): its `originalSpec` when it has one (a partial index),
+/// (`bucket_spec`): the key and partial filter of its `originalSpec`, which is
+/// kept as [`TS_ORIGINAL_SPEC`], when it has one,
 /// else the spec with the key on the collection's fields -- `meta` is the
 /// meta field, a bound pair `control.min.f` / `control.max.f` (reversed for
 /// a descending key) is `f`, and a TTL index's `control.min.<time>` is the
 /// time field. `None` for a key no collection key gives.
 pub fn collection_index_spec(bucket_spec: &Document, ts: &Document) -> Option<Document> {
     if let Ok(original) = bucket_spec.get_document("originalSpec") {
-        return Some(original.clone());
+        let mut out = Document::new();
+        for (k, v) in bucket_spec.iter().filter(|(k, _)| *k != "originalSpec") {
+            let asked = matches!(k.as_str(), "key" | "partialFilterExpression")
+                .then(|| original.get(k))
+                .flatten();
+            out.insert(k.clone(), asked.unwrap_or(v).clone());
+        }
+        out.insert(TS_ORIGINAL_SPEC, original.clone());
+        return Some(out);
     }
     let key = bucket_spec.get_document("key").ok()?;
     let time = ts.get_str("timeField").ok()?;
@@ -411,6 +425,21 @@ mod tests {
         assert_eq!(
             collection_index_spec(&doc! {"key": {"control.min.t": 1}}, &ts),
             None
+        );
+    }
+
+    #[test]
+    fn index_specs_keep_what_was_asked_for() {
+        let ts = doc! {"timeField": "t", "metaField": "m"};
+        let original = doc! {"key": {"v": 1}, "name": "p", "v": 2,
+        "partialFilterExpression": {"v": {"$gt": 1}}};
+        let spec = doc! {"v": 2, "hidden": true, "name": "p", "originalSpec": original.clone(),
+        "key": {"control.min.v": 1, "control.max.v": 1},
+        "partialFilterExpression": {"control.max.v": {"$_internalExprGt": 1}}};
+        assert_eq!(
+            collection_index_spec(&spec, &ts),
+            Some(doc! {"v": 2, "hidden": true, "name": "p", "key": {"v": 1},
+            "partialFilterExpression": {"v": {"$gt": 1}}, TS_ORIGINAL_SPEC: original})
         );
     }
 

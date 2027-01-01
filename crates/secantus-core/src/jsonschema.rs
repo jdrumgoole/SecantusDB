@@ -441,7 +441,7 @@ fn parse_type(kw: &str, elt: &Bson, aliases: &[(&str, i32)]) -> Result<TypeSet, 
         } else if let Some((_, code)) = aliases.iter().find(|(a, _)| *a == name) {
             types.types.insert(*code);
         } else {
-            return Err(err(2, format!("Unknown type name alias: {name}")));
+            return Err(err(2, crate::query::unknown_type_name(name)));
         }
     }
     if types.is_empty() {
@@ -979,7 +979,7 @@ fn encrypt_bson_type(t: &Bson) -> Result<TypeSet, Fallback> {
         } else if let Some((_, code)) = BSON_ALIASES.iter().find(|(a, _)| a == s) {
             types.types.insert(*code);
         } else {
-            return Err(err(2, format!("Unknown type name alias: {s}")));
+            return Err(err(2, crate::query::unknown_type_name(s)));
         }
     }
     Ok(types)

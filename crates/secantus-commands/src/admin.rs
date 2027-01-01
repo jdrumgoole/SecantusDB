@@ -730,16 +730,23 @@ pub fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .and_then(|_| crate::timeseries::Fields::of(&opts))
         .and_then(|f| f.default_index())
     {
-        let spec = doc! { "key": key.clone(), "name": name.clone() };
+        let collation = crate::util::default_collation(storage, &ctx.db_name, &coll);
+        let spec_of = |key: &Document| {
+            let mut spec = doc! { "key": key.clone(), "name": name.clone() };
+            if let Some(collation) = &collation {
+                spec.insert("collation", collation.spec().clone());
+            }
+            spec
+        };
         storage
-            .create_index(&ctx.db_name, &coll, &name, &key, &spec)
+            .create_index(&ctx.db_name, &coll, &name, &key, &spec_of(&key))
             .map_err(command_error)?;
         // mongod builds it over the buckets, keyed as it keys it there
         // (`{meta: 1, control.min.t: 1, control.max.t: 1}`): a read of the
         // meta field scans it (RM-457).
         if let Some(layout) = crate::ts_store::layout_of(storage, &ctx.db_name, &coll) {
             let on_buckets = crate::ts_buckets::bucket_key(&key, &layout);
-            let spec = doc! { "key": on_buckets.clone(), "name": name.clone() };
+            let spec = spec_of(&on_buckets);
             storage
                 .create_index(
                     &ctx.db_name,
@@ -2032,7 +2039,6 @@ pub fn list_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     list_indexes_parse(doc)?;
     let coll = coll_arg(doc, "listIndexes")?;
     let storage = ctx.storage()?;
-    let cursors = ctx.cursors()?;
     let oplog = ctx.db_name == "local" && coll == "oplog.rs" && ctx.replica_set_name.is_some();
     let Some(mut indexes) = listed_indexes(storage, &ctx.db_name, &coll, oplog)? else {
         // A collection that exists always has at least the synthesised `_id_`
@@ -2101,6 +2107,17 @@ pub fn list_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // `db.$cmd.listCollections` on mongod, and the collectionless `aggregate: 1`
     // form, which really is `db.$cmd.aggregate` -- both already correct.
     let ns = format!("{}.{}", ctx.db_name, coll);
+    index_cursor(doc, indexes, &ns, ctx)
+}
+
+/// The reply to a `listIndexes` of `ns`: a cursor over `indexes`.
+pub(crate) fn index_cursor(
+    doc: &Document,
+    indexes: Vec<Document>,
+    ns: &str,
+    ctx: &CommandContext,
+) -> HandlerResult {
+    let cursors = ctx.cursors()?;
     // Honour `cursor: {batchSize: N}` so a client asking for a small batch gets a
     // real getMore round-trip (the Go driver's
     // `TestIndexView/list/getMore_commands_are_monitored` asserts a getMore fires
@@ -2125,7 +2142,7 @@ pub fn list_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         )
         .into_reply());
     }
-    let (first, cid) = split_into_cursor(encode_docs(indexes)?, batch_size, &ns, cursors, true)?;
+    let (first, cid) = split_into_cursor(encode_docs(indexes)?, batch_size, ns, cursors, true)?;
     Ok(doc! {
         "cursor": { "id": Bson::Int64(cid), "ns": ns, "firstBatch": docs_to_bson(first)? },
         "ok": 1.0,
@@ -2182,7 +2199,12 @@ pub(crate) fn listed_indexes(
         ix.remove("buildSeq");
         ix.remove("binDataOrder");
         ix.remove("multikeyPaths");
-        ix.remove(TS_ORIGINAL_SPEC);
+        // The key a time-series collection's index was asked for with.
+        if let Some(Bson::Document(original)) = ix.remove(TS_ORIGINAL_SPEC) {
+            if let Ok(key) = original.get_document("key") {
+                ix.insert("key", key.clone());
+            }
+        }
         *ix = listed_spec(std::mem::take(ix));
     }
     // The `_id` index of a collection with a default collation carries it.
@@ -2342,10 +2364,29 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     // follows the generic families -- probed per slot.
     argtypes::require_index_specs(doc)?;
     if let Some(bson::Bson::Array(specs)) = doc.get("indexes") {
-        for spec in specs {
+        for (at, spec) in specs.iter().enumerate() {
             if let bson::Bson::Document(spec) = spec {
+                let ts = doc.get_str("createIndexes").ok().and_then(|coll| {
+                    ctx.storage()
+                        .ok()?
+                        .get_collection_options(&ctx.db_name, coll)
+                        .ok()
+                });
+                // mongod translates a time-series collection's index spec to
+                // its buckets before it validates it (RM-854).
+                let fields = ts.as_ref().and_then(crate::timeseries::Fields::of);
+                let raw = ctx.bucket_specs.is_some();
+                if let Some(e) =
+                    fields.and_then(|f| crate::timeseries::index_problem(spec, &f, raw))
+                {
+                    let layout = ts.as_ref().and_then(crate::ts_buckets::Layout::of);
+                    let sent = ctx.bucket_specs.as_ref();
+                    return Ok(requoted(e, at, spec, layout.as_ref(), sent).into_reply());
+                }
                 if let Some(problem) = index_spec_fields_problem(spec) {
-                    return Ok(problem.into_reply());
+                    let layout = ts.as_ref().and_then(crate::ts_buckets::Layout::of);
+                    let sent = ctx.bucket_specs.as_ref();
+                    return Ok(requoted(problem, at, spec, layout.as_ref(), sent).into_reply());
                 }
             }
         }
@@ -2421,25 +2462,13 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         .collect();
     // Every spec is checked before anything is created: an invalid spec used
     // to leave the collection, and the specs before it, created.
-    // mongod translates a time-series collection's index spec to its
-    // buckets before it validates it, so a partial filter that bounds no
-    // bucket is refused first (RM-854).
-    let ts_partial_fields = storage
-        .get_collection_options(&ctx.db_name, &coll)
-        .ok()
-        .and_then(|o| crate::timeseries::Fields::of(&o));
+    let ts_layout = crate::ts_store::layout_of(storage, &ctx.db_name, &coll);
     let mut ttl_refused = None;
-    for spec in &specs {
+    for (at, spec) in specs.iter().enumerate() {
         if let Bson::Document(s) = spec {
-            if let Some(problem) = ts_partial_fields.as_ref().and_then(|f| {
-                s.get_document("partialFilterExpression")
-                    .ok()
-                    .and_then(|filter| crate::timeseries::untranslatable_partial(filter, f))
-            }) {
-                return Ok(problem.into_reply());
-            }
             if let Some(problem) = index_spec_problem(s) {
-                return Ok(problem.into_reply());
+                let sent = ctx.bucket_specs.as_ref();
+                return Ok(requoted(problem, at, s, ts_layout.as_ref(), sent).into_reply());
             }
             if ttl_refused.is_none() {
                 ttl_refused = ttl_problem(s);
@@ -2447,7 +2476,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
             // A spec with no name, too, before the collection is created
             // (RM-150, measured 8.2.11: mongod leaves no collection behind).
             if s.contains_key("key") && s.get("name").and_then(Bson::as_str).is_none() {
-                return Ok(CommandError::new(
+                let nameless = CommandError::new(
                     9,
                     "FailedToParse",
                     format!(
@@ -2455,8 +2484,9 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                          required property of an index specification",
                         argtypes::render_stage_value(spec)
                     ),
-                )
-                .into_reply());
+                );
+                let sent = ctx.bucket_specs.as_ref();
+                return Ok(requoted(nameless, at, s, ts_layout.as_ref(), sent).into_reply());
             }
         }
     }
@@ -2558,13 +2588,14 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     // only checks them, and the build runs after it.
     let hybrid = scans && !created_coll && !ctx.txn_locks && storage.supports_index_builds();
     let mut planned: Vec<(String, Document, Document)> = Vec::new();
-    for spec in &specs {
+    for (at, spec) in specs.iter().enumerate() {
         let Bson::Document(s) = spec else { continue };
         if let Some(e) = ts_fields
             .as_ref()
-            .and_then(|f| crate::timeseries::index_problem(s, f))
+            .and_then(|f| crate::timeseries::index_problem(s, f, ctx.bucket_specs.is_some()))
         {
-            return Ok(e.into_reply());
+            let sent = ctx.bucket_specs.as_ref();
+            return Ok(requoted(e, at, s, ts_layout.as_ref(), sent).into_reply());
         }
         let key = s
             .get("key")
@@ -2639,29 +2670,16 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         // falsy value is dropped so it doesn't come back from listIndexes
         // (mongo-ruby-driver `hidden is false` asserts hidden isn't echoed).
         let mut spec = s.clone();
-        // A partial index on a time-series collection keeps the spec as
-        // asked, which `listIndexes` of its buckets shows as `originalSpec`
-        // (mongod 8.2.11): the fields as given, then `key` and `v` (RM-548).
-        if ts_fields.is_some() && s.contains_key("partialFilterExpression") {
-            if let (Ok(filter), Some(layout)) = (
-                s.get_document("partialFilterExpression"),
-                crate::ts_store::layout_of(storage, &ctx.db_name, &coll),
-            ) {
-                crate::timeseries::index_bucket_filter(
-                    filter,
-                    &layout.time,
-                    layout.meta.as_deref(),
-                    layout.span_ms,
-                )?;
-            }
-            let mut original: Document = s
-                .iter()
-                .filter(|(k, _)| k.as_str() != "key" && k.as_str() != "v")
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            original.insert("key", key.clone());
-            original.insert("v", s.get("v").cloned().unwrap_or(Bson::Int32(2)));
-            spec.insert(TS_ORIGINAL_SPEC, original);
+        if let (Some(layout), Ok(filter)) = (
+            ts_layout.as_ref(),
+            s.get_document("partialFilterExpression"),
+        ) {
+            crate::timeseries::index_bucket_filter(
+                filter,
+                &layout.time,
+                layout.meta.as_deref(),
+                layout.span_ms,
+            )?;
         }
         // mongod parses `hidden`, `unique` and `prepareUnique` into its
         // index spec and writes each back only when set; `sparse` and
@@ -2721,7 +2739,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                         if !shown.contains_key("v") {
                             shown.insert("v", 2i32);
                         }
-                        return Ok(CommandError::new(
+                        let e = CommandError::new(
                             e.code,
                             crate::util::error_code_name(e.code),
                             format!(
@@ -2730,8 +2748,9 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                                 argtypes::render_stage_value(&Bson::Document(shown)),
                                 e.message
                             ),
-                        )
-                        .into_reply());
+                        );
+                        let sent = ctx.bucket_specs.as_ref();
+                        return Ok(requoted(e, at, s, ts_layout.as_ref(), sent).into_reply());
                     }
                 }
             }
@@ -2742,7 +2761,60 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                 }
             }
         }
-        if let Some(e) = plugin_collation_problem(s, &spec) {
+        // The spec as asked for, which a time-series collection's index
+        // keeps beside it and any other index only when given one.
+        let collation = spec.get("collation").cloned();
+        let original = match (s.get_document("originalSpec"), &ts_layout) {
+            (Ok(given), _) => {
+                // Both have one collation: what is given, or the collection's.
+                let default = crate::util::default_collation(storage, &ctx.db_name, &coll);
+                let own = match given.get_document("collation") {
+                    Ok(given) => secantus_core::collation::parse_strict(
+                        given,
+                        secantus_core::collation::Context::COMMAND,
+                    )
+                    .map_err(crate::util::collation_error)?,
+                    Err(_) => default,
+                };
+                let simple = || Bson::from(doc! { "locale": "simple" });
+                let theirs = own.as_ref().map(|c| Bson::from(c.spec().clone()));
+                if theirs != collation {
+                    undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
+                    let shown = (given.get("collation").cloned())
+                        .or(theirs)
+                        .unwrap_or_else(simple);
+                    return Ok(CommandError::new(
+                        197,
+                        "InvalidIndexSpecificationOption",
+                        format!(
+                            "The collation of the originalSpec must be the same as the \
+                             collation of the outer index spec. originalSpec's collation: {}, \
+                             indexSpec's collation: {}",
+                            argtypes::render_stage_value(&shown),
+                            argtypes::render_stage_value(&collation.unwrap_or_else(simple)),
+                        ),
+                    )
+                    .into_reply());
+                }
+                Some(kept_original(given, collation.as_ref()))
+            }
+            (Err(_), Some(layout)) if ctx.bucket_specs.is_none() => {
+                crate::ts_bucket_ns::original_spec(s, collation.as_ref(), layout)
+            }
+            _ => None,
+        };
+        if ts_layout.is_some() {
+            spec.remove("originalSpec");
+        }
+        if let Some(original) = original {
+            let field = if ts_layout.is_some() {
+                TS_ORIGINAL_SPEC
+            } else {
+                "originalSpec"
+            };
+            spec.insert(field, original);
+        }
+        if let Some(e) = plugin_collation_problem(s, &spec, ts_layout.as_ref()) {
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
         }
@@ -2750,7 +2822,13 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
         }
-        if let Some(e) = index_conflict(&existing, &name, &key, &with_geo_version(&spec)) {
+        if let Some(e) = index_conflict(
+            &existing,
+            &name,
+            &key,
+            &with_geo_version(&spec),
+            ts_layout.as_ref(),
+        ) {
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
         }
@@ -3513,9 +3591,22 @@ fn barred_in_partial_filter(filter: &Document) -> Option<PartialProblem> {
 }
 
 /// What mongod refuses about a partial filter as it parses it.
-fn partial_filter_refusal(filter: &Document) -> Option<(i32, String)> {
+pub(crate) fn partial_filter_refusal(filter: &Document) -> Option<(i32, String)> {
     secantus_core::query::without_schemas(|| secantus_core::query::parse_refusal(filter))
         .or_else(|| crate::near::misplaced_near(filter))
+}
+
+/// [`partial_filter_refusal`] of a time-series index, whose filter is parsed
+/// where `$text` and `$where` have no place either, and an `$expr` and a
+/// `$jsonSchema` still do (measured 8.2.11, 2027-01-01).
+pub(crate) fn partial_filter_parse_problem(filter: &Document) -> Option<(i32, String)> {
+    match barred_in_partial_filter(filter) {
+        Some(PartialProblem::NotAllowed(2, _, op)) => {
+            Some((2, format!("{op} is not allowed in this context")))
+        }
+        Some(_) => None,
+        None => partial_filter_refusal(filter),
+    }
 }
 
 /// The first expression in `filter` a partial index does not support
@@ -3777,15 +3868,30 @@ const LISTED_SPEC_ORDER: &[&str] = &[
 /// mongod's refusal of a `2d` or `text` index under a collation, its own or
 /// the collection's: `asked` is the spec as given, `stored` the one that would
 /// be stored (measured 8.2.11, 2026-12-30).
-fn plugin_collation_problem(asked: &Document, stored: &Document) -> Option<CommandError> {
-    let plugin = stored
-        .get_document("key")
-        .ok()?
-        .values()
-        .find_map(|v| v.as_str().filter(|k| matches!(*k, "2d" | "text")))?;
+fn plugin_collation_problem(
+    asked: &Document,
+    stored: &Document,
+    buckets: Option<&crate::ts_buckets::Layout>,
+) -> Option<CommandError> {
+    let key = stored.get_document("key").ok()?;
+    // (A `2dsphere` key on a measurement is of a kind of its own.)
+    let key = match buckets {
+        Some(layout) => crate::ts_buckets::bucket_key(key, layout),
+        None => key.clone(),
+    };
+    let plugin = key.values().find_map(|v| {
+        v.as_str()
+            .filter(|k| matches!(*k, "2d" | "text" | "2dsphere_bucket"))
+    })?;
     let collation = stored.get("collation")?;
-    let mut shown = asked.clone();
+    let mut shown = match buckets {
+        Some(layout) => crate::ts_bucket_ns::quoted_spec(asked, layout),
+        None => asked.clone(),
+    };
     shown.remove("collation");
+    if let Some(original) = stored.get(TS_ORIGINAL_SPEC).filter(|_| buckets.is_some()) {
+        shown.insert("originalSpec", original.clone());
+    }
     if !shown.contains_key("v") {
         shown.insert("v", 2i32);
     }
@@ -3802,25 +3908,21 @@ fn plugin_collation_problem(asked: &Document, stored: &Document) -> Option<Comma
     ))
 }
 
-/// An index's spec in the order mongod's catalog keeps it, which its planner
-/// prints: `unique` and `prepareUnique` behind `v`, then the key, the name and
-/// the options as they were given, the collation and the `2dsphere` version
-/// last. `listed` is the spec with its values as `listIndexes` gives them,
-/// `stored` the catalog's (measured 8.2.11, 2026-12-30).
+/// An index's spec in the order mongod's catalog keeps it ([`held_spec`]),
+/// which its planner prints. `listed` is the spec with its values as
+/// `listIndexes` gives them, `stored` the catalog's.
 pub(crate) fn catalog_spec(stored: &Document, listed: &Document) -> Document {
-    const FIRST: [&str; 5] = ["v", "unique", "prepareUnique", "key", "name"];
-    const LAST: [&str; 2] = ["collation", "2dsphereIndexVersion"];
+    const FIRST: [&str; 3] = ["v", "key", "name"];
     let given = stored
         .keys()
         .map(String::as_str)
-        .filter(|k| !FIRST.contains(k) && !LAST.contains(k));
-    let mut out = Document::new();
-    for field in FIRST.into_iter().chain(given).chain(LAST) {
-        if let Some(v) = listed.get(field) {
-            out.insert(field, v.clone());
-        }
-    }
-    out
+        .filter(|k| !FIRST.contains(k));
+    let values = FIRST.into_iter().chain(given);
+    held_spec(
+        values
+            .filter_map(|field| Some((field.to_string(), listed.get(field)?.clone())))
+            .collect(),
+    )
 }
 
 /// An index spec as `listIndexes` gives it (measured 8.2.11, 2026-10-15):
@@ -3828,7 +3930,7 @@ pub(crate) fn catalog_spec(stored: &Document, listed: &Document) -> Document {
 /// (`repairIndexSpec`: `bits` on a `2dsphere` index is not listed), `bits`
 /// and `2dsphereIndexVersion` as ints and `min`, `max` and `bucketSize` as doubles,
 /// whatever number type they were given as.
-fn listed_spec(spec: Document) -> Document {
+pub(crate) fn listed_spec(spec: Document) -> Document {
     let key = spec.get_document("key").cloned().unwrap_or_default();
     let plugin = key.values().find_map(Bson::as_str).unwrap_or("");
     let wildcard = key.keys().any(|k| k == "$**" || k.ends_with(".$**"));
@@ -4493,6 +4595,105 @@ fn clustered_spec_existing(
     ))
 }
 
+/// An index's spec as mongod's catalog entry holds it, which `$indexStats`
+/// and `validate` show: the three flags it parses ahead of the key, the
+/// others as sent, then the collation and the version of a 2dsphere index
+/// (measured 8.2.11, 2027-01-01).
+pub(crate) fn held_spec(spec: Document) -> Document {
+    const FLAGS: [&str; 3] = ["unique", "hidden", "prepareUnique"];
+    const LAST: [&str; 2] = ["collation", "2dsphereIndexVersion"];
+    let mut out = Document::new();
+    let mut take = |wanted: &dyn Fn(&str) -> bool| {
+        for (k, v) in spec.iter().filter(|(k, _)| wanted(k)) {
+            out.insert(k.clone(), v.clone());
+        }
+    };
+    take(&|k| k == "v");
+    for flag in FLAGS {
+        take(&|k| k == flag);
+    }
+    take(&|k| k != "v" && !FLAGS.contains(&k) && !LAST.contains(&k));
+    for last in LAST {
+        take(&|k| k == last);
+    }
+    out
+}
+
+/// A given `originalSpec` as mongod keeps it: a spec it parsed, without what
+/// it drops from one, and with what it fills in (measured 8.2.11,
+/// 2027-01-01).
+fn kept_original(given: &Document, collation: Option<&Bson>) -> Document {
+    let mut kept = Document::new();
+    for (k, v) in given {
+        match (k.as_str(), v) {
+            ("ns" | "collation", _) => {}
+            ("originalSpec", Bson::Document(inner)) => {
+                kept.insert(k.clone(), kept_original(inner, inner.get("collation")));
+            }
+            ("expireAfterSeconds", v) if as_i64(v).is_some_and(|n| n < 0) => {
+                kept.insert(k.clone(), i32::MAX);
+            }
+            _ => {
+                kept.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if !kept.contains_key("v") {
+        kept.insert("v", 2_i32);
+    }
+    if let Some(collation) = collation {
+        kept.insert("collation", collation.clone());
+    }
+    kept
+}
+
+/// A refusal `e` of `spec`, the request's `at`th, as mongod words it: on a
+/// time-series collection it quotes the spec as made for the buckets.
+fn requoted(
+    mut e: CommandError,
+    at: usize,
+    spec: &Document,
+    layout: Option<&crate::ts_buckets::Layout>,
+    bucket_specs: Option<&Vec<Bson>>,
+) -> CommandError {
+    if let Some(layout) = layout {
+        let quoted = match bucket_specs.and_then(|sent| sent.get(at)) {
+            Some(sent) => sent.clone(),
+            None => Bson::Document(crate::ts_bucket_ns::quoted_spec(spec, layout)),
+        };
+        let text = |spec: &Document| argtypes::render_stage_value(&Bson::Document(spec.clone()));
+        if let Bson::Document(quoted) = quoted {
+            e.errmsg = e.errmsg.replace(&text(spec), &text(&quoted));
+            // As it stands once mongod has filled in the version, of the
+            // spec it keeps first.
+            if !spec.contains_key("v") {
+                let mut versioned = spec.clone();
+                versioned.insert("v", 2_i32);
+                let mut shown = quoted;
+                if let Ok(original) = shown.get_document_mut("originalSpec") {
+                    if bucket_specs.is_none() {
+                        original.insert("v", 2_i32);
+                    }
+                }
+                shown.insert("v", 2_i32);
+                e.errmsg = e.errmsg.replace(&text(&versioned), &text(&shown));
+            }
+        }
+    }
+    e
+}
+
+/// What mongod says of the first field of `spec` no index spec has.
+fn unknown_index_field(spec: &Document) -> Option<String> {
+    let unknown = spec.keys().find(|k| {
+        !matches!(k.as_str(), "key" | "name") && !INDEX_SPEC_KNOWN_OPTIONS.contains(&k.as_str())
+    })?;
+    Some(format!(
+        "The field '{unknown}' is not valid for an index specification. Specification: {}",
+        argtypes::render_stage_value(&Bson::Document(spec.clone()))
+    ))
+}
+
 /// The option fields mongod's index-spec parse reads, checked as it reads
 /// them (measured 8.2.11, 2026-11-24 over every option and value class):
 /// a field it does not know is refused first (197), then each field in the
@@ -4529,17 +4730,8 @@ fn index_spec_fields_problem(spec: &Document) -> Option<CommandError> {
         k.len() == 1 && k.contains_key("_id") && !secantus_core::hashed::is_hashed_spec(&k["_id"])
     });
     if !is_id {
-        if let Some(unknown) = spec.keys().find(|k| {
-            !matches!(k.as_str(), "key" | "name") && !INDEX_SPEC_KNOWN_OPTIONS.contains(&k.as_str())
-        }) {
-            return Some(in_spec(
-                197,
-                "InvalidIndexSpecificationOption",
-                &format!(
-                    "The field '{unknown}' is not valid for an index specification. \
-                     Specification: {text}"
-                ),
-            ));
+        if let Some(unknown) = unknown_index_field(spec) {
+            return Some(in_spec(197, "InvalidIndexSpecificationOption", &unknown));
         }
     }
     let is_number = |v: &Bson| {
@@ -4581,6 +4773,51 @@ fn index_spec_fields_problem(spec: &Document) -> Option<CommandError> {
             "hidden" => {
                 if !matches!(value, Bson::Boolean(_)) {
                     return Some(mismatch("hidden", "a bool", value));
+                }
+            }
+            // The spec an index on a time-series collection's buckets was asked
+            // for with: a spec itself, its fields known ones.
+            "originalSpec" => {
+                let Bson::Document(original) = value else {
+                    return Some(mismatch(field, "an object", value));
+                };
+                let unset = |d: &Document| d.is_empty();
+                if unset(original) {
+                    return Some(in_spec(
+                        2,
+                        "BadValue",
+                        "The field 'originalSpec' cannot be an empty object.",
+                    ));
+                }
+                if original.get_document("collation").is_ok_and(unset) {
+                    return Some(in_spec(
+                        2,
+                        "BadValue",
+                        "The field 'collation' cannot be an empty object.",
+                    ));
+                }
+                // Its own faults are the outer spec's.
+                let refused = index_spec_fields_problem(original).or_else(|| {
+                    let nameless = original.contains_key("key") && !original.contains_key("name");
+                    if nameless {
+                        return Some(in_spec(
+                            9,
+                            "FailedToParse",
+                            "The 'name' field is a required property of an index specification",
+                        ));
+                    }
+                    index_spec_problem(original)
+                });
+                // (A name that is empty is none of its faults.)
+                let refused = refused.filter(|_| original.get_str("name") != Ok(""));
+                if let Some(mut e) = refused {
+                    let inner = argtypes::render_stage_value(value);
+                    e.errmsg = e.errmsg.replacen(
+                        &format!("Error in specification {inner} ::"),
+                        &format!("Error in specification {text} ::"),
+                        1,
+                    );
+                    return Some(e);
                 }
             }
             "unique" | "sparse" | "background" | "prepareUnique" => {
@@ -5174,44 +5411,8 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
     // A partial filter takes a narrow set of operators. The others were
     // accepted and an index built that the planner could never reason about.
     if let Some(Bson::Document(filter)) = spec.get("partialFilterExpression") {
-        match partial_filter_problem(filter) {
-            Some(PartialProblem::NotAllowed(code, name, op)) => {
-                return Some(in_spec(
-                    code,
-                    name,
-                    &text,
-                    &format!("{op} is not allowed in this context"),
-                ))
-            }
-            // Parsed whole before what it holds is judged.
-            _ if partial_filter_refusal(filter).is_some() => {
-                let (code, why) = partial_filter_refusal(filter)?;
-                return Some(in_spec(
-                    code,
-                    &crate::util::error_code_name(code),
-                    &text,
-                    &why,
-                ));
-            }
-            Some(PartialProblem::Unsupported(tree)) => {
-                return Some(in_spec(
-                    67,
-                    "CannotCreateIndex",
-                    &versioned_text,
-                    &format!("Expression not supported in partial index: {tree}"),
-                ))
-            }
-            Some(PartialProblem::TooDeep) => {
-                return Some(in_spec(
-                    67,
-                    "CannotCreateIndex",
-                    &versioned_text,
-                    &format!(
-                        "partialFilterExpression depth may not exceed {MAX_PARTIAL_FILTER_DEPTH}"
-                    ),
-                ))
-            }
-            None => {}
+        if let Some(e) = partial_filter_error(spec, filter) {
+            return Some(e);
         }
     }
     // What mongod checks once it has read every field, in its order
@@ -5224,6 +5425,58 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
         )));
     }
     None
+}
+
+/// The refusal of `spec` for what its partial filter holds; `filter` is that
+/// of the index, which on a time-series collection is the one on the buckets.
+pub(crate) fn partial_filter_error(spec: &Document, filter: &Document) -> Option<CommandError> {
+    let shown = |spec: &Document| argtypes::render_stage_value(&Bson::Document(spec.clone()));
+    let text = shown(spec);
+    let versioned_text = || {
+        let mut versioned = spec.clone();
+        if !versioned.contains_key("v") {
+            versioned.insert("v", 2_i32);
+        }
+        shown(&versioned)
+    };
+    let in_spec = |code: i32, name: &str, text: &str, why: &str| {
+        CommandError::new(
+            code,
+            name,
+            format!("Error in specification {text} :: caused by :: {why}"),
+        )
+    };
+    match partial_filter_problem(filter) {
+        Some(PartialProblem::NotAllowed(code, name, op)) => Some(in_spec(
+            code,
+            name,
+            &text,
+            &format!("{op} is not allowed in this context"),
+        )),
+        // Parsed whole before what it holds is judged.
+        _ if partial_filter_refusal(filter).is_some() => {
+            let (code, why) = partial_filter_refusal(filter)?;
+            Some(in_spec(
+                code,
+                &crate::util::error_code_name(code),
+                &text,
+                &why,
+            ))
+        }
+        Some(PartialProblem::Unsupported(tree)) => Some(in_spec(
+            67,
+            "CannotCreateIndex",
+            &versioned_text(),
+            &format!("Expression not supported in partial index: {tree}"),
+        )),
+        Some(PartialProblem::TooDeep) => Some(in_spec(
+            67,
+            "CannotCreateIndex",
+            &versioned_text(),
+            &format!("partialFilterExpression depth may not exceed {MAX_PARTIAL_FILTER_DEPTH}"),
+        )),
+        None => None,
+    }
 }
 
 /// What is wrong with a spec's TTL: one field, and a non-negative 32-bit
@@ -5435,9 +5688,9 @@ fn equivalent_spec_text(spec: &Document) -> String {
 /// The options that make two index specs different indexes.
 /// Catalog bookkeeping that is not part of an index's options (and that
 /// `listIndexes` already hides from clients).
-/// The catalog's copy of a time-series partial index's spec as asked
-/// (RM-548), listed on the buckets as `originalSpec`.
-pub(crate) const TS_ORIGINAL_SPEC: &str = "timeseriesOriginalSpec";
+/// The catalog's copy of a time-series index's spec as asked
+/// ([`crate::ts_bucket_ns::original_spec`]; RM-548), listed on the buckets as `originalSpec`.
+pub(crate) use secantus_core::viewdefs::TS_ORIGINAL_SPEC;
 
 pub(crate) const INDEX_CATALOG_ONLY: &[&str] = &[
     TS_ORIGINAL_SPEC,
@@ -5521,7 +5774,7 @@ fn conflict_before_ttl(
             Some(c) => asked.insert("collation", c.spec().clone()),
             None => asked.remove("collation"),
         };
-        if let Some(e) = index_conflict(&existing, name, key, &with_geo_version(&asked)) {
+        if let Some(e) = index_conflict(&existing, name, key, &with_geo_version(&asked), None) {
             return Ok(Some(e));
         }
     }
@@ -5596,7 +5849,23 @@ fn index_conflict(
     name: &str,
     key: &Document,
     spec: &Document,
+    buckets: Option<&crate::ts_buckets::Layout>,
 ) -> Option<CommandError> {
+    // mongod compares, and quotes, a time-series collection's indexes as
+    // they are on its buckets.
+    if let Some(layout) = buckets {
+        let on_buckets = |spec: &Document| {
+            let mut out = crate::ts_bucket_ns::listed_on_buckets(spec.clone(), layout);
+            if let Some(mark) = spec.get(BUILDING_MARK) {
+                out.insert(BUILDING_MARK, mark.clone());
+            }
+            held_spec(out)
+        };
+        let existing: Vec<Document> = existing.iter().map(on_buckets).collect();
+        let spec = on_buckets(spec);
+        let key = spec.get_document("key").unwrap_or(key);
+        return index_conflict(&existing, name, key, &spec, None);
+    }
     let wanted = index_options(spec);
     for idx in existing {
         let same_name = idx.get_str("name").is_ok_and(|n| n == name);
@@ -7080,6 +7349,10 @@ pub fn validate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 spec.insert(option.clone(), value.clone());
             }
         }
+        if let Some(l) = &layout {
+            spec = crate::ts_bucket_ns::listed_on_buckets(ix.clone(), l);
+        }
+        spec = held_spec(spec);
         // The keys mongod holds for these documents (an array gives one
         // per element), and whether the index holds what it should. A
         // time-series collection's are shown as they lie on its buckets.
@@ -7289,6 +7562,7 @@ pub fn profile(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 /// drivers still emit. Anything outside this set is an unknown field.
 /// Mirrors `commands._INDEX_SPEC_KNOWN_OPTIONS` — keep the two in step.
 const INDEX_SPEC_KNOWN_OPTIONS: &[&str] = &[
+    "originalSpec",
     // Geometric / vector indexes.
     "2dsphereIndexVersion",
     "coarsestIndexedLevel",

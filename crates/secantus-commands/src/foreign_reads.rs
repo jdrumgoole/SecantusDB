@@ -159,6 +159,25 @@ pub(crate) fn time_series_front(
         .iter()
         .position(|s| crate::union_reads::waits(stage_name(s)))
         .unwrap_or(stages.len());
+    // A sort the buckets' order answers waits for nothing, and a `$limit`
+    // behind it ends the read early: no count rather than every bucket's.
+    if let Some(by) = (stages.get(waiting))
+        .and_then(Bson::as_document)
+        .and_then(|s| s.get_document("$sort").ok())
+    {
+        let layout = crate::ts_store::layout_of(storage, db, coll)?;
+        let ordered = by.keys().next().is_some_and(|k| {
+            let root = k.split('.').next().unwrap_or(k);
+            *k == layout.time || layout.meta.as_deref() == Some(root)
+        });
+        let limited = (stages[waiting + 1..].iter())
+            .map(stage_name)
+            .take_while(|name| !crate::union_reads::waits(name))
+            .any(|name| name == "$limit");
+        if ordered && limited {
+            return None;
+        }
+    }
     let joins = stages
         .iter()
         .position(|s| {

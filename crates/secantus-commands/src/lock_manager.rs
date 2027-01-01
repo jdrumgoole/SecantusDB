@@ -926,6 +926,11 @@ pub trait Facts {
     fn replica_set(&self) -> bool {
         false
     }
+    /// The command names a time-series collection and runs on its buckets:
+    /// mongod looks the collection up under a global IS of its own first.
+    fn raw_data(&self) -> bool {
+        false
+    }
     /// The collection is a view.
     fn is_view(&self, _coll: &str) -> bool {
         false
@@ -944,9 +949,15 @@ pub struct StorageFacts<'a> {
     pub db: &'a str,
     /// The server runs as a replica set's primary (`--replSet`).
     pub replica_set: bool,
+    /// The command named a time-series collection and runs on its buckets
+    /// (`rawData`).
+    pub raw_data: bool,
 }
 
 impl Facts for StorageFacts<'_> {
+    fn raw_data(&self) -> bool {
+        self.raw_data
+    }
     fn replica_set(&self) -> bool {
         self.replica_set
     }
@@ -2415,6 +2426,24 @@ pub fn global_reads(n: usize) {
     }
 }
 
+thread_local! {
+    /// The reads made take no lock and let none go ([`untaken`]).
+    static UNTAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `read`, a read mongod does not make, for what it examines: it takes
+/// no global lock and keeps the statement's ticket.
+pub(crate) fn untaken<R>(read: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNTAKEN.with(|u| u.set(self.0));
+        }
+    }
+    let _restore = Restore(UNTAKEN.with(|u| u.replace(true)));
+    read()
+}
+
 /// One global IS from the running statement's lock manager, taken and let
 /// go: what mongod's aggregation cursor stage takes for each buffer it
 /// fills (`DocumentSourceCursor::loadBatch`, RM-360). Refused -- killed,
@@ -2423,7 +2452,7 @@ pub fn global_read() -> Result<(), crate::CommandError> {
     // A transaction's statement holds its global lock to the end: the
     // acquisition is recursive, no grant and no check (`Locker::_lockBegin`,
     // measured 8.2.11, 2026-12-11).
-    if in_transaction_command() {
+    if in_transaction_command() || UNTAKEN.with(std::cell::Cell::get) {
         return Ok(());
     }
     let Some(lm) = CURRENT.with(|c| c.borrow().clone()) else {
@@ -2444,7 +2473,7 @@ pub fn global_read() -> Result<(), crate::CommandError> {
 pub fn let_statement_ticket_go() {
     // A transaction's ticket is the transaction's, kept between its
     // statements, not the statement's to return.
-    if in_transaction_command() {
+    if in_transaction_command() || UNTAKEN.with(std::cell::Cell::get) {
         return;
     }
     let held = CURRENT
@@ -2715,6 +2744,9 @@ impl Guard {
         let lm = lm?;
         let mut rounds =
             statement_rounds(doc, db, facts).unwrap_or_else(|| vec![statement_chain(doc, db)]);
+        if facts.raw_data() {
+            rounds.insert(0, vec![(Resource::Global, Mode::Is)]);
+        }
         let chain = rounds.pop().unwrap_or_default();
         // mongod's `update` and `delete` take each statement's round as the
         // statement runs and let it go before its line is written
@@ -3416,6 +3448,7 @@ mod tests {
             storage: None,
             db: "db",
             replica_set: false,
+            raw_data: false,
         };
         let rounds = statement_rounds(&bson::doc! {"findAndModify": "c"}, "db", &facts).unwrap();
         assert_eq!(rounds.len(), 1);
@@ -3438,6 +3471,7 @@ mod tests {
             storage: None,
             db: "db",
             replica_set: false,
+            raw_data: false,
         };
         let doc = bson::doc! {"findAndModify": "c", "remove": true};
         let rounds = statement_rounds(&doc, "db", &facts).unwrap();
@@ -3463,6 +3497,7 @@ mod tests {
             storage: None,
             db: "db",
             replica_set: false,
+            raw_data: false,
         };
         begin_operation();
         let held = hold_to_end();

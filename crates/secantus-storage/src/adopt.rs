@@ -151,7 +151,7 @@ fn catalog_rows(session: &Session) -> Result<Vec<CatalogRow>> {
     let mut out = Vec::new();
     while cur.next()? {
         let id = cur.get_key_q()?;
-        let entry = decode_doc(&cur.get_value_u()?)?;
+        let entry = mdb_catalog::decode_row(&cur.get_value_u()?)?;
         let Some((db, coll)) = entry.get_str("ns").ok().and_then(split_ns) else {
             continue;
         };
@@ -232,6 +232,21 @@ fn index_rows(session: &Session, db: &str, coll: &str) -> Result<Vec<(String, Do
 /// writes): its fields in the order the row recorded.
 fn listed_spec(payload: &Document, name: &str) -> Document {
     crate::index_event_spec(payload, name)
+}
+
+/// Whether the index row `payload` of a time-series collection is that of
+/// `spec`, the spec it was asked for with included.
+fn row_holds(payload: &Document, name: &str, spec: &Document) -> bool {
+    use secantus_core::viewdefs::TS_ORIGINAL_SPEC;
+    let mut listed = listed_spec(payload, name);
+    let original = payload
+        .get_document("options")
+        .ok()
+        .and_then(|options| options.get(TS_ORIGINAL_SPEC));
+    if let Some(original) = original {
+        listed.insert(TS_ORIGINAL_SPEC, original.clone());
+    }
+    listed == *spec
 }
 
 /// Whether two specs are the same, field order included: `Document`'s own
@@ -536,7 +551,7 @@ fn adopt_time_series(session: &Session, row: &CatalogRow) -> Result<bool> {
         seq += 1;
         listed.insert(ix_name.clone());
         let want = match ours.get(&ix_name) {
-            Some(payload) if listed_spec(payload, &ix_name) == on_collection => payload.clone(),
+            Some(payload) if row_holds(payload, &ix_name, &on_collection) => payload.clone(),
             _ => match index_payload(&bson::doc! {"spec": on_collection}, built_before + seq) {
                 Some((_, payload)) => payload,
                 None => continue,
