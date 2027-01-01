@@ -66,6 +66,12 @@ CASES = {
     ),
     "a string is not a number": ([{"_id": 0, "s": "1"}, {"_id": 1, "s": 1}], [{"_id": 1}], {}, 2),
     "a missing startWith searches null": ([{"_id": 0}], [{"_id": 1}], {}, 1),
+    "each missing startWith searches": (
+        [{"_id": 0}, {"_id": 1, "s": None}, {"_id": 2}, {"_id": 3, "s": None}],
+        [{"_id": None}, {"_id": 1}],
+        {},
+        3,
+    ),
 }
 
 

@@ -5377,7 +5377,7 @@ fn apply_storage_stage(
         }
         // A document the target's validator refuses is reported under the
         // SOURCE namespace's executor prefix, as mongod reports it.
-        "$out" | "$merge" => {
+        "$out" | "$merge" => written_now(storage, || {
             // `$merge` puts its own write errors under the prefix.
             if name == "$merge" {
                 return apply_merge(
@@ -5413,13 +5413,35 @@ fn apply_storage_stage(
                 }
                 e
             })
-        }
+        }),
         "$geoNear" => apply_geo_near(spec, docs, db, coll, vars, storage),
         "$unionWith" => apply_union_with(spec, docs, db, vars, storage, collation),
         _ => Err(bad_value(format!(
             "unsupported storage-backed stage {name}"
         ))),
     }
+}
+
+/// Run `f`, the writing of `$out` or `$merge`. The pipeline ahead of it may read
+/// at a timestamp (`readConcern: "majority"`); what it writes is written now.
+fn written_now<T>(
+    storage: &dyn crate::storage::Storage,
+    f: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let mut f = Some(f);
+    let mut out = None;
+    storage.outside_read_at(&mut || {
+        if let Some(f) = f.take() {
+            out = Some(f());
+        }
+    });
+    out.unwrap_or_else(|| {
+        Err(CommandError::new(
+            1,
+            "InternalError",
+            "the write did not run",
+        ))
+    })
 }
 
 /// The collection mongod names for what a collectionless stage reads: a
@@ -5976,10 +5998,16 @@ fn apply_graph_lookup(
     let mut foreign: Option<Vec<Document>> = None;
     let leading = foreign_field_has_leading_index(storage, db, from, connect_to)?;
     // The documents with one of `values` at `connectToField`: those the
-    // query's plan reads through an index, or a scan's.
+    // query's plan reads through an index, or a scan's. A search for no
+    // value is one that no document can match, and reads none.
     let mut search = |values: Vec<Bson>| -> Result<Vec<Document>, CommandError> {
         secantus_core::deadline::poll_now()?;
-        let wanted = equal_to_any(connect_to, values);
+        let for_nothing = values.is_empty();
+        let wanted = if for_nothing {
+            doc! { connect_to: { "$in": [] } }
+        } else {
+            equal_to_any(connect_to, values)
+        };
         let filter = match restrict.filter(|r| !r.is_empty()) {
             Some(r) => doc! { "$and": [wanted, r.clone()] },
             None => wanted,
@@ -6001,7 +6029,7 @@ fn apply_graph_lookup(
         }
         let read = crate::foreign_reads::read(storage, db, from, &[stage], vars, collation, false)
             .map_err(running_error)?;
-        if let Some(r) = restrict.filter(|_| !leading) {
+        if let Some(r) = restrict.filter(|_| !leading && !for_nothing) {
             if read.rows.as_ref().is_none_or(Vec::is_empty) {
                 crate::foreign_reads::ruled_out(storage, db, from, &filter, r);
             }
@@ -6027,9 +6055,13 @@ fn apply_graph_lookup(
     for doc in docs {
         let seed = secantus_core::expressions::evaluate_field(&doc, start_with, vars)
             .map_err(|f| running_error(crate::ts_store::match_error(f)))?;
-        // A start that comes to no value finds nothing, not what null does.
+        // A start that comes to no value finds nothing, not what null does:
+        // mongod makes the search all the same.
         let seed = match seed {
-            secantus_core::expressions::Field::Missing => Vec::new(),
+            secantus_core::expressions::Field::Missing => {
+                search(Vec::new())?;
+                Vec::new()
+            }
             secantus_core::expressions::Field::Value(Bson::Array(items)) => items,
             secantus_core::expressions::Field::Value(value) => vec![value],
         };

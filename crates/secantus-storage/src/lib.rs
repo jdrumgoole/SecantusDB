@@ -78,6 +78,7 @@ mod ixkeys;
 mod key_upgrade;
 pub mod latest_rows;
 mod lockfile;
+mod majority;
 mod partial_cover;
 pub mod statement_recheck;
 pub use lockfile::LockFileRecord;
@@ -91,6 +92,7 @@ mod tuple_headers;
 pub use catalog_changes::CatalogChange;
 pub use index_build::{IndexBuildAbort, IndexBuildInfo, IndexBuildSpec};
 use ixkeys::{EntryKey, KeyShape};
+use majority::Refreshed;
 use sizes::Delta;
 pub use sizes::{size_storer_value, CollectionSizes};
 
@@ -8257,7 +8259,8 @@ const SNAPSHOT_HISTORY_SECONDS: i64 = 300;
 /// stable timestamp to the newest oplog entry at or below the
 /// all-committed point -- what a checkpoint keeps of the data tables, and
 /// the replay floor after a crash -- and the oldest to `min(now - 300 s,
-/// stable)`, below which history is let go. Returns the stable timestamp,
+/// stable)`, below which history is let go -- and never past `majority`, the
+/// majority-commit point, which majority reads read at. Returns the stable timestamp,
 /// which is also the position of that entry: every entry at or below it is
 /// committed. Neither clock moves backwards.
 ///
@@ -8272,6 +8275,7 @@ fn advance_timestamps(
     oplog: &Mutex<OplogState>,
     oplog_uri: &str,
     member: bool,
+    majority: u64,
 ) -> Result<i64> {
     let bound = {
         let st = oplog.lock().unwrap_or_else(|e| e.into_inner());
@@ -8294,7 +8298,7 @@ fn advance_timestamps(
     if let Some(stable) = newest {
         set_timestamp_forward(conn, "stable", stable)?;
         let floor = ((now_secs() - SNAPSHOT_HISTORY_SECONDS).max(0) as u64) << 32;
-        set_timestamp_forward(conn, "oldest", floor.min(stable))?;
+        set_timestamp_forward(conn, "oldest", floor.min(stable).min(majority))?;
     }
     // The stable timestamp is the larger of the one it held and the one
     // given: a store opened from a checkpoint holds its recovery timestamp
@@ -8508,6 +8512,8 @@ struct TruncatePoint {
     /// write was 40% of the refresh's cost (measured 2026-11-22). Closed by
     /// `Storage::close` before the connection.
     session: Mutex<Option<Session>>,
+    /// What the journal holds of the entries the point covers.
+    majority: majority::MajorityPoint,
 }
 
 /// Move `local.replset.oplogTruncateAfterPoint` to the newest oplog entry at
@@ -8523,14 +8529,11 @@ fn refresh_truncate_point(
     oplog: &Mutex<OplogState>,
     oplog_uri: &str,
     point: &TruncatePoint,
-) -> Result<()> {
+) -> Result<Refreshed> {
     if point.standalone.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(Refreshed::Nothing);
     }
     let row = point.row.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((uri, rid)) = row.as_ref() else {
-        return Ok(());
-    };
     let bound = {
         let st = oplog.lock().unwrap_or_else(|e| e.into_inner());
         Storage::all_committed_ts_locked(&st)
@@ -8541,10 +8544,18 @@ fn refresh_truncate_point(
     }
     let session = kept.as_ref().expect("just made");
     let Some(at) = newest_entry_at_or_below(session, oplog_uri, bound)? else {
-        return Ok(());
+        return Ok(Refreshed::Nothing);
+    };
+    let covered = Refreshed::To {
+        through: bound,
+        entry: at,
+    };
+    // A store without the row has nothing a crash would truncate after.
+    let Some((uri, rid)) = row.as_ref() else {
+        return Ok(covered);
     };
     if point.written.load(Ordering::Acquire) == at {
-        return Ok(());
+        return Ok(covered);
     }
     let doc = bson::doc! {
         "_id": "oplogTruncateAfterPoint",
@@ -8556,9 +8567,9 @@ fn refresh_truncate_point(
     match cur.insert() {
         Ok(()) => {
             point.written.store(at, Ordering::Release);
-            Ok(())
+            Ok(covered)
         }
-        Err(e) if e.is_rollback() => Ok(()),
+        Err(e) if e.is_rollback() => Ok(Refreshed::Conflict),
         Err(e) => Err(e.into()),
     }
 }
@@ -9995,6 +10006,14 @@ impl Storage {
             storage.spawn_checkpoint_thread(false);
         }
         storage.find_truncate_point()?;
+        if !storage.initiated_now.load(Ordering::Acquire) {
+            // WiredTiger read these entries back from the journal, so a
+            // crash keeps them. A new store's first ones wait for its first
+            // sync.
+            let st = storage.oplog.lock().unwrap_or_else(|e| e.into_inner());
+            let newest = u64::try_from(st.next_seq - 1).unwrap_or(0);
+            storage.truncate_point.majority.advance(newest, newest);
+        }
         if storage.durable && !storage.in_memory {
             storage.spawn_journal_flusher();
         }
@@ -10672,7 +10691,7 @@ impl Storage {
         if self.in_memory || self.truncate_point.standalone.load(Ordering::Acquire) {
             return true;
         }
-        self.truncate_point.written.load(Ordering::Acquire) >= point
+        !self.tracks_majority() || self.majority_tail_seq() as u64 >= point
     }
 
     /// See [`Self::all_committed_ts_locked`].
@@ -10716,7 +10735,8 @@ impl Storage {
                 "a read at a past timestamp on a store that keeps no history".into(),
             ));
         }
-        let session = self.conn.open_session()?;
+        // Back to the pool afterwards, or closed if `f` panics.
+        let session = self.pooled_session()?;
         session.begin_transaction(Some(&format!("read_timestamp={:x}", ts_u64(at))))?;
         struct Installed(*const Session, *mut UserTransactionHandle);
         impl Drop for Installed {
@@ -10727,9 +10747,10 @@ impl Storage {
         }
         let out = {
             let _restore = Installed(
-                ACTIVE_TXN_SESSION.with(|c| c.replace(&session as *const Session)),
+                ACTIVE_TXN_SESSION.with(|c| c.replace(&*session as *const Session)),
                 ACTIVE_HANDLE.with(|c| c.replace(std::ptr::null_mut())),
             );
+            let _at = majority::ReadingAt::enter(Some(ts_u64(at)));
             f()
         };
         session.rollback_transaction(None)?;
@@ -11382,8 +11403,11 @@ impl Storage {
     /// `killCursors`, so a blocked tailable getMore returns promptly to observe
     /// its cursor's invalidation). Mirrors `storage._oplog_cv.notify_all()`.
     pub fn notify_oplog_waiters(&self) {
-        let _g = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
-        self.oplog_cv.notify_all();
+        {
+            let _g = self.oplog.lock().unwrap_or_else(|e| e.into_inner());
+            self.oplog_cv.notify_all();
+        }
+        self.truncate_point.majority.wake();
     }
 
     /// A strictly-monotonic `Timestamp` advancing the cluster clock (used for
@@ -11580,7 +11604,7 @@ impl Storage {
         backward: bool,
         mut visit: impl FnMut(i64, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let tail = self.oplog_visible_tail_seq();
+        let tail = self.oplog_read_tail();
         let max = max.map_or(tail, |m| m.min(tail));
         let min = min.unwrap_or(0);
         if min > max {
@@ -11756,7 +11780,13 @@ impl Storage {
             // A checkpoint keeps the data tables as of the stable timestamp;
             // a standalone's keeps every one and records where to replay from.
             let member = self.member.load(Ordering::Acquire);
-            let position = advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri, member)?;
+            let position = advance_timestamps(
+                &self.conn,
+                &self.oplog,
+                &self.oplog_uri,
+                member,
+                self.truncate_point.majority.through(),
+            )?;
             if !member {
                 return unstable_checkpoint(&self.conn, &self.drop_pending, position);
             }
@@ -11834,20 +11864,7 @@ impl Storage {
             // store a member's, whose point this wait moves.
             self.refresh_member();
         }
-        refresh_truncate_point(
-            &self.conn,
-            &self.oplog,
-            &self.oplog_uri,
-            &self.truncate_point,
-        )?;
-        let config = if self.durable { "sync=on" } else { "sync=off" };
-        // A pooled session (a fresh one inside a user transaction, whose
-        // own session the pool would hand back): concurrent waiters each
-        // flush with their own, which WiredTiger groups into one sync.
-        if self.in_user_txn() {
-            return Ok(self.conn.open_session()?.log_flush(Some(config))?);
-        }
-        Ok(self.op_session()?.log_flush(Some(config))?)
+        self.sync_journal_round()
     }
 
     /// Wait until the all-committed point reaches `through` (every entry
@@ -11959,15 +11976,11 @@ impl Storage {
                         // The truncate point first, then the sync that makes it
                         // durable with the entries it covers, as mongod's
                         // journal flusher does (RM-736).
-                        if let Err(e) = refresh_truncate_point(&conn, &oplog, &oplog_uri, &point) {
-                            eprintln!(
-                                "secantus-storage: moving oplogTruncateAfterPoint failed: {e:?}"
-                            );
-                        }
-                        if let Err(e) = conn
-                            .open_session()
-                            .and_then(|s| s.log_flush(Some("sync=on")))
-                        {
+                        let round =
+                            majority::journal_round(&conn, &oplog, &oplog_uri, &point, || {
+                                Ok(conn.open_session()?.log_flush(Some("sync=on"))?)
+                            });
+                        if let Err(e) = round {
                             // A failed sync is a durability signal -- loud; the
                             // next tick tries again.
                             eprintln!("secantus-storage: periodic journal flush failed: {e:?}");
@@ -12294,14 +12307,20 @@ impl Storage {
             // point; the checkpoint takes every write and the replay
             // position goes with it.
             let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let position = advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri, false)?;
+            let position = advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri, false, 0)?;
             unstable_checkpoint(&self.conn, &self.drop_pending, position)?;
             self.stable_seq.store(position, Ordering::Release);
             return Ok(());
         }
         self.refresh_oplog_truncate_after_point()?;
         let stable = if self.timestamped {
-            advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri, true)?
+            advance_timestamps(
+                &self.conn,
+                &self.oplog,
+                &self.oplog_uri,
+                true,
+                self.truncate_point.majority.through(),
+            )?
         } else {
             self.oplog_visible_tail_seq()
         };
@@ -12720,6 +12739,7 @@ impl Storage {
             &self.oplog_uri,
             &self.truncate_point,
         )
+        .map(|_| ())
     }
 
     /// Clear `local.replset.oplogTruncateAfterPoint` (`Timestamp(0, 0)`), as
@@ -13208,6 +13228,7 @@ impl Storage {
                                 &oplog,
                                 &oplog_uri,
                                 member.load(Ordering::Acquire),
+                                point.majority.through(),
                             ) {
                                 eprintln!(
                                     "secantus-storage: moving the stable timestamp failed: {e:?}"
@@ -13240,7 +13261,13 @@ impl Storage {
                         // keeps it (see `stable_checkpoint`).
                         let standalone = timestamped && !member.load(Ordering::Acquire);
                         let stable = if timestamped {
-                            match advance_timestamps(&conn, &oplog, &oplog_uri, !standalone) {
+                            match advance_timestamps(
+                                &conn,
+                                &oplog,
+                                &oplog_uri,
+                                !standalone,
+                                point.majority.through(),
+                            ) {
                                 Ok(seq) => seq,
                                 Err(e) => {
                                     eprintln!("secantus-storage: stable checkpoint failed: {e:?}");
@@ -13304,7 +13331,13 @@ impl Storage {
         self.refresh_member();
         if self.timestamped {
             let member = self.member.load(Ordering::Acquire);
-            let position = advance_timestamps(&self.conn, &self.oplog, &self.oplog_uri, member)?;
+            let position = advance_timestamps(
+                &self.conn,
+                &self.oplog,
+                &self.oplog_uri,
+                member,
+                self.truncate_point.majority.through(),
+            )?;
             if !member {
                 unstable_checkpoint(&self.conn, &self.drop_pending, position)?;
             }
@@ -18722,7 +18755,7 @@ impl Storage {
             return self.scan_oplog_rs_after(after);
         }
         // Lock-free read (see the `lock` field's invariants).
-        let session = self.conn.open_session()?;
+        let session = self.op_session()?;
         // A tailable cursor reads a capped collection, which is never
         // clustered: every RecordId is a counter.
         let rows = self
@@ -18739,7 +18772,12 @@ impl Storage {
     /// `ts` of an entry, as `i64`), as stored, each with its own position.
     /// Only what no write in flight can still precede (the visible tail).
     fn scan_oplog_rs_after(&self, after: Option<i64>) -> Result<Vec<(i64, Vec<u8>)>> {
-        self.read_oplog(after.map_or(1, |a| a + 1), usize::MAX)
+        let mut rows = self.read_oplog(after.map_or(1, |a| a + 1), usize::MAX)?;
+        if majority::reading_at().is_some() {
+            let tail = self.oplog_read_tail();
+            rows.retain(|(at, _)| *at <= tail);
+        }
+        Ok(rows)
     }
 
     /// The smallest **RecordId** currently in a collection, or `None` if empty. A
@@ -18754,7 +18792,7 @@ impl Storage {
             return Ok(Some(self.oplog_floor_seq()?).filter(|f| *f > 0));
         }
         // Lock-free read (see the `lock` field's invariants).
-        let session = self.conn.open_session()?;
+        let session = self.op_session()?;
         // `scan_docs` yields RecordId-ascending, so the first row is the minimum.
         Ok(self
             .scan_docs(&session, db, coll)?
@@ -18805,11 +18843,11 @@ impl Storage {
     pub fn collection_max_recordid(&self, db: &str, coll: &str) -> Result<Option<i64>> {
         if self.is_oplog_rs(db, coll) {
             // The newest entry a reader may see.
-            let at = self.oplog_entry_at_or_before(self.oplog_visible_tail_seq())?;
+            let at = self.oplog_entry_at_or_before(self.oplog_read_tail())?;
             return Ok(Some(at).filter(|a| *a > 0));
         }
         // Lock-free read (see the `lock` field's invariants).
-        let session = self.conn.open_session()?;
+        let session = self.op_session()?;
         // `scan_docs` yields RecordId-ascending, so the last row is the maximum.
         Ok(self
             .scan_docs(&session, db, coll)?
@@ -34813,8 +34851,8 @@ mod drop_pending_tests {
                 let cur = session.open_cursor(&mdb_catalog::table_uri(&ident), None);
                 cur.is_ok()
             };
-            let before =
-                advance_timestamps(&st.conn, &st.oplog, &st.oplog_uri, member).expect("a position");
+            let before = advance_timestamps(&st.conn, &st.oplog, &st.oplog_uri, member, u64::MAX)
+                .expect("a position");
             assert!(before > 0);
             st.drop_collection("app", "c").unwrap();
             // As a checkpoint thread that chose its moment before the drop.
