@@ -685,6 +685,11 @@ impl BackendEntry {
         }
     }
 
+    /// `disable_statement_timeout`: the statement is done.
+    fn disable_statement_timeout(&self) {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -38609,8 +38614,9 @@ fn error_key_columns(keys: &[String], def: &TableDef) -> Vec<String> {
 
 /// Opens a message cycle, if this is its first message: the first message
 /// after a `ReadyForQuery`. A cancel pending from before it targeted nothing
-/// and is dropped, the cycle count moves (the per-cycle catalog cache), and the
-/// backend's idle timer stops -- PostgreSQL's `disable_timeout` of
+/// and is dropped, the last statement's `statement_timeout` is over, the cycle
+/// count moves (the per-cycle catalog cache), and the backend's idle timer
+/// stops -- PostgreSQL's `disable_timeout` of
 /// IDLE_STATS_UPDATE_TIMEOUT as it reads the next command -- so counts it held
 /// for that timer wait until it is idle again (RP-1116). The session's
 /// `MessageStartHook` calls it at the message's first byte, and
@@ -38628,6 +38634,8 @@ fn open_message_cycle(
         return;
     }
     let dropped = backend.cancel.swap(false, Relaxed);
+    // What `statement_timeout` was left of the last cycle's statement.
+    backend.disable_statement_timeout();
     secantus_pgplan::cancel::trace(format_args!(
         "pid {pid} cycle start{}",
         if dropped {
@@ -38743,6 +38751,11 @@ impl PgHandler {
                 }
             });
             let ran = self.run(sql, &[], 0).await;
+            // Each statement of the batch has the whole of `statement_timeout`.
+            // The last one's rows, or a COPY's, are still to come.
+            if i + 1 < stmts.len() {
+                self.backend.disable_statement_timeout();
+            }
             self.sole_implicit
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             match ran {
@@ -44460,14 +44473,15 @@ impl PgHandler {
             return Err(Self::admin_shutdown());
         }
         self.recursive_select_refusal(query)?;
-        // `statement_timeout` starts now, for this statement.
-        let timeout = self.ms_setting("statement_timeout");
-        *self
-            .backend
-            .deadline
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = (timeout > 0)
-            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64));
+        // `statement_timeout` starts now, if no earlier message of this
+        // statement's began it, and not for a statement another one runs.
+        if self
+            .statement_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            self.enable_statement_timeout();
+        }
         // A COPY OUT cancelled mid-stream failed after its statement had
         // answered; the block is poisoned from here, as it is on PostgreSQL.
         if self
@@ -44716,6 +44730,12 @@ impl PgHandler {
 
     /// The cycle's `ReadyForQuery` is going out: the backend is idle again.
     fn end_message_cycle(&self) {
+        // A COPY FROM STDIN's transaction goes on past its Query, until its
+        // data ends (`copy_end_transaction`), and its message cycle with it:
+        // a cancel that comes while it waits for data is the COPY's.
+        if self.copy_in_open() {
+            return;
+        }
         self.cycle_open
             .store(false, std::sync::atomic::Ordering::Relaxed);
         secantus_pgplan::cancel::trace(format_args!(
@@ -44731,11 +44751,6 @@ impl PgHandler {
         let in_block = self
             .in_transaction
             .load(std::sync::atomic::Ordering::Relaxed);
-        // A COPY FROM STDIN's transaction goes on past its Query, until its
-        // data ends (`copy_end_transaction`).
-        if self.copy_in_open() {
-            return;
-        }
         let implicit = self
             .stat_implicit
             .lock()
@@ -44807,6 +44822,24 @@ impl PgHandler {
             ));
         }
         Ok(())
+    }
+
+    /// `enable_statement_timeout`: `statement_timeout` starts now, unless it
+    /// is counting already. `start_xact_command` calls it, for the first of
+    /// a statement's messages (a Parse, a Bind, an Execute) as for a Query.
+    pub(crate) fn enable_statement_timeout(&self) {
+        let timeout = self.ms_setting("statement_timeout");
+        let mut deadline = self
+            .backend
+            .deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if timeout <= 0 {
+            *deadline = None;
+        } else if deadline.is_none() {
+            *deadline =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64));
+        }
     }
 
     /// A millisecond setting (`statement_timeout`, `lock_timeout`) as a
@@ -72935,6 +72968,8 @@ impl ExtendedQueryHandler for PgHandler {
         if out.is_err() {
             self.note_failure();
         }
+        // Each statement of a pipeline has the whole of it.
+        self.backend.disable_statement_timeout();
         out
     }
 
@@ -74139,6 +74174,8 @@ impl PgHandler {
     fn copy_flush(&self, state: &mut CopyInState, last: bool) -> PgWireResult<()> {
         let rows = std::mem::take(&mut state.pending);
         state.pending_bytes = 0;
+        // `CopyFrom` can be cancelled at each row.
+        self.check_cancel()?;
         if rows.is_empty() && !last {
             return Ok(());
         }

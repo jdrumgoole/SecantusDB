@@ -17453,6 +17453,52 @@ def test_autocommit_write_waits_and_reevaluates(home: Path) -> None:
         assert _fetch(a, "SELECT n FROM lu") == [(202,)]
 
 
+def test_statement_timeout_counts_one_statement_at_a_time(home: Path) -> None:
+    """The timer starts with a statement's first message and ends with the
+    statement: an idle session's next Parse is not out of time, whichever
+    statement ran last and however it ended, and each statement of a pipeline
+    or of a batch has the whole of it, one run by a function none of its own."""
+    with _Server(home) as server, server.connect() as a:
+        a.execute("create table st (id int)")
+        a.execute("insert into st values (1)")
+        a.execute(
+            "create function slow(n int) returns int language plpgsql as $$ begin "
+            "for i in 1..n loop perform pg_sleep(0.05); end loop; return n; end $$"
+        )
+        a.execute("set statement_timeout = '400ms'")
+        extended = ("select id from st where id = %s", (1,))
+        for ended in ("select 1", "select slow(20)"):
+            state = "57014" if "slow" in ended else None
+            if state:
+                assert _sqlstate(a, ended) == state
+                with pytest.raises(psycopg.errors.QueryCanceled):
+                    a.execute("select slow(%s)", (20,))
+            else:
+                a.execute(ended)
+                a.execute(*extended)
+            time.sleep(0.6)
+            assert a.execute(*extended, prepare=True).fetchall() == [(1,)]
+            assert a.execute(*extended).fetchall() == [(1,)]
+        a.execute("select pg_sleep(0.25); select pg_sleep(0.25)")
+        with a.pipeline():
+            cursors = [a.execute("select pg_sleep(%s)", (0.25,)) for _ in range(3)]
+        assert all(c.fetchone() is not None for c in cursors)
+        a.execute("begin")
+        time.sleep(0.6)
+        assert a.execute(*extended).fetchall() == [(1,)]
+        a.execute("commit")
+        # A COPY waiting for its data is the statement it began with.
+        with (
+            pytest.raises(psycopg.errors.QueryCanceled),
+            a.cursor().copy("copy st from stdin") as copy,
+        ):
+            copy.write("2\n")
+            time.sleep(0.6)
+            for _ in range(200):
+                copy.write("3\n" * 1000)
+        assert a.execute("select count(*) from st").fetchone() == (1,)
+
+
 def test_statement_and_lock_timeouts(home: Path) -> None:
     """`statement_timeout` cancels a running statement (57014) and
     `lock_timeout` a lock wait (55P03); `LOCK TABLE` needs a block, and a
