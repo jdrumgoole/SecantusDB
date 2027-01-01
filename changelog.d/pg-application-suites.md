@@ -66,6 +66,10 @@ PostgreSQL and then against this server.
 - A literal or a parameter longer than 63 bytes compared with a `name` column
   is cut as `namein` cuts it, so a table with a long name is found again; a
   binary one is refused (42622).
+- A `char(n)` array sent as a parameter of no declared type, as psycopg sends
+  a list of strings, keeps its elements' trailing blanks when it is read as
+  `bpchar[]`; so do an untyped literal beside a `char(n)` in `ARRAY[...]` and
+  an array literal with bounds of its own.
 - `COMMENT` and `CREATE INDEX` from several sessions at once on one table no
   longer fail with a duplicate key in `__sql_relstats__`.
 - `pg_stat_activity` shows what a session waits for when it is idle
