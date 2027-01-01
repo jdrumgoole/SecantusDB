@@ -235,6 +235,9 @@ def test_the_indexes_of_the_buckets_pass_between_the_servers(tmp_path: Path, fir
         if not seen:
             _seed(client)
             db.command("createIndexes", "ts", indexes=INDEXES)
+            held = {"control.max.x": {"$_internalExprGt": 2}}
+            raw = {"key": BOUNDS, "name": "raw", "partialFilterExpression": held}
+            db.command("createIndexes", "ts", indexes=[raw], rawData=True)
         seen.append(
             [
                 repr([db.command("listIndexes", n)["cursor"]["firstBatch"] for n in names])

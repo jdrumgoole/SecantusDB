@@ -5149,7 +5149,10 @@ pub(crate) fn distinct(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: 
 fn scan_of_key(ix: IxScan, width: usize, key: &str) -> Node {
     // A collated index keeps the sort keys of text, not the text.
     if ix.index.collation.is_some()
-        && ix.bounds.get(width - 1).is_none_or(|b| b.iter().any(can_hold_collatable))
+        && ix
+            .bounds
+            .get(width - 1)
+            .is_none_or(|b| b.iter().any(can_hold_collatable))
     {
         return Node::DistinctScan(ix, width, true);
     }

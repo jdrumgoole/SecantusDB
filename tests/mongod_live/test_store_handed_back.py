@@ -154,10 +154,35 @@ def test_a_killed_store_opens_whatever_options_its_indexes_have(
         for i, options in enumerate(specs):
             index = {"key": {f"f{i}": 1}, "name": f"i{i}", **options}
             rust.app.command("createIndexes", "c", indexes=[index])
+        # And a time series', which are kept on its buckets too.
+        rust.app.command("create", "ts", timeseries={"timeField": "t", "metaField": "m"})
+        fr, low = {"locale": "fr"}, {"x": {"$lt": 9}}
+        of_ts: list[dict[str, Any]] = [
+            {"key": {"x": 1}, "name": "x"},
+            {"key": {"y": -1}, "name": "y", "partialFilterExpression": low},
+            {"key": {"m.a": 1}, "name": "fr", "collation": fr, "hidden": True},
+            {
+                "key": {"t": 1},
+                "name": "ttl",
+                "expireAfterSeconds": 10**9,
+                "partialFilterExpression": {"m": 1},
+            },
+        ]
+        rust.app.command("createIndexes", "ts", indexes=of_ts)
+        bounds = {"control.min.z": 1, "control.max.z": 1}
+        raw = {"key": bounds, "name": "z", "partialFilterExpression": {"meta": {"$gt": 1}}}
+        rust.app.command("createIndexes", "ts", indexes=[raw], rawData=True)
         rust.app.get_collection("c", write_concern=_J).insert_one({"_id": 1, "f0": 1})
         served = _served(rust)
         # Into the files: what follows a checkpoint a member replays.
         rust.admin.command("fsync")
+        # A time series' own tables, which hold nothing, go after a checkpoint.
+        files, since = None, time.monotonic()
+        while time.monotonic() - since < 2:
+            now = sorted(f.name for f in (tmp_path / "written").glob("*.wt"))
+            if now != files:
+                files, since = now, time.monotonic()
+            time.sleep(0.1)
         shutil.copytree(tmp_path / "written", tmp_path / "killed")
     again = shutil.copytree(tmp_path / "killed", tmp_path / "again")
     with rust_mongo_server(tmp_path / "killed", *mode) as rust:
