@@ -389,7 +389,11 @@ pub(crate) fn counted(
     limit: i64,
 ) -> Result<i64, StorageError> {
     let ask = Ask {
-        limit: if limit > 0 { skip + limit } else { 0 },
+        limit: if limit > 0 {
+            skip.saturating_add(limit)
+        } else {
+            0
+        },
         ..copy(ask)
     };
     let Some(ran) = ran(storage, &ask, false)? else {
