@@ -51,7 +51,7 @@ use secantus_auth::{
     derive_credentials_sha1_digested, peek_username, Mechanism, ScramState,
 };
 
-use crate::umc::{self, Field};
+use crate::umc;
 use crate::{CommandContext, CommandError, HandlerResult};
 
 /// The modern driver default.
@@ -750,23 +750,13 @@ fn strip_mechanisms(record: &mut Document) {
     record.remove("mechanisms");
 }
 
-const CREATE_USER_FIELDS: &[(&str, Field, bool)] = &[
-    ("createUser", Field::Str, true),
-    ("pwd", Field::Str, false),
-    ("customData", Field::Obj, false),
-    ("roles", Field::RoleNames, true),
-    ("digestPassword", Field::SafeBool, false),
-    ("authenticationRestrictions", Field::Restrictions, false),
-    ("mechanisms", Field::StrArr, false),
-];
-
 /// `createUser`, checked in mongod's order (8.2.11): the fields' types, the
 /// database (`local` holds no users; `$external` users have no password,
 /// every other user must), the mechanisms and the password, the name, the
 /// restrictions, then the roles, each of which must exist on its database.
 /// The record is stored in mongod's own field order (see [`crate::umc`]).
 pub fn create_user(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    umc::check_fields(doc, "createUser", CREATE_USER_FIELDS)?;
+    umc::parse("createUser", doc)?;
     let db_name = user_db(ctx)?;
     let username = doc.get_str("createUser").unwrap_or("").to_string();
     if db_name == "local" {
@@ -859,7 +849,7 @@ pub fn create_user(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 
 /// `dropUser` — remove a user record.
 pub fn drop_user(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    umc::check_fields(doc, "dropUser", &[("dropUser", Field::Str, true)])?;
+    umc::parse("dropUser", doc)?;
     let db_name = user_db(ctx)?;
     let username = doc.get_str("dropUser").unwrap_or("").to_string();
     let removed = ctx
@@ -901,16 +891,6 @@ pub(crate) fn forget_privileges(ctx: &CommandContext) {
     auth.privileges = None;
 }
 
-const UPDATE_USER_FIELDS: &[(&str, Field, bool)] = &[
-    ("updateUser", Field::Str, true),
-    ("pwd", Field::Str, false),
-    ("customData", Field::Obj, false),
-    ("roles", Field::RoleNames, false),
-    ("digestPassword", Field::SafeBool, false),
-    ("authenticationRestrictions", Field::Restrictions, false),
-    ("mechanisms", Field::StrArr, false),
-];
-
 /// `updateUser`, in mongod's order (8.2.11): at least one field to update;
 /// a new password rebuilds the credentials for the mechanisms named (both
 /// SCRAMs when none are); `mechanisms` alone keeps only those credentials,
@@ -918,7 +898,7 @@ const UPDATE_USER_FIELDS: &[(&str, Field, bool)] = &[
 /// must. A field the record lacks is added after the rest, which is where
 /// `usersInfo` then lists it. Other connections keep their sessions.
 pub fn update_user(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    umc::check_fields(doc, "updateUser", UPDATE_USER_FIELDS)?;
+    umc::parse("updateUser", doc)?;
     let db_name = user_db(ctx)?;
     let username = doc.get_str("updateUser").unwrap_or("").to_string();
     let updates = [
@@ -1102,14 +1082,7 @@ fn change_user_roles(
     command: &str,
     grant: bool,
 ) -> HandlerResult {
-    umc::check_fields(
-        doc,
-        command,
-        &[
-            (command, Field::Str, true),
-            ("roles", Field::RoleNames, true),
-        ],
-    )?;
+    umc::parse(command, doc)?;
     let db_name = user_db(ctx)?;
     let username = doc.get_str(command).unwrap_or("").to_string();
     let items = doc.get_array("roles").cloned().unwrap_or_default();
@@ -1159,11 +1132,7 @@ pub fn revoke_roles_from_user(doc: &Document, ctx: &mut CommandContext) -> Handl
 /// `dropAllUsersFromDatabase` — drop every user of the calling db; answers
 /// `{n, ok}` in that order, as mongod does.
 pub fn drop_all_users_from_database(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    umc::check_fields(
-        doc,
-        "dropAllUsersFromDatabase",
-        &[("dropAllUsersFromDatabase", Field::Any, false)],
-    )?;
+    umc::parse("dropAllUsersFromDatabase", doc)?;
     let db_name = user_db(ctx)?;
     let storage = ctx.storage()?;
     let mut removed = 0_i32;
@@ -1247,15 +1216,6 @@ fn named_users(
     Ok(out)
 }
 
-const USERS_INFO_FIELDS: &[(&str, Field, bool)] = &[
-    ("usersInfo", Field::Any, false),
-    ("showCredentials", Field::SafeBool, false),
-    ("showCustomData", Field::SafeBool, false),
-    ("showPrivileges", Field::SafeBool, false),
-    ("showAuthenticationRestrictions", Field::SafeBool, false),
-    ("filter", Field::Obj, false),
-];
-
 /// `usersInfo` (8.2.11). Without privilege details it is a query: the
 /// users asked for, filtered by `filter`, sorted by user then database,
 /// each in its stored field order with `mechanisms` last. With
@@ -1263,7 +1223,7 @@ const USERS_INFO_FIELDS: &[(&str, Field, bool)] = &[
 /// of each named user in the order named, which no `1`, `forAllDBs` or
 /// `filter` may ask for.
 pub fn users_info(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    umc::check_fields(doc, "usersInfo", USERS_INFO_FIELDS)?;
+    umc::parse("usersInfo", doc)?;
     let exact =
         crate::serverinfo::principal_argument(doc.get("usersInfo"), "UserName", "user", true)?;
     let flag = |name: &str| {

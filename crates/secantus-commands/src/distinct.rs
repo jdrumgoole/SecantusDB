@@ -27,6 +27,29 @@ pub(crate) const DISTINCT_FIELDS: &[&str] = &[
     "querySettings",
 ];
 
+/// The `key` of a `distinct`, which mongod requires.
+pub(crate) fn key_of(doc: &Document) -> Result<String, CommandError> {
+    match doc.get("key") {
+        Some(Bson::String(s)) => Ok(s.clone()),
+        // An explicit null is MISSING to mongod, not wrong-typed: a required
+        // field that is absent answers 40414, not a TypeMismatch. Probed.
+        None | Some(Bson::Null) => Err(CommandError::new(
+            40414,
+            "IDLFailedToParse",
+            "BSON field 'distinctCommandRequest.key' is missing but a required field",
+        )),
+        Some(v) => Err(CommandError::new(
+            14,
+            "TypeMismatch",
+            format!(
+                "BSON field 'distinctCommandRequest.key' is the wrong type '{}', expected type \
+                 'string'",
+                secantus_core::query::bson_type_name(v)
+            ),
+        )),
+    }
+}
+
 /// `distinct` — return the distinct values of `key` over docs matching `query`.
 pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let coll = coll_arg(doc, "distinct")?;
@@ -41,9 +64,6 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // mongod 8.2 reports every field under the IDL struct name
     // (`distinctCommandRequest`), `key` included -- an older probe had `key` as
     // `distinct.key`; re-measured 8.2.11, 2026-10-01.
-    if let Some(problem) = crate::crud::read_option_problem(doc, "distinctCommandRequest") {
-        return Err(problem);
-    }
     // mongod will not read a collection of a name it could not create
     // (measured 8.2.11, 2026-10-12); these answered an empty list.
     if coll.starts_with('.') {
@@ -80,30 +100,7 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
     }
 
-    let key = match doc.get("key") {
-        Some(Bson::String(s)) => s.clone(),
-        // An explicit null is MISSING to mongod, not wrong-typed: a required
-        // field that is absent answers 40414, not a TypeMismatch. Probed.
-        None | Some(Bson::Null) => {
-            return Ok(CommandError::new(
-                40414,
-                "IDLFailedToParse",
-                "BSON field 'distinctCommandRequest.key' is missing but a required field",
-            )
-            .into_reply())
-        }
-        Some(v) => {
-            return Ok(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "BSON field 'distinctCommandRequest.key' is the wrong type '{}', expected type 'string'",
-                    secantus_core::query::bson_type_name(v)
-                ),
-            )
-            .into_reply())
-        }
-    };
+    let key = key_of(doc)?;
     if key.contains('\0') {
         return Err(CommandError::new(
             31032,
@@ -122,6 +119,7 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         ));
     }
     let collation = crate::util::effective_collation(ctx.storage()?, &ctx.db_name, &coll, doc)?;
+    crate::collection_uuid::sample_id_problem(doc)?;
     let _active = secantus_core::collation::activate(collation.as_ref());
     // `distinct` takes a hint like every other read, and mongod REFUSES the
     // command when it names no index rather than scanning (probed 8.2.11,

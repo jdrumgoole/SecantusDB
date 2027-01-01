@@ -194,6 +194,14 @@ pub fn repl_set_resize_oplog(doc: &Document, ctx: &mut CommandContext) -> Handle
             return Err(out_of_range("minRetentionHours", ">=", 0.0, h));
         }
     }
+    // Its argument means nothing, but is a number all the same.
+    if resize_number(doc, "replSetResizeOplog")?.is_none() {
+        return Err(CommandError::new(
+            40414,
+            "IDLFailedToParse",
+            "BSON field 'replSetResizeOplog.replSetResizeOplog' is missing but a required field",
+        ));
+    }
     if let Some(mb) = size {
         // mongod's: megabytes times 1048576, the fraction kept
         // (`size: 1000.5` gives `maxSize` 1049100288, measured 8.2.11).

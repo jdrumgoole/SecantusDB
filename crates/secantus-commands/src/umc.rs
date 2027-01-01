@@ -137,20 +137,133 @@ fn check_restrictions_shape(path: &str, entries: &[Bson]) -> Result<(), CommandE
     Ok(())
 }
 
+/// The fields of each user and role command: its name, its type, and whether
+/// it is required, in the order a missing one is reported.
+fn fields_of(command: &str) -> &'static [(&'static str, Field, bool)] {
+    match command {
+        "createUser" => &[
+            ("createUser", Field::Str, true),
+            ("pwd", Field::Str, false),
+            ("customData", Field::Obj, false),
+            ("roles", Field::RoleNames, true),
+            ("digestPassword", Field::SafeBool, false),
+            ("authenticationRestrictions", Field::Restrictions, false),
+            ("mechanisms", Field::StrArr, false),
+        ],
+        "updateUser" => &[
+            ("updateUser", Field::Str, true),
+            ("pwd", Field::Str, false),
+            ("customData", Field::Obj, false),
+            ("roles", Field::RoleNames, false),
+            ("digestPassword", Field::SafeBool, false),
+            ("authenticationRestrictions", Field::Restrictions, false),
+            ("mechanisms", Field::StrArr, false),
+        ],
+        "dropUser" => &[("dropUser", Field::Str, true)],
+        "dropRole" => &[("dropRole", Field::Str, true)],
+        "dropAllUsersFromDatabase" => &[("dropAllUsersFromDatabase", Field::Any, false)],
+        "dropAllRolesFromDatabase" => &[("dropAllRolesFromDatabase", Field::Any, false)],
+        "grantRolesToUser" => &[
+            ("grantRolesToUser", Field::Str, true),
+            ("roles", Field::RoleNames, true),
+        ],
+        "revokeRolesFromUser" => &[
+            ("revokeRolesFromUser", Field::Str, true),
+            ("roles", Field::RoleNames, true),
+        ],
+        "grantRolesToRole" => &[
+            ("grantRolesToRole", Field::Str, true),
+            ("roles", Field::RoleNames, true),
+        ],
+        "revokeRolesFromRole" => &[
+            ("revokeRolesFromRole", Field::Str, true),
+            ("roles", Field::RoleNames, true),
+        ],
+        "grantPrivilegesToRole" => &[
+            ("grantPrivilegesToRole", Field::Str, true),
+            ("privileges", Field::Privileges, true),
+        ],
+        "revokePrivilegesFromRole" => &[
+            ("revokePrivilegesFromRole", Field::Str, true),
+            ("privileges", Field::Privileges, true),
+        ],
+        "usersInfo" => &[
+            ("usersInfo", Field::Any, false),
+            ("showCredentials", Field::SafeBool, false),
+            ("showCustomData", Field::SafeBool, false),
+            ("showPrivileges", Field::SafeBool, false),
+            ("showAuthenticationRestrictions", Field::SafeBool, false),
+            ("filter", Field::Obj, false),
+        ],
+        "createRole" => &[
+            ("privileges", Field::Privileges, true),
+            ("roles", Field::RoleNames, true),
+            ("createRole", Field::Str, true),
+            ("authenticationRestrictions", Field::Restrictions, false),
+        ],
+        "updateRole" => &[
+            ("updateRole", Field::Str, true),
+            ("privileges", Field::Privileges, false),
+            ("roles", Field::RoleNames, false),
+            ("authenticationRestrictions", Field::Restrictions, false),
+        ],
+        "rolesInfo" => &[
+            ("rolesInfo", Field::Any, false),
+            ("showPrivileges", Field::Any, false),
+            ("showBuiltinRoles", Field::SafeBool, false),
+            ("showAuthenticationRestrictions", Field::SafeBool, false),
+        ],
+        other => unreachable!("{other} is no user or role command"),
+    }
+}
+
+/// Parse a user or role command: its fields, and the users or roles a
+/// `usersInfo` or `rolesInfo` names.
+pub(crate) fn parse(command: &str, doc: &Document) -> Result<(), CommandError> {
+    check_fields(doc, command, fields_of(command))?;
+    match command {
+        "usersInfo" => {
+            crate::serverinfo::principal_argument(doc.get(command), "UserName", "user", true)
+                .map(drop)
+        }
+        "rolesInfo" => {
+            crate::serverinfo::principal_argument(doc.get(command), "RoleName", "role", false)
+                .map(drop)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Check a command's fields as mongod's parser does: in the order they were
 /// sent, the first wrong type or unknown field is the error; a null field
 /// is absent; a required field absent after the walk is 40414, in the order
 /// of `fields`. The command's own key is a field like the others
-/// (`createUser.createUser`). The generic fields every command takes pass.
-pub(crate) fn check_fields(
+/// (`createUser.createUser`), looked at last by the commands that take no
+/// other. The generic fields every command takes pass.
+fn check_fields(
     doc: &Document,
     command: &str,
     fields: &[(&str, Field, bool)],
 ) -> Result<(), CommandError> {
-    for (key, value) in doc {
+    let own_last = matches!(
+        command,
+        "updateUser" | "dropUser" | "updateRole" | "dropRole"
+    );
+    let (own, rest) = (doc.iter().take(1), doc.iter().skip(1));
+    let (first, last) = if own_last {
+        (None, Some(own))
+    } else {
+        (Some(own), None)
+    };
+    let sent = first
+        .into_iter()
+        .flatten()
+        .chain(rest)
+        .chain(last.into_iter().flatten());
+    for (key, value) in sent {
         let path = format!("{command}.{key}");
         let Some((_, kind, _)) = fields.iter().find(|(name, _, _)| name == key) else {
-            if crate::generic::GENERIC.contains(&key.as_str()) {
+            if crate::generic::is_settled(key) {
                 continue;
             }
             return Err(unknown(&path));

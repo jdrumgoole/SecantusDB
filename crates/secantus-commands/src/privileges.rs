@@ -337,7 +337,7 @@ pub(crate) fn check_privileges_shape(
                 _ => {}
             }
         }
-        for required in ["resource", "actions"] {
+        for required in ["actions", "resource"] {
             if !p.get(required).is_some_and(|v| !matches!(v, Bson::Null)) {
                 return Err(CommandError::new(
                     40414,

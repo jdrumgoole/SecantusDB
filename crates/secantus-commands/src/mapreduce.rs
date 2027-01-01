@@ -59,18 +59,222 @@ fn reduces_by_counting(reduce_fn: &str) -> bool {
     reduce_fn.contains("values.length")
 }
 
+/// Whether `v` is JavaScript as `mapReduce` takes it: a string, or code that
+/// carries no scope of its own.
+fn is_code(v: &Bson) -> bool {
+    matches!(v, Bson::String(_) | Bson::JavaScriptCode(_))
+}
+
+fn bad(message: impl Into<String>) -> CommandError {
+    CommandError::new(2, "BadValue", message)
+}
+
+/// One of `mapReduce`'s own fields, as mongod parses it.
+pub(crate) fn field(key: &str, value: &Bson) -> Result<(), CommandError> {
+    let typed = |fits: bool, expected: &str| {
+        if fits || matches!(value, Bson::Null) {
+            return Ok(());
+        }
+        Err(CommandError::new(
+            14,
+            "TypeMismatch",
+            format!(
+                "BSON field 'mapReduce.{key}' is the wrong type '{}', expected {expected}",
+                secantus_core::query::bson_type_name(value)
+            ),
+        ))
+    };
+    match key {
+        "finalize" if matches!(value, Bson::Null) => Ok(()),
+        "map" | "reduce" | "finalize" if !is_code(value) => {
+            Err(bad(format!("'{key}' must be of string or code type")))
+        }
+        "out" => out(value),
+        "scope" if !matches!(value, Bson::Null | Bson::Document(_)) => {
+            Err(bad("'scope' must be an object"))
+        }
+        "query" | "sort" | "collation" => {
+            typed(matches!(value, Bson::Document(_)), "type 'object'")
+        }
+        "limit" => typed(
+            matches!(
+                value,
+                Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_)
+            ),
+            "types '[decimal, int, long, double]'",
+        ),
+        "jsMode" | "verbose" | "bypassDocumentValidation" => {
+            typed(matches!(value, Bson::Boolean(_)), "type 'bool'")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `out`: a collection's name, or how the results go into one.
+fn out(value: &Bson) -> Result<(), CommandError> {
+    const KINDS: [&str; 3] = ["replace", "merge", "reduce"];
+    let out = match value {
+        Bson::String(_) => return Ok(()),
+        Bson::Document(out) => out,
+        _ => return Err(bad("'out' must be either a string or an object")),
+    };
+    if let Some(inline) = out.get("inline") {
+        if out.len() > 1 {
+            return Err(CommandError::new(
+                72,
+                "InvalidOptions",
+                "'inline' must be specified alone",
+            ));
+        }
+        // Compared by value: `as_i64` reads `1.5` as 1.
+        let numeric = !matches!(inline, Bson::Boolean(_)) && crate::util::as_i64(inline).is_some();
+        if !numeric || secantus_core::order::cmp(inline, &Bson::Int32(1)).is_ne() {
+            return Err(bad("'inline' takes only numeric '1'"));
+        }
+        return Ok(());
+    }
+    let Some(kind) = out.keys().find(|k| KINDS.contains(&k.as_str())) else {
+        return Err(bad("'out' requires 'replace', 'merge' or 'reduce'"));
+    };
+    if !matches!(out.get(kind), Some(Bson::String(_))) {
+        return Err(bad(format!(
+            "'{kind}' supports only string consisting of output collection name"
+        )));
+    }
+    if !matches!(out.get("db"), None | Some(Bson::String(_))) {
+        return Err(bad("db field value must be string"));
+    }
+    for flag in ["sharded", "nonAtomic"] {
+        if !matches!(out.get(flag), None | Some(Bson::Boolean(true))) {
+            return Err(bad(format!("{flag} field value must be true")));
+        }
+    }
+    let taken = |k: &String| k == kind || matches!(k.as_str(), "db" | "sharded" | "nonAtomic");
+    if !out.keys().all(taken) {
+        return Err(bad(
+            "'out' supports only output type with collection name, optional 'sharded' and \
+             optional 'db'",
+        ));
+    }
+    Ok(())
+}
+
+/// What mongod checks of a parsed `mapReduce` before it runs any of it.
+fn refusal(doc: &Document, coll: &str, ctx: &CommandContext) -> Result<(), CommandError> {
+    let storage = ctx.storage()?;
+    if crate::views::is_view(storage, &ctx.db_name, coll)
+        || crate::ts_store::layout_of(storage, &ctx.db_name, coll).is_some()
+    {
+        return Err(CommandError::new(
+            166,
+            "CommandNotSupportedOnView",
+            "mapReduce on a view is not supported",
+        ));
+    }
+    let named = match doc.get("out") {
+        Some(Bson::String(target)) => Some((ctx.db_name.as_str(), target.as_str())),
+        Some(Bson::Document(out)) => ["replace", "merge", "reduce"]
+            .iter()
+            .find_map(|kind| out.get_str(kind).ok())
+            .map(|target| (out.get_str("db").unwrap_or(&ctx.db_name), target)),
+        _ => None,
+    };
+    if let Some((db, target)) = named {
+        if target.is_empty() || db.is_empty() || db.contains('.') {
+            return Err(CommandError::new(
+                73,
+                "InvalidNamespace",
+                format!("Invalid output namespace {db} for MapReduce"),
+            ));
+        }
+        let internal = matches!(db, "admin" | "config" | "local");
+        if internal && db == ctx.db_name {
+            return Err(CommandError::new(
+                31321,
+                "Location31321",
+                format!("Can't output mapReduce results to internal DB {db}"),
+            ));
+        }
+        if internal {
+            return Err(CommandError::new(
+                115,
+                "CommandNotSupported",
+                "cannot target internal database as output",
+            ));
+        }
+    }
+    crate::util::requested_collation(doc)?;
+    if doc.get_document("sort").is_ok_and(Document::is_empty) {
+        return Err(CommandError::new(
+            15976,
+            "Location15976",
+            "The mapReduce sort option must have at least one sort key",
+        ));
+    }
+    let limit = doc.get("limit").and_then(crate::util::as_i64);
+    if limit.is_some_and(|n| n <= 0) {
+        return Err(CommandError::new(
+            15958,
+            "Location15958",
+            "The limit specified to mapReduce must be positive",
+        ));
+    }
+    let problem = doc
+        .get_document("query")
+        .ok()
+        .and_then(secantus_core::query::parse_refusal)
+        .or_else(|| {
+            doc.get_document("sort")
+                .ok()
+                .and_then(crate::argtypes::sort_spec_problem)
+        });
+    // There are no sharded collections here, and it makes none.
+    let out = doc.get_document("out").ok();
+    let problem = problem.or_else(|| {
+        let out = out.filter(|out| out.contains_key("sharded"))?;
+        let why = if out.contains_key("replace") {
+            "Combination of 'out.sharded' and 'replace' output mode is not supported. Cannot \
+             replace an existing sharded collection or create a new sharded collection. Please \
+             create the sharded collection first and use a different output mode or consider \
+             using an unsharded collection."
+        } else {
+            "Cannot use mapReduce to create a new sharded collection. Please create and shard \
+             the target collection before proceeding."
+        };
+        Some((72, why.to_string()))
+    });
+    match problem {
+        Some((code, why)) => Err(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            format!("MapReduce internal error :: caused by :: {why}"),
+        )),
+        None => Ok(()),
+    }
+}
+
 pub fn map_reduce(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let coll = match doc.get("mapReduce").or_else(|| doc.get("mapreduce")) {
+        Some(Bson::String(s)) if s.is_empty() => {
+            return Err(CommandError::new(
+                73,
+                "InvalidNamespace",
+                format!("Invalid namespace specified: {}", ctx.db_name),
+            ))
+        }
         Some(Bson::String(s)) => s.clone(),
-        _ => {
-            return Ok(CommandError::new(
-                9,
-                "FailedToParse",
-                "mapReduce requires a collection name",
-            )
-            .into_reply())
+        other => {
+            return Err(CommandError::new(
+                73,
+                "InvalidNamespace",
+                format!(
+                    "Collection name has invalid type {}",
+                    other.map_or("missing", secantus_core::query::bson_type_name)
+                ),
+            ))
         }
     };
+    refusal(doc, &coll, ctx)?;
 
     // Only inline output of the one recognised shape runs. Writing a result
     // into a collection would need the real map/reduce semantics, and the
@@ -81,9 +285,13 @@ pub fn map_reduce(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let inline = matches!(doc.get("out"), Some(Bson::Document(d)) if d.contains_key("inline"));
     let map_fn = js_body(doc.get("map"));
     let reduce_fn = js_body(doc.get("reduce"));
+    // A `finalize` is JavaScript too, and a collation would decide which
+    // values are one key.
+    let more = !matches!(doc.get("finalize"), None | Some(Bson::Null))
+        || doc.get_document("collation").is_ok_and(|c| !c.is_empty());
 
     let Some(field) =
-        emitted_count_field(&map_fn).filter(|_| inline && reduces_by_counting(&reduce_fn))
+        emitted_count_field(&map_fn).filter(|_| inline && !more && reduces_by_counting(&reduce_fn))
     else {
         return Ok(CommandError::new(
             31264,
@@ -98,14 +306,22 @@ pub fn map_reduce(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     };
 
     let storage = ctx.storage()?;
+    let query = doc.get_document("query").cloned().unwrap_or_default();
     let batch = storage
-        .find(&ctx.db_name, &coll, &Document::new(), None, None)
+        .find(&ctx.db_name, &coll, &query, None, None)
         .map_err(command_error)?;
     let docs = decode_docs(batch)?;
 
-    let stages = vec![Bson::Document(doc! {
+    let mut stages = Vec::new();
+    if let Ok(sort) = doc.get_document("sort") {
+        stages.push(Bson::Document(doc! {"$sort": sort.clone()}));
+    }
+    if let Some(limit) = doc.get("limit").and_then(crate::util::as_i64) {
+        stages.push(Bson::Document(doc! {"$limit": limit}));
+    }
+    stages.push(Bson::Document(doc! {
         "$group": { "_id": format!("${field}"), "value": { "$sum": 1 } }
-    })];
+    }));
     let grouped = secantus_core::aggregate::apply_pipeline(
         docs,
         &stages,
@@ -129,6 +345,10 @@ pub fn map_reduce(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .map(|mut d| {
             if let Some(v) = d.get("value").and_then(count_as_double) {
                 d.insert("value", Bson::Double(v));
+            }
+            // So with an int32 key: an int64 alone keeps its type there.
+            if let Some(Bson::Int32(key)) = d.get("_id") {
+                d.insert("_id", Bson::Double(f64::from(*key)));
             }
             Bson::Document(d)
         })
