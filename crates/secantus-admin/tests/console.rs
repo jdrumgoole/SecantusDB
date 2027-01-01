@@ -6427,7 +6427,7 @@ fn a_change_stream_feed_says_what_it_watches_then_each_change_and_kills_its_curs
     for one in &more {
         assert_eq!(
             one,
-            &doc! {"getMore": cursor, "collection": "orders", "maxTimeMS": 100}
+            &doc! {"getMore": cursor, "collection": "orders", "batchSize": 101, "maxTimeMS": 100}
         );
     }
     assert!(fake.ran("killCursors").is_empty());
