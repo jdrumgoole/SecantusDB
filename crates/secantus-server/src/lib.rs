@@ -1717,12 +1717,12 @@ fn serve<S: Read + Write>(
         // declared large messages and sent none of them stop every other.
         // The buffer is zeroed lazily by the system, so it costs what has
         // arrived, as mongod's does.
-        shared.top_stats.count_request(16 + body_len);
         let mut body = vec![0u8; body_len];
         match read_full(stream, &mut body, shared, &mut deadline)? {
             ReadOutcome::Filled => {}
             ReadOutcome::Closed => return Ok(()),
         }
+        shared.top_stats.count_received(HEADER_SIZE + body_len);
 
         // OP_COMPRESSED: unwrap it, and answer under the same compressor. The
         // declared size is bounded before anything is allocated for it, and
@@ -1754,6 +1754,7 @@ fn serve<S: Read + Write>(
         } else {
             (header, body)
         };
+        shared.top_stats.count_request(HEADER_SIZE + body.len());
 
         // A frame mongod would not read -- an unknown required flag bit, a
         // checksum that does not match -- ends the connection unanswered.
@@ -2380,7 +2381,7 @@ fn send_frame<S: Write>(
     };
     match req.compressor {
         None => {
-            shared.top_stats.count_reply(frame.len());
+            shared.top_stats.count_reply(frame.len(), frame.len());
             stream.write_all(frame)
         }
         Some(compressor) => {
@@ -2395,7 +2396,7 @@ fn send_frame<S: Write>(
                     .len()
                     .saturating_sub(HEADER_SIZE + OP_COMPRESSED_PREFIX_LEN),
             );
-            shared.top_stats.count_reply(wrapped.len());
+            shared.top_stats.count_reply(frame.len(), wrapped.len());
             stream.write_all(&wrapped)
         }
     }
