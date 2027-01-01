@@ -746,6 +746,16 @@ fn a_key_grouped_by_position_or_by_name_fixes_its_tables_columns() {
                  from g join gc on gc.g = g.id group by x having a < 9 order by g.id",
                 vec!["1|x|min", "2|y|min"],
             ),
+            (
+                "select g.id, a, sum(case when gc.id in (select x.id from gc x where x.v > 2)
+                 then v else 0 end) from g join gc on gc.g = g.id group by 1 order by 1",
+                vec!["1|1|5", "2|3|3"],
+            ),
+            (
+                "select id, a, (select count(*) from gc where gc.g = g.id) from g group by g.id
+                 having count(*) = (select 1) order by 1",
+                vec!["1|1|2", "2|3|1"],
+            ),
         ] {
             assert_eq!(rows(&client, sql).await, expected, "{sql}");
         }
@@ -788,6 +798,11 @@ fn a_timestamp_beside_a_timestamptz_is_of_the_sessions_zone() {
             (
                 "select count(*) from a where t >= '2005-07-27'::date and t <= l",
                 vec!["1"],
+            ),
+            (
+                "select greatest(t, l) = t, coalesce(l, t) = t, case when true then l else t end = t
+                 from a",
+                vec!["t|t|t"],
             ),
             (
                 "select count(*) from a x join a y on x.t = y.l",
@@ -873,6 +888,26 @@ fn a_migrations_introspection_and_identity_changes() {
             )
             .await,
             ["3|3|1", "2|0|2"]
+        );
+        // A foreign key added with its column, checked at once for the
+        // statements that follow (Django's `AddField`).
+        client
+            .batch_execute(
+                "begin;
+                 alter table pk1 add column up_id int null constraint pk1_up references pk1(id)
+                 deferrable initially deferred;
+                 set constraints pk1_up immediate;
+                 commit",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(
+                &client,
+                "select condeferrable, condeferred from pg_constraint where conname = 'pk1_up'",
+            )
+            .await,
+            ["t|t"]
         );
         let error = async |sql: &str| {
             let e = client.simple_query(sql).await.unwrap_err();

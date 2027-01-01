@@ -12613,6 +12613,27 @@ fn split_added_column_constraints(
             return true;
         };
         let mut k = (**k).clone();
+        // `DEFERRABLE INITIALLY DEFERRED` after the constraint are entries of
+        // their own in the list, and say how the one before them is checked
+        // (`transformConstraintAttrs`).
+        let attribute = match CT::try_from(k.contype) {
+            Ok(CT::ConstrAttrDeferrable) => Some((true, None)),
+            Ok(CT::ConstrAttrNotDeferrable) => Some((false, None)),
+            Ok(CT::ConstrAttrDeferred) => Some((true, Some(true))),
+            Ok(CT::ConstrAttrImmediate) => Some((false, Some(false))),
+            _ => None,
+        };
+        if let Some((deferrable, deferred)) = attribute {
+            let Some(pg_query::protobuf::AlterTableCmd { def: Some(d), .. }) = extra.last_mut()
+            else {
+                return true;
+            };
+            if let Some(N::Constraint(on)) = d.node.as_mut() {
+                on.deferrable |= deferrable;
+                on.initdeferred = deferred.unwrap_or(on.initdeferred);
+            }
+            return false;
+        }
         match CT::try_from(k.contype) {
             Ok(CT::ConstrUnique) | Ok(CT::ConstrPrimary) => k.keys = vec![string(&column)],
             Ok(CT::ConstrForeign) => k.fk_attrs = vec![string(&column)],

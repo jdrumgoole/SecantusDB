@@ -1265,18 +1265,7 @@ fn operand_type_declared(n: &pg_query::protobuf::Node, scope: &Scope) -> Option<
         }
         // CASE / COALESCE / GREATEST / LEAST: their branches' common type,
         // untyped literals taking it.
-        N::CaseExpr(c) => {
-            let mut parts: Vec<&pg_query::protobuf::Node> = c
-                .args
-                .iter()
-                .filter_map(|w| match w.node.as_ref() {
-                    Some(N::CaseWhen(cw)) => cw.result.as_deref(),
-                    _ => None,
-                })
-                .collect();
-            parts.extend(c.defresult.as_deref());
-            common_type(&parts, scope)
-        }
+        N::CaseExpr(c) => common_type(&case_results(c), scope),
         N::CoalesceExpr(c) => common_type(&c.args.iter().collect::<Vec<_>>(), scope),
         N::MinMaxExpr(m) => common_type(&m.args.iter().collect::<Vec<_>>(), scope),
         N::AExpr(e)
@@ -1764,6 +1753,37 @@ fn trigram_operator(op: &str, ty: &str) -> bool {
     matches!(op, "%" | "<->")
         && category(ty) == Some("string")
         && crate::extension_visible("pg_trgm")
+}
+
+/// The results a CASE chooses among, its ELSE last.
+fn case_results(c: &pg_query::protobuf::CaseExpr) -> Vec<&pg_query::protobuf::Node> {
+    let whens = c.args.iter().filter_map(|w| match w.node.as_ref() {
+        Some(N::CaseWhen(cw)) => cw.result.as_deref(),
+        _ => None,
+    });
+    whens.chain(c.defresult.as_deref()).collect()
+}
+
+/// Note the members of a COALESCE, a GREATEST, a LEAST or a CASE at
+/// `location` to read in the session's time zone, as [`zone_operands`] does:
+/// `select_common_type` makes a local time beside a `timestamptz` one.
+fn zone_members(location: i32, parts: &[&pg_query::protobuf::Node], scope: &Scope) {
+    if location < 0 || crate::session_zone_is_utc() {
+        return;
+    }
+    let types: Vec<Option<String>> = parts
+        .iter()
+        .map(|p| operand_type(p, scope).map(crate::domain_base))
+        .collect();
+    if types.iter().any(|t| t.as_deref() == Some("timestamptz")) {
+        let local: Vec<bool> = types
+            .iter()
+            .map(|t| matches!(t.as_deref(), Some("date" | "timestamp")))
+            .collect();
+        if local.contains(&true) {
+            ZONED_OPERANDS.with(|z| z.borrow_mut().push((location, false, local)));
+        }
+    }
 }
 
 /// Note the operands of `e` to read in the session's time zone: a date or a
@@ -2852,6 +2872,7 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             let parts = c.args.iter().collect::<Vec<_>>();
             common_type_check("COALESCE", &parts, scope)?;
             literals_fit(&parts, scope)?;
+            zone_members(c.location, &parts, scope);
             for a in &c.args {
                 walk(a, scope, cx)?;
             }
@@ -2867,11 +2888,13 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             let parts = m.args.iter().collect::<Vec<_>>();
             common_type_check(label, &parts, scope)?;
             literals_fit(&parts, scope)?;
+            zone_members(m.location, &parts, scope);
             for a in &m.args {
                 walk(a, scope, cx)?;
             }
         }
         N::CaseExpr(c) => {
+            zone_members(c.location, &case_results(c), scope);
             // A searched CASE coerces each WHEN to boolean as it is
             // transformed, before the results' common type is chosen.
             if c.arg.is_none() {
@@ -3957,6 +3980,35 @@ pub(crate) fn check_and_type_row_literals(
     // FuncCall) are boxed, so one that is moved stays where it was.
     unsafe {
         for (n, _, _) in node.nodes_mut() {
+            let members: Option<(i32, Vec<&mut pg_query::protobuf::Node>)> = match n {
+                _ if zoned.is_empty() => None,
+                pg_query::NodeMut::CoalesceExpr(c) => {
+                    Some(((*c).location, (*c).args.iter_mut().collect()))
+                }
+                pg_query::NodeMut::MinMaxExpr(m) => {
+                    Some(((*m).location, (*m).args.iter_mut().collect()))
+                }
+                pg_query::NodeMut::CaseExpr(c) => {
+                    let c = &mut *c;
+                    let whens = c.args.iter_mut().filter_map(|w| match w.node.as_mut() {
+                        Some(N::CaseWhen(cw)) => cw.result.as_deref_mut(),
+                        _ => None,
+                    });
+                    Some((
+                        c.location,
+                        whens.chain(c.defresult.as_deref_mut()).collect(),
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((at, members)) = members {
+                if let Some((_, _, local)) = zoned.iter().find(|(l, ..)| *l == at) {
+                    for (n, _) in members.into_iter().zip(local).filter(|(_, l)| **l) {
+                        cast(n, "timestamptz");
+                    }
+                }
+                continue;
+            }
             let operands: Vec<&mut pg_query::protobuf::Node> = match n {
                 pg_query::NodeMut::RowExpr(row) => (*row).args.iter_mut().collect(),
                 pg_query::NodeMut::AExpr(e) => {
