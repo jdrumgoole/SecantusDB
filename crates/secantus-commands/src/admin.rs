@@ -5990,7 +5990,9 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     let txns = ctx.transactions.as_ref().map(|t| t.counts());
     let mut metrics = Document::new();
     if let Some(status) = status {
+        metrics.insert("apiVersions", status.runs.api_versions());
         metrics.insert("aggStageCounters", crate::operator_counters::stages());
+        metrics.insert("changeStreams", status.runs.change_streams());
         metrics.insert("commands", status.commands());
     }
     if let Some(cursors) = ctx.cursors.as_ref() {
@@ -5998,6 +6000,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     }
     if let Some(status) = status {
         metrics.insert("document", status.document());
+        metrics.insert("getLastError", status.runs.get_last_error());
         metrics.insert("operation", status.operation());
         metrics.insert("operatorCounters", crate::operator_counters::operators());
         metrics.insert("query", status.query(ctx.storage.as_deref()));
@@ -6007,6 +6010,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if let Some(params) = ctx.server_params.as_ref() {
         metrics.insert("queryStats", params.query_stats().server_status());
     }
+    metrics.insert("timeseries", crate::run_counts::time_series_section());
     // The TTL monitor's counters. Drivers' and users' tests wait on `passes`
     // to know a sweep has happened instead of sleeping for one.
     if let Some((_, _, passes, deleted)) = ctx.storage().ok().and_then(|s| s.ttl_monitor()) {
@@ -6113,11 +6117,27 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
         "totalCreated": conns.total_created as i32,
         "rejected": conns.rejected as i32,
     };
+    // The connections running a command, one that waits for the topology to
+    // change included. Each has a thread of its own.
+    if let Some(ops) = &ctx.ops {
+        let running = ops.snapshot();
+        let running = running.iter().filter(|op| op.connection_id != 0).count();
+        let active = running as i32 + conns.awaiting_topology_changes as i32;
+        connections.insert("active", active);
+    }
     // The connection establishment rate limiter's counts (RM-355).
     if let Some(params) = ctx.server_params.as_ref() {
         params
             .establishment_limiter()
             .append_stats_connections(&mut connections);
+    }
+    if ctx.ops.is_some() {
+        connections.insert("threaded", conns.current as i32);
+        connections.insert("exhaustIsMaster", conns.exhaust_is_master);
+        connections.insert("exhaustHello", conns.exhaust_hello);
+        connections.insert("awaitingTopologyChanges", conns.awaiting_topology_changes);
+        // None comes through a load balancer: this server takes no such client.
+        connections.insert("loadBalanced", 0_i64);
     }
     reply.insert("connections", connections);
     if let Some(defaults) = crate::rwconcern::server_status(ctx) {
@@ -6143,10 +6163,6 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     if let Some(indexes) = index_stats {
         reply.insert("indexStats", indexes);
     }
-    reply.insert(
-        "logicalSessionRecordCache",
-        logical_session_record_cache(ctx),
-    );
     // mongod's lock manager, counted from real acquisitions (RM-034):
     // per resource kind, per mode. Omitted entirely where no lock manager
     // is wired (unit-test contexts), as the other absent services are.
@@ -6177,6 +6193,10 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
         }
         reply.insert("locks", section);
     }
+    reply.insert(
+        "logicalSessionRecordCache",
+        logical_session_record_cache(ctx),
+    );
     // What the server has read and written, counted off the sockets, and
     // what each compressor took in and gave out (`compression` follows
     // `numRequests`, as on mongod 8.2.11).
@@ -6215,6 +6235,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
     reply.insert("queues", queues_section(ctx));
     if let Some(status) = status {
         reply.insert("readConcernCounters", status.read_concern_counters());
+        reply.insert("readPreferenceCounters", status.runs.read_preferences());
     }
     if let Some(mut repl) = crate::handshake::member_fields(ctx, "isWritablePrimary") {
         repl.insert("rbid", 1_i32);
@@ -6264,6 +6285,7 @@ pub fn server_status(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
             doc! {
                 "retriedCommandsCount": Bson::Int64(retried_commands),
                 "retriedStatementsCount": Bson::Int64(retried_statements),
+                "transactionsCollectionWriteCount": crate::run_counts::transaction_rows(),
                 "currentActive": Bson::Int64(t.current_active),
                 "currentInactive": Bson::Int64(t.current_inactive),
                 "currentOpen": Bson::Int64(t.current_active + t.current_inactive),
@@ -7363,6 +7385,7 @@ mod parity_tests {
                 available: 97,
                 total_created: 7,
                 rejected: 2,
+                ..Default::default()
             });
         let reply2 = server_status(&doc! {"serverStatus": 1}, &mut c2).unwrap();
         let conns2 = reply2.get_document("connections").unwrap();

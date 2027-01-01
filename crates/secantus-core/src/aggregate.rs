@@ -447,29 +447,13 @@ pub fn apply_pipeline(
                 None if source == Some(crate::sorter::SortSource::Stored)
                     && (after_sbe_group(before) || (before.is_empty() && sbe_group_ahead)) =>
                 {
-                    // A key that is a sub-document is the group's built one,
-                    // not a document read from BSON as the sorter sizes it.
-                    let fields = sort_fields(spec)?;
                     let backed = if before.is_empty() {
                         facet_group(&ahead).map(|(g, _)| record_backed(g))
                     } else {
                         sbe_group_of(before).map(record_backed)
                     }
                     .unwrap_or_default();
-                    docs.iter()
-                        .map(|d| {
-                            let key: usize = sort_key_values(d, &fields)?
-                                .iter()
-                                .filter_map(Bson::as_document)
-                                .map(|k| {
-                                    docstore::sbe_built(k).approximate()
-                                        - memlimit::document_size(k)
-                                })
-                                .sum();
-                            Ok(docstore::sbe_built_over(d, &backed).for_sorter() + key)
-                        })
-                        .collect::<R<Vec<usize>>>()
-                        .map(Some)?
+                    Some(built_sizes(&docs, spec, &backed)?)
                 }
                 sizes => sizes,
             };
@@ -711,6 +695,25 @@ pub fn apply_pipeline(
         } else {
             apply_stage(name, spec, docs, vars, coll)?
         };
+        // mongod runs these two as a `$group` and a `$sort` of its groups.
+        let sorts_groups = match name.as_str() {
+            "$sortByCount" => Some(bson::bson!({"count": -1})),
+            "$bucket" => Some(bson::bson!({"_id": 1})),
+            _ => None,
+        };
+        if let Some(sort) = sorts_groups {
+            let sizes = built_sizes(&docs, &sort, &Default::default())?;
+            (docs, _) = budgeted_sort_stage(
+                docs,
+                &sort,
+                crate::sorter::SortSource::Stored,
+                None,
+                None,
+                Some(&sizes),
+                limit_for_pushdown(&pipeline[i + 1..]),
+                None,
+            )?;
+        }
         // A `$group` builds the documents it returns (RM-408).
         if name == "$group"
             && !crate::sbe::active()
@@ -3303,6 +3306,28 @@ impl Drop for LeadingSort {
 pub fn leading_sort(blocking: bool, sbe: bool) -> LeadingSort {
     LEADING_SORT.with(|l| l.set(Some((blocking, sbe))));
     LeadingSort
+}
+
+/// What the sorter counts for each of `docs`, the groups an SBE `$group`
+/// built, sorted by `spec`.
+fn built_sizes(
+    docs: &[Document],
+    spec: &Bson,
+    backed: &std::collections::BTreeMap<String, docstore::Backed>,
+) -> R<Vec<usize>> {
+    let fields = sort_fields(spec)?;
+    docs.iter()
+        .map(|d| {
+            // A key that is a sub-document is the group's built one, not a
+            // document read from BSON as the sorter sizes it.
+            let key: usize = sort_key_values(d, &fields)?
+                .iter()
+                .filter_map(Bson::as_document)
+                .map(|k| docstore::sbe_built(k).approximate() - memlimit::document_size(k))
+                .sum();
+            Ok(docstore::sbe_built_over(d, backed).for_sorter() + key)
+        })
+        .collect()
 }
 
 /// `$sort` held to its memory budget (RM-315): mongod's external sorter,

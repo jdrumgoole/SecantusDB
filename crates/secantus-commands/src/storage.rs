@@ -630,6 +630,10 @@ pub trait Storage: Send + Sync {
     /// The statement position the next update or delete runs.
     fn set_statement_position(&self, _position: Option<usize>) {}
 
+    /// The statement positions of the measurements the next write of a
+    /// time-series bucket takes in; none for any other write.
+    fn set_bucket_positions(&self, _positions: Vec<usize>) {}
+
     /// The statement position of each document the next insert is handed.
     fn set_insert_positions(&self, _positions: Option<Vec<usize>>) {}
 

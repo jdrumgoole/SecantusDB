@@ -108,8 +108,8 @@ fn in_force(ctx: &CommandContext) -> Option<Document> {
 }
 
 /// Count a read that ran (`request`, answered with `reply`) in
-/// `readConcernCounters`; `txn` is its transaction's read concern when it is
-/// in one. mongod counts a `find`, `count` or `distinct` once it parsed, and
+/// `readPreferenceCounters` and `readConcernCounters`; `txn` is its
+/// transaction's read concern when it is in one. mongod counts a `find`, `count` or `distinct` once it parsed, and
 /// an `aggregate` once its pipeline did (measured 8.2.11, 2026-12-31).
 pub(crate) fn count_read(
     request: &Document,
@@ -129,6 +129,8 @@ pub(crate) fn count_read(
     if !ran {
         return;
     }
+    let secondary = ctx.step_down.as_ref().is_some_and(|s| s.is_stepped_down());
+    stats.status.runs.read(request, secondary);
     let given = txn.unwrap_or_else(|| request.get_document("readConcern").ok());
     // A change stream takes the implicit default whatever is stored.
     let change_stream = request.get_array("pipeline").is_ok_and(|p| {
