@@ -1036,6 +1036,23 @@ fn traverse_problem(doc: &Document, path: &str) -> Option<Fallback> {
     None
 }
 
+/// `$pop`, `$pull` and `$pullAll` leave a document without the field as it is,
+/// but refuse a path that goes through a value with no fields: `hat.x` where
+/// `hat` is an array (measured 8.2.11, 2027-01-01).
+fn reachable(doc: &Document, path: &str) -> R<()> {
+    let Some((Some(key), container, part)) = paths::path_block(doc, path) else {
+        return Ok(());
+    };
+    Err(Fallback::mongo(
+        28,
+        format!(
+            "Cannot use the part ({part}) of ({path}) to traverse the element ({{{key}: {}}})",
+            render_value(container)
+        ),
+    )
+    .exec())
+}
+
 /// The operators that test one value. A `$pull` condition that opens with one
 /// of them is asked of each element; any other document is a filter the
 /// element must match as a document.
@@ -1232,7 +1249,11 @@ fn apply_op(
                     // missing field or an empty array are no-ops. The `if let`
                     // below silently skips all three, so an invalid update
                     // reported success. Defer so Python raises the exact error.
-                    if let Some(v) = get_path(result, &cpath) {
+                    let current = get_path(result, &cpath);
+                    if current.is_none() {
+                        reachable(result, &cpath)?;
+                    }
+                    if let Some(v) = current {
                         if !matches!(v, Bson::Array(_)) {
                             return Err(Fallback::mongo(
                                 14,
@@ -1646,7 +1667,7 @@ fn apply_op(
                             )
                             .exec());
                         }
-                        None => {}
+                        None => reachable(result, &cpath)?,
                     }
                 }
             }
@@ -1693,7 +1714,7 @@ fn apply_op(
                             )
                             .exec());
                         }
-                        None => {}
+                        None => reachable(result, &cpath)?,
                     }
                 }
             }
@@ -3590,6 +3611,39 @@ mod tests {
             doc! {"$nor": [{"a": 9}]},
         ] {
             assert_eq!(at(none.clone()), None, "{none}");
+        }
+    }
+
+    /// `$pop`, `$pull` and `$pullAll` of a field there is no place for
+    /// (mongod 8.2.11, 2027-01-01).
+    #[test]
+    fn taking_from_an_unreachable_path_is_refused() {
+        let doc = doc! {"_id": 1, "hat": [[1, 2], [3]], "o": {"-1": [5, 6]}};
+        for (path, part, element) in [
+            ("hat.-1", "-1", "{hat: [ [ 1, 2 ], [ 3 ] ]}"),
+            ("hat.x", "x", "{hat: [ [ 1, 2 ], [ 3 ] ]}"),
+            ("hat.0.0.q", "q", "{0: 1}"),
+            ("_id.x", "x", "{_id: 1}"),
+        ] {
+            let expected = format!(
+                "Cannot use the part ({part}) of ({path}) to traverse the element ({element})"
+            );
+            for update in [
+                doc! {"$pop": {path: 1}},
+                doc! {"$pull": {path: 1}},
+                doc! {"$pullAll": {path: [1]}},
+            ] {
+                let err = apply_update(&doc, &update, false).unwrap_err();
+                assert_eq!(
+                    err.as_mongo().map(|(code, text)| (code, text.to_string())),
+                    Some((28, expected.clone())),
+                    "{update}"
+                );
+            }
+        }
+        for path in ["hat.7", "o.q", "nope.x.y"] {
+            let same = apply_update(&doc, &doc! {"$pop": {path: 1}}, false).unwrap();
+            assert_eq!(same, doc, "{path}");
         }
     }
 }

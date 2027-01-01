@@ -448,6 +448,86 @@ fn apply_positional(
     Ok(result)
 }
 
+/// A projection with `$elemMatch` fields, which keep the first element of
+/// their array that matches. Measured 8.2.11 (2027-01-01):
+///
+/// - They do not say whether the projection includes or excludes; the rest
+///   does. `{a: {$elemMatch: ..}, b: 0}` is the document without `b`, and a
+///   `$slice` beside them alone is too, as it is by itself. With nothing but
+///   them and `_id`, the projection includes.
+/// - Excluding, the field stays in its place. Including, it comes after the
+///   fields of the document, among the computed ones, in the order of the
+///   projection.
+/// - With no element that matches, or no array, there is no field.
+fn with_elem_matches(
+    doc: &Document,
+    spec: &Document,
+    query: Option<&Document>,
+    vars: &Vars,
+) -> R<Document> {
+    let mut rest = Document::new();
+    let mut matches: Vec<(&str, Option<Bson>)> = Vec::new();
+    for (k, v) in spec {
+        match elem_match_spec(v) {
+            Some(Bson::Document(criterion)) => matches.push((
+                k,
+                first_match(doc, k, criterion)?.map(|m| Bson::Array(vec![m])),
+            )),
+            Some(_) => return Err(Fallback::Defer),
+            None => {
+                rest.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let others = || rest.iter().filter(|(k, _)| *k != "_id");
+    let keeps_id = rest
+        .get("_id")
+        .is_some_and(|v| !is_flag_value(v) || flag_truthy(v));
+    let excludes = if others().all(|(_, v)| slice_spec(v).is_some()) {
+        others().next().is_some() && !keeps_id
+    } else {
+        others().any(|(_, v)| is_flag_value(v) && !flag_truthy(v))
+    };
+    if excludes {
+        let mut result = apply_projection_with(doc, &rest, query, vars)?;
+        for (path, found) in matches {
+            match found {
+                Some(v) if result.contains_key(path) => {
+                    result.insert(path, v);
+                }
+                _ => {
+                    result.remove(path);
+                }
+            }
+        }
+        return Ok(result);
+    }
+    let mut kept = if others().next().is_none() && !keeps_id {
+        let mut only_id = Document::new();
+        if let (None, Some(id)) = (rest.get("_id"), doc.get("_id")) {
+            only_id.insert("_id", id.clone());
+        }
+        only_id
+    } else {
+        apply_projection_with(doc, &rest, query, vars)?
+    };
+    let mut matches = matches.into_iter().peekable();
+    let mut last = Document::new();
+    for (k, v) in spec {
+        if let Some((path, found)) = matches.next_if(|(path, _)| path == k) {
+            if let Some(found) = found {
+                last.insert(path, found);
+            }
+        } else if k != "_id" && is_computed_spec(v) {
+            if let Some(computed) = kept.remove(k) {
+                last.insert(k.clone(), computed);
+            }
+        }
+    }
+    kept.extend(last);
+    Ok(kept)
+}
+
 /// First array element under `path` matching `sub_filter` (`$elemMatch`
 /// projection). `Ok(None)` for no match / non-array.
 /// The first array element satisfying a `$elemMatch` projection criterion.
@@ -752,6 +832,10 @@ pub fn apply_projection_with(
         return apply_projection_with(doc, &stripped, query, vars);
     }
 
+    if spec.values().any(|v| elem_match_spec(v).is_some()) {
+        return with_elem_matches(doc, spec, query, vars);
+    }
+
     // COMPUTED fields (`{x: "$a"}`, `{x: {$add: [...]}}`, a literal constant).
     // These are flattened first because mongod classifies a plain sub-document
     // PER LEAF, then split out of the flag set: they never participate in
@@ -801,6 +885,23 @@ pub fn apply_projection_with(
                     }
                 }
                 only_id
+            } else if flags
+                .iter()
+                .all(|(k, v)| k == "_id" || slice_spec(v).is_some())
+            {
+                // A `$slice` alone keeps the whole document; the computed
+                // field beside it makes it include its field only, as an
+                // `_id: 1` does.
+                let keep_id = flags
+                    .get("_id")
+                    .is_none_or(|v| !is_flag_value(v) || flag_truthy(v));
+                let mut included = flags.clone();
+                included.insert("_id", true);
+                let mut kept = apply_projection_with(doc, &included, query, vars)?;
+                if !keep_id {
+                    kept.remove("_id");
+                }
+                kept
             } else {
                 apply_projection_with(doc, &flags, query, vars)?
             };
@@ -811,7 +912,7 @@ pub fn apply_projection_with(
             if computed.iter().any(|(k, _)| k == "_id") {
                 result.remove("_id");
             }
-            // A `$slice` or `$elemMatch` has shaped its own field already.
+            // A `$slice` has shaped its own field already.
             let plain: Vec<&str> = flags
                 .iter()
                 .filter(|(k, v)| *k != "_id" && is_flag_value(v))
@@ -919,7 +1020,7 @@ pub fn apply_projection_with(
                         set(&mut result, path, sliced)?;
                     }
                 }
-                return Ok(result);
+                return Ok(in_document_order(result, doc));
             }
         }
         let mut result = doc.clone();
@@ -930,14 +1031,9 @@ pub fn apply_projection_with(
         return Ok(result);
     }
 
-    // Inclusion vs exclusion: elemMatch counts as truthy (inclusion).
     let mut truthy: Vec<bool> = Vec::new();
     for (_, v) in &non_id {
-        truthy.push(if elem_match_spec(v).is_some() {
-            true
-        } else {
-            spec_truthy(v)?
-        });
+        truthy.push(spec_truthy(v)?);
     }
     let inclusion = if truthy.iter().all(|&t| t) {
         true
@@ -961,25 +1057,11 @@ pub fn apply_projection_with(
         // Plain inclusion paths go through a path trie so dotted
         // segments fan over array elements (mirrors projection.py's
         // _include_doc; oracle-pinned semantics).
-        let plain: Vec<&str> = non_id
-            .iter()
-            .filter(|(_, v)| elem_match_spec(v).is_none())
-            .map(|(k, _)| *k)
-            .collect();
+        let plain: Vec<&str> = non_id.iter().map(|(k, _)| *k).collect();
         if !plain.is_empty() {
             let tree = spec_tree(&plain);
             for (k, v) in include_doc(doc, &tree) {
                 result.insert(k, v);
-            }
-        }
-        for (path, value) in &non_id {
-            if let Some(sub) = elem_match_spec(value) {
-                let Bson::Document(subf) = sub else {
-                    return Err(Fallback::Defer);
-                };
-                if let Some(first) = first_match(doc, path, subf)? {
-                    set(&mut result, path, Bson::Array(vec![first]))?;
-                }
             }
         }
         // $slice implicitly includes its path in inclusion mode.
@@ -1110,12 +1192,12 @@ fn exclude_value(val: &mut Bson, subtree: &SpecTree) {
 /// `_id` first, then the SOURCE DOCUMENT's order -- not the projection spec's
 /// -- with any key the document does not have (a computed field) appended
 /// after, in spec order. Measured 8.2.11 (2026-09-09) against a document whose
-/// own key order is `_id, b, a, c`: `{a: 1, b: 1}`, `{b: 1, a: 1}`,
-/// `{a: {$slice: 2}, b: 1}` and `{a: {$elemMatch: ...}, b: 1}` all emit
-/// `_id, b, a`, while `{z: {$literal: 1}, b: 1}` emits `_id, b, z`.
+/// own key order is `_id, b, a, c`: `{a: 1, b: 1}`, `{b: 1, a: 1}` and
+/// `{a: {$slice: 2}, b: 1}` all emit `_id, b, a`, while `{z: {$literal: 1},
+/// b: 1}` emits `_id, b, z`. An `$elemMatch` field is placed as a computed
+/// one is, after this ([`with_elem_matches`]).
 ///
-/// `$slice` and `$elemMatch` were applied after the plain inclusions and so
-/// landed at the end. Key order is what a driver renders, and comparing
+/// `$slice` was applied after the plain inclusions and so landed at the end. Key order is what a driver renders, and comparing
 /// documents for equality ignores it, so nothing else in the suite could see
 /// this. Mirrors `projection._in_document_order`.
 fn in_document_order(result: Document, doc: &Document) -> Document {
@@ -1170,6 +1252,122 @@ mod tests {
             );
         }
         owned
+    }
+
+    /// Mongod 8.2.11, 2027-01-01.
+    #[test]
+    fn slice_beside_a_computed_field_includes_its_field_only() {
+        let d = doc! {"_id": 1, "a": 1, "z": 5, "l": [1, 2, 3], "l2": [4, 5],
+        "e": {"g": [1, 2], "h": 3}};
+        let one = doc! {"$slice": 1};
+        for (spec, expected) in [
+            (
+                doc! {"l": &one, "q": {"$literal": 3}},
+                doc! {"_id": 1, "l": [1], "q": 3},
+            ),
+            (
+                doc! {"q": "$a", "l": &one},
+                doc! {"_id": 1, "l": [1], "q": 1},
+            ),
+            (
+                doc! {"_id": 0, "l": &one, "q": {"$literal": 3}},
+                doc! {"l": [1], "q": 3},
+            ),
+            (
+                doc! {"l2": &one, "l": &one, "q": "$a"},
+                doc! {"_id": 1, "l": [1], "l2": [4], "q": 1},
+            ),
+            (
+                doc! {"e.g": &one, "q": {"$literal": 3}},
+                doc! {"_id": 1, "e": {"g": [1]}, "q": 3},
+            ),
+            (
+                doc! {"_id": 1, "l2": &one, "l": &one},
+                doc! {"_id": 1, "l": [1], "l2": [4]},
+            ),
+        ] {
+            let got = proj(d.clone(), spec.clone());
+            assert_eq!(got, expected, "{spec}");
+            assert!(got.keys().eq(expected.keys()), "{spec}: {got}");
+        }
+    }
+
+    /// Every answer is mongod 8.2.11's (2027-01-01), the order of the fields
+    /// included.
+    #[test]
+    fn elem_match_beside_other_fields() {
+        let d = doc! {"_id": 1, "a": 1, "s": [{"n": 1}, {"n": 2, "x": 0}], "z": 5, "l": [1, 2, 3],
+        "s2": [1, 5, 6], "e": {"f": 1, "g": [1, 2], "h": 3}};
+        let s = doc! {"$elemMatch": {"n": 2}};
+        let s2 = doc! {"$elemMatch": {"$gt": 1}};
+        let none = doc! {"$elemMatch": {"n": 9}};
+        let one = doc! {"$slice": 1};
+        let s_is = vec![doc! {"n": 2, "x": 0}];
+        let whole = |l: Bson, s2: Bson| {
+            doc! {"_id": 1, "a": 1, "s": s_is.clone(), "z": 5, "l": l, "s2": s2,
+            "e": {"f": 1, "g": [1, 2], "h": 3}}
+        };
+        let without = |mut d: Document, key: &str| {
+            d.remove(key);
+            d
+        };
+        let all = || whole(bson::bson!([1, 2, 3]), bson::bson!([1, 5, 6]));
+        for (spec, expected) in [
+            (doc! {"s": &s}, doc! {"_id": 1, "s": s_is.clone()}),
+            (doc! {"_id": 0, "s": &s}, doc! {"s": s_is.clone()}),
+            // Beside an exclusion it is that exclusion, the field in place.
+            (doc! {"s": &s, "z": 0}, without(all(), "z")),
+            (doc! {"z": 0, "s": &s}, without(all(), "z")),
+            (
+                doc! {"_id": 0, "s": &s, "z": 0},
+                without(without(all(), "z"), "_id"),
+            ),
+            (doc! {"s": &none, "z": 0}, without(without(all(), "z"), "s")),
+            (
+                doc! {"z": &s, "a": 0},
+                doc! {"_id": 1, "s": [{"n": 1}, {"n": 2, "x": 0}], "l": [1, 2, 3],
+                "s2": [1, 5, 6], "e": {"f": 1, "g": [1, 2], "h": 3}},
+            ),
+            // A `$slice` alone beside it excludes too, unless `_id` is asked for.
+            (
+                doc! {"s": &s, "l": &one},
+                whole(bson::bson!([1]), bson::bson!([1, 5, 6])),
+            ),
+            (
+                doc! {"l": &one, "s2": &s2, "s": &s},
+                whole(bson::bson!([1]), bson::bson!([5])),
+            ),
+            (
+                doc! {"_id": 1, "s": &s, "l": &one},
+                doc! {"_id": 1, "l": [1], "s": s_is.clone()},
+            ),
+            // Including, it comes last, in the order of the projection.
+            (
+                doc! {"s": &s, "z": 1},
+                doc! {"_id": 1, "z": 5, "s": s_is.clone()},
+            ),
+            (
+                doc! {"s2": &s2, "s": &s},
+                doc! {"_id": 1, "s2": [5], "s": s_is.clone()},
+            ),
+            (
+                doc! {"s": &s, "l": &one, "z": 1, "s2": &s2, "a": 1},
+                doc! {"_id": 1, "a": 1, "z": 5, "l": [1], "s": s_is.clone(), "s2": [5]},
+            ),
+            (
+                doc! {"q": {"$literal": 3}, "s": &s, "z": 1},
+                doc! {"_id": 1, "z": 5, "q": 3, "s": s_is.clone()},
+            ),
+            (
+                doc! {"s": &s, "l": &one, "q": {"$literal": 3}},
+                doc! {"_id": 1, "l": [1], "s": s_is.clone(), "q": 3},
+            ),
+            (doc! {"nope": &s}, doc! {"_id": 1}),
+        ] {
+            let got = proj(d.clone(), spec.clone());
+            assert_eq!(got, expected, "{spec}");
+            assert!(got.keys().eq(expected.keys()), "{spec}: {got}");
+        }
     }
 
     /// mongod 8.2.11 appends a computed `_id` after the included fields, in

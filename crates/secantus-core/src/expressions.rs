@@ -2918,8 +2918,11 @@ fn op_max_min_n(arg: &Bson, ctx: &Ctx, largest: bool) -> R {
 }
 
 fn op_concat_arrays(arg: &Bson, ctx: &Ctx) -> R {
-    let Bson::Array(parts) = arg else {
-        return Err(Fallback::Defer);
+    // An operand that is no list of them is the only one: `{$concatArrays:
+    // "$a"}` is `a` (measured 8.2.11, 2027-01-01).
+    let parts = match arg {
+        Bson::Array(parts) => parts.as_slice(),
+        one => std::slice::from_ref(one),
     };
     let mut out: Vec<Bson> = Vec::new();
     for p in parts {
@@ -11163,6 +11166,22 @@ mod tests {
 
     fn ev(doc: Document, expr: Bson) -> Bson {
         evaluate(&doc, &expr, &Vars::new()).expect("should not fall back")
+    }
+
+    /// Mongod 8.2.11, 2027-01-01.
+    #[test]
+    fn concat_arrays_of_one_operand_without_a_list() {
+        let d = doc! {"a": [1, 2], "n": Bson::Null, "k": 5};
+        for (operand, expected) in [
+            (Bson::from("$a"), bson::bson!([1, 2])),
+            (Bson::from("$n"), Bson::Null),
+            (Bson::from("$missing"), Bson::Null),
+            (Bson::Null, Bson::Null),
+            (bson::bson!({"$literal": [1]}), bson::bson!([1])),
+        ] {
+            let expr = Bson::Document(doc! {"$concatArrays": operand.clone()});
+            assert_eq!(ev(d.clone(), expr), expected, "{operand}");
+        }
     }
 
     #[test]
