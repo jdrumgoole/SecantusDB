@@ -1952,6 +1952,34 @@ fn zone_members(location: i32, parts: &[&pg_query::protobuf::Node], scope: &Scop
     }
 }
 
+/// Note the fields of two rows compared with each other to read in the
+/// session's time zone, as [`zone_operands`] does.
+fn zone_fields(
+    left: &pg_query::protobuf::RowExpr,
+    right: &pg_query::protobuf::RowExpr,
+    scope: &Scope,
+) {
+    if left.args.len() != right.args.len() {
+        return;
+    }
+    let (mut l, mut r) = (Vec::new(), Vec::new());
+    for (a, b) in left.args.iter().zip(&right.args) {
+        let ty = |n| operand_type(n, scope).map(crate::domain_base);
+        let (a, b) = (ty(a), ty(b));
+        let local = |t: &Option<String>, other: &Option<String>| {
+            matches!(t.as_deref(), Some("date" | "timestamp"))
+                && other.as_deref() == Some("timestamptz")
+        };
+        l.push(local(&a, &b));
+        r.push(local(&b, &a));
+    }
+    for (at, local) in [(left.location, l), (right.location, r)] {
+        if at >= 0 && local.contains(&true) {
+            ZONED_OPERANDS.with(|z| z.borrow_mut().push((at, false, local)));
+        }
+    }
+}
+
 /// Note the operands of `e` to read in the session's time zone: a date or a
 /// timestamp beside a `timestamptz` is an instant only there
 /// (`timestamp2timestamptz_opt_overflow`, under `timestamptz_eq_timestamp`
@@ -1985,6 +2013,20 @@ fn zone_operands(
     let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else {
         return;
     };
+    // Between rows each pair of fields is an operator of its own
+    // (`make_row_comparison_op`); `IN` has a row per item.
+    if let Some(N::RowExpr(left)) = l.node.as_ref() {
+        let rows = match r.node.as_ref() {
+            Some(N::List(items)) => items.items.as_slice(),
+            _ => std::slice::from_ref(r),
+        };
+        for right in rows {
+            if let Some(N::RowExpr(right)) = right.node.as_ref() {
+                zone_fields(left, right, scope);
+            }
+        }
+        return;
+    }
     let base = |t: Option<String>| t.map(crate::domain_base);
     let rights: Vec<Option<String>> = match (kind, r.node.as_ref()) {
         (Some(K::AexprOpAny | K::AexprOpAll), _) => vec![any_element_type(r, scope)],
@@ -4223,7 +4265,15 @@ pub(crate) fn check_and_type_row_literals(
                 continue;
             }
             let operands: Vec<&mut pg_query::protobuf::Node> = match n {
-                pg_query::NodeMut::RowExpr(row) => (*row).args.iter_mut().collect(),
+                pg_query::NodeMut::RowExpr(row) => {
+                    let row = &mut *row;
+                    if let Some((_, _, local)) = zoned.iter().find(|(at, ..)| *at == row.location) {
+                        for (n, _) in row.args.iter_mut().zip(local).filter(|(_, l)| **l) {
+                            cast(n, "timestamptz");
+                        }
+                    }
+                    row.args.iter_mut().collect()
+                }
                 pg_query::NodeMut::AExpr(e) => {
                     let e = &mut *e;
                     if let Some((_, (l, r))) = casts.iter().find(|(at, _)| *at == e.location) {
