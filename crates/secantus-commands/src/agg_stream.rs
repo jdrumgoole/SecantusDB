@@ -4627,10 +4627,22 @@ fn distinct_group(
         stages,
         ask,
     );
+    // The group is a stage of its own over the cursor stage, one document
+    // for each the scan hands it, and the ones behind it are pulled as any
+    // are (measured 8.2.11, 2027-01-01).
+    let (front, tail) = split_blocking(&cursor.stages);
+    let counted = front
+        .iter()
+        .all(|s| COUNTED_STAGES.contains(&stage_name(s)))
+        && counts_blocking(tail);
+    let blocking = (counted && !tail.is_empty()).then_some(front.len());
     if whole {
         cursor.unions.clear();
         cursor.whole = true;
     }
+    cursor.blocking = blocking;
+    cursor.modelled = counted;
+    cursor.counted = counted;
     cursor.loads_only = true;
     Ok(Some((cursor, vec![index])))
 }

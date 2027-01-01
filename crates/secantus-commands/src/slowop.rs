@@ -773,26 +773,29 @@ fn pipeline_counted() -> bool {
     secantus_core::deadline::is_pipeline_counted()
 }
 
+/// Whether a read of `coll` counted its checks as mongod's does: always for
+/// an ordinary collection's, and for a view's or a time-series collection's
+/// when the aggregation that answers it did.
+fn read_counted(ctx: &CommandContext, coll: &str) -> bool {
+    pipeline_counted()
+        || !matches!(
+            crate::opdebug::collection_type(ctx, &ctx.db_name, coll),
+            "view" | "timeseries"
+        )
+}
+
 /// A `getMore` of a cursor whose command counted its checks as mongod does:
-/// a `find`'s over an ordinary collection, or a pipeline's that counted.
-fn of_counted_cursor(_request: &Document, ctx: &CommandContext) -> bool {
+/// a `find`'s, or a pipeline's that counted.
+fn of_counted_cursor(ctx: &CommandContext) -> bool {
     match ctx
         .exec_stats
         .as_ref()
         .and_then(|e| e.originating_command.as_ref())
     {
         Some(o) if o.contains_key("find") => {
-            crate::opdebug::collection_type(
-                ctx,
-                &ctx.db_name,
-                o.get_str("find").unwrap_or_default(),
-            ) != "view"
+            read_counted(ctx, o.get_str("find").unwrap_or_default())
         }
-        Some(o) if o.contains_key("aggregate") => {
-            pipeline_counted()
-                && o.get_str("aggregate")
-                    .is_ok_and(|c| crate::opdebug::collection_type(ctx, &ctx.db_name, c) != "view")
-        }
+        Some(o) if o.contains_key("aggregate") => pipeline_counted(),
         _ => false,
     }
 }
@@ -803,9 +806,6 @@ pub fn with_interrupt_checks(
     mut attr: Document,
 ) -> Document {
     let name = request.keys().next().map(String::as_str).unwrap_or("");
-    let of_collection = |coll: Option<&str>| {
-        coll.is_some_and(|c| crate::opdebug::collection_type(ctx, &ctx.db_name, c) != "view")
-    };
     // A statement of a transaction counts its checks where it takes the
     // transaction's locks and unstashes it (RM-355): the statements whose
     // counts are measured against mongod 8.2.11. Others print none until
@@ -826,24 +826,16 @@ pub fn with_interrupt_checks(
                     | "create"
                     | "createIndexes"
             ) && (name != "aggregate" || pipeline_counted()))
-                || (name == "getMore" && of_counted_cursor(request, ctx))
+                || (name == "getMore" && of_counted_cursor(ctx))
                 || (name == "commitTransaction" && crate::lock_manager::committing()))
     } else {
         match name {
-            "find" | "count" | "distinct" => of_collection(target_collection(name, request)),
-            // A pipeline over a collection, when it counted its checks.
-            "aggregate" => pipeline_counted() && of_collection(target_collection(name, request)),
-            "getMore" => match ctx
-                .exec_stats
-                .as_ref()
-                .and_then(|e| e.originating_command.as_ref())
-            {
-                Some(o) if o.contains_key("find") => of_collection(o.get_str("find").ok()),
-                Some(o) if o.contains_key("aggregate") => {
-                    pipeline_counted() && of_collection(o.get_str("aggregate").ok())
-                }
-                _ => false,
-            },
+            "find" | "count" | "distinct" => {
+                target_collection(name, request).is_some_and(|c| read_counted(ctx, c))
+            }
+            // A pipeline, when it counted its checks.
+            "aggregate" => pipeline_counted(),
+            "getMore" => of_counted_cursor(ctx),
             "listIndexes" | "listCollections" | "collStats" | "ping" | "buildInfo" => true,
             // A `createIndexes` that succeeded, or failed with a duplicate
             // key at its build's commit or a document its scan could not

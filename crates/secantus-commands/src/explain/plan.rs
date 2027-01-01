@@ -38,6 +38,12 @@ thread_local! {
     static MULTI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What [`enumerated_checks`] counted for it, when it could.
     static ENUMERATED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The next plan is made without the trial mongod runs for it, whose
+    /// candidates' scans are counted all the same ([`plan_untried`]).
+    static UNTRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the operation has made the checks of planning its `$group` as
+    /// a DISTINCT_SCAN ([`group_scan_checks`]).
+    static GROUP_TRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The plan cache's active entry served the query's plan: mongod builds
     /// it from the entry (`planFromCache`), one check per scan.
     static CACHE_SERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -46,6 +52,8 @@ thread_local! {
 /// An operation begins on this thread: it has planned nothing.
 pub(crate) fn begin_operation() {
     CHECKED.with(|c| c.set(false));
+    GROUP_TRIED.with(|g| g.set(false));
+    UNTRIED.with(|u| u.set(false));
     MULTI.with(|m| m.set(false));
     ENUMERATED.with(|e| e.set(None));
     CACHE_SERVED.with(|c| c.set(false));
@@ -134,7 +142,7 @@ fn planning_checks(node: &Node, distinct_without_query: bool) {
         fn scans(node: &Node) -> Option<usize> {
             match node {
                 Node::CollScan { .. } => Some(0),
-                Node::IxScan(scan) => Some(usize::from(!scan.whole)),
+                Node::IxScan(scan) | Node::DistinctScan(scan, ..) => Some(usize::from(!scan.whole)),
                 Node::Fetch { input, .. }
                 | Node::Sort { input, .. }
                 | Node::Skip(_, input)
@@ -177,7 +185,9 @@ fn planning_checks(node: &Node, distinct_without_query: bool) {
         match node {
             Node::CollScan { .. } => Some(0),
             // A walk of the whole index is built without a check.
-            Node::IxScan(scan) | Node::CountScan(scan) => Some(usize::from(!scan.whole)),
+            Node::IxScan(scan) | Node::CountScan(scan) | Node::DistinctScan(scan, ..) => {
+                Some(usize::from(!scan.whole))
+            }
             Node::Fetch { input, .. }
             | Node::Sort { input, .. }
             | Node::Skip(_, input)
@@ -239,6 +249,79 @@ pub(crate) fn planned_apart() -> Timing {
     timing()
 }
 
+/// The operation's plan is made here without the collection, so without the
+/// trial of its candidates: their scans are counted nonetheless.
+pub(crate) fn plan_untried() {
+    UNTRIED.with(|u| u.set(true));
+}
+
+/// How mongod planned a `$group` an index's keys might answer.
+pub(crate) enum GroupScan<'a> {
+    /// A DISTINCT_SCAN answers it, its plan built from the plan cache.
+    Cached(&'a Node),
+    /// A DISTINCT_SCAN answers it.
+    Planned,
+    /// None does: the query is planned again as any other.
+    Refused,
+}
+
+/// Plan a `$group` as a DISTINCT_SCAN by `go`, which plans more than once,
+/// making no checks; [`group_scan_checks`] makes mongod's.
+pub(crate) fn without_checks<R>(go: impl FnOnce() -> R) -> R {
+    let kept = CHECKED.with(|c| c.replace(true));
+    let out = go();
+    CHECKED.with(|c| c.set(kept));
+    MULTI.with(|m| m.set(false));
+    ENUMERATED.with(|e| e.set(None));
+    CACHE_SERVED.with(|c| c.set(false));
+    out
+}
+
+/// The checks of trying a `$group` over `q` as a DISTINCT_SCAN: a planning
+/// of its own, one for each scan its enumerator builds and the one when it
+/// is done, or the plan's scans alone when the plan cache gave it. A query
+/// no such scan answers is then planned again, with that plan's checks; a
+/// hinted one only once (measured 8.2.11, 2027-01-01).
+pub(crate) fn group_scan_checks(q: &Query, catalog: &[Arc<IndexInfo>], found: GroupScan) {
+    use secantus_core::deadline::{check_for_interrupt, unmatched};
+    if CHECKED.with(std::cell::Cell::get) || GROUP_TRIED.with(|g| g.replace(true)) {
+        return;
+    }
+    let refused = matches!(found, GroupScan::Refused);
+    if refused && q.hint != Hint::None {
+        return;
+    }
+    match found {
+        // A walk of the whole index is built without a check.
+        GroupScan::Cached(_) if q.canonical.is_empty() => {}
+        GroupScan::Cached(node) => match distinct_scan_of(node) {
+            Some(Node::DistinctScan(scan, ..)) if scan.whole => {}
+            Some(_) => {
+                let _ = check_for_interrupt();
+            }
+            None => unmatched(),
+        },
+        _ if q.canonical.is_empty() => {
+            let _ = check_for_interrupt();
+        }
+        _ => {
+            let _timing = timing();
+            let node = find_plan(q, catalog);
+            if let Some(scans) = enumerated_scans(q, catalog, Some(&node)) {
+                MULTI.with(|m| m.set(true));
+                ENUMERATED.with(|e| e.set(Some(scans)));
+            }
+            planning_checks(&node, false);
+        }
+    }
+    CHECKED.with(|c| c.set(false));
+    MULTI.with(|m| m.set(false));
+    ENUMERATED.with(|e| e.set(None));
+    if !refused {
+        plans_nothing();
+    }
+}
+
 /// The query about to be planned is served by the plan cache's active entry:
 /// mongod builds its plan from it, one check per scan (see
 /// [`planning_checks`]).
@@ -251,6 +334,8 @@ pub(crate) fn plan_is_cached() {
 /// again, once ([`plans_nothing`] after it).
 pub(crate) fn plans_again() {
     CHECKED.with(|c| c.set(false));
+    GROUP_TRIED.with(|g| g.set(false));
+    UNTRIED.with(|u| u.set(false));
     MULTI.with(|m| m.set(false));
     ENUMERATED.with(|e| e.set(None));
     CACHE_SERVED.with(|c| c.set(false));
@@ -4995,6 +5080,17 @@ fn count_plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
 pub(crate) fn distinct(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: bool) -> Node {
     let _timing = timing();
     let node = distinct_plan(q, catalog, key, asked);
+    if asked {
+        // Its indexes are enumerated as a `find`'s of the same query are
+        // (measured 8.2.11, 2027-01-01).
+        let as_find = Query {
+            sort: None,
+            projection: None,
+            wanted: None,
+            ..q.clone()
+        };
+        note_enumerated(&as_find, catalog, &node);
+    }
     planning_checks(&node, !asked);
     node
 }
@@ -5373,6 +5469,12 @@ pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
         find_plan(q, catalog)
     };
     if !super::parsed::out_of_time() {
+        if UNTRIED.with(std::cell::Cell::get)
+            && !CHECKED.with(std::cell::Cell::get)
+            && enumerated_scans(q, catalog, Some(&node)).is_some()
+        {
+            MULTI.with(|m| m.set(true));
+        }
         note_enumerated(q, catalog, &node);
     }
     // `min` / `max` bound the hinted index's scan directly, and the planner
@@ -5394,8 +5496,7 @@ pub(crate) fn plan(q: &Query, catalog: &[Arc<IndexInfo>]) -> Node {
 /// plus four). `None` for a shape the port does not model, whose line
 /// prints no count.
 fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) -> Option<usize> {
-    if matches!(q.hint, Hint::Natural(_)) || q.min_max || q.wanted.is_some() || q.sbe || q.keys_only
-    {
+    if matches!(q.hint, Hint::Natural(_)) || q.min_max || q.wanted.is_some() || q.keys_only {
         return None;
     }
     let (cluster, indexes) = split_cluster(catalog);
