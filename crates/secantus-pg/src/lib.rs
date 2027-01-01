@@ -343,6 +343,17 @@ type ColumnTypes = Vec<(String, String)>;
 /// listed whole at a lookup that needs every relation, or searched for one
 /// name, as PostgreSQL's `get_relname_relid` reads `pg_class` by name
 /// (RP-911).
+/// The indexes an open block that has changed the catalog sees: its table
+/// definitions, every stored index's name, and the index lists of the
+/// tables whose index catalog the block changed, all as its transaction
+/// reads them ([`PgHandler::block_indexes`]). Any other table's list is the
+/// committed one.
+struct BlockIndexes {
+    defs: TableDefs,
+    names: secantus_storage::IndexNames,
+    lists: HashMap<String, Arc<Vec<Document>>>,
+}
+
 struct RelationSources {
     docs: Option<CatalogDocs>,
     /// The temporary tables' names (`SpecialTables::temp`), not every
@@ -368,6 +379,9 @@ struct RelationSources {
     /// Listing every table's indexes to find that no one has a name made
     /// the first statement after any DDL grow with the schema.
     index_names: std::cell::RefCell<HashMap<String, Vec<(i64, String)>>>,
+    /// The index catalog of an open block that changed it, as the block
+    /// reads it: a later lookup may not hold its transaction.
+    block: Option<Rc<BlockIndexes>>,
     handler: Option<std::sync::Weak<PgHandler>>,
     views: Vec<(String, i64)>,
     sequences: Vec<(String, i64)>,
@@ -408,7 +422,10 @@ impl RelationSources {
             self.handler
                 .as_ref()
                 .and_then(std::sync::Weak::upgrade)
-                .map(|h| h.index_relations())
+                .map(|h| match &self.block {
+                    Some(block) => h.block_index_relations(block).unwrap_or_default(),
+                    None => h.index_relations(),
+                })
                 .unwrap_or_default()
         })
     }
@@ -440,7 +457,10 @@ impl RelationSources {
             .handler
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
-            .map(|h| h.index_relations_keyed(key).iter().map(of).collect())
+            .map(|h| {
+                let found = h.index_relations_keyed(key, self.block.as_deref());
+                found.iter().map(of).collect()
+            })
             .unwrap_or_default();
         self.index_names
             .borrow_mut()
@@ -8005,37 +8025,10 @@ impl PgHandler {
                     .collect()
             });
         }
-        if self.block_wrote_catalog() {
-            // The block's own indexes are seen only through its
-            // transaction: listed now, from the tables that hold one.
-            let owners: Vec<(String, String)> = self
-                .in_open_transaction(|| {
-                    let mut out = Vec::new();
-                    for t in self
-                        .storage
-                        .indexed_collections(self.db())
-                        .map_err(|e| Self::storage_err("could not list the indexes", e))?
-                    {
-                        for ix in self
-                            .storage
-                            .list_indexes(self.db(), &t)
-                            .map_err(|e| Self::storage_err("could not list the indexes", e))?
-                        {
-                            if let Ok(n) = ix.get_str("name") {
-                                out.push((n.to_string(), t.clone()));
-                            }
-                        }
-                    }
-                    Ok(out)
-                })
-                .unwrap_or_default();
-            secantus_pgplan::set_index_owners(move |bare| {
-                owners
-                    .iter()
-                    .filter(|(n, _)| n == bare)
-                    .map(|(_, t)| t.clone())
-                    .collect()
-            });
+        // The block's own indexes are seen only through its transaction:
+        // their names as they stand now.
+        if let Some(block) = self.block_indexes() {
+            secantus_pgplan::set_index_owners(move |bare| block.names.owners(bare));
         } else {
             // Read only when a missing relation's error is built.
             let storage = Arc::downgrade(&self.storage);
@@ -16490,13 +16483,13 @@ impl PgHandler {
             .map(|d| d.name.clone())
             .collect();
         // Listed now only where a later lookup could not read them as this
-        // does: an open block's own indexes come through its transaction,
-        // which a lookup outside a statement does not hold.
+        // does.
         let handler = self.this.get().cloned();
         let indexes = std::cell::OnceCell::new();
-        if handler.is_none() || self.block_wrote_catalog() {
+        if handler.is_none() {
             let _ = indexes.set(self.index_relations());
         }
+        let block = self.block_indexes();
         let views: Vec<(String, i64)> = self
             .views()
             .unwrap_or_default()
@@ -16528,6 +16521,7 @@ impl PgHandler {
             indexes,
             index_places: std::cell::OnceCell::new(),
             index_names: std::cell::RefCell::default(),
+            block,
             handler,
             views,
             sequences,
@@ -17368,7 +17362,20 @@ impl PgHandler {
             })
             .as_ref()
         };
-        let out = self.derive_index_relations(&defs, &oids_of)?;
+        // The tables that hold a stored index, from the storage's index-name
+        // map, which is kept current from the index catalog's change log:
+        // reading every table's list for each catalog version grew the
+        // statement after DDL with the schema (RP-911).
+        let read_err = |e| Self::storage_err("could not read the index list", e);
+        let indexed = self
+            .storage
+            .indexed_collections(self.db())
+            .map_err(read_err)?;
+        let out = self.derive_index_relations(&defs, &oids_of, &|t| indexed.contains(t), &|t| {
+            self.storage
+                .list_indexes_shared(self.db(), t)
+                .map_err(read_err)
+        })?;
         // Kept only when no index catalog write landed during the reads.
         if let Some(generation) = generation.filter(|g| current() == Some(*g)) {
             let list = Arc::new(out.clone());
@@ -17535,12 +17542,14 @@ impl PgHandler {
         out
     }
 
-    /// [`Self::try_index_relations`], derived from `defs` and their `oids`
-    /// and each table's stored index list.
+    /// [`Self::try_index_relations`], derived from `defs`, their `oids`, the
+    /// tables that may hold a stored index, and each one's list.
     fn derive_index_relations<'a>(
         &self,
         defs: &[Arc<TableDef>],
         oids: &dyn Fn() -> &'a HashMap<String, i64>,
+        indexed: &dyn Fn(&str) -> bool,
+        list: &dyn Fn(&str) -> PgWireResult<Arc<Vec<Document>>>,
     ) -> PgWireResult<Vec<IndexRelation>> {
         let mut out = Vec::new();
         let defs_partitions = |parent: &str| -> Vec<&Arc<TableDef>> {
@@ -17548,18 +17557,10 @@ impl PgHandler {
                 .filter(|d| partition::parent_of(d) == Some(parent))
                 .collect()
         };
-        // The tables that hold a stored index, from the storage's index-name
-        // map, which is kept current from the index catalog's change log:
-        // reading every table's list for each catalog version grew the
-        // statement after DDL with the schema (RP-911).
-        let indexed = self
-            .storage
-            .indexed_collections(self.db())
-            .map_err(|e| Self::storage_err("could not read the index list", e))?;
         for t in defs.iter() {
             // A table with no key, no unique constraint and no index of its
             // own has no index relation: no list read, no oid lookup.
-            if !indexed.contains(&t.name)
+            if !indexed(&t.name)
                 && !t.columns.iter().any(|c| c.pk)
                 && t.unique_constraints.is_empty()
             {
@@ -17567,10 +17568,7 @@ impl PgHandler {
             }
             // Read in place: a copy of every table's list, for each catalog
             // version, grew the statement after DDL with the schema (RP-911).
-            let stored = self
-                .storage
-                .list_indexes_shared(self.db(), &t.name)
-                .map_err(|e| Self::storage_err("could not read the index list", e))?;
+            let stored = list(&t.name)?;
             // A table with no key, no unique constraint and no index of its
             // own has no index relation: no oid lookup, no derivation.
             if !t.columns.iter().any(|c| c.pk)
@@ -17692,22 +17690,100 @@ impl PgHandler {
         }
     }
 
+    /// The indexes the open block sees, when it has changed the catalog and
+    /// `None` otherwise: read now, in its transaction.
+    fn block_indexes(&self) -> Option<Rc<BlockIndexes>> {
+        if !self.block_wrote_catalog() {
+            return None;
+        }
+        let err = |e| Self::storage_err("could not read the index list", e);
+        self.in_open_transaction(|| {
+            let names = self.storage.index_names_now(self.db()).map_err(err)?;
+            // Every table that has an index, when what the block changed is
+            // not known.
+            let changed = match self.storage.own_index_changes(self.db()) {
+                Some(changed) => changed,
+                None => names.collections().map(str::to_string).collect(),
+            };
+            let mut lists = HashMap::with_capacity(changed.len());
+            for t in changed {
+                let list = self
+                    .storage
+                    .list_indexes_shared(self.db(), &t)
+                    .map_err(err)?;
+                lists.insert(t, list);
+            }
+            Ok(Some(Rc::new(BlockIndexes {
+                defs: self.shared_table_defs()?,
+                names,
+                lists,
+            })))
+        })
+        .unwrap_or_default()
+    }
+
+    /// `table`'s index list as `block` sees it.
+    fn block_list(&self, block: &BlockIndexes, table: &str) -> PgWireResult<Arc<Vec<Document>>> {
+        if let Some(list) = block.lists.get(table) {
+            return Ok(Arc::clone(list));
+        }
+        self.storage
+            .list_indexes_shared(self.db(), table)
+            .map_err(|e| Self::storage_err("could not read the index list", e))
+    }
+
+    /// [`Self::table_index_relations_of`] as `block` sees the table.
+    fn block_table_index_relations(
+        &self,
+        block: &BlockIndexes,
+        table: &str,
+    ) -> PgWireResult<Vec<IndexRelation>> {
+        let Some(t) = self.table_def_named(&block.defs, table) else {
+            return Ok(Vec::new());
+        };
+        let oid = self.relation_oid(table).filter(|o| *o > 0);
+        let mut out = Self::table_index_relations(t, oid, &self.block_list(block, table)?);
+        if let Some(parent) = partition::parent_of(t) {
+            if self
+                .table_def_named(&block.defs, parent)
+                .is_some_and(|p| partition::is_partitioned(p))
+            {
+                for ix in self.block_table_index_relations(block, parent)? {
+                    out.push(Self::partition_index(&ix, t));
+                }
+            }
+        }
+        out.sort_by_key(|ix| ix.oid);
+        Ok(out)
+    }
+
+    /// [`Self::index_relations`] as `block` sees them.
+    fn block_index_relations(&self, block: &BlockIndexes) -> PgWireResult<Vec<IndexRelation>> {
+        let oids = self.relation_oids().unwrap_or_default();
+        let indexed: HashSet<&str> = block.names.collections().collect();
+        self.derive_index_relations(&block.defs, &|| &*oids, &|t| indexed.contains(t), &|t| {
+            self.block_list(block, t)
+        })
+    }
+
     /// The entries of [`Self::index_relations`] whose relation key
     /// ([`RelationSources::index_key`]) is `key`, in its order, from the
     /// tables that can have an index of that name alone: a stored index's
     /// (the storage's index-name map), `<table>_pkey`'s, one whose
     /// definition names its keys, and a partition, whose copies of its
     /// parent's indexes start with its own name.
-    fn index_relations_keyed(&self, key: &str) -> Vec<IndexRelation> {
+    fn index_relations_keyed(&self, key: &str, block: Option<&BlockIndexes>) -> Vec<IndexRelation> {
         let (schema, bare) = secantus_pgplan::schemas::split_key(key);
-        let Ok(defs) = self.shared_table_defs() else {
+        let read = match block {
+            Some(b) => Ok((Arc::clone(&b.defs), b.names.owners(&bare))),
+            None => self
+                .shared_table_defs()
+                .and_then(|defs| Ok((defs, self.index_owners(&bare)?))),
+        };
+        let Ok((defs, owners)) = read else {
             return Vec::new();
         };
-        let mut tables: std::collections::BTreeSet<String> = self
-            .index_owners(&bare)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let mut tables: std::collections::BTreeSet<String> = owners.into_iter().collect();
         if let Some(table) = bare.strip_suffix("_pkey") {
             tables.insert(secantus_pgplan::schemas::relation_key(&schema, table));
         }
@@ -17731,7 +17807,10 @@ impl PgHandler {
         let mut out: Vec<IndexRelation> = tables
             .iter()
             .filter(|t| self.table_def_position(&defs, t).is_some())
-            .flat_map(|t| self.table_index_relations_of(t))
+            .flat_map(|t| match block {
+                Some(b) => self.block_table_index_relations(b, t).unwrap_or_default(),
+                None => self.table_index_relations_of(t),
+            })
             .filter(|ix| RelationSources::index_key(ix) == key)
             .collect();
         out.sort_by_key(|ix| ix.oid);

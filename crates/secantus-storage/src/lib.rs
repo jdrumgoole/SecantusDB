@@ -519,7 +519,7 @@ pub struct UserTransactionHandle {
     /// catalog on every lookup, a block's own tables made each further
     /// statement of the block slower.
     own_index_lists: HashMap<(String, String), (u64, Arc<Vec<Document>>)>,
-    own_index_names: Option<(u64, u64, IndexNameIndex)>,
+    own_index_names: Option<(u64, u64, Arc<IndexNameIndex>)>,
     /// The `(db, collection, index)`es it built over rows its snapshot does
     /// not see, which it does not read through ([`latest_rows`]).
     indexes_past_snapshot: BTreeSet<(String, String, String)>,
@@ -6940,7 +6940,7 @@ pub struct Storage {
     /// Which collections of one database hold an index of each name: the
     /// relation-name lookup [`Self::index_owners`] answers from, kept
     /// current from the index catalog's change log (RP-928).
-    index_names: Mutex<Option<IndexNameIndex>>,
+    index_names: Mutex<Option<Arc<IndexNameIndex>>>,
     /// What is kept about the vector indexes in use, by table ident.
     vector_states: Mutex<HashMap<String, Arc<vector_index::State>>>,
     vector_names: vector_index::VectorNames,
@@ -21053,11 +21053,27 @@ impl Storage {
         Ok(list)
     }
 
+    fn forget_unregistered(idx: &mut Arc<IndexNameIndex>) {
+        if !idx.unregistered.is_empty() {
+            Arc::make_mut(idx).unregistered.clear();
+        }
+    }
+
+    /// The shared index-name map, when it is `db`'s.
+    fn shared_index_names(&self, db: &str) -> Option<Arc<IndexNameIndex>> {
+        self.index_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|idx| idx.db == db)
+            .cloned()
+    }
+
     /// [`Self::with_index_names`] for a transaction with planner writes of
     /// its own, no other session's having started or finished since its
     /// snapshot: the map it kept, brought current with its changes since,
     /// or a copy of the shared one. `None` when neither can be.
-    fn own_index_names(&self, session: &Session, db: &str) -> Result<Option<IndexNameIndex>> {
+    fn own_index_names(&self, session: &Session, db: &str) -> Result<Option<Arc<IndexNameIndex>>> {
         let (Some(gen), Some(hp)) = (
             self.txn_shared_gen(session, db, None),
             Self::active_handle(),
@@ -21078,13 +21094,7 @@ impl Storage {
                 }
                 Some(idx)
             }
-            _ => self
-                .index_names
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .filter(|idx| idx.db == db)
-                .cloned(),
+            _ => self.shared_index_names(db),
         };
         match base {
             Some(idx) => self.refresh_index_names(idx, now),
@@ -21105,6 +21115,29 @@ impl Storage {
         self.with_index_names(db, |idx| idx.owners(name))
     }
 
+    /// What [`Self::index_owners`] answers for every name, as it stands: for
+    /// a caller that asks later, when the transaction running now may not
+    /// be.
+    pub fn index_names_now(&self, db: &str) -> Result<IndexNames> {
+        self.with_index_names(db, |idx| IndexNames(Arc::clone(idx)))
+    }
+
+    /// The collections of `db` whose index catalog or registry row the user
+    /// transaction running on this thread has changed; `None` when it
+    /// changed some it did not name.
+    pub fn own_index_changes(&self, db: &str) -> Option<Vec<String>> {
+        // SAFETY: see `active_handle`; a shared read.
+        let handle = unsafe { &*Self::active_handle()? };
+        (!handle.planner_reset).then(|| {
+            handle
+                .planner_colls
+                .iter()
+                .filter(|(d, _)| d == db)
+                .map(|(_, c)| c.clone())
+                .collect()
+        })
+    }
+
     /// The collections of `db` that may hold a stored index other than
     /// `_id_`: every one that holds one, and every one whose index catalog
     /// changed while it was not yet registered. A collection outside it
@@ -21115,26 +21148,46 @@ impl Storage {
         self.with_index_names(db, |idx| {
             idx.by_coll
                 .keys()
-                .chain(idx.unregistered.iter())
-                .cloned()
+                .map(|c| c.to_string())
+                .chain(idx.unregistered.iter().cloned())
                 .collect()
         })
     }
 
     /// `f` over `db`'s index-name map, brought current (see
     /// [`Self::index_owners`]).
-    fn with_index_names<R>(&self, db: &str, f: impl FnOnce(&IndexNameIndex) -> R) -> Result<R> {
+    fn with_index_names<R>(
+        &self,
+        db: &str,
+        f: impl FnOnce(&Arc<IndexNameIndex>) -> R,
+    ) -> Result<R> {
         let session = self.op_session()?;
         let Some(gen) = self.planner_shared_gen(&session) else {
             // A transaction with planner writes of its own: the shared map
             // brought up to date on its session, which re-reads the
             // collections the change log names since the map was read --
             // its own among them -- and kept with the transaction alone.
+            // Outside a transaction (another session's planner write is in
+            // flight): the same, kept by no one.
             let now = INDEX_CATALOG_SERIAL.load(Ordering::SeqCst);
-            let idx = match self.own_index_names(&session, db)? {
-                Some(idx) => idx,
-                None => self.build_index_names(&session, db, now)?,
+            let current = if self.in_user_txn() {
+                self.own_index_names(&session, db)?
+            } else {
+                match self.shared_index_names(db) {
+                    Some(idx) => self.refresh_index_names(idx, now)?,
+                    None => None,
+                }
             };
+            let mut idx = match current {
+                Some(idx) => idx,
+                None => Arc::new(self.build_index_names(&session, db, now)?),
+            };
+            if Self::keeping_handle().is_some() && self.txn_shared_gen(&session, db, None).is_some()
+            {
+                // What is registered for no session is dropped: no other
+                // session's create is in flight, and its own it sees.
+                Self::forget_unregistered(&mut idx);
+            }
             let out = f(&idx);
             if let (Some(gen), Some(hp)) = (
                 self.txn_shared_gen(&session, db, None),
@@ -21155,12 +21208,20 @@ impl Storage {
             Some(idx) if idx.db == db => self.refresh_index_names(idx, now)?,
             _ => None,
         };
-        let idx = match current {
+        let mut idx = match current {
             Some(idx) => idx,
-            None => self.build_index_names(&session, db, now)?,
+            None => Arc::new(self.build_index_names(&session, db, now)?),
         };
+        let settled = planner_settled() == Some(gen);
+        if settled {
+            // No planner write was in flight while it was read: what is not
+            // registered is a collection dropped, not one a transaction is
+            // creating. Kept, every collection ever dropped was read again
+            // on each lookup.
+            Self::forget_unregistered(&mut idx);
+        }
         let out = f(&idx);
-        if planner_settled() == Some(gen) {
+        if settled {
             *guard = Some(idx);
         }
         Ok(out)
@@ -21203,7 +21264,10 @@ impl Storage {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (d, c) in changes.keys() {
-            if d == db && !idx.by_coll.contains_key(c) && !collection_registered(session, db, c)? {
+            if d == db
+                && !idx.by_coll.contains_key(c.as_str())
+                && !collection_registered(session, db, c)?
+            {
                 idx.unregistered.insert(c.clone());
             }
         }
@@ -21214,9 +21278,17 @@ impl Storage {
     /// fell behind the log or a reset (the caller rebuilds).
     fn refresh_index_names(
         &self,
-        mut idx: IndexNameIndex,
+        mut shared: Arc<IndexNameIndex>,
         now: u64,
-    ) -> Result<Option<IndexNameIndex>> {
+    ) -> Result<Option<Arc<IndexNameIndex>>> {
+        if now == shared.read_at
+            && shared.unregistered.is_empty()
+            && INDEX_CATALOG_RESET.load(Ordering::SeqCst) <= now
+        {
+            return Ok(Some(shared));
+        }
+        // Copied only while another holds it ([`IndexNames`]).
+        let idx = Arc::make_mut(&mut shared);
         if INDEX_CATALOG_RESET.load(Ordering::SeqCst) > idx.read_at {
             return Ok(None);
         }
@@ -21257,7 +21329,7 @@ impl Storage {
             idx.set(coll, names);
         }
         idx.read_at = now;
-        Ok(Some(idx))
+        Ok(Some(shared))
     }
 
     /// [`Self::list_indexes`], read from the catalog.
@@ -33244,30 +33316,34 @@ struct IndexNameIndex {
     db: String,
     /// The change number it is current to.
     read_at: u64,
-    by_name: HashMap<String, BTreeSet<String>>,
-    by_coll: HashMap<String, Vec<String>>,
-    /// Collections re-read on every lookup until registered.
+    by_name: HashMap<Arc<str>, Arc<BTreeSet<Arc<str>>>>,
+    by_coll: HashMap<Arc<str>, Arc<[Arc<str>]>>,
+    /// Collections not registered when read: one a transaction still open is
+    /// creating commits with no further change, so they are read again on
+    /// the next lookup. Emptied when no such transaction can be open.
     unregistered: BTreeSet<String>,
 }
 
 impl IndexNameIndex {
     fn set(&mut self, coll: String, names: Vec<String>) {
-        for old in self.by_coll.remove(&coll).unwrap_or_default() {
-            if let Some(owners) = self.by_name.get_mut(&old) {
-                owners.remove(&coll);
-                if owners.is_empty() {
-                    self.by_name.remove(&old);
+        let coll: Arc<str> = coll.into();
+        if let Some(had) = self.by_coll.remove(&coll) {
+            for old in had.iter() {
+                if let Some(owners) = self.by_name.get_mut(old) {
+                    let owners = Arc::make_mut(owners);
+                    owners.remove(&coll);
+                    if owners.is_empty() {
+                        self.by_name.remove(old);
+                    }
                 }
             }
         }
         if names.is_empty() {
             return;
         }
-        for n in &names {
-            self.by_name
-                .entry(n.clone())
-                .or_default()
-                .insert(coll.clone());
+        let names: Arc<[Arc<str>]> = names.into_iter().map(Arc::from).collect();
+        for n in names.iter() {
+            Arc::make_mut(self.by_name.entry(Arc::clone(n)).or_default()).insert(Arc::clone(&coll));
         }
         self.by_coll.insert(coll, names);
     }
@@ -33275,8 +33351,26 @@ impl IndexNameIndex {
     fn owners(&self, name: &str) -> Vec<String> {
         self.by_name
             .get(name)
-            .map(|s| s.iter().cloned().collect())
+            .map(|s| s.iter().map(|c| c.to_string()).collect())
             .unwrap_or_default()
+    }
+}
+
+/// Every stored index's name with the collections it is on, as the index
+/// catalog stood when it was asked for ([`Storage::index_names_now`]).
+#[derive(Clone)]
+pub struct IndexNames(Arc<IndexNameIndex>);
+
+impl IndexNames {
+    /// The collections holding a stored index named `name` (never `_id_`),
+    /// name-sorted.
+    pub fn owners(&self, name: &str) -> Vec<String> {
+        self.0.owners(name)
+    }
+
+    /// Every collection that holds one.
+    pub fn collections(&self) -> impl Iterator<Item = &str> {
+        self.0.by_coll.keys().map(|c| &**c)
     }
 }
 
