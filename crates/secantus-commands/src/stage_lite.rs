@@ -69,7 +69,9 @@ fn whole_spec(name: &str, spec: &Bson) -> Result<(), CommandError> {
 }
 
 /// The codes `$merge` and `$out` are refused with in the first pass.
-const FIRST_PASS: &[i32] = &[2, 14, 16990, 40414, 40415, 51178, 51186, 51187, 5786801];
+const FIRST_PASS: &[i32] = &[
+    2, 14, 73, 16990, 40414, 40415, 51178, 51186, 51187, 5786800, 5786801,
+];
 
 fn output(name: &str, spec: &Bson, db: &str) -> Result<(), CommandError> {
     if matches!(spec, Bson::String(s) if s.is_empty()) {
@@ -92,6 +94,17 @@ fn output(name: &str, spec: &Bson, db: &str) -> Result<(), CommandError> {
         // beside a `whenMatched` that is no pipeline, wait.
         Err(e) if !FIRST_PASS.contains(&e.code) => {}
         other => other?,
+    }
+    if name == "$out" {
+        let coll = match spec {
+            Bson::String(coll) => Some(coll.as_str()),
+            Bson::Document(d) => d.get_str("coll").ok(),
+            _ => None,
+        };
+        coll.map_or(Ok(()), crate::aggregate::target_name)?;
+        if coll == Some("") {
+            crate::aggregate::out_target(Some(spec), db)?;
+        }
     }
     let Bson::Document(spec) = spec else {
         return Ok(());

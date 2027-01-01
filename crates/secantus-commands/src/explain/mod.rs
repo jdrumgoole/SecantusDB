@@ -6569,6 +6569,18 @@ fn aggregate(
                 && e.errmsg.ends_with(&format!(".{DRY} does not exist")) => {}
         other => other?,
     }
+    // The stage that would write is parsed too.
+    for stage in pipeline
+        .iter()
+        .filter(|s| s.contains_key("$out") || s.contains_key("$merge"))
+    {
+        let source = crate::stage_parse::Source {
+            db: &ctx.db_name,
+            coll: target_coll.as_deref(),
+            view: false,
+        };
+        crate::stage_parse::stage(&Bson::Document(stage.clone()), source)?;
+    }
     // A leading `$geoNear` no index can plan is refused as the aggregate
     // refuses it (a hint plans the index it names).
     if let (Some(coll), Some(spec)) = (

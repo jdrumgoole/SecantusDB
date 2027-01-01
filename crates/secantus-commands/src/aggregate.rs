@@ -447,9 +447,12 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         coll: coll.as_deref(),
         view: false,
     };
-    for stage in &pipeline {
-        crate::stage_parse::stage(stage, source)?;
-    }
+    // Each stage is parsed in turn: what the ones ahead of it hold is refused
+    // before where it may run (measured 8.2.11, 2027-01-01).
+    let refused = pipeline.iter().enumerate().find_map(|(at, stage)| {
+        let e = crate::stage_parse::stage(stage, source).err()?;
+        Some((at, e))
+    });
     crate::list_catalog::set_member(ctx.replica_set_name.is_some());
     crate::explain::plan_cache::serving_on(
         ctx.server_address.as_ref().map_or(27017, |(_, port)| *port),
@@ -467,8 +470,12 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         Some(Bson::Document(d)) => d.keys().cloned().collect(),
         _ => Vec::new(),
     };
-    if let Err(e) = contents_problem(&pipeline, &let_names) {
+    let parsed = refused.as_ref().map_or(pipeline.len(), |(at, _)| *at);
+    if let Err(e) = contents_problem(&pipeline[..parsed], &let_names) {
         return Ok(e.into_reply());
+    }
+    if let Some((_, e)) = refused {
+        return Err(e);
     }
     // What the stages hold has parsed; the pipelines they hold, and then
     // where each stage stands, are checked now.
@@ -7756,6 +7763,9 @@ fn apply_out(
     bypass_validation: bool,
 ) -> Result<Vec<Document>, CommandError> {
     let (out_db, out_coll) = out_target(spec, db)?;
+    if let Some(refused) = out_cannot_create(&out_db, &out_coll) {
+        return Err(refused);
+    }
     // What an insert refuses about a document, `$out` refuses too, and
     // leaves the target as it was.
     if let Some((code, errmsg)) = docs.iter().find_map(crate::crud::insert_document_error) {
@@ -8019,13 +8029,7 @@ pub(crate) fn out_target(spec: Option<&Bson>, db: &str) -> Result<(String, Strin
 /// A `$out` target mongod will not write: a name no collection can have, or
 /// one of the system's own. These were written.
 fn out_name(db: String, coll: String) -> Result<(String, String), CommandError> {
-    if coll.starts_with('.') {
-        return Err(CommandError::new(
-            73,
-            "InvalidNamespace",
-            format!("Collection names cannot start with '.': {coll}"),
-        ));
-    }
+    target_name(&coll)?;
     if coll.starts_with("system.") {
         return Err(CommandError::new(
             17385,
@@ -8040,25 +8044,43 @@ fn out_name(db: String, coll: String) -> Result<(String, String), CommandError> 
             format!("Can't $out to internal database: {db}"),
         ));
     }
+    Ok((db, coll))
+}
+
+/// A `$out` target no collection can be created as, which mongod finds when
+/// it comes to write to it (measured 8.2.11, 2027-01-01).
+fn out_cannot_create(db: &str, coll: &str) -> Option<CommandError> {
     let refused = if coll.contains('$') {
         Some(format!("Invalid collection name: {coll}"))
     } else {
-        crate::admin::invalid_write_namespace(&db, &coll).map(|e| e.errmsg)
+        crate::admin::invalid_write_namespace(db, coll).map(|e| e.errmsg)
     };
-    match refused {
-        Some(reason) => Err(CommandError::new(
+    refused.map(|reason| {
+        CommandError::new(
             20,
             "IllegalOperation",
             format!("error with target namespace: {reason}"),
-        )),
-        None => Ok((db, coll)),
-    }
+        )
+    })
 }
 
 /// mongod's `NamespaceString::isOnInternalDb`: `$out` and `$merge` refuse
 /// to write to these databases (31321 / 31320, measured 8.2.11).
 fn is_internal_db(db: &str) -> bool {
     matches!(db, "admin" | "local" | "config")
+}
+
+/// A name no target of `$out` or `$merge` can have, refused in the first
+/// pass over the stages, as the name is read.
+pub(crate) fn target_name(coll: &str) -> Result<(), CommandError> {
+    if coll.starts_with('.') {
+        return Err(CommandError::new(
+            73,
+            "InvalidNamespace",
+            format!("Collection names cannot start with '.': {coll}"),
+        ));
+    }
+    Ok(())
 }
 
 /// The collections `$merge` refuses to write to.
@@ -8150,13 +8172,6 @@ fn apply_merge(
     // mongod requires a unique index covering a non-`_id` `on` so the match is
     // guaranteed to hit at most one target doc.
     merge_validate_on(storage, &merge.db, &merge.coll, &merge.on, collation)?;
-    if merge.coll.starts_with('.') {
-        return Err(CommandError::new(
-            73,
-            "InvalidNamespace",
-            format!("Collection names cannot start with '.': {}", merge.coll),
-        ));
-    }
     if docs.is_empty() {
         return Ok(Vec::new());
     }
@@ -8547,6 +8562,7 @@ fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> 
             ));
         }
         Some(Bson::String(c)) => {
+            target_name(c)?;
             merge_target(db, c)?;
             return Ok(MergeSpec {
                 db: db.to_string(),
@@ -8583,7 +8599,10 @@ fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> 
                         "$merge 'into' field cannot be an empty string".to_string(),
                     ))
                 }
-                Bson::String(c) => target = Some((db.to_string(), c.clone())),
+                Bson::String(c) => {
+                    target_name(c)?;
+                    target = Some((db.to_string(), c.clone()));
+                }
                 Bson::Document(into) => {
                     let (mut out_db, mut out_coll) = (None, None);
                     for (name, part) in into {
@@ -8614,6 +8633,7 @@ fn merge_spec(spec: Option<&Bson>, db: &str) -> Result<MergeSpec, CommandError> 
                                 .to_string(),
                         ));
                     };
+                    target_name(&out_coll)?;
                     let out_db = out_db.filter(|d| !d.is_empty());
                     target = Some((out_db.unwrap_or_else(|| db.to_string()), out_coll));
                 }

@@ -436,3 +436,45 @@ def test_a_union_of_a_collection_with_no_name(seeded: tuple[Any, Any], explain: 
                 found.append(reply if isinstance(reply, list) else "ran")
         answers.append(found)
     same(*answers)
+
+
+_TARGETS: list[Any] = ["a$b", "$x", "", ".x", "system.x", "x" * 300]
+
+
+@pytest.mark.parametrize("stage", ["$out", "$merge"])
+def test_a_written_targets_name(seeded: tuple[Any, Any], stage: str) -> None:
+    """A name that begins with a dot, or none, is refused in the first pass;
+    `system.` and the internal databases as the stage is parsed, after the
+    ones ahead of it, in an `explain` too; and one no collection can have
+    when `$out` comes to write."""
+    bad_match = {"$match": {"$zz": 1}}
+    answers: list[dict[str, Any]] = []
+    for client in seeded:
+        found = {}
+        client.stage_pass.c.drop()
+        client.stage_pass.c.insert_one({"a": 1})
+        with _raw(client) as send:
+            for name in _TARGETS:
+                for db in (None, "stage_pass", "admin"):
+                    into: Any = name if db is None else {"db": db, "coll": name}
+                    spec: Any = into if stage == "$out" else {"into": into}
+                    written = {stage: spec}
+                    if stage == "$merge" and name in ("a$b", "$x", "x" * 300) and db != "admin":
+                        continue  # not refused by this stage
+                    runs: dict[str, list[dict[str, Any]]] = {
+                        "alone": [written],
+                        "after": [bad_match, written],
+                        "before": [written, bad_match],
+                        "unknown": [written, {"$zzz": 1}],
+                        "failing": [{"$project": {"z": {"$divide": ["$a", 0]}}}, written],
+                        "facet": [{"$facet": {"a": [bad_match, written]}}],
+                        "behind": [bad_match, {"$facet": {"a": [written]}}],
+                    }
+                    for run, pipeline in runs.items():
+                        sent = {"aggregate": "c", "pipeline": pipeline, "cursor": {}}
+                        found[f"{name} {db} {run}"] = _refusal(send(sent, "stage_pass"))
+                    sent = {"aggregate": "c", "pipeline": [written], "cursor": {}}
+                    explained = {"explain": sent, "verbosity": "queryPlanner"}
+                    found[f"{name} {db} explain"] = _refusal(send(explained, "stage_pass"))
+        answers.append(found)
+    same(*answers)

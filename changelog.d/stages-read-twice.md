@@ -41,3 +41,6 @@ when the view was read.
 - `$unionWith` of a collection with an empty name is refused; it returned the
   other documents alone.
 - `$collStats.operationStats` given a document is refused.
+- `explain` refuses an `$out` or `$merge` into a system collection or an
+  internal database, and `$merge` a target whose name begins with a dot
+  whether or not there is anything to write.
