@@ -506,6 +506,9 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
         .unwrap_or(DEFAULT_BATCH_SIZE as i64)
         .max(0) as usize;
 
+    if let (true, Some(stats)) = (opts.show_expanded_events, &ctx.top_stats) {
+        stats.status.runs.expanded_stream();
+    }
     let mut producer = Box::new(ChangeStreamProducer {
         storage: storage.clone(),
         scope,

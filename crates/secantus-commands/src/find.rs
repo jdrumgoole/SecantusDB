@@ -1116,7 +1116,11 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             limit: if limit > 0 { (skip + limit) as i64 } else { 0 },
             asked: Default::default(),
         };
-        if crate::explain::order::sorts_in_memory(storage, &ask) {
+        if crate::explain::order::sorts_in_memory(storage, &ask)
+            && storage
+                .collection_exists(&ctx.db_name, &coll)
+                .unwrap_or(true)
+        {
             let _disk_use = secantus_core::memlimit::allow_disk_use(
                 doc.get_bool("allowDiskUse").unwrap_or(true),
             );
@@ -2196,7 +2200,6 @@ fn stream_find(
     if batch.docs.is_empty() && batch.exhausted {
         validate_empty_result(asked.filter, asked.let_vars, asked.collation)?;
     }
-    let has_sort_stage = cursor.stream.has_sort_stage();
     // The plan this read ran, as its profile entry, log line and `getMore`s
     // name it: the trial's winner where there was one (RM-576).
     let (db_name, coll_name) = asked.ns.split_once('.').unwrap_or((asked.ns, ""));
@@ -2206,6 +2209,16 @@ fn stream_find(
         db_name,
         coll_name,
     );
+    // The plan of a collection that is not there sorts nothing.
+    let mut has_sort_stage = cursor.stream.has_sort_stage();
+    if has_sort_stage
+        && !storage
+            .collection_exists(db_name, coll_name)
+            .unwrap_or(true)
+    {
+        has_sort_stage = false;
+        secantus_core::memlimit::forget_sort_stage();
+    }
     let exec_stages = ctx
         .profiling
         .is_some()

@@ -17714,7 +17714,7 @@ impl Storage {
                         let position = INSERT_POSITIONS
                             .with(|p| p.borrow().as_ref().map(|p| p.get(index).copied()));
                         if let Some(Some(position)) = position {
-                            if let Some(stamp) = retryable_stamp(position) {
+                            if let Some(stamp) = retryable_stamp(&[position]) {
                                 entry.append("rw", stamp);
                             }
                         }
@@ -31706,6 +31706,9 @@ thread_local! {
         const { RefCell::new(None) };
     /// The statement position an update or delete on this thread is running.
     static STMT_POSITION: Cell<Option<usize>> = const { Cell::new(None) };
+    /// The statement positions of the measurements the time-series bucket
+    /// written on this thread takes in.
+    static BUCKET_POSITIONS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     /// The statement position of each document an insert on this thread was
     /// handed, in the order it was handed them.
     static INSERT_POSITIONS: RefCell<Option<Vec<usize>>> = const { RefCell::new(None) };
@@ -32787,24 +32790,42 @@ pub fn set_statement_position(position: Option<usize>) {
     STMT_POSITION.with(|p| p.set(position));
 }
 
+/// The statement positions of the measurements the next write of a
+/// time-series bucket takes in; none for any other write.
+pub fn set_bucket_positions(positions: Vec<usize>) {
+    BUCKET_POSITIONS.with(|p| *p.borrow_mut() = positions);
+}
+
 /// The statement position of each document the next insert is handed.
 pub fn set_insert_positions(positions: Option<Vec<usize>>) {
     INSERT_POSITIONS.with(|p| *p.borrow_mut() = positions);
 }
 
-/// The `rw` stamp a retryable write's entry for statement `position`
-/// carries (`{lsid, txnNumber, stmtId}`), which only the `local.oplog.rs`
-/// view reads; `None` outside a retryable write.
-fn retryable_stamp(position: usize) -> Option<bson::RawDocumentBuf> {
+/// The `rw` stamp a retryable write's entry for the statements at
+/// `positions` carries (`{lsid, txnNumber, stmtId}`), which only the
+/// `local.oplog.rs` view reads; `None` outside a retryable write. A
+/// time-series bucket that took in several measurements names them all, in
+/// an array, as mongod 8.2.11's entry does.
+fn retryable_stamp(positions: &[usize]) -> Option<bson::RawDocumentBuf> {
     RETRYABLE_SESSION.with(|s| {
         let s = s.borrow();
         let (lsid, txn, ids) = s.as_ref()?;
-        let id = *ids.get(position)?;
+        let named: Vec<i32> = positions
+            .iter()
+            .map(|p| ids.get(*p).copied())
+            .collect::<Option<_>>()?;
+        let first = *named.first()?;
         RW_STAMPED.store(true, Ordering::Relaxed);
         let mut rw = bson::RawDocumentBuf::new();
         rw.append("lsid", secantus_core::bsondoc::to_raw(lsid).ok()?);
         rw.append("txnNumber", *txn);
-        rw.append("stmtId", id);
+        if named.len() == 1 {
+            rw.append("stmtId", first);
+        } else {
+            let mut all = bson::RawArrayBuf::new();
+            named.into_iter().for_each(|id| all.push(id));
+            rw.append("stmtId", all);
+        }
         Some(rw)
     })
 }
@@ -32812,10 +32833,11 @@ fn retryable_stamp(position: usize) -> Option<bson::RawDocumentBuf> {
 /// Stamp the CRUD entries of an update or delete statement of a retryable
 /// write (an insert's are stamped where they are made).
 fn stamp_retryable(entries: Vec<OplogEntry>) -> Vec<OplogEntry> {
-    let Some(position) = STMT_POSITION.with(Cell::get) else {
-        return entries;
-    };
-    let Some(stamp) = retryable_stamp(position) else {
+    let mut positions = BUCKET_POSITIONS.with(|p| p.borrow().clone());
+    if positions.is_empty() {
+        positions.extend(STMT_POSITION.with(Cell::get));
+    }
+    let Some(stamp) = retryable_stamp(&positions) else {
         return entries;
     };
     let image = RETRY_IMAGE_POST.with(Cell::get);

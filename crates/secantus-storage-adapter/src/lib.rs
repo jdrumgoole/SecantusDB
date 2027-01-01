@@ -674,6 +674,10 @@ impl CmdStorage for StorageAdapter {
         secantus_storage::set_statement_position(position);
     }
 
+    fn set_bucket_positions(&self, positions: Vec<usize>) {
+        secantus_storage::set_bucket_positions(positions);
+    }
+
     fn set_insert_positions(&self, positions: Option<Vec<usize>>) {
         secantus_storage::set_insert_positions(positions);
     }

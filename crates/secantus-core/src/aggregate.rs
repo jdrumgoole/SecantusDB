@@ -646,6 +646,25 @@ pub fn apply_pipeline(
         } else {
             apply_stage(name, spec, docs, vars, coll)?
         };
+        // mongod runs these two as a `$group` and a `$sort` of its groups.
+        let sorts_groups = match name.as_str() {
+            "$sortByCount" => Some(bson::bson!({"count": -1})),
+            "$bucket" => Some(bson::bson!({"_id": 1})),
+            _ => None,
+        };
+        if let Some(sort) = sorts_groups {
+            let sizes = sbe_group_sizes(&docs, &sort, None)?;
+            (docs, _) = budgeted_sort_stage(
+                docs,
+                &sort,
+                crate::sorter::SortSource::Stored,
+                None,
+                (None, None),
+                Some(&sizes),
+                limit_for_pushdown(&pipeline[i + 1..]),
+                None,
+            )?;
+        }
         // A `$group` builds the documents it returns (RM-408).
         if name == "$group"
             && !crate::sbe::active()

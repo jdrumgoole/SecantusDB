@@ -9,6 +9,7 @@
 //! buckets the bucket-level filter rules out; writes go through the bucket
 //! catalog (`ts_insert`).
 
+use crate::run_counts::{self, TimeSeries};
 use bson::spec::BinarySubtype;
 use bson::{doc, Bson, Document};
 use secantus_core::collation::Collation;
@@ -466,12 +467,15 @@ pub(crate) fn drop_buckets(
 }
 
 /// Insert measurements into time-series collection `db.coll`, each with its
-/// index in the command. What was refused, by index.
+/// index in the command. What was refused, by index. `places`: the
+/// command's own place of each index, where those are not the same.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert(
     storage: &dyn Storage,
     db: &str,
     coll: &str,
     rows: Vec<(usize, Document)>,
+    places: &[usize],
     manner: crate::ts_insert::Manner,
     expiry: crate::ts_insert::Expiry,
     lax: bool,
@@ -515,7 +519,7 @@ pub(crate) fn insert(
         .and_then(|o| o.get_document("collation").ok().cloned())
         .and_then(|c| secantus_core::collation::parse(&c));
     let _active = secantus_core::collation::activate(collation.as_ref());
-    crate::ts_insert::insert(open, &target, rows, manner, validator.as_ref())
+    crate::ts_insert::insert(open, &target, rows, places, manner, validator.as_ref())
 }
 
 /// Insert `docs` as one batch, failing on the first measurement that fails
@@ -574,6 +578,7 @@ pub(crate) fn insert_or_fail(
         db,
         coll,
         rows,
+        &[],
         manner,
         crate::ts_insert::Expiry::default(),
         false,
@@ -971,6 +976,9 @@ pub(crate) fn update_meta(
                 false,
             )
             .map_err(crate::util::command_error)?;
+        if outcome.modified > 0 {
+            run_counts::time_series(TimeSeries::DirectUpdated);
+        }
         n += count * outcome.matched as i32;
         modified += count * outcome.modified as i32;
     }
@@ -1001,6 +1009,16 @@ pub(crate) fn delete(
         layout.span_ms / 1000,
         extended_range(storage, db, coll)?,
     )?;
+    let by_meta = !just_one
+        && crate::agg_stream::matches_meta_only(
+            &Bson::Document(doc! { "$match": filter.clone() }),
+            layout.meta.as_deref(),
+        );
+    run_counts::time_series(if by_meta {
+        TimeSeries::MetaDelete
+    } else {
+        TimeSeries::MeasurementDelete
+    });
     let uuid = storage.collection_uuid(db, &ns).ok();
     let mut deleted = Vec::new();
     for bucket in stored_buckets(storage, db, coll)? {
@@ -1038,6 +1056,7 @@ pub(crate) fn delete(
             storage
                 .delete_matching(db, &ns, &doc! { "_id": id }, 1)
                 .map_err(crate::util::command_error)?;
+            run_counts::time_series(TimeSeries::DirectDeleted);
         } else {
             let lowest = bucket
                 .get_document("control")
@@ -1052,6 +1071,7 @@ pub(crate) fn delete(
             storage
                 .update_matching(db, &ns, &doc! { "_id": id }, &doc, false, false)
                 .map_err(crate::util::command_error)?;
+            run_counts::time_series(TimeSeries::DirectUpdated);
         }
         deleted.extend(gone);
     }

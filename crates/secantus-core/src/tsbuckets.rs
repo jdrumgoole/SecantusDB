@@ -130,6 +130,10 @@ pub trait Disk {
         up_to: i64,
     ) -> Result<Vec<Stored>, Self::Error>;
 
+    /// The places in the command of the measurements the next `insert` or
+    /// `replace` adds to its bucket.
+    fn adds(&self, _rows: Vec<usize>) {}
+
     /// `Gone`: the `_id` is taken.
     fn insert(&self, bucket: &Document) -> Result<Written, Self::Error>;
 

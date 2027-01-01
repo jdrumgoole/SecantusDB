@@ -130,6 +130,7 @@ pub struct StatusCounters {
     auth_micros: AtomicI64,
     /// The reads outside a transaction, and those in one, by read concern.
     read_concerns: [ReadConcerns; 2],
+    pub(crate) runs: crate::run_counts::RunCounts,
 }
 
 /// One half of `readConcernCounters`: reads by the read concern they named,
@@ -172,6 +173,7 @@ impl Default for StatusCounters {
             auth: Default::default(),
             auth_micros: AtomicI64::new(0),
             read_concerns: Default::default(),
+            runs: Default::default(),
         }
     }
 }
@@ -278,9 +280,14 @@ impl StatusCounters {
             .map(|ids| ids.len() as i64)
             .unwrap_or_else(|_| i64::from(reply.contains_key("retriedStmtId")));
         if retried > 0 {
-            self.retried[0].fetch_add(1, Relaxed);
-            self.retried[1].fetch_add(retried, Relaxed);
+            self.retried_statements(retried);
         }
+    }
+
+    /// A command found `n` of its statements run already.
+    pub(crate) fn retried_statements(&self, n: i64) {
+        self.retried[0].fetch_add(1, Relaxed);
+        self.retried[1].fetch_add(n, Relaxed);
     }
 
     fn count_command(
@@ -528,11 +535,12 @@ impl StatusCounters {
         }
     }
 
-    /// `metrics.operation`: the operations a `maxTimeMS` ended, and the
-    /// write conflicts met.
+    /// `metrics.operation`: the operations a `maxTimeMS` ended, those that
+    /// sorted in memory, and the write conflicts met.
     pub fn operation(&self) -> Document {
         doc! {
             "killedDueToMaxTimeMSExpired": Bson::Int64(self.max_time_expired.load(Relaxed)),
+            "scanAndOrder": self.runs.scan_and_order(),
             "writeConflicts": Bson::Int64(self.write_conflicts.load(Relaxed)),
         }
     }
@@ -566,6 +574,8 @@ impl StatusCounters {
                 "spills": c.spills.get(),
             }
         };
+        out.insert("allowDiskUseFalse", self.runs.disk_use_false());
+        out.insert("externalRetryableWriteCount", self.runs.retryable_writes());
         out.insert("bucketAuto", spills(&BUCKET_AUTO_METRICS));
         out.insert("group", spills(&GROUP_METRICS));
         out.insert("multiPlanner", crate::explain::multi_planner::document());
@@ -583,9 +593,10 @@ impl StatusCounters {
                 "totalKeysSorted": SORT_METRICS.total_keys_sorted.get(),
             },
         );
-        // In name order, as mongod lists them.
+        // The numbers, then the sections, each in name order, as mongod
+        // lists them.
         let mut keys: Vec<String> = out.keys().cloned().collect();
-        keys.sort();
+        keys.sort_by_key(|k| (matches!(out.get(k), Some(Bson::Document(_))), k.clone()));
         keys.into_iter()
             .filter_map(|k| out.remove(&k).map(|v| (k, v)))
             .collect()

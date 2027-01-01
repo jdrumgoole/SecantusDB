@@ -194,6 +194,7 @@ struct Shared {
     /// removes it.
     socket_file: Mutex<Option<SocketFile>>,
     next_conn_id: AtomicI64,
+    monitors: Monitors,
     /// How many connections may be open at once (`config::max_connections`).
     max_conns: usize,
     /// The connections closed for being over `max_conns`.
@@ -856,6 +857,7 @@ pub fn bind(
         advertised_host,
         socket_file: Mutex::new(socket_file),
         next_conn_id: AtomicI64::new(1),
+        monitors: Monitors::default(),
         max_conns,
         rejected_conns: AtomicI64::new(0),
         next_reply_id: AtomicI64::new(1),
@@ -2574,6 +2576,9 @@ fn make_context(
                 available: shared.max_conns as i64 - current,
                 total_created: shared.next_conn_id.load(Ordering::SeqCst) - 1 - rejected,
                 rejected,
+                awaiting_topology_changes: shared.monitors.awaiting.load(Ordering::Relaxed),
+                exhaust_hello: shared.monitors.exhaust_hello.load(Ordering::Relaxed),
+                exhaust_is_master: shared.monitors.exhaust_is_master.load(Ordering::Relaxed),
             }
         });
     ctx.server_address = Some((shared.advertised_host.clone(), shared.address.port()));
@@ -2868,6 +2873,30 @@ fn reply_ok(reply: &Document) -> bool {
         || matches!(reply.get("ok"), Some(Bson::Int64(n)) if *n != 0)
 }
 
+/// The connections that monitor this server, for `serverStatus.connections`.
+#[derive(Default)]
+struct Monitors {
+    awaiting: AtomicI64,
+    exhaust_hello: AtomicI64,
+    exhaust_is_master: AtomicI64,
+}
+
+/// One more in a count until dropped.
+struct Counted<'a>(&'a AtomicI64);
+
+impl<'a> Counted<'a> {
+    fn one(count: &'a AtomicI64) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Counted(count)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Stream awaitable (streaming-SDAM) `hello` replies over an exhaust monitor
 /// connection. Once a driver sees `topologyVersion` it switches its monitor to
 /// the streaming protocol: it sends `hello` with `maxAwaitTimeMS` and the
@@ -2892,6 +2921,7 @@ fn reply_ok(reply: &Document) -> bool {
 /// stays prompt, and the socket is left alone -- unlike the streaming case there
 /// is no `moreToCome` sequence to police, and the client is simply waiting.
 fn await_hello_reply(shared: &Arc<Shared>, request: &Document, counter_at_entry: i64) -> bool {
+    let _awaiting = Counted::one(&shared.monitors.awaiting);
     let max_await_ms = secantus_commands::handshake::max_await_time_ms(request)
         .unwrap_or(0)
         .clamp(0, 60_000) as u64;
@@ -2925,6 +2955,11 @@ fn stream_awaitable_hello<S: Read + Write>(
         .unwrap_or(10_000)
         .max(0) as u64;
 
+    let streams = if request.contains_key("hello") {
+        &shared.monitors.exhaust_hello
+    } else {
+        &shared.monitors.exhaust_is_master
+    };
     // The topology counter as of the reply we are about to send; the wait below
     // ends early when it moves.
     let mut topology_counter_at_send = shared.step_down.topology_counter();
@@ -2935,13 +2970,19 @@ fn stream_awaitable_hello<S: Read + Write>(
     // `TestSDAMProse/heartbeats_processed_more_frequently` counted 12 monitor
     // messages in 2s against a ceiling of 10, and mongod held that frame for
     // the full 500ms (measured 8.2.11, 2026-09-30).
+    // Counted from the first reply of the stream it sends.
+    let mut _streaming = None;
     if !secantus_commands::handshake::awaitable_topology_is_current(
         request,
         topology_counter_at_send,
-    ) && write_op_msg_flags(stream, req, shared, &first_reply, OP_MSG_FLAG_MORE_TO_COME).is_err()
-    {
-        return Ok(false);
+    ) {
+        if write_op_msg_flags(stream, req, shared, &first_reply, OP_MSG_FLAG_MORE_TO_COME).is_err()
+        {
+            return Ok(false);
+        }
+        _streaming = Some(Counted::one(streams));
     }
+    let _awaiting = Counted::one(&shared.monitors.awaiting);
     loop {
         // Hold up to maxAwaitTimeMS, or until the topology moves. Each iteration
         // probes the socket (its read timeout is `READ_POLL`): a 0-byte read is
@@ -2994,6 +3035,7 @@ fn stream_awaitable_hello<S: Read + Write>(
         if write_op_msg_flags(stream, req, shared, &reply, OP_MSG_FLAG_MORE_TO_COME).is_err() {
             return Ok(false);
         }
+        _streaming.get_or_insert_with(|| Counted::one(streams));
     }
 }
 

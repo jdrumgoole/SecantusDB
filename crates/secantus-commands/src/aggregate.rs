@@ -1645,7 +1645,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 )
                             } else {
                                 crate::explain::order::sorts_in_memory(storage, &first_read)
-                            },
+                            } && storage
+                                .collection_exists(first_read.db, first_read.coll)
+                                .unwrap_or(true),
                             sbe_read,
                         )
                         .with_input(input),
@@ -5612,6 +5614,33 @@ pub(crate) fn uses_variable(stage: &Bson, let_spec: Option<&Document>) -> bool {
     }
 }
 
+/// How many leading stages of a `$lookup`'s sub-pipeline come to the same for
+/// each of its `outer` documents: those that read no `let` variable and make
+/// no random choice (measured 8.2.11, 2026-12-31).
+fn runs_once(sub: &[Bson], let_spec: Option<&Document>, outer: usize) -> usize {
+    fn names(stage: &Bson, wanted: &dyn Fn(&str) -> bool) -> bool {
+        match stage {
+            Bson::Document(d) => d.iter().any(|(k, v)| wanted(k) || names(v, wanted)),
+            Bson::Array(items) => items.iter().any(|v| names(v, wanted)),
+            _ => false,
+        }
+    }
+    let random = |k: &str| matches!(k, "$sample" | "$rand" | "$sampleRate");
+    let once = sub
+        .iter()
+        .take_while(|stage| !uses_variable(stage, let_spec) && !names(stage, &random))
+        .count();
+    // A stage that reads what an earlier one left beside its documents (a
+    // sort key, a text score) runs in one pipeline with it.
+    let beside = |k: &str| k == "$meta" || k.starts_with("$_internal");
+    let apart = outer > 1 && !sub[once..].iter().any(|stage| names(stage, &beside));
+    if once == sub.len() || apart {
+        once
+    } else {
+        0
+    }
+}
+
 /// `stage` with each `$$name` of `let_spec` replaced by its value in `vars`,
 /// as a `$literal`; a MISSING one, or one with a path, is left as written.
 pub(crate) fn bind_let_constants(stage: &Bson, let_spec: Option<&Document>, vars: &Vars) -> Bson {
@@ -6822,7 +6851,16 @@ fn apply_lookup(
         && sub_pipeline
             .is_some_and(|sub| !sub.iter().any(|s| uses_variable(s, let_spec) || varies(s)));
     let mut same = once.then(|| Same::of(spec));
-    let mut sorts: Option<Option<SubSort>> = None;
+    // The stages ahead of the first that does are run once, and what they
+    // made is kept, as mongod's sub-pipeline cache does.
+    let front = match sub_pipeline {
+        Some(sub) if !once && (local_field.is_none() || foreign_field.is_none()) => {
+            runs_once(sub, let_spec, docs.len())
+        }
+        _ => 0,
+    };
+    let mut made: Option<Vec<Document>> = None;
+    let mut sorts: Option<(Option<SubSort>, Option<SubSort>)> = None;
     let mut tried = Tried::of(storage, db, spec, sub_pipeline.map(|v| &**v));
     let each_filter = |doc: &Document| match (local_field, foreign_field) {
         (Some(lf), Some(ff)) => lookup_filter(doc, lf, ff),
@@ -6863,31 +6901,46 @@ fn apply_lookup(
             // both are present, else the whole collection), then run the inner
             // pipeline over them.
             let sub_vars = bind(&doc)?;
-            let candidates: Vec<Document> = match (local_field, foreign_field) {
-                (Some(lf), Some(ff)) => lookup_joined(
+            let candidates: Vec<Document> = match (local_field, foreign_field, &made) {
+                (Some(lf), Some(ff), _) => lookup_joined(
                     &foreign,
                     at(&doc, lf),
                     &lookup_filter(&doc, lf, ff),
                     collation,
                 )?,
+                (_, _, Some(made)) => secantus_core::aggregate::copied(made)?,
                 _ => secantus_core::aggregate::copied(&foreign)?,
             };
             let _sub = InSubPipeline::enter(SubPipeline::Lookup);
-            let sort = sorts.get_or_insert_with(|| SubSort::of(storage, db, from, sub, collation));
+            let (sort_ahead, sort) =
+                sorts.get_or_insert_with(|| match SubSort::of(storage, db, from, sub, collation) {
+                    Some(sort) if sort.at < front => (Some(sort), None),
+                    Some(sort) => (
+                        None,
+                        Some(SubSort {
+                            at: sort.at - front,
+                            ..sort
+                        }),
+                    ),
+                    None => (None, None),
+                });
             let names = (db, from);
             let trial = tried.trial(&doc);
             let noted = note(&doc)?;
             let _trial = secantus_core::sorter::on_trial(trial);
             let limit = secantus_core::memlimit::limit_made(HELD_AT_ONCE);
-            let ran = run_sub(
-                candidates,
-                sub,
-                sort.as_ref(),
-                names,
-                &sub_vars,
-                storage,
-                collation,
-            );
+            let run = |docs, stages: &[Bson], sort: &Option<SubSort>| {
+                let sort = sort.as_ref();
+                run_sub(docs, stages, sort, names, &sub_vars, storage, collation)
+            };
+            let ahead = match &made {
+                None if front > 0 => run(candidates, &sub[..front], sort_ahead).and_then(|docs| {
+                    made = Some(secantus_core::aggregate::copied(&docs)?);
+                    Ok(docs)
+                }),
+                _ => Ok(candidates),
+            };
+            let ran = ahead.and_then(|docs| run(docs, &sub[front..], sort));
             let hit = limit.hit();
             drop(limit);
             match ran {

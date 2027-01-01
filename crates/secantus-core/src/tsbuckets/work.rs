@@ -464,6 +464,8 @@ impl<'a, D: Disk> Work<'a, D> {
         let Some(held) = self.held(bucket) else {
             return Ok(Wrote::Done);
         };
+        let rows = held.pending.iter().flat_map(|p| &p.rows);
+        disk.adds(rows.map(|row| row.index).collect());
         let waiting = held.pending.as_ref().map_or(0, |p| p.rows.len() as u64);
         let before = held.body.count() - waiting;
         let answer = if changed {

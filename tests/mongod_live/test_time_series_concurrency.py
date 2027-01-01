@@ -14,6 +14,8 @@ from typing import Any
 import pymongo
 from pymongo.errors import BulkWriteError, OperationFailure
 
+from tests.backlog.conftest import rust_mongo_server
+
 T0 = dt.datetime(2026, 1, 1)
 SERIES = {"timeField": "t", "metaField": "m"}
 CLIENTS = 10
@@ -31,6 +33,22 @@ def codes(error: OperationFailure) -> set:
 
 
 def test_no_measurement_is_lost_and_nothing_hangs(rust_mongo: Any) -> None:
+    _work(rust_mongo, CLIENTS)
+
+
+def test_more_clients_than_write_tickets(tmp_path: Any) -> None:
+    """An insert returns its ticket while it waits for a bucket and may have to
+    go on without one; it then failed with 50 as it kept its session's row."""
+    pool = (
+        "storageEngineConcurrencyAdjustmentAlgorithm=fixedConcurrentTransactions",
+        "storageEngineConcurrentWriteTransactions=5",
+    )
+    options = [arg for value in pool for arg in ("--setParameter", value)]
+    with rust_mongo_server(tmp_path, *options) as client:
+        _work(client, 4 * CLIENTS)
+
+
+def _work(rust_mongo: Any, clients: int) -> None:
     host, port = rust_mongo.address
     rust_mongo.drop_database("tsc")
     for name in ("kept", "dropped"):
@@ -81,7 +99,7 @@ def test_no_measurement_is_lost_and_nothing_hangs(rust_mongo: Any) -> None:
                 problems.append("disturbing: " + repr(e)[:300])
             time.sleep(0.02)
 
-    threads = [threading.Thread(target=insert, args=(k,)) for k in range(CLIENTS)]
+    threads = [threading.Thread(target=insert, args=(k,)) for k in range(clients)]
     threads.append(threading.Thread(target=disturb))
     for thread in threads:
         thread.start()

@@ -352,6 +352,27 @@ impl LockManager {
         taken
     }
 
+    /// Take a lock for a write made inside `owner`'s statement, under the
+    /// locks it holds. One that holds the global lock asks for no execution
+    /// ticket: it may have returned its own to wait and gone on without one
+    /// (see [`without_ticket`]), and would be refused another while a
+    /// request is queued on one of its locks.
+    fn acquire_within(
+        &self,
+        owner: Owner,
+        resource: &Resource,
+        mode: Mode,
+    ) -> Result<(), MaxTimeMsExpired> {
+        let inside = holds_global(&self.inner.lock().unwrap_or_else(|e| e.into_inner()), owner);
+        if !inside {
+            return self.acquire(owner, resource, mode);
+        }
+        crate::ops::note_lock_owner(self, owner);
+        let taken = self.acquire_lock(owner, resource, mode);
+        crate::ops::note_locks_taken();
+        taken
+    }
+
     fn acquire_lock(
         &self,
         owner: Owner,
@@ -2996,7 +3017,7 @@ pub fn held_write_round(db: &str, coll: &str) -> Result<(), MaxTimeMsExpired> {
             (Resource::Collection(format!("{db}.{coll}")), Mode::Ix),
         ];
         for (res, mode) in &round {
-            lm.acquire(owner, res, *mode)?;
+            lm.acquire_within(owner, res, *mode)?;
         }
         Ok(())
     }
@@ -3034,7 +3055,7 @@ pub fn pre_image_rounds(n: usize, retryable: bool) -> Result<(), MaxTimeMsExpire
     ));
     for _ in 0..n {
         for (res, mode) in &round {
-            lm.acquire(owner, res, *mode)?;
+            lm.acquire_within(owner, res, *mode)?;
         }
     }
     Ok(())
@@ -3060,7 +3081,7 @@ impl HeldToEnd {
             ),
         ];
         for (res, mode) in &round {
-            lm.acquire(owner, res, *mode)?;
+            lm.acquire_within(owner, res, *mode)?;
         }
         Ok(())
     }
@@ -3696,6 +3717,45 @@ mod tests {
         lm.acquire(again, &Resource::Global, Mode::Is).unwrap();
         lm.release(again);
         assert_eq!(ctx.admissions(), 2);
+    }
+
+    /// A statement that returned its ticket to wait, and went on without
+    /// one, still keeps its session's row: with the pool empty and a request
+    /// queued on its collection it once failed with 50.
+    #[test]
+    fn a_statement_without_its_ticket_writes_its_sessions_row() {
+        let lm = ticketed(5, 1);
+        super::begin_operation();
+        let held = super::hold_to_end();
+        let statement = lm.statement_owner();
+        let coll = Resource::Collection("d.c".into());
+        lm.acquire(statement, &Resource::Global, Mode::Ix).unwrap();
+        lm.acquire(statement, &coll, Mode::Ix).unwrap();
+        super::HELD_TO_END.with(|h| {
+            let mut h = h.borrow_mut();
+            h.as_mut().unwrap().push((lm.clone(), statement));
+        });
+        lm.release_ticket(statement);
+        let other = {
+            let (lm, coll) = (lm.clone(), coll.clone());
+            std::thread::spawn(move || {
+                super::begin_operation();
+                let owner = lm.statement_owner();
+                lm.acquire(owner, &Resource::Global, Mode::Ix).unwrap();
+                lm.acquire(owner, &coll, Mode::X).unwrap();
+                lm.release(owner);
+            })
+        };
+        let queued = || {
+            let inner = lm.inner.lock().unwrap();
+            inner.heads.get(&coll).is_some_and(|h| !h.queue.is_empty())
+        };
+        while !queued() {
+            std::thread::yield_now();
+        }
+        assert_eq!(held.write_round("config", "transactions"), Ok(()));
+        drop(held);
+        other.join().unwrap();
     }
 
     #[test]
