@@ -2196,28 +2196,16 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let collation = crate::util::effective_collation(storage, &ctx.db_name, &coll, doc)?;
     let _active = secantus_core::collation::activate(collation.as_ref());
 
-    crate::timeseries::check_hint(
-        storage,
-        &ctx.db_name,
-        &coll,
-        &filter,
-        argtypes::given_hint(doc),
-    )?;
-    // View support: a collection created with `viewOn` is a read-only view; its
-    // count runs the view's pipeline (plus the count's query as a trailing
-    // `$match`) through the aggregation engine. estimatedDocumentCount (the
-    // drivers' "estimatedDocumentCount works correctly on views" tests) leans on
-    // this. Mirrors `commands.py::_count`.
     crate::opdebug::note_resolved_views(storage, &ctx.db_name, Some(&coll), &[]);
     let view_on = storage
         .get_collection_options(&ctx.db_name, &coll)
         .ok()
         .and_then(|o| o.get_str("viewOn").ok().map(String::from));
+    if view_on.is_some() || crate::ts_store::layout_of(storage, &ctx.db_name, &coll).is_some() {
+        return view_count(doc, &coll, &filter, skip, limit, collation.as_ref(), ctx);
+    }
     // What the count's plan examined, as it read (RM-023), and whether its
     // read took the skip and limit itself.
-    if view_on.is_none() {
-        crate::operator_counters::count_of_time_series(storage, &ctx.db_name, &coll, &filter);
-    }
     let mut examined: Option<(i64, i64)> = None;
     let mut paged = false;
     let mut planned = false;
@@ -2226,55 +2214,7 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // The plan a stream ran, which a trial may have chosen (RM-939).
     let mut summary: Option<String> = None;
     let mut fast_count = false;
-    // A time-series collection counts the measurements its buckets unpack to.
-    let time_series = crate::ts_store::layout_of(storage, &ctx.db_name, &coll).is_some();
-    let mut n = if time_series && view_on.is_none() {
-        crate::ts_store::measurements(
-            storage,
-            &ctx.db_name,
-            &coll,
-            &filter,
-            &Vars::new(),
-            collation.as_ref(),
-            false,
-        )?
-        .len() as i64
-    } else if view_on.is_some() {
-        // Run on the VIEW: the aggregation resolves it, through any views
-        // beneath it, and a view may hold a stage only a view may hold.
-        let view_on = coll.clone();
-        let mut pipeline: Vec<Bson> = Vec::new();
-        if !filter.is_empty() {
-            pipeline.push(Bson::Document(doc! { "$match": filter.clone() }));
-        }
-        pipeline.push(Bson::Document(doc! { "$count": "n" }));
-        // Under the VIEW's collation, said outright so the base collection's
-        // default does not stand in for it.
-        let view_collation = match &collation {
-            Some(c) => c.spec().clone(),
-            None => doc! { "locale": "simple" },
-        };
-        let mut agg = doc! {
-            "aggregate": view_on,
-            "pipeline": pipeline,
-            "cursor": {},
-            "collation": view_collation,
-        };
-        // A hint names an index of the collection beneath the view (mongod
-        // refuses one that names none, 2).
-        if let Some(hint) = argtypes::given_hint(doc) {
-            agg.insert("hint", hint.clone());
-        }
-        let reply = crate::aggregate::aggregate_inline(&agg, ctx)?;
-        reply
-            .get_document("cursor")
-            .ok()
-            .and_then(|c| c.get_array("firstBatch").ok())
-            .and_then(|b| b.first())
-            .and_then(Bson::as_document)
-            .and_then(|d| d.get("n").and_then(as_i64))
-            .unwrap_or(0)
-    } else if let Some(hint) = argtypes::given_hint(doc) {
+    let mut n = if let Some(hint) = argtypes::given_hint(doc) {
         // `count` prints its collation as given, never its paging.
         let read = crate::notablescan::Read {
             coll: &coll,
@@ -2438,35 +2378,10 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 })? as i64
         }
     };
-    if view_on.is_none() {
-        // mongod plans the count's query once, through its plan cache: a
-        // second time would make the first's entry active.
-        if !planned {
-            crate::explain::order::through_cache(
-                ctx.storage()?,
-                &crate::explain::order::Ask {
-                    db: &ctx.db_name,
-                    coll: &coll,
-                    filter: &filter,
-                    sort: None,
-                    hint: argtypes::given_hint(doc),
-                    collation: collation.as_ref(),
-                    vars: &Vars::new(),
-                    limit: 0,
-                    asked: crate::near::Asked {
-                        skip,
-                        limit: limit.abs(),
-                        cached: true,
-                        no_fields: true,
-                        ..Default::default()
-                    },
-                },
-            )
-            .map_err(|e| {
-                crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
-            })?;
-        }
-        crate::explain::order::count_index_use(
+    // mongod plans the count's query once, through its plan cache: a
+    // second time would make the first's entry active.
+    if !planned {
+        crate::explain::order::through_cache(
             ctx.storage()?,
             &crate::explain::order::Ask {
                 db: &ctx.db_name,
@@ -2477,11 +2392,34 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 collation: collation.as_ref(),
                 vars: &Vars::new(),
                 limit: 0,
-                asked: Default::default(),
+                asked: crate::near::Asked {
+                    skip,
+                    limit: limit.abs(),
+                    cached: true,
+                    no_fields: true,
+                    ..Default::default()
+                },
             },
-            crate::explain::order::Uses::Count,
-        );
+        )
+        .map_err(|e| {
+            crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
+        })?;
     }
+    crate::explain::order::count_index_use(
+        ctx.storage()?,
+        &crate::explain::order::Ask {
+            db: &ctx.db_name,
+            coll: &coll,
+            filter: &filter,
+            sort: None,
+            hint: argtypes::given_hint(doc),
+            collation: collation.as_ref(),
+            vars: &Vars::new(),
+            limit: 0,
+            asked: Default::default(),
+        },
+        crate::explain::order::Uses::Count,
+    );
     if skip > 0 && !paged {
         n = n.saturating_sub(skip).max(0);
     }
@@ -2504,6 +2442,60 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             ..Default::default()
         });
     }
+    Ok(doc! { "n": n as i32, "ok": 1.0 })
+}
+
+/// A `count` of a view or of a time-series collection, run as mongod 8.2.11
+/// runs it: the aggregation over it that `countCommandAsAggregationCommand`
+/// builds (the query's `$match`, the `$skip`, the `$limit`, then a `$count`),
+/// under its collation. The aggregation's refusal is the command's, so a
+/// `limit` of 0, which a collection's count takes as none, is refused
+/// (15958, measured 2027-01-01).
+fn view_count(
+    doc: &Document,
+    coll: &str,
+    filter: &Document,
+    skip: i64,
+    limit: i64,
+    collation: Option<&secantus_core::collation::Collation>,
+    ctx: &mut CommandContext,
+) -> HandlerResult {
+    let mut pipeline: Vec<Bson> = Vec::new();
+    if !filter.is_empty() {
+        pipeline.push(Bson::Document(doc! { "$match": filter.clone() }));
+    }
+    if skip > 0 {
+        pipeline.push(Bson::Document(doc! { "$skip": skip }));
+    }
+    if doc.get("limit").is_some_and(|l| !matches!(l, Bson::Null)) {
+        pipeline.push(Bson::Document(doc! { "$limit": limit.saturating_abs() }));
+    }
+    pipeline.push(Bson::Document(doc! { "$count": "count" }));
+    let mut agg = doc! {
+        "aggregate": coll,
+        "pipeline": pipeline,
+        "cursor": {},
+        // Said outright, so the collection beneath a view does not lend its
+        // default.
+        "collation": match collation {
+            Some(c) => c.spec().clone(),
+            None => doc! { "locale": "simple" },
+        },
+    };
+    if let Some(hint) = argtypes::given_hint(doc) {
+        agg.insert("hint", hint.clone());
+    }
+    let reply = crate::aggregate::aggregate_inline(&agg, ctx)?;
+    if !crate::util::reply_ok(&reply) {
+        return Ok(reply);
+    }
+    let n = reply
+        .get_document("cursor")
+        .and_then(|c| c.get_array("firstBatch"))
+        .ok()
+        .and_then(|batch| batch.first()?.as_document()?.get("count"))
+        .and_then(as_i64)
+        .unwrap_or(0);
     Ok(doc! { "n": n as i32, "ok": 1.0 })
 }
 

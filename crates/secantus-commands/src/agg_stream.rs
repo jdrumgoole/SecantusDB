@@ -103,16 +103,43 @@ fn plain_union<'a>(storage: &dyn Storage, db: &str, stage: &'a Bson) -> Option<&
         .then_some(from)
 }
 
-/// A `$unionWith` of a time-series collection (itself, not a view over one)
-/// whose pipeline holds only stages [`time_series`] counts: mongod resolves
-/// it as a view over the buckets, so its sub-pipeline is the unpacking, then
-/// the union's own stages (RM-1101).
-fn time_series_union<'a>(
+/// A `$unionWith` whose sub-pipeline is counted in parts: a collection that
+/// is not there, stages the slot-based engine runs ahead of a cursor stage,
+/// or a stage that reads all of its input (`$group`, `$sort`, `$count`).
+struct StagedUnion {
+    /// The collection read, beneath any view.
+    base: String,
+    exists: bool,
+    /// The views' stages and the union's own, as the optimizer leaves them.
+    stages: Vec<Bson>,
+    /// How many of them the slot-based engine runs, whose results the rest
+    /// pull through the cursor stage.
+    pushed: usize,
+}
+
+/// [`split_blocking`] of the stages behind the `pushed` ones, where a `$sort`
+/// is never the query's.
+fn split_staged(stages: &[Bson], pushed: usize) -> (&[Bson], &[Bson]) {
+    let rest = &stages[pushed..];
+    let sort = (pushed > 0)
+        .then(|| rest.iter().position(|s| stage_name(s) == "$sort"))
+        .flatten();
+    let (front, tail) = split_blocking(rest);
+    match sort.filter(|at| *at < front.len()) {
+        Some(at) => rest.split_at(at),
+        None => (front, tail),
+    }
+}
+
+/// The parts of `stage` where it is a [`StagedUnion`] every stage of which
+/// is counted here. Each part costs what it does at the head of a pipeline
+/// (measured 8.2.11, 2027-01-01).
+fn staged_union(
     storage: &dyn Storage,
     db: &str,
-    command: &Document,
-    stage: &'a Bson,
-) -> Option<(&'a str, usize, bool, bool)> {
+    stage: &Bson,
+    collation: Option<&secantus_core::collation::Collation>,
+) -> Option<StagedUnion> {
     let (from, user): (&str, &[Bson]) = match stage.as_document()?.get("$unionWith")? {
         Bson::String(s) => (s.as_str(), &[]),
         Bson::Document(d) => (
@@ -121,7 +148,107 @@ fn time_series_union<'a>(
         ),
         _ => return None,
     };
-    let options = storage.get_collection_options(db, from).ok()?;
+    let (base, mut pipeline) = resolve_from(storage, db, from)?;
+    pipeline.extend(user.iter().cloned());
+    if metas_or_sort_keys(&pipeline) {
+        return None;
+    }
+    let stages = crate::explain::hoist::hoist_runnable(&pipeline);
+    let exists = storage.collection_exists(db, &base).ok()?;
+    let pushed = if exists {
+        crate::explain::sbe_pushdown(storage, db, &base, &stages, None, collation)
+            .filter(|k| {
+                stages[..*k].iter().any(|s| {
+                    matches!(
+                        stage_name(s),
+                        "$group" | "$count" | "$sortByCount" | "$lookup"
+                    )
+                })
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let (front, tail) = split_staged(&stages, pushed);
+    // A `$sort` with nothing but `$match`es ahead of it is the query's.
+    let counted = |(i, s): (usize, &Bson)| {
+        COUNTED_STAGES.contains(&stage_name(s))
+            // Nothing reaches it, or the classic engine runs it for each.
+            || (stage_name(s) == "$lookup"
+                && (!exists || pipeline_lookup(true, storage, db, s).is_some()))
+            || (stage_name(s) == "$unionWith"
+                && (plain_union(storage, db, s).is_some()
+                    || staged_union(storage, db, s, collation).is_some()))
+            || (stage_name(s) == "$sort"
+                && pushed == 0
+                && front[..i].iter().all(|b| stage_name(b) == "$match"))
+    };
+    (front.iter().enumerate().all(counted) && counts_blocking(tail)).then_some(StagedUnion {
+        base,
+        exists,
+        stages,
+        pushed,
+    })
+}
+
+/// A `$unionWith` that reads a time-series collection's buckets
+/// ([`time_series_union`]).
+struct BucketUnion {
+    from: String,
+    /// The views' stages and the union's own.
+    stages: Vec<Bson>,
+    /// How many at the end are copies of the stages behind the union.
+    kept: usize,
+    classic: bool,
+    /// The slot-based plan is read through a cursor stage of its own.
+    sbe_cursor: bool,
+}
+
+/// The collection beneath the views `from` names, and their stages in order.
+fn under_views(storage: &dyn Storage, db: &str, from: &str) -> Option<(String, Vec<Bson>)> {
+    let (mut base, mut stages) = (from.to_string(), Vec::new());
+    for _ in 0..20 {
+        let options = storage.get_collection_options(db, &base).ok()?;
+        let Ok(on) = options.get_str("viewOn") else {
+            return Some((base, stages));
+        };
+        if options.contains_key("collation") {
+            return None;
+        }
+        let mut whole = options
+            .get_array("viewPipeline")
+            .cloned()
+            .unwrap_or_default();
+        whole.append(&mut stages);
+        (base, stages) = (on.to_string(), whole);
+    }
+    None
+}
+
+/// A `$unionWith` of a time-series collection, or of a view over one,
+/// whose pipeline holds only stages [`time_series`] counts: mongod resolves
+/// it as a view over the buckets, so its sub-pipeline is the unpacking, then
+/// the union's own stages (RM-1101).
+fn time_series_union(
+    storage: &dyn Storage,
+    db: &str,
+    command: &Document,
+    stage: &Bson,
+) -> Option<BucketUnion> {
+    let (from, user): (&str, &[Bson]) = match stage.as_document()?.get("$unionWith")? {
+        Bson::String(s) => (s.as_str(), &[]),
+        Bson::Document(d) => (
+            d.get_str("coll").ok()?,
+            d.get_array("pipeline").map_or(&[], Vec::as_slice),
+        ),
+        _ => return None,
+    };
+    // A view of one is its stages ahead of the union's own (measured 8.2.11,
+    // 2027-01-01).
+    let (from, view) = under_views(storage, db, from)?;
+    let written = user;
+    let user: &[Bson] = &view.iter().chain(user).cloned().collect::<Vec<_>>();
+    let options = storage.get_collection_options(db, &from).ok()?;
     if options.contains_key("collation") || !options.contains_key("timeseries") {
         return None;
     }
@@ -135,7 +262,14 @@ fn time_series_union<'a>(
     // moves that ahead too, as it does the user's own (`[$unionWith, $addFields,
     // $match]` counts as `[$unionWith, $match, $addFields]` does, 8.2.11,
     // 2026-12-13): they are no longer kept apart.
-    let kept = union_copies(command, stage)?;
+    let kept = union_copies(command, stage)?.min(written.len());
+    let read = |kept: usize, classic: bool, sbe_cursor: bool| BucketUnion {
+        from: from.clone(),
+        stages: user.to_vec(),
+        kept,
+        classic,
+        sbe_cursor,
+    };
     // Past a `$project` the optimizer's reordering is not modelled.
     let later_match = |stages: &[Bson]| {
         stages.iter().enumerate().any(|(i, s)| {
@@ -199,9 +333,9 @@ fn time_series_union<'a>(
     if kept == 0 {
         if let Some((prefix, _)) = split_around_a_project(user) {
             return Some(if kinds(&prefix[0]).1 {
-                (from, 0, false, true)
+                read(0, false, true)
             } else {
-                (from, 0, true, false)
+                read(0, true, false)
             });
         }
     }
@@ -212,10 +346,10 @@ fn time_series_union<'a>(
         let only = user
             .iter()
             .all(|s| matches!(stage_name(s), "$match" | "$project"));
-        return (only && kept == 0 && !any_guarded).then_some((from, kept, false, true));
+        return (only && kept == 0 && !any_guarded).then(|| read(kept, false, true));
     }
-    let written = &user[..user.len() - kept];
-    if !classic && later_match(written) && written.iter().any(|s| stage_name(s) == "$project") {
+    let own = &user[..user.len() - kept];
+    if !classic && later_match(own) && own.iter().any(|s| stage_name(s) == "$project") {
         return None;
     }
     user.iter()
@@ -223,7 +357,7 @@ fn time_series_union<'a>(
             TIME_SERIES_COUNTED.contains(&stage_name(s))
                 && (stage_name(s) == "$match" || !names_field(s, meta.as_deref()))
         })
-        .then_some((from, kept, classic, false))
+        .then(|| read(kept, classic, false))
 }
 
 /// The predicate a `$match` leaves on the buckets of a time-series
@@ -2009,6 +2143,7 @@ fn build_read(
             sort: query.sort.as_ref(),
             projection: query.projection.as_ref(),
             cached: tries,
+            with_stages: sbe,
             ..Default::default()
         },
     };
@@ -2061,6 +2196,7 @@ fn build_read(
             COUNTED_STAGES.contains(&stage_name(s))
                 || (stage_name(s) == "$unionWith"
                     && (plain_union(storage, ask.db, s).is_some()
+                        || staged_union(storage, ask.db, s, ask.collation).is_some()
                         || documents_union(s).is_some()
                         || (time_series_union(storage, ask.db, ask.command, s).is_some()
                             && !ask.command.contains_key("autocommit"))))
@@ -4631,10 +4767,22 @@ fn distinct_group(
         stages,
         ask,
     );
+    // The group is a stage of its own over the cursor stage, one document
+    // for each the scan hands it, and the ones behind it are pulled as any
+    // are (measured 8.2.11, 2027-01-01).
+    let (front, tail) = split_blocking(&cursor.stages);
+    let counted = front
+        .iter()
+        .all(|s| COUNTED_STAGES.contains(&stage_name(s)))
+        && counts_blocking(tail);
+    let blocking = (counted && !tail.is_empty()).then_some(front.len());
     if whole {
         cursor.unions.clear();
         cursor.whole = true;
     }
+    cursor.blocking = blocking;
+    cursor.modelled = counted;
+    cursor.counted = counted;
     cursor.loads_only = true;
     Ok(Some((cursor, vec![index])))
 }
@@ -5247,7 +5395,26 @@ impl AggStream {
             kept: 0,
             in_union: false,
         };
-        let blocked = !blocking.is_empty();
+        // A `$group` an index's keys answer reads one document for each group,
+        // and its stages are its own (measured 8.2.11, 2027-01-01).
+        let whole = Ask {
+            pipeline: &pipeline,
+            ..ask
+        };
+        let grouped = prefix.is_none()
+            && blocking.first().is_some_and(|s| stage_name(s) == "$group")
+            && crate::explain::without_checks(|| {
+                crate::explain::distinct_group_read(
+                    storage,
+                    &self.db,
+                    &sub.from,
+                    &pipeline,
+                    None,
+                    self.collation.as_ref(),
+                )
+            })
+            .is_ok_and(|read| read.is_some());
+        let blocked = !blocking.is_empty() && !grouped;
         // The sub-pipeline's query is planned with the plan cache forced
         // on (`setForcePlanCache`), so a single plan is multi-planned and
         // cached too: the first two runs of a shape are trials, each with a
@@ -5273,16 +5440,26 @@ impl AggStream {
         let shape = crate::explain::plan_cache::forced_shape(&queried)
             .unwrap_or_else(|| queried.filter.to_string());
         let bound = crate::explain::pipeline_canonical(&sub.from, &pipeline);
+        // A join with nothing else to its filter has the shape a pipeline of
+        // that one `$match` has, and shares its entry (measured 8.2.11,
+        // 2027-01-01).
+        let (joins, shape) = match sub.joins {
+            Some(_) if queried.filter.is_empty() => (
+                None,
+                crate::explain::plan_cache::forced_shape(&bound).unwrap_or(shape),
+            ),
+            joins => (joins, shape),
+        };
         let spec_key = format!(
             "{}|{}|{}|{}|{}|{}|{}",
             // The join's own query: `$in` for an array, `$eq` for a value.
             // Not beside the rest of the filter, where a value equal to one
             // of its constants would fold into it and read as another shape.
-            sub.joins.map_or(String::new(), |(local, foreign)| {
+            joins.map_or(String::new(), |(local, foreign)| {
                 let joined = crate::aggregate::lookup_filter(doc, local, foreign);
                 format!(
                     "joins:{foreign}:{:x}",
-                    crate::explain::plan_cache::joined_shape(&joined, None).unwrap_or(0)
+                    crate::explain::plan_cache::joined_shape(&joined, None, None).unwrap_or(0)
                 )
             }),
             shape,
@@ -5326,15 +5503,26 @@ impl AggStream {
         // `$indexStats` counts the sub-pipeline's reads where `$lookup` runs
         // them (RM-966), not again for this model of its checks.
         crate::explain::order::take_joined();
-        let built = crate::explain::order::uncounted_but_cached(|| build(storage, &ask, true));
+        let built = crate::explain::order::uncounted_but_cached(|| match grouped {
+            true => build(storage, &whole, false),
+            false => build(storage, &ask, true),
+        });
         crate::explain::plan_cache::note_forced(storage, &self.db, &sub.from, &bound, forced);
         crate::explain::plans_nothing();
         let Some((mut inner, _)) = built? else {
             self.counted = false;
             return Ok(());
         };
+        // A `$group` read by keys leaves the entry its one plan does, unless
+        // its query matches everything, which no entry is kept for.
+        if grouped && trial && !bound.filter.is_empty() {
+            crate::explain::plan_cache::forced_set(storage, &self.db, &sub.from, &spec_key, 0, 0);
+        }
         // What the trial or the cached plan's run did to the cache entry.
-        if let Some((plan, need, true)) = inner.plan.take() {
+        // A point read on `_id` is never cached (measured 8.2.11,
+        // 2027-01-01: each of a join's reads on `_id` plans alone).
+        let point = crate::explain::is_id_point(&bound.filter);
+        if let Some((plan, need, true)) = inner.plan.take().filter(|_| !point) {
             crate::explain::order::settle_forced(
                 storage,
                 &self.db,
@@ -5849,6 +6037,135 @@ impl AggStream {
         })
     }
 
+    /// The sub-pipeline of `union`, opened as [`Self::open_union`] opens one.
+    fn open_staged_union(
+        &self,
+        storage: &dyn Storage,
+        union: &StagedUnion,
+    ) -> Result<Option<Feed>, CommandError> {
+        let (front, tail) = split_staged(&union.stages, union.pushed);
+        let ask = Ask {
+            db: &self.db,
+            coll: &union.base,
+            ns: &self.ns,
+            pipeline: front,
+            hint: None,
+            vars: &self.vars,
+            batch_size: 0,
+            command: &self.command,
+            collation: self.collation.as_ref(),
+            direct: false,
+            kept: 0,
+            in_union: false,
+        };
+        let mut inner = if !union.exists {
+            // An executor that finds no collection, planned by no planner.
+            let mut inner = AggStream::new(
+                Feed::Read(Vec::new()),
+                Some(FIRST_BUFFER),
+                front.to_vec(),
+                &ask,
+            );
+            inner.nothing_there = true;
+            inner
+        } else if union.pushed > 0 {
+            let plan = |pipeline: &[Bson]| {
+                crate::explain::front_planned_unread(
+                    storage,
+                    &self.db,
+                    &union.base,
+                    pipeline,
+                    None,
+                    self.collation.as_ref(),
+                );
+                let mut command = doc! {
+                    "aggregate": &union.base, "pipeline": pipeline.to_vec(), "cursor": {},
+                };
+                if let Some(c) = self.command.get("collation") {
+                    command.insert("collation", c.clone());
+                }
+                crate::explain::summary::plan_info_unhashed(storage, &self.db, &command);
+            };
+            crate::explain::plans_again();
+            plan(&union.stages);
+            crate::explain::plans_nothing();
+            let head = doc! {
+                "$unionWith": {
+                    "coll": &union.base,
+                    "pipeline": union.stages[..union.pushed].to_vec(),
+                }
+            };
+            // What it examines is counted where it runs: no cursor stage here
+            // reads the collection.
+            let docs = {
+                let _nested = crate::foreign_reads::nested();
+                self.read_whole(storage, Bson::Document(head))?
+            };
+            let mut head = AggStream::new(
+                Feed::Read(crate::util::encode_docs(docs)?),
+                None,
+                Vec::new(),
+                &ask,
+            );
+            head.nested = true;
+            // Under the query's own limit the first buffer takes it all.
+            let limit = crate::explain::pipeline_canonical(&union.base, &union.stages).limit;
+            let first = if limit > 0 {
+                usize::MAX / 2
+            } else {
+                FIRST_BUFFER
+            };
+            let mut inner = AggStream::new(
+                Feed::Union(Box::new(head)),
+                Some(first),
+                front.to_vec(),
+                &ask,
+            );
+            inner.sbe_head = true;
+            inner
+        } else {
+            crate::explain::plans_again();
+            let built = build(storage, &ask, true);
+            crate::explain::plans_nothing();
+            let Some((mut inner, _)) = built? else {
+                return Ok(None);
+            };
+            inner.summary = None;
+            inner
+        };
+        crate::lock_manager::let_statement_ticket_go();
+        crate::lock_manager::global_read()?;
+        inner.modelled = true;
+        inner.counted = true;
+        if !tail.is_empty() {
+            inner.block_on(tail);
+        }
+        Ok(Some(Feed::Union(Box::new(inner))))
+    }
+
+    /// What `stage`, a `$unionWith`, adds, read at once.
+    fn read_whole(
+        &self,
+        storage: &dyn Storage,
+        stage: Bson,
+    ) -> Result<Vec<Document>, CommandError> {
+        let _command = crate::aggregate::InCommand::enter(&self.ns);
+        let _engine = secantus_core::sbe::enter(false);
+        let _budgets = secantus_core::memlimit::with_budgets(self.budgets);
+        let _spill = secantus_core::spill_table::with_tables(storage.spill_tables());
+        crate::aggregate::run_segmented(
+            Vec::new(),
+            &[stage],
+            &self.db,
+            Some(&self.coll),
+            &self.vars,
+            storage,
+            self.collation.as_ref(),
+            &self.command,
+            None,
+        )
+    }
+
     /// The pipeline of the `$unionWith` at `at`, opened now that the cursor
     /// has reached it: read through a cursor stage of its own when it
     /// streams over a collection (measured 8.2.11, 2026-10-25), else whole.
@@ -5890,16 +6207,26 @@ impl AggStream {
                 return Ok(Feed::Union(Box::new(inner)));
             }
         }
+        if self.counted && plain_union(storage, &self.db, &self.stages[at]).is_none() {
+            if let Some(union) =
+                staged_union(storage, &self.db, &self.stages[at], self.collation.as_ref())
+            {
+                if let Some(feed) = self.open_staged_union(storage, &union)? {
+                    return Ok(feed);
+                }
+            }
+        }
         // A union of a time-series collection reads the buckets through the
         // cursor stage and the unpacking stage, as the whole pipeline does.
         if self.counted {
-            if let Some((from, kept, classic, sbe_cursor)) =
-                time_series_union(storage, &self.db, &self.command, &self.stages[at])
+            if let Some(BucketUnion {
+                from,
+                stages: user,
+                kept,
+                classic,
+                sbe_cursor,
+            }) = time_series_union(storage, &self.db, &self.command, &self.stages[at])
             {
-                let user = match &spec {
-                    Bson::Document(d) => d.get_array("pipeline").cloned().unwrap_or_default(),
-                    _ => Vec::new(),
-                };
                 // A `$match` split around a `$project` leaves the part
                 // behind it to the cursor stage's own pipeline.
                 let (user, behind) = match kept {
@@ -5915,7 +6242,7 @@ impl AggStream {
                 };
                 let ask = Ask {
                     db: &self.db,
-                    coll: from,
+                    coll: &from,
                     ns: &self.ns,
                     pipeline: &user,
                     hint: None,
@@ -6040,21 +6367,8 @@ impl AggStream {
                 return Ok(Feed::Union(Box::new(inner)));
             }
         }
-        let _command = crate::aggregate::InCommand::enter(&self.ns);
-        let _engine = secantus_core::sbe::enter(false);
-        let _budgets = secantus_core::memlimit::with_budgets(self.budgets);
-        let _spill = secantus_core::spill_table::with_tables(storage.spill_tables());
-        let docs = crate::aggregate::run_segmented(
-            Vec::new(),
-            &[Bson::Document(doc! { "$unionWith": spec })],
-            &self.db,
-            Some(&self.coll),
-            &self.vars,
-            storage,
-            self.collation.as_ref(),
-            &self.command,
-            None,
-        )?;
+        let stage = Bson::Document(doc! { "$unionWith": spec });
+        let docs = self.read_whole(storage, stage)?;
         Ok(Feed::Read(crate::util::encode_docs(docs)?))
     }
 
@@ -6592,6 +6906,10 @@ impl AggStream {
         all: Vec<Document>,
         at: usize,
     ) -> Result<(), CommandError> {
+        // A `$group` read from an index's keys hands the stages behind it
+        // documents with room for every field, which they size: one run of
+        // all of them keeps it, where a second run of the rest would not.
+        let grouped = self.loads_only.then(|| all.clone());
         let front = self.run_counted(storage, all)?;
         let mut drained: u64 = front.iter().map(|(_, pull)| pull.ticks).sum();
         drained += self.owed[..at].iter().map(|o| o.ticks).sum::<u64>();
@@ -6632,7 +6950,10 @@ impl AggStream {
             })
         });
         let (calls, _, answers) = counted?;
-        let ran = self.run_stages(storage, docs.clone(), &mut self.stages[at..].to_vec(), at)?;
+        let ran = match grouped {
+            Some(all) => self.run_stages(storage, all, &mut self.stages.clone(), 0)?,
+            None => self.run_stages(storage, docs, &mut self.stages[at..].to_vec(), at)?,
+        };
         // The stages from the last blocking one answer every pull of the
         // cursor, and the one that finds its end, with the calls they make
         // in it: the rest is drained by the first.

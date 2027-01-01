@@ -1090,8 +1090,18 @@ pub fn statement_rounds(
         }
         // `listDatabases` takes one more global IS for each database whose
         // size it reads, as it reads it (`global_reads`).
-        "find" | "getMore" | "count" | "distinct" | "listCollections" | "listIndexes"
-        | "listDatabases" | "collStats" | "rolesInfo" | "usersInfo" => read(),
+        "find" | "count" | "distinct" => {
+            // Of a view or a time-series collection: the command's own locks
+            // find out that it is one, then the aggregation that answers it
+            // takes the rounds it takes alone (measured 8.2.11, 2027-01-01).
+            let of_view = coll.is_some_and(|c| facts.is_view(c) || facts.is_time_series(c));
+            Some(vec![
+                vec![(Resource::Global, Is)];
+                if of_view { 3 } else { 1 }
+            ])
+        }
+        "getMore" | "listCollections" | "listIndexes" | "listDatabases" | "collStats"
+        | "rolesInfo" | "usersInfo" => read(),
         // The older read path: the replication state transition lock first.
         "dataSize"
         | "planCacheClear"
@@ -1190,12 +1200,13 @@ pub fn statement_rounds(
                 if collectionless_without_reads(doc) {
                     return Some(Vec::new());
                 }
-                // A time-series collection is a view over its buckets:
+                // A view, and a time-series collection is one over its buckets:
                 // `runAggregate` takes the view's locks, finds the view,
                 // lets them go and runs the resolved pipeline over the
-                // buckets under locks of its own (`runAggregateOnView`;
-                // measured 8.2.11, 2026-12-13: the global IS twice).
-                if coll.is_some_and(|c| facts.is_time_series(c)) {
+                // collection beneath under locks of its own
+                // (`runAggregateOnView`; measured 8.2.11, 2026-12-13 and
+                // 2027-01-01: the global IS twice, however deep the views).
+                if coll.is_some_and(|c| facts.is_view(c) || facts.is_time_series(c)) {
                     return Some(vec![vec![(Resource::Global, Is)]; 2]);
                 }
                 return read();
