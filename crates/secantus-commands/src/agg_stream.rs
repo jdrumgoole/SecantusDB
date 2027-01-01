@@ -6905,6 +6905,10 @@ impl AggStream {
         all: Vec<Document>,
         at: usize,
     ) -> Result<(), CommandError> {
+        // A `$group` read from an index's keys hands the stages behind it
+        // documents with room for every field, which they size: one run of
+        // all of them keeps it, where a second run of the rest would not.
+        let grouped = self.loads_only.then(|| all.clone());
         let front = self.run_counted(storage, all)?;
         let mut drained: u64 = front.iter().map(|(_, pull)| pull.ticks).sum();
         drained += self.owed[..at].iter().map(|o| o.ticks).sum::<u64>();
@@ -6945,7 +6949,10 @@ impl AggStream {
             })
         });
         let (calls, _, answers) = counted?;
-        let ran = self.run_stages(storage, docs.clone(), &mut self.stages[at..].to_vec(), at)?;
+        let ran = match grouped {
+            Some(all) => self.run_stages(storage, all, &mut self.stages.clone(), 0)?,
+            None => self.run_stages(storage, docs, &mut self.stages[at..].to_vec(), at)?,
+        };
         // The stages from the last blocking one answer every pull of the
         // cursor, and the one that finds its end, with the calls they make
         // in it: the rest is drained by the first.
