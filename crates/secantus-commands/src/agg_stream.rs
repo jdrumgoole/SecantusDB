@@ -4856,6 +4856,13 @@ struct AggStream {
     /// The `$unionWith` stages not reached yet, by position: each one's
     /// documents run through the stages after it.
     unions: VecDeque<usize>,
+    /// What the `$unionWith` being read has examined so far. mongod adds it
+    /// to what the command examined when the union runs out, not as it is
+    /// read (measured 8.2.11, 2027-01-01).
+    union_open: Option<(i64, i64)>,
+    /// What the unions that ran out examined, which a stage behind them that
+    /// closes them, as a met `$limit` does, counts once more.
+    unions_read: (i64, i64),
     /// The stages whose end the cursor found when it reached a
     /// `$unionWith` (the call that opens the union asks each stage ahead of
     /// it, down to the cursor stage, and they answer with their ends): the
@@ -5146,6 +5153,8 @@ impl AggStream {
             unions: (0..stages.len())
                 .filter(|i| stage_name(&stages[*i]) == "$unionWith")
                 .collect(),
+            union_open: None,
+            unions_read: (0, 0),
             start: 0,
             counts,
             stages,
@@ -6373,13 +6382,41 @@ impl AggStream {
 
     /// The feed's next documents: a cursor-stage buffer, or what the batch
     /// still wants (`left`, 0: as many as fit) when the read is the batch's.
+    /// Close the unions read so far, as the stage behind them does once it
+    /// needs no more of them: what they examined, counted again for the ones
+    /// that ran out and for the first time for the one that did not.
+    fn close_unions(&mut self) -> (i64, i64) {
+        let (mut keys, mut docs) = std::mem::take(&mut self.unions_read);
+        if let Some((k, d)) = self.union_open.take() {
+            keys += k;
+            docs += d;
+            if let Feed::Union(inner) = &mut self.feed {
+                let (k, d) = inner.close_unions();
+                keys += k;
+                docs += d;
+            }
+        }
+        (keys, docs)
+    }
+
     fn read_feed(
         &mut self,
         storage: &dyn Storage,
         left: usize,
         max_bytes: usize,
     ) -> Result<StreamedBatch, CommandError> {
-        let read = self.read_feed_from(storage, left, max_bytes)?;
+        let read = if self.union_open.is_some() {
+            let (read, (k, d)) =
+                crate::foreign_reads::apart(|| self.read_feed_from(storage, left, max_bytes));
+            let mut read = read?;
+            if let Some(open) = self.union_open.as_mut() {
+                open.0 += k + std::mem::take(&mut read.keys_examined);
+                open.1 += d + std::mem::take(&mut read.docs_examined);
+            }
+            read
+        } else {
+            self.read_feed_from(storage, left, max_bytes)?
+        };
         if let Some(joined) = self.joined.as_mut() {
             joined.pulled += read.docs.len();
             if let Some(local) = joined.local.as_mut() {
@@ -7099,6 +7136,9 @@ impl StreamCursor for AggStream {
                 }
             }
             if self.limited(self.start) {
+                let (k, d) = self.close_unions();
+                keys += k;
+                examined += d;
                 self.read.clear();
                 self.read_extra.clear();
                 self.source_done = true;
@@ -7116,6 +7156,12 @@ impl StreamCursor for AggStream {
                     self.source_done = true;
                 }
                 if self.source_done {
+                    if let Some((k, d)) = self.union_open.take() {
+                        keys += k;
+                        examined += d;
+                        self.unions_read.0 += k;
+                        self.unions_read.1 += d;
+                    }
                     // The next `$unionWith`, opened as the cursor reaches it.
                     let Some(at) = self.unions.pop_front() else {
                         // A blocking `$sort` that was handed nothing ran
@@ -7142,9 +7188,11 @@ impl StreamCursor for AggStream {
                         );
                         self.tick(ends + cursor as usize)?;
                         self.paid = Some(at);
-                        self.feed = self
-                            .open_union(storage, at)
-                            .map_err(|e| crate::aggregate::joined_error(e, &self.ns))?;
+                        let (feed, examined_to_open) =
+                            crate::foreign_reads::apart(|| self.open_union(storage, at));
+                        self.feed =
+                            feed.map_err(|e| crate::aggregate::joined_error(e, &self.ns))?;
+                        self.union_open = Some(examined_to_open);
                         self.start = at + 1;
                         self.source_done = false;
                     }
@@ -7227,6 +7275,12 @@ impl StreamCursor for AggStream {
                 crate::util::check_results(&ran, &self.ns)?;
                 self.out.extend(crate::util::encode_docs(ran)?);
             }
+        }
+        // A `$limit` closes what is ahead of it as it returns its last document.
+        if self.out.is_empty() && self.limited(self.start) {
+            let (k, d) = self.close_unions();
+            keys += k;
+            examined += d;
         }
         if self.block_rows {
             self.block_tick(out.len() + usize::from(eof))?;

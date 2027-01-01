@@ -99,6 +99,14 @@ pub(crate) fn note(keys: i64, docs: i64) {
     });
 }
 
+/// What the reads made in `read` counted, taken out of the command's count.
+pub(crate) fn apart<T>(read: impl FnOnce() -> T) -> (T, (i64, i64)) {
+    let before = take();
+    let made = read();
+    let own = EXAMINED.with(|e| e.replace(before));
+    (made, own)
+}
+
 /// What the command's reads of other collections examined, taken.
 pub(crate) fn take() -> (i64, i64) {
     EXAMINED.with(Cell::take)
