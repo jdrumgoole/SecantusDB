@@ -1881,6 +1881,14 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         || faceted.is_some()
         || unioned.is_some()
         || sampled_at_random.is_some();
+    // Under the query's own limit the first buffer takes it all, whatever
+    // the stages behind it make of it (measured 8.2.11, 2027-01-01).
+    let first_buffer = match coll.as_deref() {
+        Some(c) if crate::explain::pipeline_canonical(c, &read_pipeline).limit > 0 => {
+            usize::MAX / 2
+        }
+        _ => CURSOR_STAGE_FIRST_BUFFER,
+    };
     let mut ticks_left = None;
     let mut tail: Option<crate::cursors::TickTail> = None;
     if let Some(AfterCursorStage {
@@ -1937,7 +1945,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     .collect(),
             });
         let total = if limited { input_len } else { total };
-        let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
+        let (mut loaded, mut asked) = (0usize, first_buffer);
         // A transaction's statement holds its global lock to the end: each
         // buffer the cursor stage loads takes it again recursively, which
         // is no grant and so no check (`Locker::_lockBegin`), and its ticket
@@ -1945,11 +1953,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         while !doc.contains_key("autocommit") {
             crate::lock_manager::let_statement_ticket_go();
             crate::lock_manager::global_read()?;
-            loaded += asked;
+            loaded = loaded.saturating_add(asked);
             if loaded > total {
                 break;
             }
-            asked *= 2;
+            asked = asked.saturating_mul(2);
         }
         let wanted = if batch_size < 0 {
             DEFAULT_BATCH_SIZE as usize
@@ -2055,7 +2063,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // pulls early, which this does not model).
         let pinging = loads_pinged;
         if !in_txn || pinging {
-            let mut loads = crate::cursors::GroupLoads::new(groups, CURSOR_STAGE_FIRST_BUFFER);
+            let mut loads = crate::cursors::GroupLoads::new(groups, first_buffer);
             loads.grants = !in_txn;
             loads.pings = pinging;
             loads.pull(pulls)?;
