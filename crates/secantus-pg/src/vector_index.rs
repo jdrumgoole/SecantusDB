@@ -421,7 +421,7 @@ impl PgHandler {
             return self.price_nearest(sel, order, &readable);
         }
         // Its own uncommitted changes to the catalog have no version.
-        let shared = self.pending.tables_ref().is_empty() && self.pending.types().is_empty();
+        let shared = self.pending.tables_ref().is_empty() && self.pending.types_ref().is_empty();
         if let Some(scan) = shared.then(|| last(&self.nearest_priced)).flatten() {
             return Some(scan);
         }

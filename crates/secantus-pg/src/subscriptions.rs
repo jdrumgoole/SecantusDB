@@ -471,7 +471,7 @@ impl PgHandler {
         }
         // What the open block wrote, which a read outside its transaction
         // does not see.
-        for ((coll, id), doc) in self.pending.types().iter() {
+        for ((coll, id), doc) in self.pending.types_ref().iter() {
             if *coll == SHARED_SUBSCRIPTIONS {
                 match doc {
                     Some(d) => shared.insert(id.clone(), d.clone()),

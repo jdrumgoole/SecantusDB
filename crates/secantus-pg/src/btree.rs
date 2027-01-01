@@ -731,13 +731,14 @@ impl PgHandler {
     /// The model the last checkpoint saved of index `oid`, and whether the
     /// index is still that.
     fn saved_btree(&self, oid: i64) -> Option<(BTree, bool)> {
-        let docs: Vec<Document> = self
-            .storage
-            .find_matching(self.db(), COLLECTION, &bson::doc! { "index": oid })
-            .ok()?
-            .iter()
-            .filter_map(|b| crate::decode_doc(b).ok())
-            .collect();
+        let mut docs: Vec<Document> = Vec::new();
+        for filter in saved_ids(oid) {
+            let found = self
+                .storage
+                .find_matching(self.db(), COLLECTION, &filter)
+                .ok()?;
+            docs.extend(found.iter().filter_map(|b| crate::decode_doc(b).ok()));
+        }
         let current = docs
             .iter()
             .any(|d| !d.contains_key("block") && self.of_this_run(d));
@@ -1334,6 +1335,17 @@ fn due(store: usize, force: bool) -> bool {
     true
 }
 
+/// What finds the documents index `oid` was saved as, by their `_id`s: the
+/// tree's own (`<oid>`) and its pages' (`<oid>:<block>`, `;` following
+/// `:`). By their `index` field the whole collection was read, every
+/// index's pages, for each index saved or opened.
+fn saved_ids(oid: i64) -> [Document; 2] {
+    [
+        bson::doc! { "_id": oid.to_string() },
+        bson::doc! { "_id": { "$gte": format!("{oid}:"), "$lt": format!("{oid};") } },
+    ]
+}
+
 /// Write `storage`'s changed models, outside any user transaction, when
 /// `due` says so (every one at a clean shutdown). A write that fails is
 /// reported and the model left marked, for the next checkpoint; false then.
@@ -1397,20 +1409,22 @@ pub(crate) fn flush_store(storage: &Arc<secantus_storage::Storage>, force: bool)
                     storage.create_collection(&db, COLLECTION).map_err(err)?;
                 }
                 // The changed pages' documents, or every one of the index's.
-                let which = match &ids {
-                    None => bson::doc! { "index": oid },
-                    Some(ids) => bson::doc! { "_id": { "$in": ids.clone() } },
+                let replaced = match &ids {
+                    None => saved_ids(oid).to_vec(),
+                    Some(ids) => vec![bson::doc! { "_id": { "$in": ids.clone() } }],
                 };
-                storage
-                    .delete_matching(
-                        &db,
-                        COLLECTION,
-                        &which,
-                        0,
-                        &secantus_core::vars::Vars::new(),
-                        None,
-                    )
-                    .map_err(err)?;
+                for which in &replaced {
+                    storage
+                        .delete_matching(
+                            &db,
+                            COLLECTION,
+                            which,
+                            0,
+                            &secantus_core::vars::Vars::new(),
+                            None,
+                        )
+                        .map_err(err)?;
+                }
                 storage
                     .insert(&db, COLLECTION, encoded, true)
                     .map_err(err)?;

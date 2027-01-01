@@ -510,6 +510,16 @@ pub struct UserTransactionHandle {
     /// of its planner writes: no other transaction, and no other state of
     /// this one's, ever has the same (see `Storage::txn_planner_stamp`).
     planner_stamp: u64,
+    /// What the transaction has read of its own changes of the index catalog
+    /// ([`Storage::list_indexes_shared`], [`Storage::index_owners`]): each
+    /// list with the change number it was read at, and the index-name map
+    /// with the planner generation and stamp it was brought current under.
+    /// PostgreSQL keeps a relation its own transaction changed in the
+    /// relation cache too, until the next change of it. Read from the
+    /// catalog on every lookup, a block's own tables made each further
+    /// statement of the block slower.
+    own_index_lists: HashMap<(String, String), (u64, Arc<Vec<Document>>)>,
+    own_index_names: Option<(u64, u64, IndexNameIndex)>,
     /// The `(db, collection, index)`es it built over rows its snapshot does
     /// not see, which it does not read through ([`latest_rows`]).
     indexes_past_snapshot: BTreeSet<(String, String, String)>,
@@ -15345,6 +15355,8 @@ impl Storage {
             planner_colls: BTreeSet::new(),
             planner_reset: false,
             planner_stamp: PLANNER_STAMPS.fetch_add(1, Ordering::Relaxed) + 1,
+            own_index_lists: HashMap::new(),
+            own_index_names: None,
             indexes_past_snapshot: BTreeSet::new(),
             defer_creates: false,
             deferred_creates: BTreeMap::new(),
@@ -20965,7 +20977,7 @@ impl Storage {
                     }
                 }
             }
-            return self.read_list_indexes(&session, db, coll).map(Arc::new);
+            return self.own_index_list(&session, db, coll);
         };
         let changed = index_catalog_changed(db, coll);
         if let Some((read_at, list)) = catalog_entry(
@@ -20994,6 +21006,90 @@ impl Storage {
             cache.insert(key, (read_at, Arc::clone(&list)));
         }
         Ok(list)
+    }
+
+    /// [`Self::active_handle`], of a transaction that keeps what it reads
+    /// of its own index catalog ([`Self::own_index_list`]).
+    fn keeping_handle() -> Option<*mut UserTransactionHandle> {
+        // SAFETY: see `active_handle`; a shared read.
+        Self::active_handle().filter(|hp| !unsafe { &**hp }.defer_creates)
+    }
+
+    /// [`Self::list_indexes_shared`] of a collection whose index catalog the
+    /// running transaction may have changed: read on its session, and kept
+    /// with the transaction until the next change of that list
+    /// (`UserTransactionHandle::own_index_lists`). Kept only while no other
+    /// session's planner write has started or finished since the
+    /// transaction's snapshot, so what changes the list is its own writes,
+    /// each numbered before the next read on this thread. One that holds its
+    /// creates until commit (`defer_creates`) keeps none: such a create is
+    /// not numbered.
+    fn own_index_list(
+        &self,
+        session: &Session,
+        db: &str,
+        coll: &str,
+    ) -> Result<Arc<Vec<Document>>> {
+        let own = self
+            .txn_shared_gen(session, db, None)
+            .and_then(|_| Self::keeping_handle());
+        let Some(hp) = own else {
+            return self.read_list_indexes(session, db, coll).map(Arc::new);
+        };
+        let key = (db.to_string(), coll.to_string());
+        let changed = index_catalog_changed(db, coll);
+        // SAFETY: see `active_handle`; the reference ends with the lookup.
+        if let Some((read_at, list)) = unsafe { &*hp }.own_index_lists.get(&key) {
+            if changed <= *read_at {
+                return Ok(Arc::clone(list));
+            }
+        }
+        let read_at = INDEX_CATALOG_SERIAL.load(Ordering::SeqCst);
+        let list = Arc::new(self.read_list_indexes(session, db, coll)?);
+        // SAFETY: as above.
+        unsafe { &mut *hp }
+            .own_index_lists
+            .insert(key, (read_at, Arc::clone(&list)));
+        Ok(list)
+    }
+
+    /// [`Self::with_index_names`] for a transaction with planner writes of
+    /// its own, no other session's having started or finished since its
+    /// snapshot: the map it kept, brought current with its changes since,
+    /// or a copy of the shared one. `None` when neither can be.
+    fn own_index_names(&self, session: &Session, db: &str) -> Result<Option<IndexNameIndex>> {
+        let (Some(gen), Some(hp)) = (
+            self.txn_shared_gen(session, db, None),
+            Self::active_handle(),
+        ) else {
+            return Ok(None);
+        };
+        // SAFETY: see `active_handle`; the references end with each use.
+        let stamp = unsafe { &*hp }.planner_stamp;
+        let kept = unsafe { &mut *hp }
+            .own_index_names
+            .take()
+            .filter(|_| Self::keeping_handle().is_some());
+        let now = INDEX_CATALOG_SERIAL.load(Ordering::SeqCst);
+        let base = match kept {
+            Some((g, s, idx)) if g == gen && idx.db == db => {
+                if s == stamp && idx.unregistered.is_empty() {
+                    return Ok(Some(idx));
+                }
+                Some(idx)
+            }
+            _ => self
+                .index_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|idx| idx.db == db)
+                .cloned(),
+        };
+        match base {
+            Some(idx) => self.refresh_index_names(idx, now),
+            None => Ok(None),
+        }
     }
 
     /// The collections of `db` holding a stored index named `name` (never
@@ -21033,24 +21129,23 @@ impl Storage {
             // A transaction with planner writes of its own: the shared map
             // brought up to date on its session, which re-reads the
             // collections the change log names since the map was read --
-            // its own among them -- and kept by no one.
-            if self.txn_shared_gen(&session, db, None).is_some() {
-                let now = INDEX_CATALOG_SERIAL.load(Ordering::SeqCst);
-                let shared = self
-                    .index_names
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .filter(|idx| idx.db == db)
-                    .cloned();
-                if let Some(idx) = shared {
-                    if let Some(idx) = self.refresh_index_names(idx, now)? {
-                        return Ok(f(&idx));
-                    }
-                }
+            // its own among them -- and kept with the transaction alone.
+            let now = INDEX_CATALOG_SERIAL.load(Ordering::SeqCst);
+            let idx = match self.own_index_names(&session, db)? {
+                Some(idx) => idx,
+                None => self.build_index_names(&session, db, now)?,
+            };
+            let out = f(&idx);
+            if let (Some(gen), Some(hp)) = (
+                self.txn_shared_gen(&session, db, None),
+                Self::keeping_handle(),
+            ) {
+                // SAFETY: see `active_handle`; nothing else holds the handle
+                // here.
+                let handle = unsafe { &mut *hp };
+                handle.own_index_names = Some((gen, handle.planner_stamp, idx));
             }
-            let built = self.build_index_names(&session, db, 0)?;
-            return Ok(f(&built));
+            return Ok(out);
         };
         let mut guard = self.index_names.lock().unwrap_or_else(|e| e.into_inner());
         // Numbered before the reads: a change numbered after it may be one
@@ -23298,8 +23393,7 @@ impl Storage {
         handle.planner_reset
             || handle
                 .planner_colls
-                .iter()
-                .any(|(d, c)| d == db && c == coll)
+                .contains(&(db.to_string(), coll.to_string()))
     }
 
     /// The catalog generation under which a read of the catalog through
@@ -23348,10 +23442,11 @@ impl Storage {
         let handle = unsafe { &*hp };
         let snapshot = handle.planner_gen?;
         if handle.planner_reset
-            || handle
-                .planner_colls
-                .iter()
-                .any(|(d, c)| d == db && coll.is_some_and(|coll| c == coll))
+            || coll.is_some_and(|coll| {
+                handle
+                    .planner_colls
+                    .contains(&(db.to_string(), coll.to_string()))
+            })
         {
             return None;
         }

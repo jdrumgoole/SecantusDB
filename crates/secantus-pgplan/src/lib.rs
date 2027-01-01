@@ -46175,10 +46175,7 @@ fn user_type_oid(name: &str) -> Option<i64> {
     (!names_catalog_type(&target))
         .then(|| {
             deferred::read(&PLAN_USER_TYPES, |t| {
-                t.items
-                    .iter()
-                    .find(|(n, _, _)| *n == target)
-                    .map(|(_, oid, _)| *oid)
+                t.named(&target).map(|(_, oid, _)| *oid)
             })
         })
         .flatten()

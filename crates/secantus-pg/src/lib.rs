@@ -362,6 +362,12 @@ struct RelationSources {
     /// name that compared it with every index's made the statements that
     /// resolve a name per index (`ALTER TABLE`) quadratic in the schema.
     index_places: std::cell::OnceCell<HashMap<String, Vec<usize>>>,
+    /// The names looked up while `indexes` is not listed, each with the
+    /// oid and table of every index it names: read one by one through
+    /// `handler`, as PostgreSQL reads `pg_class` through its name index.
+    /// Listing every table's indexes to find that no one has a name made
+    /// the first statement after any DDL grow with the schema.
+    index_names: std::cell::RefCell<HashMap<String, Vec<(i64, String)>>>,
     handler: Option<std::sync::Weak<PgHandler>>,
     views: Vec<(String, i64)>,
     sequences: Vec<(String, i64)>,
@@ -407,21 +413,39 @@ impl RelationSources {
         })
     }
 
-    /// The indexes whose relation key is `key`.
-    fn indexes_keyed(&self, key: &str) -> impl Iterator<Item = &IndexRelation> {
-        let all = self.indexes();
-        self.index_places
-            .get_or_init(|| {
-                let mut places: HashMap<String, Vec<usize>> = HashMap::with_capacity(all.len());
-                for (i, ix) in all.iter().enumerate() {
-                    places.entry(Self::index_key(ix)).or_default().push(i);
-                }
-                places
-            })
-            .get(key)
-            .into_iter()
-            .flatten()
-            .filter_map(move |i| all.get(*i))
+    /// The indexes whose relation key is `key`: each one's oid and table.
+    fn indexes_keyed(&self, key: &str) -> Vec<(i64, String)> {
+        let of = |ix: &IndexRelation| (ix.oid, ix.table.name.clone());
+        if let Some(all) = self.indexes.get() {
+            return self
+                .index_places
+                .get_or_init(|| {
+                    let mut places: HashMap<String, Vec<usize>> = HashMap::with_capacity(all.len());
+                    for (i, ix) in all.iter().enumerate() {
+                        places.entry(Self::index_key(ix)).or_default().push(i);
+                    }
+                    places
+                })
+                .get(key)
+                .into_iter()
+                .flatten()
+                .filter_map(|i| all.get(*i))
+                .map(of)
+                .collect();
+        }
+        if let Some(known) = self.index_names.borrow().get(key) {
+            return known.clone();
+        }
+        let found: Vec<(i64, String)> = self
+            .handler
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|h| h.index_relations_keyed(key).iter().map(of).collect())
+            .unwrap_or_default();
+        self.index_names
+            .borrow_mut()
+            .insert(key.to_string(), found.clone());
+        found
     }
 
     /// Does [`Self::list`] hold a name that starts with `prefix`? Asked
@@ -496,8 +520,9 @@ impl RelationSources {
             }
         }
         self.indexes_keyed(name)
-            .find(|ix| wanted(&|| self.is_temp(&ix.table.name)))
-            .map(|ix| ix.oid)
+            .into_iter()
+            .find(|(_, table)| wanted(&|| self.is_temp(table)))
+            .map(|(oid, _)| oid)
             .or_else(|| {
                 wanted(&|| false)
                     .then(|| self.views.iter().find(|(n, _)| n == name))
@@ -1477,6 +1502,9 @@ struct SpecialTables {
     temp: Vec<Arc<TableDef>>,
     /// Tables a column of which declares a collation.
     collating: Vec<Arc<TableDef>>,
+    /// Tables whose definition names an index of theirs: a PRIMARY KEY not
+    /// named `<table>_pkey`, or a UNIQUE or EXCLUDE constraint.
+    naming: Vec<Arc<TableDef>>,
 }
 
 impl SpecialTables {
@@ -1495,6 +1523,9 @@ impl SpecialTables {
         }
         if PgHandler::declares_collation(t) {
             self.collating.push(Arc::clone(t));
+        }
+        if t.extra.contains_key("pk_name") || !t.unique_constraints.is_empty() {
+            self.naming.push(Arc::clone(t));
         }
     }
 
@@ -1523,6 +1554,7 @@ impl SpecialTables {
             inheriting: keep(&self.inheriting),
             temp: keep(&self.temp),
             collating: keep(&self.collating),
+            naming: keep(&self.naming),
         };
         for t in tail {
             out.note(t);
@@ -1547,6 +1579,7 @@ impl SpecialTables {
             inheriting: keep(&self.inheriting),
             temp: keep(&self.temp),
             collating: keep(&self.collating),
+            naming: keep(&self.naming),
         };
         for id in changed {
             if let Some(i) = ids.position(id) {
@@ -1559,6 +1592,7 @@ impl SpecialTables {
             &mut out.inheriting,
             &mut out.temp,
             &mut out.collating,
+            &mut out.naming,
         ] {
             list.sort_by_key(|t| ids.position(&t.name));
         }
@@ -5439,7 +5473,7 @@ impl PgHandler {
         static CACHE: OnceLock<Mutex<Slots>> = OnceLock::new();
         let shareable = !self.storage.in_user_txn()
             && self.pending.tables_ref().is_empty()
-            && self.pending.types().is_empty();
+            && self.pending.types_ref().is_empty();
         if !shareable {
             return read();
         }
@@ -7385,7 +7419,7 @@ impl PgHandler {
         let shareable = !self.storage.in_user_txn()
             && !self.marks.catalog_changed()
             && self.pending.tables_ref().is_empty()
-            && self.pending.types().is_empty();
+            && self.pending.types_ref().is_empty();
         let storage_ptr = Arc::as_ptr(&self.storage) as usize;
         let catalog_version = catalog_cache()
             .version
@@ -7471,7 +7505,7 @@ impl PgHandler {
                 INSTALLED_SETTINGS.with(|g| g.set(settings.generation()));
             }
         }
-        let overlay_empty = self.pending.types().is_empty();
+        let overlay_empty = self.pending.types_ref().is_empty();
         let version = catalog_cache()
             .version
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -8878,7 +8912,7 @@ impl PgHandler {
     /// version, and only while this session holds no uncommitted catalog
     /// change (which neither of them records).
     fn param_decoding_state(&self) -> Option<(u64, u64)> {
-        if !self.pending.tables_ref().is_empty() || !self.pending.types().is_empty() {
+        if !self.pending.tables_ref().is_empty() || !self.pending.types_ref().is_empty() {
             return None;
         }
         let generation = self
@@ -15568,63 +15602,69 @@ impl PgHandler {
 
     fn type_catalog_docs_raw(&self, collection: &'static str) -> PgWireResult<CatalogDocs> {
         let committed = self.committed_type_catalog_docs(collection)?;
-        let overlay = self.pending.types();
-        let mine: Vec<(String, Option<Document>)> = overlay
-            .iter()
-            .filter(|((coll, _), _)| *coll == collection)
-            .map(|((_, id), doc)| (id.clone(), doc.clone()))
-            .collect();
-        if mine.is_empty() {
+        if self.pending.types_ref().is_empty() {
             return Ok(committed);
         }
-        type Memo = Vec<(
-            &'static str,
-            CatalogDocs,
-            Vec<(String, Option<Document>)>,
-            CatalogDocs,
-        )>;
+        // Moved by every change of the overlay, in any session, so the
+        // answer it is kept with below is the overlay's as it stands.
+        let generation = self.pending.types_gen();
+        type Memo = Vec<(&'static str, CatalogDocs, u64, CatalogDocs)>;
         thread_local! {
             /// The collection as this transaction reads it, for the
-            /// committed rows and the transaction's own rows it was made
-            /// from: rebuilding it on each of a statement's reads made a
-            /// block's DDL grow with the catalog (RP-1765: every table's
-            /// row type re-sorted, for each read, once a `CREATE TABLE` in
-            /// the block had noted its own). Holding the committed rows
-            /// keeps their address unique while the memo stands.
+            /// committed rows and the generation of the transaction's own
+            /// rows it was made from: rebuilding it on each of a
+            /// statement's reads made a block's DDL grow with the catalog
+            /// (RP-1765: every table's row type re-sorted, for each read,
+            /// once a `CREATE TABLE` in the block had noted its own).
+            /// Holding the committed rows keeps their address unique while
+            /// the memo stands.
             static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(Vec::new()) };
         }
         if let Some(hit) = MEMO.with(|m| {
             m.borrow()
                 .iter()
-                .find(|(c, base, own, _)| {
-                    *c == collection && Arc::ptr_eq(base, &committed) && *own == mine
+                .find(|(c, base, g, _)| {
+                    *c == collection && Arc::ptr_eq(base, &committed) && *g == generation
                 })
                 .map(|e| Arc::clone(&e.3))
         }) {
             return Ok(hit);
         }
-        drop(overlay);
-        // The committed rows are `_id`-sorted with each `_id` once: the
-        // transaction's own are placed by a binary search, not by keying
-        // every committed row by a copy of its `_id` (RP-1765: each of a
-        // block's statements notes another, so each rebuilt the merge).
-        let mut merged: Vec<Arc<Document>> = committed.as_ref().clone();
-        for (id, doc) in &mine {
-            let at = merged.binary_search_by(|d| d.get_str("_id").unwrap_or_default().cmp(id));
-            match (doc, at) {
-                (Some(d), Ok(i)) => merged[i] = Arc::new(d.clone()),
-                (Some(d), Err(i)) => merged.insert(i, Arc::new(d.clone())),
-                (None, Ok(i)) => {
-                    merged.remove(i);
+        let out = {
+            let overlay = self.pending.types_ref();
+            let mut mine = overlay
+                .iter()
+                .filter(|((coll, _), _)| *coll == collection)
+                .peekable();
+            if mine.peek().is_none() {
+                Arc::clone(&committed)
+            } else {
+                // The committed rows are `_id`-sorted with each `_id` once:
+                // the transaction's own are placed by a binary search, not
+                // by keying every committed row by a copy of its `_id`
+                // (RP-1765: each of a block's statements notes another, so
+                // each rebuilt the merge).
+                let mut merged: Vec<Arc<Document>> = committed.as_ref().clone();
+                for ((_, id), doc) in mine {
+                    let at = merged.binary_search_by(|d| {
+                        d.get_str("_id").unwrap_or_default().cmp(id.as_str())
+                    });
+                    match (doc, at) {
+                        (Some(d), Ok(i)) => merged[i] = Arc::new(d.clone()),
+                        (Some(d), Err(i)) => merged.insert(i, Arc::new(d.clone())),
+                        (None, Ok(i)) => {
+                            merged.remove(i);
+                        }
+                        (None, Err(_)) => {}
+                    }
                 }
-                (None, Err(_)) => {}
+                Arc::new(merged)
             }
-        }
-        let out: CatalogDocs = Arc::new(merged);
+        };
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
             m.retain(|(c, _, _, _)| *c != collection);
-            m.push((collection, committed, mine, Arc::clone(&out)));
+            m.push((collection, committed, generation, Arc::clone(&out)));
         });
         Ok(out)
     }
@@ -16487,6 +16527,7 @@ impl PgHandler {
             temp_prefix,
             indexes,
             index_places: std::cell::OnceCell::new(),
+            index_names: std::cell::RefCell::default(),
             handler,
             views,
             sequences,
@@ -16532,7 +16573,7 @@ impl PgHandler {
                 Some((name.to_string(), oid))
             })
             .collect();
-        for ((coll, id), doc) in self.pending.types().iter() {
+        for ((coll, id), doc) in self.pending.types_ref().iter() {
             if *coll != SEQUENCE_COLLECTION {
                 continue;
             }
@@ -16594,7 +16635,7 @@ impl PgHandler {
     pub(crate) fn sequence_relid(&self, name: &str) -> i64 {
         let pending = self
             .pending
-            .types()
+            .types_ref()
             .get(&(SEQUENCE_COLLECTION, name.to_string()))
             .and_then(|d| d.as_ref())
             .and_then(|d| d.get("oid").and_then(bson_i64));
@@ -17649,6 +17690,52 @@ impl PgHandler {
             // A partition's rows keep its root's fields.
             expression_key: None,
         }
+    }
+
+    /// The entries of [`Self::index_relations`] whose relation key
+    /// ([`RelationSources::index_key`]) is `key`, in its order, from the
+    /// tables that can have an index of that name alone: a stored index's
+    /// (the storage's index-name map), `<table>_pkey`'s, one whose
+    /// definition names its keys, and a partition, whose copies of its
+    /// parent's indexes start with its own name.
+    fn index_relations_keyed(&self, key: &str) -> Vec<IndexRelation> {
+        let (schema, bare) = secantus_pgplan::schemas::split_key(key);
+        let Ok(defs) = self.shared_table_defs() else {
+            return Vec::new();
+        };
+        let mut tables: std::collections::BTreeSet<String> = self
+            .index_owners(&bare)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if let Some(table) = bare.strip_suffix("_pkey") {
+            tables.insert(secantus_pgplan::schemas::relation_key(&schema, table));
+        }
+        let special = self.special_tables(&defs);
+        tables.extend(
+            special
+                .naming
+                .iter()
+                .filter(|t| {
+                    t.extra.get_str("pk_name").is_ok_and(|n| n == bare)
+                        || t.unique_constraints.iter().any(|u| u.name == bare)
+                })
+                .chain(
+                    special
+                        .partitions
+                        .iter()
+                        .filter(|t| key.starts_with(&t.name)),
+                )
+                .map(|t| t.name.clone()),
+        );
+        let mut out: Vec<IndexRelation> = tables
+            .iter()
+            .filter(|t| self.table_def_position(&defs, t).is_some())
+            .flat_map(|t| self.table_index_relations_of(t))
+            .filter(|ix| RelationSources::index_key(ix) == key)
+            .collect();
+        out.sort_by_key(|ix| ix.oid);
+        out
     }
 
     /// [`Self::try_table_index_relations`], a failed read answered as no
@@ -20816,9 +20903,9 @@ impl PgHandler {
         // Inheritance children (and theirs) depend on it too.
         let mut kids: Vec<(String, String)> = Vec::new();
         let mut stack = vec![table.to_string()];
-        let defs = self.shared_table_defs()?;
+        let special = self.special_tables(&self.shared_table_defs()?);
         while let Some(p) = stack.pop() {
-            for d in defs.iter() {
+            for d in &special.inheriting {
                 if Self::inherited_parents(d).contains(&p)
                     && !kids.iter().any(|(k, _)| *k == d.name)
                     && !dropping.contains(&d.name)
@@ -45466,7 +45553,7 @@ impl PgHandler {
         // plan, the values substituted (`plan_cache`).
         // The template last used first, compared in place (RP-014); the
         // key is built only when that is not it.
-        let keyable = self.pending.tables_ref().is_empty() && self.pending.types().is_empty();
+        let keyable = self.pending.tables_ref().is_empty() && self.pending.types_ref().is_empty();
         let templated = keyable
             .then(|| self.templated_plan_last(sql, params, param_types))
             .flatten();
@@ -45670,7 +45757,7 @@ impl PgHandler {
             // statement: one that ends the block ends its marks.
             let catalog_touched = self.marks.catalog_changed()
                 || self.marks.roles_written()
-                || !self.pending.types()
+                || !self.pending.types_ref()
                     .is_empty()
                 // A prepared transaction's DDL is published by whichever
                 // session finishes it, which never ran that DDL itself.
@@ -49180,7 +49267,7 @@ impl PgHandler {
                 let lock_pos = self.block_lock_pos();
                 let shared_pos = self.shared_lock_mark();
                 let uncommitted = self.pending.tables_ref().clone();
-                let uncommitted_types = self.pending.types().clone();
+                let uncommitted_types = self.pending.types_ref().clone();
                 let undo_frame = NEXT_UNDO_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let first = self
                     .savepoints
@@ -65897,7 +65984,7 @@ impl PgHandler {
     fn catalog_untouched(&self) -> bool {
         let pid = self.backend_pid.load(std::sync::atomic::Ordering::Relaxed);
         self.pending.tables_ref().is_empty()
-            && self.pending.types().is_empty()
+            && self.pending.types_ref().is_empty()
             && !row_waits::wrote_collection(pid, |_, coll| coll.starts_with("__"))
     }
 
@@ -72658,7 +72745,7 @@ impl PgHandler {
         params: &[Bson],
         param_types: &[Option<String>],
     ) -> Option<PlanKey> {
-        if !self.pending.tables_ref().is_empty() || !self.pending.types().is_empty() {
+        if !self.pending.tables_ref().is_empty() || !self.pending.types_ref().is_empty() {
             return None;
         }
         let tags = params.iter().map(|p| p.element_type() as u8).collect();

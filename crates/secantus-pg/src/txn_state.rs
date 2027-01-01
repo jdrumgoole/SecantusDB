@@ -26,7 +26,7 @@ pub(crate) type UncommittedTypes = HashMap<(&'static str, String), Option<Docume
 /// committed. Later statements in the SAME transaction consult it on top of
 /// the committed catalog; all of it ends with the transaction, whichever
 /// way it ends.
-/// The counter [`PendingCatalog::tables_gen`] draws on.
+/// The counter [`PendingCatalog::tables_gen`] and `types_gen` draw on.
 static PENDING_TABLES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Default)]
@@ -45,6 +45,8 @@ pub(crate) struct PendingCatalog {
     /// of the committed catalog and snapshotted by savepoints. A `None`
     /// value is a drop tombstone.
     types: Mutex<UncommittedTypes>,
+    /// As `tables_gen`, for `types`.
+    types_gen: std::sync::atomic::AtomicU64,
     /// The sequences whose stored row the open transaction wrote (created,
     /// altered, dropped, reset): `nextval` advances those inside it.
     sequences: Mutex<HashSet<String>>,
@@ -73,8 +75,25 @@ impl PendingCatalog {
         self.tables_gen.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The types, to change: moves [`Self::types_gen`].
     pub(crate) fn types(&self) -> MutexGuard<'_, UncommittedTypes> {
+        let guard = self.types.lock().unwrap_or_else(|e| e.into_inner());
+        self.types_gen.store(
+            PENDING_TABLES_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        guard
+    }
+
+    /// The types, to read only.
+    pub(crate) fn types_ref(&self) -> MutexGuard<'_, UncommittedTypes> {
         self.types.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where [`Self::types`] stands, as [`Self::tables_gen`] says of the
+    /// tables.
+    pub(crate) fn types_gen(&self) -> u64 {
+        self.types_gen.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn sequences(&self) -> MutexGuard<'_, HashSet<String>> {
