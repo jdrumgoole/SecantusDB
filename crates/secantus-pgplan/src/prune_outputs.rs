@@ -75,6 +75,15 @@ fn plans_alone(body: &pg_query::protobuf::SelectStmt, ctx: &Ctx<'_>) -> bool {
     ok
 }
 
+/// [`plans_alone`] for a caller outside this pass.
+pub(crate) fn body_plans(
+    body: &pg_query::protobuf::SelectStmt,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+) -> bool {
+    plans_alone(body, &Ctx { lookup, params })
+}
+
 /// `plans_alone` for a trial FROM list holding a LATERAL body: planning a
 /// lateral join evaluates its body over NULL stand-ins for the left side,
 /// so a DATA error (class 22, `s.a / 0`) there is evaluation, not the

@@ -221,6 +221,7 @@ pub mod pgcrypto;
 pub mod pgcrypto_raw;
 pub mod pgp;
 pub mod pgp_pub;
+mod prepjointree;
 pub mod privileges;
 mod prune_outputs;
 pub use nodetostring::target::index_column_names;
@@ -8275,7 +8276,7 @@ fn plan_node(
             };
             plan_create_table_as(&c, lookup, params)
         }
-        N::SelectStmt(s) => plan_select(&s, lookup, params),
+        N::SelectStmt(s) => prepjointree::new_level(|| plan_select(&s, lookup, params)),
         N::DropStmt(mut d) => {
             if routine_object_type(d.remove_type) {
                 for o in &mut d.objects {
@@ -15636,7 +15637,9 @@ fn plan_explain(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Result<Statement> {
-    let (planned, bounds) = noting_bpchar_bounds(|| plan_explain_statement(e, lookup, params));
+    let (planned, bounds) = noting_bpchar_bounds(|| {
+        prepjointree::explaining(|| plan_explain_statement(e, lookup, params))
+    });
     let mut planned = planned?;
     cancel::check()?;
     // A statement planned in this one's place has its own bounds already.
@@ -21760,11 +21763,14 @@ fn srf_from_clause(from: &pg_query::protobuf::Node, params: &[Bson]) -> Result<O
     };
     let mut names = names;
     if colnames.len() > names.len() {
-        return Err(Error::Parse(format!(
-            "table \"{alias}\" has {} columns available but {} columns specified",
-            names.len(),
-            colnames.len()
-        )));
+        return Err(Error::Sqlstate(
+            "42P10",
+            format!(
+                "table \"{alias}\" has {} columns available but {} columns specified",
+                names.len(),
+                colnames.len()
+            ),
+        ));
     }
     for (n, given) in names.iter_mut().zip(&colnames) {
         *n = given.clone();
@@ -35086,6 +35092,11 @@ fn plan_select(
         check_locking(s)?;
     }
     cancel::check()?;
+    // A simple FROM-subquery is merged into this query, its CTEs and views
+    // in place (`pull_up_subqueries`).
+    if let Some(planned) = prepjointree::plan(s, lookup, params) {
+        return planned;
+    }
     // `information_schema._pg_expandarray(arr)` in the select list.
     if let Some(rewritten) = pg_expandarray::rewrite(s)? {
         return plan_select(&rewritten, lookup, params);
@@ -36338,7 +36349,7 @@ fn plan_from_subquery(
     if alias.is_empty() {
         return Err(Error::Parse("subquery in FROM must have an alias".into()));
     }
-    let plan = plan_select(inner, lookup, params)?;
+    let plan = prepjointree::new_level(|| plan_select(inner, lookup, params))?;
     let mut def = sub_plan_def(&plan, lookup)?;
     let plan = as_cte_scan(inner, plan);
     // `(select ...) s(a, b)` renames the outputs POSITIONALLY. The executor
@@ -36351,11 +36362,14 @@ fn plan_from_subquery(
         .map(|a| a.colnames.iter().filter_map(alias_colname).collect())
         .unwrap_or_default();
     if colnames.len() > def.columns.len() {
-        return Err(Error::Parse(format!(
-            "table \"{alias}\" has {} columns available but {} columns specified",
-            def.columns.len(),
-            colnames.len()
-        )));
+        return Err(Error::Sqlstate(
+            "42P10",
+            format!(
+                "table \"{alias}\" has {} columns available but {} columns specified",
+                def.columns.len(),
+                colnames.len()
+            ),
+        ));
     }
     for (c, name) in def.columns.iter_mut().zip(&colnames) {
         c.name = name.clone();
@@ -37099,7 +37113,10 @@ fn plan_join_select(
                     .as_ref()
                     .map(|a| a.aliasname.clone())
                     .ok_or_else(|| Error::Unsupported("a JOIN subquery without an alias".into()))?;
-                let stmt = as_cte_scan(inner, plan_select(inner, lookup, params)?);
+                let stmt = as_cte_scan(
+                    inner,
+                    prepjointree::new_level(|| plan_select(inner, lookup, params))?,
+                );
                 Ok(((String::new(), alias), Some(Box::new(stmt))))
             }
             _ => Err(Error::Unsupported("this JOIN side".into())),
@@ -37956,6 +37973,14 @@ fn grouping_error_name(
                     .map_or_else(|| rv.relname.clone(), |a| a.aliasname.clone());
                 format!("{q}.{col}")
             }
+            // A subquery's output, by the alias written for it (a source
+            // this planner made has a name no query can write).
+            Some(N::RangeSubselect(rs)) => match rs.alias.as_ref() {
+                Some(a) if !a.aliasname.contains(|c: char| c.is_control()) => {
+                    format!("{}.{col}", a.aliasname)
+                }
+                _ => col,
+            },
             _ => col,
         },
         _ => col,
@@ -43813,9 +43838,27 @@ pub fn defer_user_relations(
 static SYSTEM_RELATIONS: std::sync::OnceLock<Vec<(String, String, i64)>> =
     std::sync::OnceLock::new();
 
+/// [`SYSTEM_RELATIONS`] by name, each name's relations as `(schema, oid)`:
+/// every relation name a catalog read resolves asks whether PostgreSQL has
+/// one of its own of the name, as its `RELNAMENSP` cache answers by hashing.
+#[allow(clippy::type_complexity)]
+static SYSTEM_RELATIONS_BY_NAME: std::sync::OnceLock<
+    std::collections::HashMap<String, Vec<(String, i64)>>,
+> = std::sync::OnceLock::new();
+
 /// Install the system relations (the first call wins; they never change).
 pub fn set_system_relations(relations: Vec<(String, String, i64)>) {
-    let _ = SYSTEM_RELATIONS.set(relations);
+    let relations = SYSTEM_RELATIONS.get_or_init(|| relations);
+    SYSTEM_RELATIONS_BY_NAME.get_or_init(|| {
+        let mut by_name = std::collections::HashMap::<String, Vec<(String, i64)>>::new();
+        for (schema, name, oid) in relations {
+            by_name
+                .entry(name.clone())
+                .or_default()
+                .push((schema.clone(), *oid));
+        }
+        by_name
+    });
 }
 
 /// Is `name` one of `pg_catalog`'s relations (always searched, even under an
@@ -43847,11 +43890,12 @@ fn pg_catalog_relation_by_oid(oid: i64) -> Option<String> {
 }
 
 fn system_relation(schema: &str, name: &str) -> Option<i64> {
-    SYSTEM_RELATIONS
+    SYSTEM_RELATIONS_BY_NAME
         .get()?
+        .get(name)?
         .iter()
-        .find(|(s, n, _)| s == schema && n == name)
-        .map(|(_, _, oid)| *oid)
+        .find(|(s, _)| s == schema)
+        .map(|(_, oid)| *oid)
 }
 
 /// The system catalogs this server answers for, under PostgreSQL's own fixed

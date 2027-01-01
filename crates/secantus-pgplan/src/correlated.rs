@@ -2092,6 +2092,20 @@ pub(crate) fn calls_executor_function(node: &pg_query::protobuf::Node) -> bool {
     found
 }
 
+/// The query a correlated call runs, when `f` is one.
+pub(crate) fn correlated_sql(f: &pg_query::protobuf::FuncCall) -> Option<String> {
+    if !is_correlated(f) {
+        return None;
+    }
+    match f.args.get(1)?.node.as_ref()? {
+        N::AConst(pg_query::protobuf::AConst {
+            val: Some(Val::Sval(s)),
+            ..
+        }) => Some(s.sval.clone()),
+        _ => None,
+    }
+}
+
 /// The static type of a correlated call, when `f` is one.
 pub(crate) fn correlated_type(f: &pg_query::protobuf::FuncCall) -> Option<String> {
     if !is_correlated(f) {

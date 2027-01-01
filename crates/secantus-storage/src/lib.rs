@@ -10836,6 +10836,40 @@ impl Storage {
         Some((log.serial, out))
     }
 
+    /// The catalog documents the user transaction running on this thread has
+    /// changed and not committed, which [`Storage::catalog_doc_changes_since`]
+    /// does not name: what the transaction's own reads see beside the
+    /// committed catalog, as a PostgreSQL backend applies its own pending
+    /// invalidations to its caches (`CommandEndInvalidationMessages`). One a
+    /// ROLLBACK TO took back may still be named. `None` when they cannot be
+    /// told.
+    pub fn own_catalog_doc_changes(&self) -> Option<Vec<CatalogDocChange>> {
+        let hp = ACTIVE_HANDLE.with(|c| c.get());
+        if !self.in_user_txn() || !self.enable_oplog || hp.is_null() {
+            return None;
+        }
+        // SAFETY: installed by `with_user_transaction` for the statement
+        // running on this thread, as `note_written_entries` uses it.
+        let h = unsafe { &*hp };
+        if h.catalog_docs.unknown {
+            return None;
+        }
+        let changes = h.catalog_docs.changes.clone();
+        // A collection it wrote rows of that no change names
+        // (`CatalogDocWrites::log_committed`).
+        let unnamed = h
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .collections
+            .iter()
+            .any(|(db, coll)| {
+                let coll = row_collection(coll);
+                coll.starts_with("__") && !changes.iter().any(|c| c.db == *db && c.coll == coll)
+            });
+        (!unnamed).then_some(changes)
+    }
+
     /// Whether this store keeps an oplog at all.
     pub fn oplog_enabled(&self) -> bool {
         self.enable_oplog

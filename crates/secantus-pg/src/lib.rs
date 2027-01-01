@@ -358,6 +358,10 @@ struct RelationSources {
     /// statement needs it (RP-2124). Through `handler` when it is not
     /// filled at once.
     indexes: std::cell::OnceCell<Vec<IndexRelation>>,
+    /// Where each relation key is in `indexes`, in its order: a lookup by
+    /// name that compared it with every index's made the statements that
+    /// resolve a name per index (`ALTER TABLE`) quadratic in the schema.
+    index_places: std::cell::OnceCell<HashMap<String, Vec<usize>>>,
     handler: Option<std::sync::Weak<PgHandler>>,
     views: Vec<(String, i64)>,
     sequences: Vec<(String, i64)>,
@@ -401,6 +405,23 @@ impl RelationSources {
                 .map(|h| h.index_relations())
                 .unwrap_or_default()
         })
+    }
+
+    /// The indexes whose relation key is `key`.
+    fn indexes_keyed(&self, key: &str) -> impl Iterator<Item = &IndexRelation> {
+        let all = self.indexes();
+        self.index_places
+            .get_or_init(|| {
+                let mut places: HashMap<String, Vec<usize>> = HashMap::with_capacity(all.len());
+                for (i, ix) in all.iter().enumerate() {
+                    places.entry(Self::index_key(ix)).or_default().push(i);
+                }
+                places
+            })
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter_map(move |i| all.get(*i))
     }
 
     /// Does [`Self::list`] hold a name that starts with `prefix`? Asked
@@ -474,9 +495,8 @@ impl RelationSources {
                 return Some(oid);
             }
         }
-        self.indexes()
-            .iter()
-            .find(|ix| Self::index_key(ix) == name && wanted(&|| self.is_temp(&ix.table.name)))
+        self.indexes_keyed(name)
+            .find(|ix| wanted(&|| self.is_temp(&ix.table.name)))
             .map(|ix| ix.oid)
             .or_else(|| {
                 wanted(&|| false)
@@ -1280,6 +1300,13 @@ fn bump_catalog_version() {
     catalog_cache()
         .version
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The committed catalog's version now.
+pub(crate) fn catalog_version() -> u64 {
+    catalog_cache()
+        .version
+        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// The startup ParameterStatus set PostgreSQL 15 sends: pgwire's, without
@@ -16459,6 +16486,7 @@ impl PgHandler {
             temps,
             temp_prefix,
             indexes,
+            index_places: std::cell::OnceCell::new(),
             handler,
             views,
             sequences,
@@ -22074,25 +22102,146 @@ impl PgHandler {
         Ok(())
     }
 
+    /// The `pg_indexes` rows of the one table `t`, `def` being the view's
+    /// own definition.
+    fn pg_indexes_rows_of(&self, t: &TableDef, def: &TableDef) -> Option<Vec<Document>> {
+        let f = |name: &str| def.field_of(name).expect("column");
+        let mut rows = Vec::new();
+        let schema = Self::schema_of(t);
+        let pk: Vec<&str> = secantus_pgplan::ordered_pk_columns(t)
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        if !pk.is_empty() {
+            let mut d = Document::new();
+            d.insert(f("schemaname"), schema.as_str());
+            d.insert(f("tablename"), t.name.as_str());
+            d.insert(f("indexname"), pk_constraint_name(t));
+            d.insert(f("tablespace"), Bson::Null);
+            d.insert(f("indexdef"), {
+                // Every name through `quote_identifier`, as
+                // ruleutils prints it (RP-1082).
+                let quote = secantus_pgplan::scalar::quote_identifier;
+                let include: Vec<String> = t
+                    .extra
+                    .get_array("pk_include")
+                    .map(|a| a.iter().filter_map(Bson::as_str).map(quote).collect())
+                    .unwrap_or_default();
+                let keys: Vec<String> = pk.iter().map(|c| quote(c)).collect();
+                let mut def = format!(
+                    "CREATE UNIQUE INDEX {} ON {} USING btree ({})",
+                    quote(&pk_constraint_name(t)),
+                    Self::index_table_text(t, &schema),
+                    keys.join(", ")
+                );
+                if !include.is_empty() {
+                    def.push_str(&format!(" INCLUDE ({})", include.join(", ")));
+                }
+                if let Some(with) = Self::constraint_index_reloptions(t, "", true)
+                    .and_then(|o| Self::with_clause(&o))
+                {
+                    def.push_str(&with);
+                }
+                def
+            });
+            rows.push(d);
+        }
+        for ix in self
+            .storage
+            .list_indexes_shared(self.db(), &t.name)
+            .ok()?
+            .iter()
+        {
+            let Some(indexdef) = Self::created_index_def(t, &schema, ix) else {
+                continue;
+            };
+            let mut d = Document::new();
+            d.insert(f("schemaname"), schema.as_str());
+            d.insert(f("tablename"), t.name.as_str());
+            d.insert(f("indexname"), ix.get_str("name").unwrap_or_default());
+            d.insert(f("tablespace"), Bson::Null);
+            d.insert(
+                f("indexdef"),
+                secantus_pgplan::stored_names::printed(&indexdef),
+            );
+            rows.push(d);
+        }
+        for u in &t.unique_constraints {
+            let mut d = Document::new();
+            d.insert(f("schemaname"), schema.as_str());
+            d.insert(f("tablename"), t.name.as_str());
+            d.insert(f("indexname"), u.name.as_str());
+            d.insert(f("tablespace"), Bson::Null);
+            let quote = secantus_pgplan::scalar::quote_identifier;
+            let keys: Vec<String> = u.columns.iter().map(|c| quote(c)).collect();
+            d.insert(
+                f("indexdef"),
+                format!(
+                    "CREATE UNIQUE INDEX {} ON {} USING btree ({}){}{}",
+                    quote(&u.name),
+                    Self::index_table_text(t, &schema),
+                    keys.join(", "),
+                    if u.nulls_not_distinct {
+                        " NULLS NOT DISTINCT"
+                    } else {
+                        ""
+                    },
+                    Self::with_clause(&u.reloptions).unwrap_or_default()
+                ),
+            );
+            rows.push(d);
+        }
+        Some(rows)
+    }
+
     /// Every index's `(oid, pg_get_indexdef text, its pretty text)`:
     /// `pg_indexes.indexdef`, keyed by the index oid `pg_index` /
     /// `pg_class` carry.
     fn index_defs(&self) -> Vec<secantus_pgplan::IndexDefText> {
-        let system = || {
-            catalog_meta::system_indexes().iter().map(|ix| {
-                let shown = ix.def.replacen(" ON pg_catalog.", " ON ", 1);
-                (ix.oid, ix.def.clone(), shown)
-            })
-        };
+        let system = catalog_meta::system_indexes().iter().map(|ix| {
+            let shown = ix.def.replacen(" ON pg_catalog.", " ON ", 1);
+            (ix.oid, ix.def.clone(), shown)
+        });
         // With no index of a user's, `pg_indexes` (one index-list read per
         // table) has nothing to add to the system's (RP-715).
         let relations = self.index_relations();
         if relations.is_empty() {
-            return system().collect();
+            return system.collect();
         }
         let Some(rows) = self.virtual_rows("pg_indexes", &Document::new()) else {
             return Vec::new();
         };
+        self.index_def_texts(relations, &rows)
+            .into_iter()
+            .chain(system)
+            .collect()
+    }
+
+    /// [`Self::index_defs`] of the indexes in `relations`, each of them
+    /// `t`'s: read from its own list, as `pg_get_indexdef` reads one
+    /// index's rows.
+    pub(crate) fn index_defs_of(
+        &self,
+        t: &TableDef,
+        relations: Vec<IndexRelation>,
+    ) -> Vec<secantus_pgplan::IndexDefText> {
+        if relations.is_empty() {
+            return Vec::new();
+        }
+        let Some(rows) =
+            Self::virtual_table("pg_indexes").and_then(|def| self.pg_indexes_rows_of(t, &def))
+        else {
+            return Vec::new();
+        };
+        self.index_def_texts(relations, &rows)
+    }
+
+    /// The definition texts of `relations`, from their `pg_indexes` rows.
+    fn index_def_texts(
+        &self,
+        relations: Vec<IndexRelation>,
+        rows: &[Document],
+    ) -> Vec<secantus_pgplan::IndexDefText> {
         let Some(def) = Self::virtual_table("pg_indexes") else {
             return Vec::new();
         };
@@ -22107,7 +22256,7 @@ impl PgHandler {
         // rows per index was quadratic in the indexes, on every new
         // connection.
         let mut by_name: HashMap<(&str, &str), &str> = HashMap::new();
-        for r in &rows {
+        for r in rows {
             if let (Ok(s), Ok(n), Ok(d)) =
                 (r.get_str(&schema_f), r.get_str(&name_f), r.get_str(&def_f))
             {
@@ -22133,7 +22282,6 @@ impl PgHandler {
                         (ix.oid, d.to_string(), pretty)
                     })
             })
-            .chain(system())
             .collect()
     }
 
@@ -22322,21 +22470,36 @@ impl PgHandler {
         Ok(())
     }
 
-    /// Every index a `CREATE INDEX` or a UNIQUE constraint built, with the
-    /// table it is on -- storage's own `_id_` excluded, since the primary key
-    /// is reported as `<t>_pkey` from the catalog instead.
-    fn all_indexes(&self) -> PgWireResult<Vec<(TableDef, Document)>> {
+    /// Every index named `name` (bare) a `CREATE INDEX` or a UNIQUE
+    /// constraint built, with the table it is on: through the storage's
+    /// index-name lookup, as PostgreSQL finds a relation through
+    /// `pg_class`'s name index. Listing every table's indexes to keep one
+    /// made each DROP INDEX, and each owner check, grow with the schema.
+    fn indexes_named(&self, name: &str) -> PgWireResult<Vec<(TableDef, Document)>> {
+        // Storage's own, which the catalog reports as `<t>_pkey`.
+        if name == "_id_" {
+            return Ok(Vec::new());
+        }
+        let owners = self.index_owners(name)?;
+        if owners.is_empty() {
+            return Ok(Vec::new());
+        }
+        let defs = self.shared_table_defs()?;
+        let mut at: Vec<usize> = owners
+            .iter()
+            .filter_map(|t| self.table_def_position(&defs, t))
+            .collect();
+        at.sort_unstable();
         let mut out = Vec::new();
-        for def in self.shared_table_defs()?.iter() {
+        for def in at.into_iter().map(|i| &defs[i]) {
             let indexes = self
                 .storage
-                .list_indexes(self.db(), &def.name)
+                .list_indexes_shared(self.db(), &def.name)
                 .map_err(|e| Self::storage_err("could not list the indexes", e))?;
-            for ix in indexes {
-                if ix.get_str("name") == Ok("_id_") {
-                    continue;
+            for ix in indexes.iter() {
+                if ix.get_str("name") == Ok(name) {
+                    out.push((TableDef::clone(def), ix.clone()));
                 }
-                out.push((TableDef::clone(def), ix));
             }
         }
         Ok(out)
@@ -22389,11 +22552,7 @@ impl PgHandler {
             _ => (None, name.to_string()),
         };
         let schema_of = |t: &TableDef| secantus_pgplan::schemas::split_key(&t.name).0;
-        let candidates: Vec<(TableDef, Document)> = self
-            .all_indexes()?
-            .into_iter()
-            .filter(|(_, ix)| ix.get_str("name") == Ok(bare.as_str()))
-            .collect();
+        let candidates = self.indexes_named(&bare)?;
         if let Some(s) = schema {
             return Ok(candidates.into_iter().find(|(t, _)| schema_of(t) == s));
         }
@@ -31928,85 +32087,7 @@ impl PgHandler {
                     rows.push(d);
                 }
                 for t in self.shared_table_defs().ok()?.iter() {
-                    let schema = Self::schema_of(t);
-                    let pk: Vec<&str> = secantus_pgplan::ordered_pk_columns(t)
-                        .iter()
-                        .map(|c| c.name.as_str())
-                        .collect();
-                    if !pk.is_empty() {
-                        let mut d = Document::new();
-                        d.insert(f("schemaname"), schema.as_str());
-                        d.insert(f("tablename"), t.name.as_str());
-                        d.insert(f("indexname"), pk_constraint_name(t));
-                        d.insert(f("tablespace"), Bson::Null);
-                        d.insert(f("indexdef"), {
-                            // Every name through `quote_identifier`, as
-                            // ruleutils prints it (RP-1082).
-                            let quote = secantus_pgplan::scalar::quote_identifier;
-                            let include: Vec<String> = t
-                                .extra
-                                .get_array("pk_include")
-                                .map(|a| a.iter().filter_map(Bson::as_str).map(quote).collect())
-                                .unwrap_or_default();
-                            let keys: Vec<String> = pk.iter().map(|c| quote(c)).collect();
-                            let mut def = format!(
-                                "CREATE UNIQUE INDEX {} ON {} USING btree ({})",
-                                quote(&pk_constraint_name(t)),
-                                Self::index_table_text(t, &schema),
-                                keys.join(", ")
-                            );
-                            if !include.is_empty() {
-                                def.push_str(&format!(" INCLUDE ({})", include.join(", ")));
-                            }
-                            if let Some(with) = Self::constraint_index_reloptions(t, "", true)
-                                .and_then(|o| Self::with_clause(&o))
-                            {
-                                def.push_str(&with);
-                            }
-                            def
-                        });
-                        rows.push(d);
-                    }
-                    for ix in self.storage.list_indexes(self.db(), &t.name).ok()? {
-                        let Some(indexdef) = Self::created_index_def(t, &schema, &ix) else {
-                            continue;
-                        };
-                        let mut d = Document::new();
-                        d.insert(f("schemaname"), schema.as_str());
-                        d.insert(f("tablename"), t.name.as_str());
-                        d.insert(f("indexname"), ix.get_str("name").unwrap_or_default());
-                        d.insert(f("tablespace"), Bson::Null);
-                        d.insert(
-                            f("indexdef"),
-                            secantus_pgplan::stored_names::printed(&indexdef),
-                        );
-                        rows.push(d);
-                    }
-                    for u in &t.unique_constraints {
-                        let mut d = Document::new();
-                        d.insert(f("schemaname"), schema.as_str());
-                        d.insert(f("tablename"), t.name.as_str());
-                        d.insert(f("indexname"), u.name.as_str());
-                        d.insert(f("tablespace"), Bson::Null);
-                        let quote = secantus_pgplan::scalar::quote_identifier;
-                        let keys: Vec<String> = u.columns.iter().map(|c| quote(c)).collect();
-                        d.insert(
-                            f("indexdef"),
-                            format!(
-                                "CREATE UNIQUE INDEX {} ON {} USING btree ({}){}{}",
-                                quote(&u.name),
-                                Self::index_table_text(t, &schema),
-                                keys.join(", "),
-                                if u.nulls_not_distinct {
-                                    " NULLS NOT DISTINCT"
-                                } else {
-                                    ""
-                                },
-                                Self::with_clause(&u.reloptions).unwrap_or_default()
-                            ),
-                        );
-                        rows.push(d);
-                    }
+                    rows.extend(self.pg_indexes_rows_of(t, &def)?);
                 }
                 rows
             }
@@ -42778,8 +42859,8 @@ impl PgHandler {
     /// Does `name` have a table's catalog row (not a sequence's or a view's
     /// stand-in definition)?
     fn has_table_catalog(&self, name: &str) -> bool {
-        self.all_table_defs()
-            .is_ok_and(|defs| defs.iter().any(|d| d.name == name))
+        self.shared_table_defs()
+            .is_ok_and(|defs| self.table_def_named(&defs, name).is_some())
     }
 
     /// `ATExecChangeOwner`: a sequence a column owns changes owner only
@@ -65694,6 +65775,10 @@ impl PgHandler {
                 return Ok(out);
             }
         }
+        // A catalog-changing statement: what it wrote is in no version yet.
+        if let Some(defs) = self.statement_table_defs()? {
+            return Ok(defs);
+        }
         let raw = self
             .storage
             .find_matching(self.db(), CATALOG_COLLECTION, &Document::new())
@@ -65710,6 +65795,79 @@ impl PgHandler {
             defs.extend(pending.values().filter_map(|d| d.clone().map(Arc::new)));
         }
         Ok(Arc::new(defs))
+    }
+
+    /// [`Self::shared_table_defs`] while a catalog-changing statement runs:
+    /// the last commit's definitions, with the documents the statement's
+    /// own transaction has written read again through it, and this block's
+    /// pending definitions over them. Reading and decoding every definition
+    /// at each of a statement's dozen looks at them made `CREATE INDEX`,
+    /// `ALTER TABLE` and `DROP TABLE` grow with the number of tables, where
+    /// PostgreSQL's relcache rebuilds the entries the statement's
+    /// invalidations name. `None` when those cannot be told.
+    fn statement_table_defs(&self) -> PgWireResult<Option<TableDefs>> {
+        let own = if self.storage.in_user_txn() {
+            let Some(changes) = self.storage.own_catalog_doc_changes() else {
+                return Ok(None);
+            };
+            // In the order of their last writes, which is the order they are
+            // stored in.
+            let mut own: Vec<String> = Vec::new();
+            for c in changes
+                .iter()
+                .rev()
+                .filter(|c| c.reaches(self.db(), CATALOG_COLLECTION))
+            {
+                match &c.id {
+                    Some(Bson::String(id)) if !c.coll.is_empty() => {
+                        if !own.contains(id) {
+                            own.push(id.clone());
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            own.reverse();
+            own
+        } else {
+            Vec::new()
+        };
+        let Some((committed, ids, _)) = self.committed_table_defs_read(true, true) else {
+            return Ok(None);
+        };
+        let pending = self.pending.tables_ref();
+        if own.is_empty() && pending.is_empty() {
+            return Ok(Some(committed));
+        }
+        let Some(ids) = ids.filter(|ids| ids.by_name) else {
+            return Ok(None);
+        };
+        let mut gone: Vec<usize> = own
+            .iter()
+            .chain(pending.keys())
+            .filter_map(|n| ids.position(n))
+            .collect();
+        gone.sort_unstable();
+        gone.dedup();
+        let mut defs: Vec<Arc<TableDef>> = Vec::with_capacity(committed.len() + own.len());
+        let mut from = 0;
+        for p in gone {
+            defs.extend(committed[from..p].iter().cloned());
+            from = p + 1;
+        }
+        defs.extend(committed[from..].iter().cloned());
+        for id in own.iter().filter(|id| !pending.contains_key(*id)) {
+            let doc = self
+                .storage
+                .find_by_id(self.db(), CATALOG_COLLECTION, &Bson::String(id.clone()))
+                .map_err(|e| Self::storage_err("could not read the catalog", e))?;
+            let def = doc
+                .and_then(|b| decode_doc(&b).ok())
+                .and_then(|d| TableDef::from_document(&d));
+            defs.extend(def.map(Arc::new));
+        }
+        defs.extend(pending.values().filter_map(|d| d.clone().map(Arc::new)));
+        Ok(Some(Arc::new(defs)))
     }
 
     fn referencing_keys(
@@ -65771,6 +65929,18 @@ impl PgHandler {
         &self,
         any_session: bool,
     ) -> Option<(TableDefs, Option<Arc<TableIds>>, Arc<SpecialTables>)> {
+        self.committed_table_defs_read(any_session, false)
+    }
+
+    /// [`Self::committed_table_defs_at`]; with `latest`, current to the last
+    /// commit rather than to the catalog version, which a running
+    /// catalog-changing statement moves only at its end. Kept apart from the
+    /// version's own, which the other sessions read by.
+    fn committed_table_defs_read(
+        &self,
+        any_session: bool,
+        latest: bool,
+    ) -> Option<(TableDefs, Option<Arc<TableIds>>, Arc<SpecialTables>)> {
         /// One catalog version's definitions, each one's stored bytes, the
         /// index of their `_id`s, and the catalog key log's position the
         /// read is current to.
@@ -65782,13 +65952,18 @@ impl PgHandler {
             ids: Option<Arc<TableIds>>,
             special: Arc<SpecialTables>,
         }
-        type Cache = Mutex<HashMap<(usize, String), Entry>>;
+        /// By storage and database, and whether it is the latest commit's.
+        type Cache = Mutex<HashMap<(usize, String, bool), Entry>>;
         static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
         if !any_session && !self.catalog_untouched() {
             return None;
         }
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = (Arc::as_ptr(&self.storage) as usize, self.db().to_string());
+        let key = (
+            Arc::as_ptr(&self.storage) as usize,
+            self.db().to_string(),
+            latest,
+        );
         // The version BEFORE the read: a commit landing during it leaves the
         // entry under the older version, which the next reader passes over.
         let version = catalog_cache()
@@ -65797,8 +65972,16 @@ impl PgHandler {
         let serial = self.storage.catalog_doc_serial();
         let (old_raw, old_defs, old_ids, old_serial, old_special) = {
             let c = cache.lock().unwrap_or_else(|e| e.into_inner());
-            match c.get(&key) {
-                Some(e) if e.version == version => {
+            let mut entry = c.get(&key);
+            if latest {
+                // The version's own read may be the more recent one.
+                let other = c.get(&(key.0, key.1.clone(), false));
+                if other.map(|e| e.serial) > entry.map(|e| e.serial) {
+                    entry = other;
+                }
+            }
+            match entry {
+                Some(e) if e.version == version && (!latest || e.serial == serial) => {
                     return Some((Arc::clone(&e.defs), e.ids.clone(), Arc::clone(&e.special)))
                 }
                 Some(e) => (
@@ -66049,6 +66232,7 @@ impl PgHandler {
         ids: &TableIds,
         changed: &[String],
     ) -> Option<(Vec<Arc<TableDef>>, Vec<Arc<[u8]>>, TableIds)> {
+        // Every read as committed, whatever transaction asks.
         let mut raw = raw.to_vec();
         let mut defs = defs.to_vec();
         let mut ids = ids.clone();

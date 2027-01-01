@@ -654,11 +654,7 @@ impl PgHandler {
                 });
             }
         }
-        for ix in self
-            .index_relations()
-            .into_iter()
-            .filter(|ix| ix.table.name == def.name)
-        {
+        for ix in self.table_index_relations_of(&def.name).into_iter() {
             let constraint = ix.primary || def.unique_constraints.iter().any(|u| u.name == ix.name);
             if constraint {
                 out.push(Dropped {
@@ -824,11 +820,7 @@ impl PgHandler {
             match kind {
                 "table" if tag == "CREATE TABLE" => {
                     out.push(relation("table", &name, tag));
-                    for ix in self
-                        .index_relations()
-                        .into_iter()
-                        .filter(|ix| ix.table.name == name)
-                    {
+                    for ix in self.table_index_relations_of(&name).into_iter() {
                         out.push(relation("index", &ix.name, "CREATE INDEX"));
                     }
                     if let Some(def) = self.lookup(&name) {

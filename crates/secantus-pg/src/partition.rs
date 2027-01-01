@@ -269,9 +269,10 @@ impl PgHandler {
     /// The partitions of `parent`, in name order.
     pub(crate) fn partitions_of(&self, parent: &str) -> PgWireResult<Vec<TableDef>> {
         let mut out: Vec<TableDef> = self
-            .all_table_defs()?
-            .into_iter()
+            .shared_table_defs()?
+            .iter()
             .filter(|d| parent_of(d) == Some(parent))
+            .map(|d| TableDef::clone(d))
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)

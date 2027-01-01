@@ -2196,11 +2196,14 @@ fn lateral_leaf(
     );
     let names = scalar_alias(names, function && bare_alias, &alias, def.columns.len());
     if names.len() > def.columns.len() {
-        return Err(Error::Parse(format!(
-            "table \"{alias}\" has {} columns available but {} columns specified",
-            def.columns.len(),
-            names.len()
-        )));
+        return Err(Error::Sqlstate(
+            "42P10",
+            format!(
+                "table \"{alias}\" has {} columns available but {} columns specified",
+                def.columns.len(),
+                names.len()
+            ),
+        ));
     }
     if aliases.contains(&alias) {
         return Err(Error::Sqlstate(
@@ -2989,11 +2992,14 @@ fn leaf_filtered(
     let names: Vec<String> = colnames.iter().filter_map(alias_colname).collect();
     let names = scalar_alias(names, bare_alias, alias, def.columns.len());
     if names.len() > def.columns.len() {
-        return Err(Error::Parse(format!(
-            "table \"{alias}\" has {} columns available but {} columns specified",
-            def.columns.len(),
-            names.len()
-        )));
+        return Err(Error::Sqlstate(
+            "42P10",
+            format!(
+                "table \"{alias}\" has {} columns available but {} columns specified",
+                def.columns.len(),
+                names.len()
+            ),
+        ));
     }
     // A rename changes the name the query uses, not the field the rows carry.
     let renamed: Vec<String> = def

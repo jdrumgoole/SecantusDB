@@ -919,7 +919,10 @@ impl crate::PgHandler {
     /// `table`'s GIN and GiST indexes the models cover; one left out is
     /// never chosen for a SERIALIZABLE scan, which then locks the table.
     pub(crate) fn am_shapes(&self, table: &str) -> Vec<AmShape> {
-        type Memo = HashMap<(usize, String), (u64, std::sync::Arc<HashMap<String, Vec<AmShape>>>)>;
+        /// By store and database: the catalog version, and the tables asked
+        /// for under it. Only those: listing every table's indexes after
+        /// each DDL made the next statement grow with the schema.
+        type Memo = HashMap<(usize, String), (u64, HashMap<String, Vec<AmShape>>)>;
         static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
         if table.starts_with("__") {
             return Vec::new();
@@ -936,22 +939,14 @@ impl crate::PgHandler {
         let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
         if !mid_ddl {
             if let Some((v, m)) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-                if *v == version {
-                    return m.get(table).cloned().unwrap_or_default();
+                if let Some(shapes) = m.get(table).filter(|_| *v == version) {
+                    return shapes.clone();
                 }
             }
         }
-        let mut by_table: HashMap<String, Vec<AmShape>> = HashMap::new();
+        let mut shapes: Vec<AmShape> = Vec::new();
         let mut stored_of: HashMap<String, Vec<Document>> = HashMap::new();
-        // While a statement changes the catalog, only this table's (RP-921):
-        // nothing is memoised then, and every table's list re-reads the
-        // whole catalog.
-        let relations = if self.in_catalog_statement() {
-            self.table_index_relations_of(table)
-        } else {
-            self.index_relations()
-        };
-        for ix in relations {
+        for ix in self.table_index_relations_of(table) {
             // Not one a failed CONCURRENTLY build left (RP-1454).
             if ix.primary
                 || ix.exclusion
@@ -1182,15 +1177,17 @@ impl crate::PgHandler {
                         .unwrap_or(90),
                 })
             };
-            by_table.entry(def.name.clone()).or_default().push(shape);
+            shapes.push(shape);
         }
-        let m = std::sync::Arc::new(by_table);
         if !mid_ddl {
-            memo.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, (version, std::sync::Arc::clone(&m)));
+            let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = memo.entry(key).or_default();
+            if kept.0 != version {
+                *kept = (version, HashMap::new());
+            }
+            kept.1.insert(table.to_string(), shapes.clone());
         }
-        m.get(table).cloned().unwrap_or_default()
+        shapes
     }
 
     /// The settings `cost_sort` reads: `work_mem` and `enable_sort`

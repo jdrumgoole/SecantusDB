@@ -410,8 +410,10 @@ impl crate::PgHandler {
     /// Every hash index of `table`, modelled or not: each one's build
     /// records its size.
     pub(crate) fn hash_index_shapes(&self, table: &str) -> Vec<HashShape> {
-        type Memo =
-            HashMap<(usize, String), (u64, std::sync::Arc<HashMap<String, Vec<HashShape>>>)>;
+        /// By store and database: the catalog version, and the tables asked
+        /// for under it. Only those: listing every table's indexes after
+        /// each DDL made the next statement grow with the schema.
+        type Memo = HashMap<(usize, String), (u64, HashMap<String, Vec<HashShape>>)>;
         static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
         if table.starts_with("__") {
             return Vec::new();
@@ -428,22 +430,14 @@ impl crate::PgHandler {
         let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
         if !mid_ddl {
             if let Some((v, m)) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-                if *v == version {
-                    return m.get(table).cloned().unwrap_or_default();
+                if let Some(shapes) = m.get(table).filter(|_| *v == version) {
+                    return shapes.clone();
                 }
             }
         }
-        let mut by_table: HashMap<String, Vec<HashShape>> = HashMap::new();
+        let mut shapes: Vec<HashShape> = Vec::new();
         let mut stored_of: HashMap<String, Vec<Document>> = HashMap::new();
-        // While a statement changes the catalog, only this table's (RP-921):
-        // nothing is memoised then, and every table's list re-reads the
-        // whole catalog.
-        let relations = if self.in_catalog_statement() {
-            self.table_index_relations_of(table)
-        } else {
-            self.index_relations()
-        };
-        for ix in relations {
+        for ix in self.table_index_relations_of(table) {
             // Not one a failed CONCURRENTLY build left (RP-1454).
             if ix.primary || ix.exclusion || ix.keys.len() != 1 || !ix.ready {
                 continue;
@@ -543,27 +537,26 @@ impl crate::PgHandler {
                 _ => None,
             }
             .unwrap_or(75);
-            by_table
-                .entry(def.name.clone())
-                .or_default()
-                .push(HashShape {
-                    oid: ix.oid,
-                    name: ix.name.clone(),
-                    field,
-                    pg_type: col.map(|c| c.pg_type.clone()).unwrap_or_default(),
-                    fillfactor,
-                    modelled,
-                    predicate,
-                    collation,
-                });
+            shapes.push(HashShape {
+                oid: ix.oid,
+                name: ix.name.clone(),
+                field,
+                pg_type: col.map(|c| c.pg_type.clone()).unwrap_or_default(),
+                fillfactor,
+                modelled,
+                predicate,
+                collation,
+            });
         }
-        let m = std::sync::Arc::new(by_table);
         if !mid_ddl {
-            memo.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, (version, std::sync::Arc::clone(&m)));
+            let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = memo.entry(key).or_default();
+            if kept.0 != version {
+                *kept = (version, HashMap::new());
+            }
+            kept.1.insert(table.to_string(), shapes.clone());
         }
-        m.get(table).cloned().unwrap_or_default()
+        shapes
     }
 
     /// The rows of `table` `shape` indexes: a key that is not NULL (a hash

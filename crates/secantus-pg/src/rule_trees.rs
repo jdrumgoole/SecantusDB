@@ -121,6 +121,58 @@ impl PgHandler {
         Ok(d)
     }
 
+    /// [`Self::rule_catalog`], indexed, kept for a catalog version and
+    /// shared by every session of the database: parse analysis of each
+    /// WITH RECURSIVE reads it, and reading the user's half of every catalog
+    /// anew was half of what asyncpg's type query took. PostgreSQL's
+    /// analysis reads its relcache and syscache, which live until an
+    /// invalidation. Read afresh while this session's transaction holds
+    /// catalog changes, or a running statement does.
+    pub(crate) fn shared_rule_catalog(&self) -> PgWireResult<Arc<Catalog>> {
+        struct Kept {
+            storage: std::sync::Weak<Storage>,
+            db: String,
+            version: u64,
+            /// A session sees its own temporary schema beside the
+            /// database's.
+            namespaces: Vec<(String, i64)>,
+            catalog: Arc<Catalog>,
+        }
+        /// As many databases as are kept: each holds `initdb`'s rows too.
+        const KEPT: usize = 4;
+        static CACHE: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+        let read = || Ok(Arc::new(Catalog::new(self.rule_catalog()?)));
+        if self.storage.in_user_txn() || self.in_catalog_statement() || !self.catalog_untouched() {
+            return read();
+        }
+        // The version before the read, as `committed_cached` takes it.
+        let version = crate::catalog_version();
+        let namespaces = self.namespaces();
+        let here = |k: &Kept| {
+            std::ptr::eq(k.storage.as_ptr(), Arc::as_ptr(&self.storage))
+                && k.db == self.db()
+                && k.namespaces == namespaces
+        };
+        let cache = || CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = cache().iter().find(|k| k.version == version && here(k)) {
+            return Ok(Arc::clone(&k.catalog));
+        }
+        let catalog = read()?;
+        let mut kept = cache();
+        kept.retain(|k| k.storage.strong_count() > 0 && !here(k));
+        if kept.len() >= KEPT {
+            kept.remove(0);
+        }
+        kept.push(Kept {
+            storage: Arc::downgrade(&self.storage),
+            db: self.db().to_string(),
+            version,
+            namespaces,
+            catalog: Arc::clone(&catalog),
+        });
+        Ok(catalog)
+    }
+
     /// PostgreSQL's own objects' rows, read once per process for the
     /// system rules' trees and every analysis after: reading them is most
     /// of what either costs.
@@ -725,10 +777,9 @@ impl PgHandler {
         if !recursive {
             return Ok(());
         }
-        let Ok(data) = self.rule_catalog() else {
+        let Ok(cat) = self.shared_rule_catalog() else {
             return Ok(());
         };
-        let cat = Catalog::new(data);
         let ctx = secantus_pgplan::nodetostring::AnalysisContext {
             catalog: &cat,
             search_path: self.rule_search_path(&cat),

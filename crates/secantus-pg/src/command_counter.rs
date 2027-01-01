@@ -141,9 +141,8 @@ impl PgHandler {
         // for each, inside `DefineRelation`).
         let cloned = match &partition_of {
             Some(parent) => self
-                .index_relations()
+                .table_index_relations_of(parent)
                 .iter()
-                .filter(|ix| ix.table.name == *parent)
                 .count()
                 .max(own_indexes),
             None => 0,
@@ -233,10 +232,7 @@ impl PgHandler {
             .filter(|d| d.get_str("table") == Ok(def.name.as_str()))
             .count();
         // An index, and the constraint it belongs to.
-        for ix in self.index_relations() {
-            if ix.table.name != def.name {
-                continue;
-            }
+        for ix in self.table_index_relations_of(&def.name) {
             let bare = ix.name.rsplit('.').next().unwrap_or(&ix.name);
             let constraint =
                 ix.primary || ix.exclusion || def.unique_constraints.iter().any(|u| u.name == bare);
@@ -257,12 +253,7 @@ impl PgHandler {
     /// `reindex_relation` rebuilds each index in two steps.
     pub(crate) fn truncate_steps(&self, def: &TableDef, in_place: bool) {
         let toast = Self::toast_relid(def).is_some();
-        let indexes = self
-            .index_relations()
-            .iter()
-            .filter(|ix| ix.table.name == def.name)
-            .count()
-            + usize::from(toast);
+        let indexes = self.table_index_relations_of(&def.name).iter().count() + usize::from(toast);
         if in_place {
             self.catalog_steps(indexes);
         } else {
@@ -327,11 +318,13 @@ impl PgHandler {
                 before.table = self.lookup(table);
                 before.other = before.table.is_none() && self.relation_oid(table).is_some();
                 if let Some(def) = &before.table {
-                    let defs = self.index_defs();
-                    before.indexes = self
-                        .index_relations()
+                    let own: Vec<_> = self
+                        .table_index_relations_of(&def.name)
                         .into_iter()
-                        .filter(|ix| ix.table.name == def.name)
+                        .collect();
+                    let defs = self.index_defs_of(def, own.clone());
+                    before.indexes = own
+                        .into_iter()
                         .map(|ix| {
                             let bare = ix.name.rsplit('.').next().unwrap_or(&ix.name);
                             let constraint = ix.primary
@@ -377,11 +370,7 @@ impl PgHandler {
             // table's, and each index rebuilt.
             S::RefreshMatView { name, .. } => match self.lookup(name) {
                 Some(def) => {
-                    let indexes = self
-                        .index_relations()
-                        .iter()
-                        .filter(|ix| ix.table.name == def.name)
-                        .count();
+                    let indexes = self.table_index_relations_of(&def.name).iter().count();
                     6 + 8 * usize::from(Self::has_toast_table(&def)) + 2 * indexes
                 }
                 None => 1,

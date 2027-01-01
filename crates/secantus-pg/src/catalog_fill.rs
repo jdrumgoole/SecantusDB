@@ -1534,14 +1534,15 @@ impl PgHandler {
             one_null: bool,
         }
         let index_text: Vec<IndexText> = if name == "pg_index" {
-            let defs = self.index_defs();
+            let defs: HashMap<i64, String> = self
+                .index_defs()
+                .into_iter()
+                .map(|(oid, def, _)| (oid, def))
+                .collect();
             self.index_relations()
                 .into_iter()
                 .map(|ix| {
-                    let text = defs
-                        .iter()
-                        .find(|(o, _, _)| *o == ix.oid)
-                        .map(|(_, t, _)| t);
+                    let text = defs.get(&ix.oid);
                     let exprs: Vec<String> = text
                         .map(|t| secantus_pgplan::index_def_keys(t))
                         .unwrap_or_default()

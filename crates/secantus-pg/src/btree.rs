@@ -368,7 +368,7 @@ pub(crate) fn forget_store(store: usize) {
 /// By store, database and -- for a block that changed the catalog, whose
 /// shapes are its own -- the backend.
 type ShapeMemo =
-    HashMap<(usize, String, Option<i32>), (u64, Arc<HashMap<String, Vec<Arc<IndexShape>>>>)>;
+    HashMap<(usize, String, Option<i32>), (u64, HashMap<String, Vec<Arc<IndexShape>>>)>;
 
 fn shape_memo() -> &'static Mutex<ShapeMemo> {
     static MEMO: OnceLock<Mutex<ShapeMemo>> = OnceLock::new();
@@ -380,20 +380,20 @@ impl PgHandler {
         Arc::as_ptr(&self.storage) as usize
     }
 
-    /// Every B-tree of this database's tables, by table, memoised for the
-    /// catalog version (the index list reads every table's catalog).
-    fn btree_shapes_all(&self) -> Arc<HashMap<String, Vec<Arc<IndexShape>>>> {
-        let version = crate::catalog_cache()
-            .version
-            .load(std::sync::atomic::Ordering::SeqCst);
+    /// `table`'s B-trees, memoised for the catalog version: read from its
+    /// own index list, as `RelationGetIndexList` reads one relation's.
+    /// Listing every table's made the first statement after each DDL grow
+    /// with the schema.
+    pub(crate) fn btree_shapes(&self, table: &str) -> Vec<Arc<IndexShape>> {
+        if table.starts_with("__") {
+            return Vec::new();
+        }
+        let version = crate::catalog_version();
         // Not while a statement changes the catalog, whose version moves
-        // only at its end. A block that changed it keeps a memo of its own:
-        // every catalog-changing statement moves the version, its own
-        // uncommitted ones too.
-        let mid_ddl = self
-            .catalog_statements
-            .load(std::sync::atomic::Ordering::Relaxed)
-            > 0;
+        // only at its end (RP-921). A block that changed it keeps a memo of
+        // its own: every catalog-changing statement moves the version, its
+        // own uncommitted ones too.
+        let mid_ddl = self.in_catalog_statement();
         let own = self
             .block_wrote_catalog()
             .then(|| self.backend_pid.load(std::sync::atomic::Ordering::Relaxed));
@@ -404,49 +404,26 @@ impl PgHandler {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&key)
             {
-                if *v == version {
-                    return Arc::clone(m);
+                if let Some(shapes) = m.get(table).filter(|_| *v == version) {
+                    return shapes.clone();
                 }
             }
         }
-        let mut by_table: HashMap<String, Vec<Arc<IndexShape>>> = HashMap::new();
-        for ix in self.index_relations() {
-            if let Some(shape) = self.btree_shape(&ix) {
-                by_table
-                    .entry(ix.table.name.clone())
-                    .or_default()
-                    .push(Arc::new(shape));
-            }
-        }
-        let m = Arc::new(by_table);
+        let shapes: Vec<Arc<IndexShape>> = self
+            .table_index_relations_of(table)
+            .iter()
+            .filter_map(|ix| self.btree_shape(ix))
+            .map(Arc::new)
+            .collect();
         if !mid_ddl {
-            shape_memo()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, (version, Arc::clone(&m)));
+            let mut memo = shape_memo().lock().unwrap_or_else(|e| e.into_inner());
+            let kept = memo.entry(key).or_default();
+            if kept.0 != version {
+                *kept = (version, HashMap::new());
+            }
+            kept.1.insert(table.to_string(), shapes.clone());
         }
-        m
-    }
-
-    pub(crate) fn btree_shapes(&self, table: &str) -> Vec<Arc<IndexShape>> {
-        if table.starts_with("__") {
-            return Vec::new();
-        }
-        // While a statement changes the catalog, only this table's
-        // (RP-921): nothing is memoised then, and every table's list
-        // re-reads the whole catalog.
-        if self.in_catalog_statement() {
-            return self
-                .table_index_relations_of(table)
-                .iter()
-                .filter_map(|ix| self.btree_shape(ix))
-                .map(Arc::new)
-                .collect();
-        }
-        self.btree_shapes_all()
-            .get(table)
-            .cloned()
-            .unwrap_or_default()
+        shapes
     }
 
     fn btree_shape(&self, ix: &crate::IndexRelation) -> Option<IndexShape> {
