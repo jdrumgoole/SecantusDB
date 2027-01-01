@@ -28277,19 +28277,47 @@ fn materialize_dml_ctes(
         // PostgreSQL's `transformWithClause` analyses a non-recursive WITH's
         // items in order, each seeing the ones before it. An earlier
         // data-modifying item is already the VALUES of its rows.
-        let earlier = with.ctes[..idx].to_vec();
+        let writes = matches!(
+            with.ctes[idx].node.as_ref(),
+            Some(N::CommonTableExpr(c)) if matches!(
+                c.ctequery.as_deref().and_then(|q| q.node.as_ref()),
+                Some(N::InsertStmt(_) | N::UpdateStmt(_) | N::DeleteStmt(_))
+            )
+        );
+        if !writes {
+            continue;
+        }
+        let mut earlier = with.ctes[..idx].to_vec();
+        // Their subqueries are resolved here, once: this item and the query
+        // are planned apart, and a body whose subquery each resolved for
+        // itself was two CTEs, run twice (`nextval((select ...))` drew for
+        // the INSERT and again for the query that joins to what it wrote).
+        let holds_sublink = |cte: &pg_query::protobuf::Node| {
+            matches!(cte.node.as_ref(), Some(N::CommonTableExpr(c))
+            if c.ctequery.as_deref().and_then(|q| q.node.as_ref()).is_some_and(|q| {
+                q.nodes()
+                    .iter()
+                    .any(|(n, _, _, _)| matches!(n, pg_query::NodeRef::SubLink(_)))
+            }))
+        };
+        if !with.recursive && earlier.iter().any(holds_sublink) {
+            let mut before = pg_query::protobuf::WithClause {
+                ctes: earlier,
+                ..Default::default()
+            };
+            let depth = VISIBLE_CTES.with(|v| v.borrow().len());
+            let resolved = resolve_cte_bodies(&mut before, lookup, params, run);
+            VISIBLE_CTES.with(|v| v.borrow_mut().truncate(depth));
+            resolved?;
+            earlier = before.ctes;
+            with.ctes[..idx].clone_from_slice(&earlier);
+        }
         let Some(N::CommonTableExpr(c)) = with.ctes[idx].node.as_mut() else {
             continue;
         };
         let Some(inner) = c.ctequery.as_deref().and_then(|q| q.node.clone()) else {
             continue;
         };
-        if !matches!(
-            inner,
-            N::InsertStmt(_) | N::UpdateStmt(_) | N::DeleteStmt(_)
-        ) {
-            continue;
-        }
         let mut dml = pg_query::protobuf::Node { node: Some(inner) };
         attach_outer_ctes(&mut dml, &earlier, with.recursive);
         let mut p = params.clone();

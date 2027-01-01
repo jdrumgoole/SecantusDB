@@ -597,3 +597,54 @@ fn an_untyped_parameter_is_described_with_its_partners_type() {
     });
     server.stop();
 }
+
+/// A CTE that a write in the same WITH reads, and the query too, is run
+/// once for both (`ExecCteScan`), also where its body holds a subquery:
+/// each half resolved that subquery for itself, and the two draws of
+/// `nextval` joined to nothing (pgqueuer's enqueue returned no job).
+#[test]
+fn a_cte_read_by_a_write_and_by_the_query_runs_once() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut server = start(dir.path());
+    let rt = Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let dsn = server.dsn();
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        let connection = tokio::spawn(connection);
+        client
+            .batch_execute("create table jobs (id bigserial primary key, ep text)")
+            .await
+            .expect("setup");
+        let sql = "with input as materialized (
+                 select nextval((select pg_get_serial_sequence('jobs', 'id'))) as id, ep, ord
+                 from unnest($1::text[]) with ordinality as t(ep, ord)
+             ), inserted as (
+                 insert into jobs (id, ep) select id, ep from input order by ord returning id, ep
+             ) select i.ord, ins.id, ins.ep from inserted ins join input i on i.id = ins.id
+             where i.id in (select id from input) order by 1";
+        for first in [1_i64, 3] {
+            let rows = client
+                .query(sql, &[&vec!["x", "y"]])
+                .await
+                .expect("enqueue")
+                .iter()
+                .map(|r| {
+                    (
+                        r.get::<_, i64>(0),
+                        r.get::<_, i64>(1),
+                        r.get::<_, String>(2),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows,
+                [(1, first, "x".to_string()), (2, first + 1, "y".to_string())]
+            );
+        }
+        drop(client);
+        connection.await.expect("join").expect("connection");
+    });
+    server.stop();
+}
