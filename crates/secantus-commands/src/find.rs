@@ -76,7 +76,7 @@ impl CursorProducer for TailableFindProducer {
         }
         // Read before the scan, so a write that races it moves the tail past
         // this and wakes the wait.
-        self.seen_seq = self.storage.oplog_tail_seq();
+        self.seen_seq = crate::snapshot::tail_seq(self.storage.as_ref());
         // Capped rollover: if the doc we last returned has been evicted, the
         // cursor is lapped — mongod kills it with CappedPositionLost.
         if let Some(after) = self.after {

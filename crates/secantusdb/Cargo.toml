@@ -86,6 +86,7 @@ mongodb = { version = "3", features = ["sync", "snappy-compression", "zlib-compr
 secantus-wire = { version = "=0.5.3-beta.205", path = "../secantus-wire" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"
+tempfile = "3"
 
 # The debug binary the gap and parity tests run: the third-party crates
 # (md-5, bson, serde, ...) at opt-level 2, as `secantus-pg` builds them. An

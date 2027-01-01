@@ -187,7 +187,7 @@ reports.
 | Retryable writes | yes |
 | Change streams | yes, with the default replica-set persona |
 | Write concern | `w: 1`, `w: "majority"` and `j` are honoured for the one member; `w: 2` or more fails with 100, `Not enough data-bearing nodes`, as on a one-member `mongod` set. See [Durability](configuration.md#durability--sync_on_commit). |
-| Read concern | `local`, `available`, `majority`, `linearizable`, `snapshot` (with `atClusterTime` on a store created with the default logging mode) |
+| Read concern | `local`, `available`, `majority`, `linearizable`, `snapshot` (with `atClusterTime` on a store created with the default logging mode). `majority`, `snapshot` and change streams show what is in the journal, as `mongod`'s do: a `w: 1` write is there within 100 ms, a journaled or `w: "majority"` one at once |
 
 ## Wire protocol and drivers
 
