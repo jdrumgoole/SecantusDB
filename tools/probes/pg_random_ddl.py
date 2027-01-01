@@ -153,7 +153,7 @@ class Side:
     def open(self):
         self.c = [psycopg.connect(self.dsn, autocommit=True, dbname=self.name) for _ in range(3)]
         for c in self.c:
-            c.execute("set lock_timeout = '40ms'")
+            c.execute("set lock_timeout = '500ms'")
             c.execute("set statement_timeout = '30s'")
             c.execute("set enable_seqscan = off")
             c.execute("set enable_bitmapscan = off")
@@ -230,7 +230,7 @@ class Side:
         return out
 
 
-def play(ref, got, steps):
+def play(ref, got, steps, idle=False):
     """The first difference: (step number, what, got, wanted), or None."""
     ref.reset()
     got.reset()
@@ -242,6 +242,8 @@ def play(ref, got, steps):
             return n, "answer", b, a
         for other in {s, (s + 1) % 3}:
             if other != s and ref.state(s) != "IDLE":
+                continue
+            if idle and ref.state(other) != "IDLE":
                 continue
             x, y = ref.look(other, n), got.look(other, n)
             for what in x:
@@ -263,6 +265,12 @@ def main():
     ap.add_argument(
         "--skip", action="append", default=[], help="leave out differences that say this"
     )
+    ap.add_argument(
+        "--idle",
+        action="store_true",
+        help="look only from a session outside a transaction: a look inside one takes locks, "
+        "which ROLLBACK TO releases in PostgreSQL",
+    )
     args = ap.parse_args()
     name = f"rddl_{args.seed}_{os.getpid()}"
     ref, got = Side(args.reference, name + "_reference"), Side(args.server, name + "_server")
@@ -271,14 +279,14 @@ def main():
         for seed in range(args.seed * 100_000, args.seed * 100_000 + args.count):
             steps = sequence(seed, args.length)
             total += len(steps)
-            d = play(ref, got, steps)
+            d = play(ref, got, steps, args.idle)
             if d is None:
                 continue
             steps, end = steps[: d[0] + 1], time.time() + 60
             i = len(steps) - 2
             while i >= 0 and time.time() < end:
                 cut = steps[:i] + steps[i + 1 :]
-                x = play(ref, got, cut)
+                x = play(ref, got, cut, args.idle)
                 if x and x[1].split(":")[-1] == d[1].split(":")[-1]:
                     steps, d = cut[: x[0] + 1], x
                     i = min(i, len(steps) - 1)
