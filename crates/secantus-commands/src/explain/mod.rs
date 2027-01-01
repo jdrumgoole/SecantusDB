@@ -5561,6 +5561,48 @@ pub(crate) fn lookup_hash_pings(
     plan.hash_join_pings(rows.unwrap_or(local), demand)
 }
 
+/// How the slot-based engine joins a `$lookup` on a foreign field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinStrategy {
+    /// The collection is not there: nothing is read.
+    Missing,
+    /// Each local document seeks an index.
+    Seek,
+    /// Each seeks an index whose collation is not the query's, or scans for
+    /// a key the collation changes.
+    Dynamic,
+    Hash,
+    Nested,
+}
+
+/// How mongod 8.2.11 joins `db.from` on `foreign` ([`lookup_joins`]).
+pub(crate) fn join_strategy(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    from: &str,
+    foreign: &str,
+    allow_disk_use: bool,
+    collation: Option<&Collation>,
+) -> JoinStrategy {
+    if !storage.collection_exists(db, from).unwrap_or(false) {
+        return JoinStrategy::Missing;
+    }
+    let index = catalog_of_collection(storage, db, from)
+        .ok()
+        .and_then(|catalog| lookup_index(&catalog, foreign, collation));
+    if index.as_ref().is_some_and(|ix| ix.seekable) {
+        return JoinStrategy::Seek;
+    }
+    let small = storage
+        .collection_sizes(db, from)
+        .is_ok_and(|s| s.records <= 10_000 && s.data_size < 100 * 1024 * 1024);
+    match index {
+        _ if allow_disk_use && small => JoinStrategy::Hash,
+        Some(_) => JoinStrategy::Dynamic,
+        None => JoinStrategy::Nested,
+    }
+}
+
 /// The index an indexed loop join of a `$lookup` on `foreign` seeks, as
 /// mongod picks it (`determineForeignIndexForRightSideOfLookupPushdown`):
 /// of the indexes that lead with the field and are btree or hashed, not
