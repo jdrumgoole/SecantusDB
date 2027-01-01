@@ -921,15 +921,18 @@ pub(crate) fn query_layer_takes_whole(
         return true;
     }
     let hoisted = hoist::hoist_matches(pipeline);
-    let grouped = hoisted.iter().all(|s| {
+    // A `$project` ahead of the first `$group` is run with it (measured
+    // 8.2.11, 2027-01-01).
+    let name = |s: &Bson| {
         s.as_document()
-            .and_then(|d| d.keys().next())
-            .is_some_and(|k| {
-                matches!(
-                    k.as_str(),
-                    "$match" | "$group" | "$sort" | "$skip" | "$limit"
-                )
-            })
+            .and_then(|d| d.keys().next().cloned())
+            .unwrap_or_default()
+    };
+    let first_group = hoisted.iter().position(|s| name(s) == "$group");
+    let grouped = hoisted.iter().enumerate().all(|(i, s)| match &*name(s) {
+        "$match" | "$group" | "$sort" | "$skip" | "$limit" => true,
+        "$project" => first_group.is_some_and(|g| i < g),
+        _ => false,
     });
     grouped && sbe_pushdown(storage, db, coll, &hoisted, hint, collation) == Some(hoisted.len())
 }
