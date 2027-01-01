@@ -651,7 +651,16 @@ impl LockManager {
         // admission (`storageExecutionMicros`), a ticket that was free at
         // once included.
         let started = std::time::Instant::now();
-        let taken = if reacquiring {
+        // One that holds a storage lock never waits: every ticket may be held
+        // by a request waiting for that lock. A `create` that met a write
+        // conflict gave its ticket back, five inserts took them all and
+        // waited for its collection's lock, and the server answered no one.
+        let taken = if secantus_core::deadline::storage_lock_held() {
+            match holder.try_acquire(&ctx) {
+                Some(ticket) => Ok(ticket),
+                None => return Ok(false),
+            }
+        } else if reacquiring {
             self.reacquire(owner, mode, holder, &ctx, &mut interrupted)
         } else {
             holder.wait_for_ticket(&ctx, &mut interrupted)
@@ -3767,6 +3776,49 @@ mod tests {
         lm.acquire(again, &Resource::Global, Mode::Is).unwrap();
         lm.release(again);
         assert_eq!(ctx.admissions(), 2);
+    }
+
+    /// A write's backoff returns its ticket. One that holds a storage lock
+    /// goes on without when none is free again: those that have them may be
+    /// waiting for that lock. It waited, and the server stood still.
+    #[test]
+    fn what_holds_a_storage_lock_waits_for_no_ticket() {
+        use secantus_core::deadline;
+        let lm = ticketed(5, 1);
+        super::begin_operation();
+        let statement = lm.statement_owner();
+        lm.acquire(statement, &Resource::Global, Mode::Ix).unwrap();
+        deadline::storage_lock_taken();
+        let (sender, taken) = std::sync::mpsc::channel();
+        let (done, finish) = std::sync::mpsc::channel::<()>();
+        let other = lm.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watchdog = std::thread::spawn(move || {
+            let in_time = rx.recv_timeout(Duration::from_secs(20)).is_ok();
+            // Lets the statement go on, so a failure is not a hang.
+            let _ = done.send(());
+            in_time
+        });
+        lm.drop_ticket(statement);
+        let waiter = std::thread::spawn(move || {
+            super::begin_operation();
+            let owner = other.statement_owner();
+            other.acquire(owner, &Resource::Global, Mode::Ix).unwrap();
+            sender.send(()).unwrap();
+            let _ = finish.recv();
+            other.release(owner);
+        });
+        taken.recv().unwrap();
+        lm.retake_ticket(statement, Mode::Ix).unwrap();
+        assert!(!lm.has_ticket(statement));
+        let _ = tx.send(());
+        assert!(watchdog.join().unwrap(), "it waited for a ticket");
+        deadline::storage_lock_released();
+        waiter.join().unwrap();
+        // With no storage lock held, and one free, it has a ticket again.
+        lm.retake_ticket(statement, Mode::Ix).unwrap();
+        assert!(lm.has_ticket(statement));
+        lm.release(statement);
     }
 
     /// A statement that returned its ticket to wait, and went on without

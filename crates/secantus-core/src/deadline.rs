@@ -378,7 +378,8 @@ thread_local! {
 /// A storage lock (a collection's `IX` or `X`) was taken on this thread. A
 /// yield that finds one held cannot release the statement's other locks:
 /// a request granted them would wait for the storage lock the yield still
-/// holds, while the yield waits for it (RM-843).
+/// holds, while the yield waits for it (RM-843). Nor does a thread that
+/// holds one wait for an execution ticket.
 pub fn storage_lock_taken() {
     STORAGE_LOCKS.with(|n| n.set(n.get() + 1));
 }
