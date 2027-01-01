@@ -260,7 +260,7 @@ fn validation_enum_problem(doc: &Document, command: &str) -> Option<CommandError
 /// namespace checks, which run with the command (RM-602).
 pub(crate) fn create_parse(doc: &Document) -> Result<(), CommandError> {
     for key in doc.keys() {
-        if key.starts_with('$') {
+        if key.starts_with('$') || argtypes::is_generic_field(key) {
             continue;
         }
         if !CREATE_KNOWN_OPTIONS.contains(&key.as_str()) {
@@ -552,6 +552,19 @@ pub fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // listIndexes echo mongod's shape. Built before create so an invalid spec
     // rejects without leaving a half-created collection. Mirrors commands.py.
     if let Some(ci) = doc.get("clusteredIndex").and_then(Bson::as_document) {
+        if let Some(v) = ci.get("v").filter(|v| as_i64(v).is_some_and(|n| n != 2)) {
+            return Ok(CommandError::new(
+                5_979_704,
+                "Location5979704",
+                format!(
+                    "Invalid clusteredIndex specification {{ v: {v}, key: {{ _id: 1 }}, name: \
+                     \"{}\", unique: true }}; cannot create a clusteredIndex with v={v}",
+                    ci.get_str("name").unwrap_or("_id_"),
+                    v = as_i64(v).unwrap_or(0),
+                ),
+            )
+            .into_reply());
+        }
         let key_ok = ci.get_document("key").is_ok_and(|k| {
             k.len() == 1
                 && k.get("_id").is_some_and(|v| {
@@ -566,7 +579,7 @@ pub fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             )
             .into_reply());
         }
-        if ci.get_bool("unique") != Ok(true) {
+        if !ci.get("unique").is_some_and(crate::util::truthy) {
             return Ok(CommandError::new(
                 5979700,
                 "Location5979700",
@@ -752,7 +765,6 @@ pub fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 /// options into the collection's stored blob. Errors `NamespaceNotFound` (26)
 /// when the collection doesn't exist. (TTL-index `index` modification deferred.)
 pub fn coll_mod(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    crate::ddl_checks::coll_mod(doc)?;
     // mongod's reply ends with `ok`, after what the command changed.
     let mut reply = coll_mod_inner(doc, ctx)?;
     sync_bucket_indexes_after(doc, "collMod", ctx, &reply)?;
@@ -814,7 +826,10 @@ fn find_coll_mod_index(
     ))
 }
 
-fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+/// `collMod` as mongod parses it, before the command runs: its fields, their
+/// types and the ranges of their values.
+pub(crate) fn coll_mod_parse(doc: &Document) -> Result<(), CommandError> {
+    crate::ddl_checks::coll_mod(doc)?;
     argtypes::require_object(doc, "index", "collMod.index")?;
     argtypes::require_object(doc, "validator", "collMod.validator")?;
     argtypes::require_object(
@@ -823,6 +838,10 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         "collMod.changeStreamPreAndPostImages",
     )?;
     argtypes::require_string(doc, "viewOn", "collMod.viewOn")?;
+    if doc.get_str("viewOn") == Ok("") {
+        return Err(CommandError::new(2, "BadValue", "'viewOn' cannot be empty"));
+    }
+    argtypes::require_array_of_objects(doc, "pipeline", "collMod.pipeline")?;
     if let Some(e) = validation_enum_problem(doc, "collMod") {
         return Err(e);
     }
@@ -850,6 +869,40 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             }
         }
     }
+    if let Some(v) = given_in(doc, "cappedSize") {
+        capped_size("cappedSize", v)?;
+    }
+    if let Some(v) = given_in(doc, "cappedMax") {
+        capped_max("cappedMax", v)?;
+    }
+    // An unknown field is refused, not ignored (measured 8.2.11, 2026-10-01).
+    if let Some(unknown) = doc
+        .keys()
+        .skip(1)
+        .find(|k| !COLLMOD_FIELDS.contains(&k.as_str()) && !argtypes::is_generic_field(k))
+    {
+        return Err(CommandError::new(
+            40415,
+            "IDLUnknownField",
+            format!("BSON field 'collMod.{unknown}' is an unknown field."),
+        ));
+    }
+    if !matches!(
+        doc.get("pipeline"),
+        None | Some(Bson::Null | Bson::Array(_))
+    ) {
+        argtypes::require_array(doc, "pipeline", "collMod.pipeline")?;
+    }
+    crate::ddl_checks::coll_mod_index_fields(doc)?;
+    argtypes::require_object(doc, "timeseries", "collMod.timeseries")?;
+    if let Ok(change) = doc.get_document("timeseries") {
+        crate::timeseries::check_change(change)?;
+    }
+    Ok(())
+}
+
+fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    coll_mod_parse(doc)?;
     let capped_size_arg = match doc.get("cappedSize") {
         None | Some(Bson::Null) => None,
         Some(v) => Some(capped_size("cappedSize", v)?),
@@ -858,18 +911,6 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         None | Some(Bson::Null) => None,
         Some(v) => Some(capped_max("cappedMax", v)?),
     };
-    // An unknown field is refused, not ignored (measured 8.2.11, 2026-10-01).
-    if let Some(unknown) = doc
-        .keys()
-        .skip(1)
-        .find(|k| !COLLMOD_FIELDS.contains(&k.as_str()) && !crate::params::is_generic_arg(k))
-    {
-        return Err(CommandError::new(
-            40415,
-            "IDLUnknownField",
-            format!("BSON field 'collMod.{unknown}' is an unknown field."),
-        ));
-    }
     let coll = match doc.get("collMod") {
         Some(Bson::String(s)) => s.clone(),
         _ => {
@@ -880,22 +921,7 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             ))
         }
     };
-    let new_pipeline = match doc.get("pipeline") {
-        None | Some(Bson::Null) => None,
-        Some(Bson::Array(p)) => Some(p.clone()),
-        Some(v) => {
-            return Err(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "BSON field 'collMod.pipeline' is the wrong type '{}', expected type 'array'",
-                    secantus_core::query::bson_type_name(v)
-                ),
-            ))
-        }
-    };
-    crate::ddl_checks::coll_mod_index_fields(doc)?;
-    argtypes::require_object(doc, "timeseries", "collMod.timeseries")?;
+    let new_pipeline = doc.get_array("pipeline").ok().cloned();
     if let Some(refused) = crate::ddl_checks::coll_mod_time_series_alone(doc, &coll)? {
         return Err(refused);
     }
@@ -1085,6 +1111,22 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let indexes = storage
             .list_indexes(&ctx.db_name, &coll)
             .map_err(command_error)?;
+        let names_one = ["name", "keyPattern"]
+            .iter()
+            .any(|f| given_in(index_spec, f).is_some());
+        // Before the index is looked for (mongod 8.2.11).
+        if names_one
+            && !["expireAfterSeconds", "hidden", "unique", "prepareUnique"]
+                .iter()
+                .any(|f| given_in(index_spec, f).is_some())
+        {
+            return Ok(CommandError::new(
+                72,
+                "InvalidOptions",
+                "no expireAfterSeconds, hidden, unique, or prepareUnique field",
+            )
+            .into_reply());
+        }
         let target = match find_coll_mod_index(
             &indexes,
             index_spec,
@@ -1095,17 +1137,6 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             Ok(t) => t,
             Err(e) => return Ok(e.into_reply()),
         };
-        if !["expireAfterSeconds", "hidden", "unique", "prepareUnique"]
-            .iter()
-            .any(|f| given_in(index_spec, f).is_some())
-        {
-            return Ok(CommandError::new(
-                72,
-                "InvalidOptions",
-                "no expireAfterSeconds, hidden, unique, or prepareUnique field",
-            )
-            .into_reply());
-        }
         let target_name = target.get_str("name").unwrap_or("").to_string();
         let mut log_change = |field: &str, new: Bson, old: Option<Bson>| {
             let (new_doc, old_doc) = index_logged
@@ -1814,15 +1845,16 @@ pub(crate) fn collection_entries(
         // (e.g. the go driver) read it as a Binary, so it must be present and the
         // right type.
         let mut info = doc! { "readOnly": is_view };
-        // A view is a definition, not a collection: it has no uuid. Nor has
-        // a time-series collection, whose `system.buckets.` one does (mongod
-        // 8.2.11).
+        // A view is a definition, not a collection: it has no uuid. Nor is
+        // a time-series collection, whose buckets' entry has it (measured
+        // 8.2.12).
+        let no_uuid = is_view || coll_type == "timeseries";
         let uuid = if db == "local" && n == "oplog.rs" {
             Ok(crate::serverinfo::oplog_uuid(storage))
         } else {
             storage.collection_uuid(db, n)
         };
-        if let (false, Ok(uuid)) = (is_view || coll_type == "timeseries", uuid) {
+        if let (false, Ok(uuid)) = (no_uuid, uuid) {
             if uuid.len() == 16 {
                 info.insert(
                     "uuid",
@@ -2226,6 +2258,49 @@ fn waits_for_commit_point(ctx: &CommandContext, doc: &Document) -> bool {
         })
 }
 
+/// Whether the one member here can give `createIndexes` the `commitQuorum`
+/// it asks for, which mongod looks at whether or not there is an index to
+/// build (measured 8.2.11).
+fn commit_quorum_problem(
+    doc: &Document,
+    ctx: &CommandContext,
+) -> Result<Option<CommandError>, CommandError> {
+    let Some(asked) = given_in(doc, "commitQuorum") else {
+        return Ok(None);
+    };
+    let asked = crate::generic::commit_quorum(asked)?;
+    if ctx.replica_set_name.is_none() {
+        return Ok(Some(CommandError::new(
+            2,
+            "BadValue",
+            "Standalones can't specify commitQuorum",
+        )));
+    }
+    if ctx.db_name == "local" {
+        return Ok(Some(CommandError::new(
+            2,
+            "BadValue",
+            "commitQuorum is supported only for two phase index builds with commit quorum support \
+             enabled ",
+        )));
+    }
+    Ok(match asked {
+        Bson::Int32(n) if n > 1 => Some(CommandError::new(
+            278,
+            "UnsatisfiableCommitQuorum",
+            "Not enough data-bearing nodes to satisfy commit quorum",
+        )),
+        Bson::String(mode) if !matches!(mode.as_str(), "majority" | "votingMembers") => {
+            Some(CommandError::new(
+                79,
+                "UnknownReplWriteConcern",
+                format!("No write concern mode named '{mode}' found in replica set configuration"),
+            ))
+        }
+        _ => None,
+    })
+}
+
 /// `createIndexes` — create one or more indexes (auto-creating the collection).
 pub fn create_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let reply = create_indexes_inner(doc, ctx);
@@ -2318,26 +2393,12 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         specs = kept;
     }
 
-    // `commitQuorum` (4.4+) accepts an integer, `"majority"`, or `"votingMembers"`;
-    // any other string is an unknown write-concern mode (mongo-ruby-driver's
-    // `commit_quorum value is not supported` pins this). Mirrors commands.py.
-    if let Some(cq) = doc.get("commitQuorum") {
-        let ok = matches!(cq, Bson::Int32(_) | Bson::Int64(_))
-            || matches!(cq.as_str(), Some("majority") | Some("votingMembers"));
-        if !ok {
-            let shown = match cq {
-                Bson::String(s) => format!("'{s}'"),
-                other => format!("{other}"),
-            };
-            return Ok(CommandError::new(
-                79,
-                "UnknownReplWriteConcern",
-                format!("No write concern mode named {shown} found in replica set configuration"),
-            )
-            .into_reply());
-        }
+    if specs.is_empty() && !clustered_existed {
+        return Ok(
+            CommandError::new(2, "BadValue", "Must specify at least one index to create")
+                .into_reply(),
+        );
     }
-
     let specs: Vec<Bson> = specs
         .into_iter()
         .map(|spec| match spec {
@@ -2360,12 +2421,6 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         .collect();
     // Every spec is checked before anything is created: an invalid spec used
     // to leave the collection, and the specs before it, created.
-    if specs.is_empty() && !clustered_existed {
-        return Ok(
-            CommandError::new(2, "BadValue", "Must specify at least one index to create")
-                .into_reply(),
-        );
-    }
     // mongod translates a time-series collection's index spec to its
     // buckets before it validates it, so a partial filter that bounds no
     // bucket is refused first (RM-854).
@@ -2373,6 +2428,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         .get_collection_options(&ctx.db_name, &coll)
         .ok()
         .and_then(|o| crate::timeseries::Fields::of(&o));
+    let mut ttl_refused = None;
     for spec in &specs {
         if let Bson::Document(s) = spec {
             if let Some(problem) = ts_partial_fields.as_ref().and_then(|f| {
@@ -2384,6 +2440,9 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
             }
             if let Some(problem) = index_spec_problem(s) {
                 return Ok(problem.into_reply());
+            }
+            if ttl_refused.is_none() {
+                ttl_refused = ttl_problem(s);
             }
             // A spec with no name, too, before the collection is created
             // (RM-150, measured 8.2.11: mongod leaves no collection behind).
@@ -2400,6 +2459,15 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                 .into_reply());
             }
         }
+    }
+
+    if let Some(refused) = ttl_refused {
+        let conflict = conflict_before_ttl(storage, &ctx.db_name, &coll, &specs)?;
+        return Ok(conflict.unwrap_or(refused).into_reply());
+    }
+
+    if let Some(e) = commit_quorum_problem(doc, ctx)? {
+        return Ok(e.into_reply());
     }
 
     let before = storage
@@ -2694,7 +2762,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
         }
-        if let Some(e) = index_conflict(&existing, &name, &key, &spec) {
+        if let Some(e) = index_conflict(&existing, &name, &key, &with_geo_version(&spec)) {
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
         }
@@ -2753,13 +2821,13 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
         }
+        if exists {
+            any_existed = true;
+            continue;
+        }
         if hybrid {
-            if exists {
-                any_existed = true;
-            } else {
-                built_here.push(spec.clone());
-                planned.push((name, key, spec));
-            }
+            built_here.push(spec.clone());
+            planned.push((name, key, spec));
             continue;
         }
         let outcome = storage.create_index(&ctx.db_name, &coll, &name, &key, &spec);
@@ -2958,11 +3026,12 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
     if !all_existed {
         reply.insert("createdCollectionAutomatically", created_coll);
     }
-    if ctx.replica_set_name.is_some() {
-        let quorum = doc
-            .get("commitQuorum")
-            .cloned()
-            .unwrap_or_else(|| Bson::String("votingMembers".into()));
+    // `local` is not replicated, so what is built there takes no quorum.
+    if ctx.replica_set_name.is_some() && ctx.db_name != "local" {
+        let quorum = given_in(doc, "commitQuorum").map_or_else(
+            || Ok(Bson::String("votingMembers".into())),
+            crate::generic::commit_quorum,
+        )?;
         reply.insert("commitQuorum", quorum);
     }
     if any_created && any_existed {
@@ -5261,10 +5330,18 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
             return Some(in_spec(67, "CannotCreateIndex", &shown, &why));
         }
     }
+    None
+}
+
+/// What is wrong with a spec's TTL: one field, and a non-negative 32-bit
+/// number of seconds. mongod looks at it only once no index of the request
+/// conflicts with one the collection has (measured 8.2.11, 2027-01-01).
+fn ttl_problem(spec: &Document) -> Option<CommandError> {
+    let text = argtypes::render_stage_value(&Bson::Document(spec.clone()));
+    let key = spec.get_document("key").ok()?;
     if let Err(e) = argtypes::require_index_spec_ttl(spec, "expireAfterSeconds") {
         return Some(e);
     }
-    // TTL: one field, and a non-negative 32-bit number of seconds.
     if let Some(seconds) = spec.get("expireAfterSeconds") {
         let ttl = |why: &str| {
             CommandError::new(
@@ -5444,7 +5521,7 @@ fn conflict_spec_text(spec: &Document) -> String {
 fn equivalent_spec_text(spec: &Document) -> String {
     let mut out = Document::new();
     out.insert("v", 2i32);
-    let trailing = |k: &str| matches!(k, "expireAfterSeconds" | "hidden" | "storageEngine");
+    let trailing = |k: &str| !IDENTIFYING_OPTIONS.contains(&k) && k != "prepareUnique";
     let listed =
         |k: &str| !matches!(k, "v" | "key" | "name" | "ns") && !INDEX_CATALOG_ONLY.contains(&k);
     for (k, v) in spec.iter().filter(|(k, _)| listed(k) && !trailing(k)) {
@@ -5456,7 +5533,7 @@ fn equivalent_spec_text(spec: &Document) -> String {
     if let Some(n) = spec.get("name") {
         out.insert("name", n.clone());
     }
-    for (k, v) in spec.iter().filter(|(k, _)| trailing(k)) {
+    for (k, v) in spec.iter().filter(|(k, _)| listed(k) && trailing(k)) {
         out.insert(k.clone(), v.clone());
     }
     argtypes::render_stage_value(&Bson::Document(out))
@@ -5482,11 +5559,90 @@ pub(crate) const INDEX_CATALOG_ONLY: &[&str] = &[
     "keyTail",
 ];
 
+/// The options that, with its key, say which index a spec is: two that
+/// differ only in others (`bits`, `hidden`, a TTL, ...) are equivalent, and a
+/// collection has one of them (measured 8.2.11, 2027-01-01).
+const IDENTIFYING_OPTIONS: &[&str] = &[
+    "collation",
+    "partialFilterExpression",
+    "sparse",
+    "unique",
+    "wildcardProjection",
+];
+
+/// `spec` as mongod quotes one that was asked for: a `2dsphere` index's
+/// version is settled by then.
+fn with_geo_version(spec: &Document) -> Document {
+    let mut spec = spec.clone();
+    let geo = spec
+        .get_document("key")
+        .is_ok_and(|k| k.values().any(|v| v.as_str() == Some("2dsphere")));
+    if geo && !spec.contains_key("2dsphereIndexVersion") {
+        spec.insert("2dsphereIndexVersion", 3i32);
+    }
+    spec
+}
+
+/// The conflict of any of `specs` with an index the collection has, looked
+/// for when one of them has a TTL mongod refuses: it reads that one as the
+/// longest there is until it knows none conflicts.
+fn conflict_before_ttl(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    specs: &[Bson],
+) -> Result<Option<CommandError>, CommandError> {
+    let existing = storage.list_indexes(db, coll).map_err(command_error)?;
+    for spec in specs.iter().filter_map(Bson::as_document) {
+        let (Ok(key), Ok(name)) = (spec.get_document("key"), spec.get_str("name")) else {
+            continue;
+        };
+        let mut asked = spec.clone();
+        if let Some(seconds) = spec.get("expireAfterSeconds") {
+            let kept = matches!(
+                seconds,
+                Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_)
+            )
+            .then(|| as_i64(seconds))
+            .flatten()
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|n| *n >= 0 && !matches!(seconds, Bson::Double(d) if d.is_nan()));
+            asked.insert("expireAfterSeconds", kept.unwrap_or(i32::MAX));
+        }
+        for flag in ["unique", "prepareUnique", "hidden"] {
+            match asked.get(flag).and_then(crate::util::truthy_number_or_bool) {
+                Some(true) => {
+                    asked.insert(flag, true);
+                }
+                Some(false) => {
+                    asked.remove(flag);
+                }
+                None => {}
+            }
+        }
+        let collation = match spec.get_document("collation") {
+            Ok(given) => secantus_core::collation::parse(given),
+            Err(_) => crate::util::default_collation(storage, db, coll),
+        };
+        match collation {
+            Some(c) => asked.insert("collation", c.spec().clone()),
+            None => asked.remove("collation"),
+        };
+        if let Some(e) = index_conflict(&existing, name, key, &with_geo_version(&asked)) {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
+}
+
 fn index_options(spec: &Document) -> Document {
     spec.iter()
         .filter(|(k, _)| {
             !matches!(k.as_str(), "v" | "key" | "name" | "ns")
                 && !INDEX_CATALOG_ONLY.contains(&k.as_str())
+                // The version an index was built with is not looked at:
+                // asking again for a `2dsphere` index creates nothing.
+                && !matches!(k.as_str(), "2dsphereIndexVersion" | "textIndexVersion")
                 // mongod compares two specs without `background`, and
                 // `sparse: false` is no `sparse` (8.2.11, RM-788).
                 && k.as_str() != "background"
@@ -5561,16 +5717,11 @@ fn index_conflict(
             .get_document("key")
             .is_ok_and(|k| docs_equal_by_value(k, key));
         let same_opts = docs_equal_by_value(&index_options(idx), &wanted);
-        // Options that do not change WHICH index it is: the same name and key
-        // with only these different is an equivalent index, 85.
+        // The same name and key with only options that do not say WHICH index
+        // it is different is an equivalent index, 85.
         let identity = |d: &Document| -> Document {
             d.iter()
-                .filter(|(k, _)| {
-                    !matches!(
-                        k.as_str(),
-                        "expireAfterSeconds" | "hidden" | "prepareUnique" | "storageEngine"
-                    )
-                })
+                .filter(|(k, _)| IDENTIFYING_OPTIONS.contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
@@ -5678,6 +5829,7 @@ pub fn drop_indexes(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 
 fn drop_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let names = drop_indexes_parse(doc)?;
+    crate::generic::refuse_buckets_flag(doc)?;
     let coll = coll_arg(doc, doc.keys().next().map_or("dropIndexes", |k| k.as_str()))?;
     let storage = ctx.storage()?;
     let exists = storage
@@ -5938,11 +6090,6 @@ pub fn drop_database(doc: &Document, ctx: &mut CommandContext) -> HandlerResult 
 /// never ran -- no `Slow query` line, no profile entry, not a connection's
 /// first command (RM-386, measured 8.2.11).
 pub(crate) fn rename_collection_parse(doc: &Document) -> Result<(), CommandError> {
-    argtypes::require_required_string(
-        doc,
-        "renameCollection",
-        "renameCollection.renameCollection",
-    )?;
     // The fields are PARSED first -- a wrong-typed `to` / `dropTarget` is
     // mongod's 14 / 40414 on any database (measured 8.2.11, 2026-10-07,
     // `arg_types_messages.py`) -- and only then is a non-`admin` database
@@ -5965,7 +6112,8 @@ pub(crate) fn rename_collection_parse(doc: &Document) -> Result<(), CommandError
             format!("BSON field 'renameCollection.{field}' is an unknown field."),
         ));
     }
-    Ok(())
+    // Its own argument is looked at last.
+    argtypes::require_required_string(doc, "renameCollection", "renameCollection.renameCollection")
 }
 
 /// `renameCollection` — rename `renameCollection` (a full `db.coll` ns) to `to`.
@@ -6000,10 +6148,10 @@ pub fn rename_collection(doc: &Document, ctx: &mut CommandContext) -> HandlerRes
             .into_reply())
         }
     };
-    let drop_target = doc
-        .get("dropTarget")
-        .and_then(Bson::as_bool)
-        .unwrap_or(false);
+    let drop_target = matches!(
+        doc.get("dropTarget"),
+        Some(Bson::Boolean(true) | Bson::Binary(_))
+    );
     if let Some(refused) = crate::ddl_checks::rename(&src, &to) {
         return Err(refused);
     }
@@ -6011,6 +6159,20 @@ pub fn rename_collection(doc: &Document, ctx: &mut CommandContext) -> HandlerRes
     let (dst_db, dst_coll) = split_ns(&to);
 
     let storage = ctx.storage()?;
+    if let Some(expected) = crate::collection_uuid::expected(doc) {
+        if src_db != dst_db {
+            return Err(CommandError::new(
+                72,
+                "InvalidOptions",
+                "Cannot provide an expected collection UUID when renaming across databases",
+            ));
+        }
+        crate::collection_uuid::check(storage, &src_db, &src_coll, expected)?;
+    }
+    // `dropTarget` may say which collection it expects to drop.
+    if let Some(Bson::Binary(expected)) = doc.get("dropTarget") {
+        crate::collection_uuid::check(storage, &dst_db, &dst_coll, &expected.bytes)?;
+    }
     // A view is neither renamed nor renamed onto, and mongod presents a
     // time-series collection as one. Its namespace was checked first: mongod
     // refuses `<db>.system.views`, which this storage presents as a view, as
@@ -7282,7 +7444,7 @@ const INDEX_SPEC_KNOWN_OPTIONS: &[&str] = &[
 
 /// Top-level options the `create` command accepts, plus the wire-envelope
 /// fields a driver may attach. Mirrors `commands._CREATE_KNOWN_OPTIONS`.
-const CREATE_KNOWN_OPTIONS: &[&str] = &[
+pub(crate) const CREATE_KNOWN_OPTIONS: &[&str] = &[
     "create",
     "capped",
     "size",
@@ -7304,6 +7466,10 @@ const CREATE_KNOWN_OPTIONS: &[&str] = &[
     "maxTimeMS",
     // mongorestore sends the source collection's full `_id_` spec.
     "idIndex",
+    // Refused by name (`ddl_checks::create`), not as unknown fields.
+    "encryptedFields",
+    "recordIdsReplicated",
+    "temp",
     // Legacy / deprecated but tolerated.
     "autoIndexId",
     "flags",
@@ -7326,7 +7492,11 @@ const CREATE_KNOWN_OPTIONS: &[&str] = &[
 /// passing `invalid: true` and asserting an `OperationFailure`.
 fn first_unknown_field(doc: &Document, known: &[&str]) -> Option<String> {
     doc.keys()
-        .find(|k| !k.starts_with('$') && !known.contains(&k.as_str()))
+        .find(|k| {
+            !k.starts_with('$')
+                && !known.contains(&k.as_str())
+                && !crate::generic::GENERIC.contains(&k.as_str())
+        })
         .cloned()
 }
 

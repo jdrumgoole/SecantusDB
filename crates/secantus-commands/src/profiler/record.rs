@@ -717,7 +717,7 @@ fn outcome(
 /// `Slow query` line does (`slowop::read_attributes`): what its read
 /// examined, the index keys its writes inserted and deleted, the time it
 /// spent planning, the locks it took -- with the global IS mongod takes to
-/// read its storage statistics before writing the entry -- its read and
+/// read its storage statistics when it writes the line too -- its read and
 /// write concern, and WiredTiger's statistics for its sessions. Placed in
 /// mongod's order by `opdebug::PROFILE_ORDER`.
 fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: &mut Document) {
@@ -801,11 +801,10 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
         None => {
             let mut locks = ctx.op_locks.clone().unwrap_or_default();
             // The global IS is the one mongod takes to read the operation's
-            // storage statistics for its `Slow query` line: a write takes it
-            // only when that line is written (measured 8.2.11, RM-977).
-            if crate::lock_manager::took_global()
-                && (!crate::opdebug::wrote(&locks) || command_line_logged(ctx, entry))
-            {
+            // storage statistics for its `Slow query` line, and only when
+            // that line is written (measured 8.2.11: RM-977 for the writes,
+            // 2027-01-01 for the reads).
+            if crate::lock_manager::took_global() && command_line_logged(ctx, entry) {
                 bump_global_is(&mut locks);
             }
             locks

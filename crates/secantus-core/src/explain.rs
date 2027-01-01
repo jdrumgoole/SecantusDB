@@ -1164,7 +1164,7 @@ pub fn build_stage_tree(
         sort_stage.insert("memLimit", SORT_MEM_LIMIT_BYTES);
         if limit_n > 0 {
             // The sort must retain everything the skip will later discard.
-            sort_stage.insert("limitAmount", limit_n + skip_n);
+            sort_stage.insert("limitAmount", limit_n.saturating_add(skip_n));
             absorbed = true;
         }
         sort_stage.insert("type", "simple");

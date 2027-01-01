@@ -47,42 +47,95 @@ pub fn repl_set_maintenance(_doc: &Document, _ctx: &mut CommandContext) -> Handl
 /// `dropConnections`: drop the egress connections to the hosts named. This
 /// server opens none, so there is nothing to drop once the list is read.
 pub fn drop_connections(doc: &Document, _ctx: &mut CommandContext) -> HandlerResult {
+    parse_drop_connections(doc)?;
+    Ok(doc! {"ok": 1.0})
+}
+
+pub(crate) fn parse_drop_connections(doc: &Document) -> Result<(), CommandError> {
+    const PATH: &str = "dropConnections.hostAndPort";
     match doc.get("hostAndPort") {
-        Some(Bson::Array(_)) => Ok(doc! {"ok": 1.0}),
+        Some(Bson::Array(hosts)) => match hosts
+            .iter()
+            .enumerate()
+            .find(|(_, host)| !matches!(host, Bson::String(_)))
+        {
+            Some((i, other)) => Err(wrong_type(&format!("{PATH}.{i}"), other, "string")),
+            None => hosts
+                .iter()
+                .filter_map(Bson::as_str)
+                .try_for_each(host_and_port),
+        },
         None | Some(Bson::Null) => Err(CommandError::new(
             40414,
             "IDLFailedToParse",
-            "BSON field 'dropConnections.hostAndPort' is missing but a required field",
+            format!("BSON field '{PATH}' is missing but a required field"),
         )),
-        Some(other) => Err(wrong_type("dropConnections.hostAndPort", other, "array")),
+        Some(other) => Err(wrong_type(PATH, other, "array")),
     }
+}
+
+/// Whether `text` names a host, as mongod's `HostAndPort` reads one
+/// (measured 8.2.12).
+fn host_and_port(text: &str) -> Result<(), CommandError> {
+    let refused = |message: String| Err(CommandError::new(9, "FailedToParse", message));
+    let (host, port) = if text.starts_with('[') {
+        let Some(end) = text.find(']') else {
+            return refused(format!(
+                "ipv6 address is missing closing ']' in hostname in {text}"
+            ));
+        };
+        (&text[1..end], text[end + 1..].strip_prefix(':'))
+    } else {
+        match text.split_once(':') {
+            Some((_, rest)) if rest.contains(':') => {
+                return refused(format!(
+                    "More than one ':' detected. If this is an ipv6 address, it needs to be \
+                     surrounded by '[' and ']'; {text}"
+                ))
+            }
+            Some((host, port)) => (host, Some(port)),
+            None => (text, None),
+        }
+    };
+    if host.is_empty() {
+        return refused(format!(
+            "Empty host component parsing HostAndPort from \"{text}\""
+        ));
+    }
+    let Some(port) = port else { return Ok(()) };
+    match crate::params::startup_integer::<i32>(port) {
+        Err(problem) => refused(problem.to_string()),
+        Ok(1..=65535) => Ok(()),
+        Ok(n) => refused(format!(
+            "Port number {n} out of range parsing HostAndPort from \"{text}\""
+        )),
+    }
+}
+
+/// The cursors a `releaseMemory` names.
+pub(crate) fn parse_release_memory(doc: &Document) -> Result<Vec<i64>, CommandError> {
+    const PATH: &str = "releaseMemory.releaseMemory";
+    let ids = match doc.get("releaseMemory") {
+        Some(Bson::Array(ids)) => ids,
+        None | Some(Bson::Null) => return Ok(Vec::new()),
+        Some(other) => return Err(wrong_type(PATH, other, "array")),
+    };
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| match id {
+            Bson::Int64(id) => Ok(*id),
+            other => Err(wrong_type(&format!("{PATH}.{i}"), other, "long")),
+        })
+        .collect()
 }
 
 /// `releaseMemory`: let go of what an idle cursor holds of the storage
 /// engine. A cursor here holds none between batches, so every live one is
 /// released as it is and keeps answering `getMore`.
 pub fn release_memory(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    let ids = match doc.get("releaseMemory") {
-        Some(Bson::Array(ids)) => ids,
-        Some(other) => return Err(wrong_type("releaseMemory.releaseMemory", other, "array")),
-        None => {
-            return Err(wrong_type(
-                "releaseMemory.releaseMemory",
-                &Bson::Null,
-                "array",
-            ))
-        }
-    };
     let mut live = Vec::new();
     let mut not_found = Vec::new();
-    for (i, id) in ids.iter().enumerate() {
-        let Bson::Int64(id) = id else {
-            return Err(wrong_type(
-                &format!("releaseMemory.releaseMemory.{i}"),
-                id,
-                "long",
-            ));
-        };
+    for id in &parse_release_memory(doc)? {
         let found = ctx
             .cursors
             .as_ref()
@@ -298,18 +351,13 @@ const WRITE_BLOCK_REASONS: &[&str] = &[
     "DiskUseThresholdExceeded",
 ];
 
-/// `setUserWriteBlockMode`: block every write to a database other than
-/// `admin`, `config` and `local` (371 UserWritesBlocked) until it is lifted
-/// with the reason it was set with. The block is refused at the write
-/// itself, so a command that would change nothing still succeeds; it
-/// persists in `config.user_writes_critical_sections`, as mongod's does, and
-/// a user holding `bypassWriteBlockingMode` writes past it. Measured on
-/// mongod 8.2.11 (2026-10-20), which refuses it on a standalone.
-pub fn set_user_write_block_mode(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+/// Whether a `setUserWriteBlockMode` blocks writes, and the reason it gives.
+pub(crate) fn parse_user_write_block(doc: &Document) -> Result<(bool, String), CommandError> {
     let mut global = None;
     let mut reason = "Unspecified".to_string();
     for (k, v) in doc.iter().skip(1) {
         match k.as_str() {
+            "global" | "reason" if matches!(v, Bson::Null) => {}
             "global" => match v {
                 Bson::Boolean(b) => global = Some(*b),
                 other => return Err(wrong_type("setUserWriteBlockMode.global", other, "bool")),
@@ -338,13 +386,25 @@ pub fn set_user_write_block_mode(doc: &Document, ctx: &mut CommandContext) -> Ha
             }
         }
     }
-    let Some(global) = global else {
-        return Err(CommandError::new(
+    match global {
+        Some(global) => Ok((global, reason)),
+        None => Err(CommandError::new(
             40414,
             "IDLFailedToParse",
             "BSON field 'setUserWriteBlockMode.global' is missing but a required field",
-        ));
-    };
+        )),
+    }
+}
+
+/// `setUserWriteBlockMode`: block every write to a database other than
+/// `admin`, `config` and `local` (371 UserWritesBlocked) until it is lifted
+/// with the reason it was set with. The block is refused at the write
+/// itself, so a command that would change nothing still succeeds; it
+/// persists in `config.user_writes_critical_sections`, as mongod's does, and
+/// a user holding `bypassWriteBlockingMode` writes past it. Measured on
+/// mongod 8.2.11 (2026-10-20), which refuses it on a standalone.
+pub fn set_user_write_block_mode(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    let (global, reason) = parse_user_write_block(doc)?;
     if ctx.replica_set_name.is_none() {
         return Err(CommandError::new(
             20,

@@ -32,7 +32,7 @@
 use bson::{doc, Bson, Document};
 
 use crate::privileges::{self, Privilege, PrivilegeSet};
-use crate::umc::{self, bad_value, Field};
+use crate::umc::{self, bad_value};
 use crate::util::command_error;
 use crate::{CommandContext, CommandError, HandlerResult};
 
@@ -172,19 +172,12 @@ fn role_docs(roles: &[(String, String)]) -> Vec<Bson> {
     roles.iter().map(umc::role_name_doc).collect()
 }
 
-const CREATE_ROLE_FIELDS: &[(&str, Field, bool)] = &[
-    ("createRole", Field::Str, true),
-    ("privileges", Field::Privileges, true),
-    ("roles", Field::RoleNames, true),
-    ("authenticationRestrictions", Field::Restrictions, false),
-];
-
 /// `createRole`, in mongod's order (8.2.11): the fields' types; a
 /// non-empty name, not on `local`, not a built-in's; the privileges parsed
 /// (resource shape, actions known); the roles grantable, then existing;
 /// the privileges within the database; the restrictions; then the insert.
 pub fn create_role(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    umc::check_fields(doc, "createRole", CREATE_ROLE_FIELDS)?;
+    umc::parse("createRole", doc)?;
     let db_name = role_db(ctx)?;
     let name = doc.get_str("createRole").unwrap_or("").to_string();
     if name.is_empty() {
@@ -238,20 +231,13 @@ pub fn create_role(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     Ok(doc! { "ok": 1.0 })
 }
 
-const UPDATE_ROLE_FIELDS: &[(&str, Field, bool)] = &[
-    ("updateRole", Field::Str, true),
-    ("privileges", Field::Privileges, false),
-    ("roles", Field::RoleNames, false),
-    ("authenticationRestrictions", Field::Restrictions, false),
-];
-
 /// `updateRole` — replace a role's privileges, roles or restrictions
 /// (8.2.11): something to update; the privileges parsed; the role known to
 /// the graph (a built-in is, and fails only at the write: `Role read@db not
 /// found`); the roles grantable, existing and acyclic; the privileges
 /// within the database; the restrictions.
 pub fn update_role(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    umc::check_fields(doc, "updateRole", UPDATE_ROLE_FIELDS)?;
+    umc::parse("updateRole", doc)?;
     let db_name = role_db(ctx)?;
     let name = doc.get_str("updateRole").unwrap_or("").to_string();
     let given = |field: &str| umc::given(doc, field).is_some();
@@ -299,7 +285,7 @@ pub fn update_role(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 /// `dropRole` — remove a custom role, and take it from every user and role
 /// holding it, on every database (8.2.11).
 pub fn drop_role(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    umc::check_fields(doc, "dropRole", &[("dropRole", Field::Str, true)])?;
+    umc::parse("dropRole", doc)?;
     let db_name = role_db(ctx)?;
     let name = doc.get_str("dropRole").unwrap_or("").to_string();
     not_builtin(&name, &db_name)?;
@@ -358,14 +344,7 @@ fn change_privileges(
     command: &str,
     grant: bool,
 ) -> HandlerResult {
-    umc::check_fields(
-        doc,
-        command,
-        &[
-            (command, Field::Str, true),
-            ("privileges", Field::Privileges, true),
-        ],
-    )?;
+    umc::parse(command, doc)?;
     let db_name = role_db(ctx)?;
     let name = doc.get_str(command).unwrap_or("").to_string();
     if doc.get_array("privileges").is_ok_and(|p| p.is_empty()) {
@@ -416,14 +395,7 @@ fn change_roles(
     command: &str,
     grant: bool,
 ) -> HandlerResult {
-    umc::check_fields(
-        doc,
-        command,
-        &[
-            (command, Field::Str, true),
-            ("roles", Field::RoleNames, true),
-        ],
-    )?;
+    umc::parse(command, doc)?;
     let db_name = role_db(ctx)?;
     let name = doc.get_str(command).unwrap_or("").to_string();
     if doc.get_array("roles").is_ok_and(|r| r.is_empty()) {
@@ -461,11 +433,7 @@ fn change_roles(
 /// answering `{n, ok}`. Nothing is taken from the users or roles that held
 /// them (8.2.11).
 pub fn drop_all_roles_from_database(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    umc::check_fields(
-        doc,
-        "dropAllRolesFromDatabase",
-        &[("dropAllRolesFromDatabase", Field::Any, false)],
-    )?;
+    umc::parse("dropAllRolesFromDatabase", doc)?;
     let db_name = role_db(ctx)?;
     let storage = ctx.storage()?;
     let mut removed = 0;
@@ -497,13 +465,6 @@ enum ShowPrivileges {
     UserFragment,
 }
 
-const ROLES_INFO_FIELDS: &[(&str, Field, bool)] = &[
-    ("rolesInfo", Field::Any, false),
-    ("showPrivileges", Field::Any, false),
-    ("showBuiltinRoles", Field::SafeBool, false),
-    ("showAuthenticationRestrictions", Field::SafeBool, false),
-];
-
 /// `rolesInfo` (8.2.11). `1` lists the database's custom roles (its
 /// built-ins first under `showBuiltinRoles`); a name, a `{role, db}` or a
 /// list of those answers each that exists, built-in or stored, in the
@@ -511,7 +472,7 @@ const ROLES_INFO_FIELDS: &[(&str, Field, bool)] = &[
 /// holding those roles would inherit. The field order of a listed role,
 /// a named role and a built-in role each differ, as mongod's do.
 pub fn roles_info(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    umc::check_fields(doc, "rolesInfo", ROLES_INFO_FIELDS)?;
+    umc::parse("rolesInfo", doc)?;
     crate::serverinfo::principal_argument(doc.get("rolesInfo"), "RoleName", "role", false)?;
     let show_privileges = match doc.get("showPrivileges") {
         None => ShowPrivileges::No,

@@ -49,24 +49,11 @@ const HELP_SUFFIX: &str = ", use help:true to see options ";
 /// rejected the whole call with "unrecognized parameter [lsid]". Every real
 /// driver call would have failed while a unit test built from a bare document
 /// passed. Found by the differential probe on 2026-09-29.
-const GENERIC_ARGS: &[&str] = &[
-    "lsid",
-    "txnNumber",
-    "autocommit",
-    "startTransaction",
-    "stmtId",
-    "readConcern",
-    "writeConcern",
-    "maxTimeMS",
-    "comment",
-    "apiVersion",
-    "apiStrict",
-    "apiDeprecationErrors",
-];
-
-/// Whether `key` is envelope rather than a parameter the client wants to set.
+///
+/// This tells whether `key` is envelope rather than a parameter the client
+/// wants to set.
 pub(crate) fn is_generic_arg(key: &str) -> bool {
-    key.starts_with('$') || GENERIC_ARGS.contains(&key)
+    key.starts_with('$') || crate::generic::GENERIC.contains(&key)
 }
 
 /// Parameters a client may change at runtime, with the type each accepts.

@@ -98,6 +98,26 @@ pub(crate) fn parse(doc: &Document) -> Result<(), CommandError> {
     }
     argtypes::require_array_of_objects(doc, "arrayFilters", "findAndModify.arrayFilters")?;
     argtypes::require_hint(doc, "hint")?;
+    // An `update` that is no update says so before what it does not go with.
+    match doc.get("update") {
+        None | Some(Bson::Document(_)) => {}
+        Some(Bson::Array(stages)) => {
+            if !stages.iter().all(|s| matches!(s, Bson::Document(_))) {
+                return Err(CommandError::new(
+                    14,
+                    "TypeMismatch",
+                    "Each element of the 'pipeline' array must be an object",
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(CommandError::new(
+                9,
+                "FailedToParse",
+                "Update argument must be either an object or an array",
+            ))
+        }
+    }
     // `new` and `remove` follow `upsert` above into the bool-OR-number family,
     // not the strict bool that `update.updates.multi` uses.
     argtypes::require_bool_or_number(doc, "new", "findAndModify.new")?;
@@ -136,8 +156,52 @@ pub(crate) fn parse(doc: &Document) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Options of a `findAndModify` that do not go together.
+pub(crate) fn contradiction(doc: &Document) -> Result<(), CommandError> {
+    let return_new = truthy(doc.get("new"));
+    let upsert = truthy(doc.get("upsert"));
+    let is_remove = truthy(doc.get("remove"));
+    let update = doc.get("update");
+    // Mutually-exclusive arg validation (FailedToParse, code 9). `remove` is
+    // incompatible with all THREE of these; only the first was checked, so
+    // `remove` alongside `new` or `upsert` was accepted and the delete ran --
+    // mongod refuses the command outright. Wordings probed 8.2.11 (2026-09-02),
+    // trailing space in the `upsert` one included.
+    if is_remove && update.is_some() {
+        return Err(CommandError::new(
+            9,
+            "FailedToParse",
+            "Cannot specify both an update and remove=true",
+        ));
+    }
+    if is_remove && return_new {
+        return Err(CommandError::new(
+            9,
+            "FailedToParse",
+            "Cannot specify both new=true and remove=true; 'remove' always returns the deleted \
+             document",
+        ));
+    }
+    if is_remove && upsert {
+        return Err(CommandError::new(
+            9,
+            "FailedToParse",
+            "Cannot specify both upsert=true and remove=true ",
+        ));
+    }
+    if !is_remove && update.is_none() {
+        return Err(CommandError::new(
+            9,
+            "FailedToParse",
+            "Either an update or remove=true must be specified",
+        ));
+    }
+    Ok(())
+}
+
 pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     parse(doc)?;
+    crate::generic::refuse_buckets_flag(doc)?;
     let coll = match doc
         .get("findAndModify")
         .or_else(|| doc.get("findandmodify"))
@@ -196,55 +260,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             }
         }
     }
-    // Mutually-exclusive arg validation (FailedToParse, code 9). `remove` is
-    // incompatible with all THREE of these; only the first was checked, so
-    // `remove` alongside `new` or `upsert` was accepted and the delete ran --
-    // mongod refuses the command outright. Wordings probed 8.2.11 (2026-09-02),
-    // trailing space in the `upsert` one included.
-    if is_remove && update.is_some() {
-        return Ok(CommandError::new(
-            9,
-            "FailedToParse",
-            "Cannot specify both an update and remove=true",
-        )
-        .into_reply());
-    }
-    if is_remove && return_new {
-        return Ok(CommandError::new(
-            9,
-            "FailedToParse",
-            "Cannot specify both new=true and remove=true; 'remove' always returns the deleted \
-             document",
-        )
-        .into_reply());
-    }
-    if is_remove && upsert {
-        return Ok(CommandError::new(
-            9,
-            "FailedToParse",
-            "Cannot specify both upsert=true and remove=true ",
-        )
-        .into_reply());
-    }
-    // An `update` that is neither a document nor a pipeline is not an update.
-    if let Some(u) = update {
-        if !matches!(u, Bson::Document(_) | Bson::Array(_)) {
-            return Ok(CommandError::new(
-                9,
-                "FailedToParse",
-                "Update argument must be either an object or an array",
-            )
-            .into_reply());
-        }
-    }
-    if !is_remove && update.is_none() {
-        return Ok(CommandError::new(
-            9,
-            "FailedToParse",
-            "Either an update or remove=true must be specified",
-        )
-        .into_reply());
-    }
+    contradiction(doc)?;
     // `arrayFilters` belongs to an operator update and to nothing else
     // (measured 8.2.11, 2026-10-12: both of these ran, ignoring it).
     let has_array_filters = doc.get("arrayFilters").is_some_and(|f| f != &Bson::Null);
@@ -317,7 +333,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         }
     }
     if let Some(Bson::Document(vars)) = doc.get("let") {
-        if let Some((code, errmsg)) = argtypes::let_problem(vars) {
+        if let Some((code, errmsg)) = argtypes::let_problem(vars, true) {
             return Ok(
                 CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
             );

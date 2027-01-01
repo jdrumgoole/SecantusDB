@@ -1564,7 +1564,7 @@ fn blocking_ticks(
         // counts, and the `$skip`.
         if stage_name(&moved[i]) == "$limit" && stage_name(&moved[i - 1]) == "$skip" {
             if let (Some(skip), Some(limit)) = (count(&moved[i - 1]), count(&moved[i])) {
-                moved[i - 1] = Bson::Document(doc! { "$limit": skip + limit });
+                moved[i - 1] = Bson::Document(doc! { "$limit": skip.saturating_add(limit) });
                 moved[i] = Bson::Document(doc! { "$skip": skip });
                 i = (i - 1).max(1);
                 continue;
@@ -1653,7 +1653,7 @@ fn blocking_ticks(
                     if asked > next.out {
                         out + 1
                     } else {
-                        skip + asked
+                        skip.saturating_add(asked)
                     }
                 }
                 "$match" | "$unwind" => {
@@ -2272,7 +2272,11 @@ fn build_read(
         hint: ask.hint,
         collation: ask.collation,
         vars: ask.vars,
-        limit: if limit > 0 { query.skip + limit } else { 0 },
+        limit: if limit > 0 {
+            query.skip.saturating_add(limit)
+        } else {
+            0
+        },
         asked: crate::near::Asked {
             skip: query.skip,
             limit,

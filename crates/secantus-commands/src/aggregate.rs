@@ -247,6 +247,13 @@ pub(crate) fn parse(
         {
             None
         }
+        Some(uuid) if crate::is_uuid(uuid) => {
+            return Err(CommandError::new(
+                73,
+                "InvalidNamespace",
+                crate::NOT_BY_UUID,
+            ))
+        }
         Some(other)
             if !matches!(
                 other,
@@ -361,6 +368,21 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if let Err(e) = crate::list_catalog::spec_problem(&pipeline) {
         return Ok(e.into_reply());
     }
+    // The stages have names: the collation and then `let` are read before
+    // what the stages hold, save the collections two of them name (mongod
+    // 8.2.11).
+    for stage in &pipeline {
+        if matches!(stage_name(stage), "$merge" | "$graphLookup") {
+            if let Some((code, m)) = argtypes::stage_spec_error(std::slice::from_ref(stage)) {
+                if m.contains("into' is missing") || m.starts_with("missing 'from' option") {
+                    let name = crate::util::error_code_name(code);
+                    return Ok(CommandError::new(code, name, m).into_reply());
+                }
+            }
+        }
+    }
+    crate::util::requested_collation(doc)?;
+    argtypes::require_let(doc)?;
     if let Err(e) = source_stage_problem(&pipeline, &ctx.db_name, coll.as_deref()) {
         return Ok(e.into_reply());
     }
@@ -841,6 +863,16 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // collection it reads (RM-1101).
     let mut unioned: Option<String> = None;
     drop(accesses);
+    // A view and a time-series collection read on without the option.
+    if let Some(c) = &coll {
+        if !crate::views::is_view(storage, &ctx.db_name, c)
+            && crate::ts_store::layout_of(storage, &ctx.db_name, c).is_none()
+        {
+            crate::collection_uuid::sample_id_problem(doc)?;
+        }
+    } else {
+        crate::collection_uuid::sample_id_problem(doc)?;
+    }
     // Fetch the input documents + decide the remaining pipeline.
     let (ns, input, working_pipeline): (String, Vec<Document>, Vec<Bson>) = match &coll {
         Some(c) => {
@@ -9560,7 +9592,7 @@ fn leading_sort(rest: &[Bson], nothing_lifted: bool) -> LeadingSort {
         at += 1;
     }
     if let Some(limit) = stage(at, "$limit").and_then(whole).filter(|n| *n > 0) {
-        out.limit = limit + skip.unwrap_or(0);
+        out.limit = limit.saturating_add(skip.unwrap_or(0));
     }
     out
 }

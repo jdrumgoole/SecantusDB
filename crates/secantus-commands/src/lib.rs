@@ -57,6 +57,7 @@ pub mod catalog_stats;
 pub mod changestream;
 pub mod cluster_admin;
 pub mod cluster_params;
+mod collection_uuid;
 pub mod crud;
 pub mod cursors;
 pub mod db_check;
@@ -363,6 +364,9 @@ pub struct CommandContext {
     /// its line names `<db>.$cmd`: a `create` of a collection that exists
     /// with the same options (measured 8.2.11, RM-595).
     pub unacquired: bool,
+    /// The command named its collection by UUID, and is running under the
+    /// name that UUID has.
+    pub by_uuid: Option<ByUuid>,
     /// The collection a command worked through rather than the one it
     /// named: a `convertToCapped`'s temporary copy, which mongod 8.2.11's
     /// line names (RM-596).
@@ -508,6 +512,7 @@ impl CommandContext {
             resolved_views: None,
             refused_out_view: None,
             unacquired: false,
+            by_uuid: None,
             worked_through: None,
             modified: None,
             write_concern_wait: None,
@@ -1092,6 +1097,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     lastop::begin(ctx);
     let last_op_before = ctx.last_op_seq;
     let mut reply = dispatch_inner(doc, ctx, started);
+    transactions::name_internal_session(doc, &mut reply);
     cursors::note_reply(doc, &reply, ctx);
     // The connection's last op, and the reads of the system's a write that
     // logged nothing makes before its write concern waits (RM-360).
@@ -1785,25 +1791,32 @@ fn is_write_concern_command(name: &str) -> bool {
 /// and an unknown tag still succeed with a `writeConcernError` attached — see
 /// `attach_write_concern_error`.)
 pub(crate) fn validate_write_concern(doc: &Document, command: &str) -> Option<CommandError> {
-    let wc = match doc.get("writeConcern") {
+    match doc.get("writeConcern") {
         // An explicit `writeConcern: null` is ACCEPTED — the BSON-field family's
         // null-means-absent rule. This used to reject it.
-        None | Some(Bson::Null) => return None,
-        Some(Bson::Document(d)) => d,
-        Some(v) => {
-            // Was a bespoke "writeConcern must be a document"; mongod uses the
-            // ordinary BSON-field wording, naming the command and the type.
-            return Some(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "BSON field '{command}.writeConcern' is the wrong type '{}', \
-                     expected type 'object'",
-                    secantus_core::query::bson_type_name(v)
-                ),
-            ));
-        }
-    };
+        None | Some(Bson::Null) => None,
+        Some(Bson::Document(d)) => write_concern_problem(d),
+        // Was a bespoke "writeConcern must be a document"; mongod uses the
+        // ordinary BSON-field wording, naming the command and the type.
+        Some(v) => Some(CommandError::new(
+            14,
+            "TypeMismatch",
+            format!(
+                "BSON field '{command}.writeConcern' is the wrong type '{}', expected type \
+                 'object'",
+                secantus_core::query::bson_type_name(v)
+            ),
+        )),
+    }
+}
+
+/// A `writeConcern` document as every command's parser reads it, the ones
+/// that then refuse to take one included.
+pub(crate) fn parse_write_concern(wc: &Document) -> Result<(), CommandError> {
+    write_concern_problem(wc).map_or(Ok(()), Err)
+}
+
+fn write_concern_problem(wc: &Document) -> Option<CommandError> {
     const WRITE_CONCERN_FIELDS: [&str; 6] =
         ["w", "j", "wtimeout", "fsync", "getLastError", "provenance"];
     if let Some(unknown) = wc
@@ -2049,6 +2062,15 @@ fn collection_name_problem(name: &str, doc: &Document, db: &str) -> Option<Comma
             _ => format!("Invalid namespace specified: {db}"),
         }),
         Some(Bson::String(_)) => None,
+        // The commands that take a UUID look at its length.
+        Some(uuid @ Bson::Binary(b))
+            if b.subtype == bson::spec::BinarySubtype::Uuid
+                && b.bytes.len() != 16
+                && matches!(name, "find" | "count" | "distinct" | "listIndexes") =>
+        {
+            generic::uuid(name, uuid).err()
+        }
+        Some(uuid) if is_uuid(uuid) => invalid(NOT_BY_UUID.to_string()),
         Some(other) => invalid(format!(
             "Collection name has invalid type {}",
             secantus_core::query::bson_type_name(other)
@@ -2057,12 +2079,92 @@ fn collection_name_problem(name: &str, doc: &Document, db: &str) -> Option<Comma
     }
 }
 
+/// mongod's refusal of a command that names no collection by its UUID.
+fn unresolved_uuid(ctx: &CommandContext) -> Option<CommandError> {
+    let uuid = ctx.by_uuid.as_ref()?.unresolved.as_ref()?;
+    Some(CommandError::new(
+        26,
+        "NamespaceNotFound",
+        format!("Unable to resolve {uuid}"),
+    ))
+}
+
+/// The commands that look at the collection they name as they run.
+fn names_late(command: &str) -> bool {
+    matches!(
+        command,
+        "compact"
+            | "distinct"
+            | "planCacheClear"
+            | "planCacheClearFilters"
+            | "planCacheListFilters"
+            | "planCacheSetFilter"
+            | "validate"
+    )
+}
+
+/// mongod's words for a UUID where only a name will do.
+pub(crate) const NOT_BY_UUID: &str =
+    "Collection name must be provided. UUID is not valid in this context";
+
+/// Whether `value` is a collection's UUID.
+pub(crate) fn is_uuid(value: &Bson) -> bool {
+    matches!(value, Bson::Binary(b)
+        if b.subtype == bson::spec::BinarySubtype::Uuid)
+}
+
+/// A command that named its collection by UUID.
+#[derive(Debug, Clone)]
+pub struct ByUuid {
+    /// The command as it was sent.
+    sent: Document,
+    /// The UUID, when no collection of the database has it.
+    unresolved: Option<String>,
+}
+
+/// The command with the name of the collection in place of its UUID, for the
+/// commands that take one (measured 8.2.11, 2027-01-01). A UUID no
+/// collection has stands in for the name until the command would run.
+fn named_by_uuid(doc: &Document, name: &str, ctx: &CommandContext) -> Option<(Document, ByUuid)> {
+    if ctx.by_uuid.is_some() {
+        return None;
+    }
+    // Of the commands an `explain` explains, `count` alone looks for the
+    // collection, and then wants a name all the same.
+    if let (Ok(inner), "explain") = (doc.get_document("explain"), name) {
+        if inner.keys().next().map(String::as_str) != Some("count") {
+            return None;
+        }
+        let (inner, by_uuid) = named_by_uuid(inner, "count", ctx)?;
+        by_uuid.unresolved.as_ref()?;
+        let mut named = doc.clone();
+        named.insert("explain", inner);
+        let sent = doc.clone();
+        return Some((named, ByUuid { sent, ..by_uuid }));
+    }
+    if !matches!(name, "find" | "count" | "distinct" | "listIndexes") {
+        return None;
+    }
+    let uuid = match doc.get(name) {
+        Some(Bson::Binary(b)) if b.subtype == bson::spec::BinarySubtype::Uuid => &b.bytes,
+        _ => return None,
+    };
+    let text = bson::Uuid::from_bytes(uuid.as_slice().try_into().ok()?).to_string();
+    let storage = ctx.storage.as_ref()?;
+    let found = collection_uuid::name_of(storage.as_ref(), &ctx.db_name, uuid);
+    let unresolved = found.is_none().then(|| text.clone());
+    let mut named = doc.clone();
+    named.insert(name, found.unwrap_or(text));
+    let sent = doc.clone();
+    Some((named, ByUuid { sent, unresolved }))
+}
+
 /// The parse a command's handler starts with, run ahead of the command as
 /// mongod's `Command::parse` runs it: before authorization, the command's
 /// admission and its locks, so a request it refuses as malformed takes no
 /// lock (RM-185), and writes no `Slow query` line, no profile entry, and is
-/// not a connection's first command (RM-386, measured 8.2.11). The session
-/// fields are parsed with the command's own. The handler parses again, with
+/// not a connection's first command (RM-386, measured 8.2.11). The options
+/// every command takes have passed `generic::check`. The handler parses again, with
 /// the same code; what each handler parses as it runs instead is mongod's
 /// run-time parse (a filter, a sort, a stage's spec).
 fn parse_before_locks(
@@ -2070,7 +2172,6 @@ fn parse_before_locks(
     doc: &Document,
     ctx: &CommandContext,
 ) -> Result<(), CommandError> {
-    session::parse_fields(name, doc)?;
     let db = ctx.db_name.as_str();
     match name {
         "find" => find::parse(doc, db),
@@ -2094,19 +2195,35 @@ fn parse_before_locks(
         "renameCollection" => admin::rename_collection_parse(doc),
         "getMore" => cursors::get_more_parse(doc).map(drop),
         "killCursors" => cursors::kill_cursors_parse(doc).map(drop),
+        "collMod" => admin::coll_mod_parse(doc),
         "explain" => match explain::parse_ahead(doc, db)? {
             Some((inner_name, inner)) => parse_explained(&inner_name, &inner, db),
             None => Ok(()),
         },
-        "dataSize" | "datasize" => stats_admin::parse_data_size(doc).map(drop),
+        // That its argument names a collection is checked when it runs.
+        "dataSize" | "datasize" => match stats_admin::parse_data_size(doc) {
+            Err(e) if e.code != 73 => Err(e),
+            _ => Ok(()),
+        },
         "validateDBMetadata" => misc_admin::parse_validate_db_metadata(doc).map(drop),
+        "bulkWrite" => bulkwrite::parse(doc).map(drop),
+        "dropConnections" => misc_admin::parse_drop_connections(doc),
+        "releaseMemory" => misc_admin::parse_release_memory(doc).map(drop),
+        "setUserWriteBlockMode" => misc_admin::parse_user_write_block(doc).map(drop),
+        "setDefaultRWConcern" => rwconcern::parse_defaults(doc).map(drop),
+        "setQuerySettings" => query_settings::parse_set(doc).map(drop),
+        "removeQuerySettings" => query_settings::parse_remove(doc).map(drop),
+        "setClusterParameter" => cluster_params::parse_set(doc).map(drop),
+        "getClusterParameter" => cluster_params::requested_names(doc).map(drop),
+        "endSessions" | "refreshSessions" => session::parse_listed(doc, name),
+        _ if umc::is_user_or_role_command(name) => umc::parse(name, doc),
         _ => Ok(()),
     }
 }
 
 /// The command an `explain` explains, parsed as `explain` parses it: as the
 /// command itself, except that an aggregate takes no `cursor`.
-fn parse_explained(name: &str, inner: &Document, db: &str) -> Result<(), CommandError> {
+pub(crate) fn parse_explained(name: &str, inner: &Document, db: &str) -> Result<(), CommandError> {
     match name {
         "find" => find::parse(inner, db),
         "count" => crud::count_parse(inner),
@@ -2186,6 +2303,12 @@ fn dispatch_inner(
     if let Some(e) = login_refusal(name, ctx) {
         return e.into_reply();
     }
+    if let Some((named, by_uuid)) = named_by_uuid(doc, name, ctx) {
+        ctx.by_uuid = Some(by_uuid);
+        let reply = dispatch_inner(&named, ctx, received);
+        ctx.by_uuid = None;
+        return reply;
+    }
     if let (Ok(coll), true) = (doc.get_str(name), !names::names_a_principal(name)) {
         if let Some(e) = nul_in_namespace("collection name", coll) {
             return e.into_reply();
@@ -2194,25 +2317,16 @@ fn dispatch_inner(
 
     // An unknown command says so before anything about its fields.
     if lookup(name).is_some() {
-        // `compact` reads its namespace before its other fields (measured
-        // 8.2.11: `{compact: "", bogus: 1}` is InvalidNamespace).
-        if name == "compact" {
-            if let Some(e) = collection_name_problem(name, doc, &ctx.db_name) {
-                return e.into_reply();
-            }
+        if let Err(refused) = generic::check(doc, name) {
+            return generic::first_refusal(doc, name, refused, |sent| {
+                parse_before_locks(name, sent, ctx)
+            })
+            .into_reply();
         }
-        if let Err(e) = generic::check(doc, name) {
+    } else if doc.get_str("apiVersion") == Ok("1") {
+        if let Err(e) = validate_api(doc, name) {
             return e.into_reply();
         }
-    }
-    if let Err(e) = validate_read_concern(doc, name, ctx) {
-        return e.into_reply();
-    }
-    if let Err(e) = validate_api(doc, name) {
-        return e.into_reply();
-    }
-    if let Err(e) = refuse_write_concern(doc, name) {
-        return e.into_reply();
     }
 
     // Test-only commands are gated the way mongod gates them: without
@@ -2231,75 +2345,53 @@ fn dispatch_inner(
         return CommandError::command_not_found(name).into_reply();
     }
     // A command mongod runs only against `admin` says so from any other
-    // database before it reads its arguments (`{killOp: 1}` with no `op`
-    // answers this, not the missing field), and whether or not this server
-    // has the command. The ones excepted parse first or carry their own
-    // refusal.
-    if ctx.db_name != "admin"
-        && mongod_commands::admin_only(name)
-        && !matches!(
-            name,
-            "renameCollection"
-                | "bulkWrite"
-                | "setParameter"
-                | "top"
-                | "listDatabases"
-                | "abortTransaction"
-                | "commitTransaction"
-                | "getClusterParameter"
-                | "autoCompact"
-        )
-    {
-        // mongod refuses it once the command has parsed: the refusal is
-        // logged (measured 8.2.11, `killOp` on another database, RM-386).
-        ctx.parsed = true;
-        return CommandError::new(
+    // database, whether or not this server has the command.
+    let admin_only = ctx.db_name != "admin" && mongod_commands::admin_only(name);
+    let refuse_database = || {
+        CommandError::new(
             13,
             "Unauthorized",
             format!("{name} may only be run against the admin database."),
         )
-        .into_reply();
+        .into_reply()
+    };
+    if admin_only && lookup(name).is_none() {
+        // mongod refuses it once the command has parsed: the refusal is
+        // logged (measured 8.2.11, `killOp` on another database, RM-386).
+        ctx.parsed = true;
+        return refuse_database();
     }
     match lookup(name) {
         Some(handler) => {
-            if let Some(e) = collection_name_problem(name, doc, &ctx.db_name) {
-                return e.into_reply();
-            }
-            // `maxTimeMS` is a generic command field — mongod's IDL validates
-            // it on every command, so it belongs here rather than in the three
-            // handlers that used to call it (the other 21 took a wrong-typed
-            // value silently). Both neighbours were measured against an
-            // auth-enabled mongod 8.2.1: CommandNotFound (59) WINS over this
-            // check, so it sits inside the `Some(handler)` arm; this check WINS
-            // over a missing privilege (13), so it sits above `authorize`.
-            // Nobody being logged in was refused above (`require_login`).
-            if let Err(e) = argtypes::require_max_time_ms(doc, name) {
-                return e.into_reply();
-            }
             // mongod parses a command before it takes a lock, so one it
             // refuses as malformed takes none (RM-185).
-            if let Err(e) = parse_before_locks(name, doc, ctx) {
+            // That its argument names a collection is looked at once the
+            // fields are fine, and by some commands as they run.
+            let unnamed =
+                collection_name_problem(name, doc, &ctx.db_name).filter(|_| !names_late(name));
+            let named = unnamed.as_ref().map(|_| {
+                let mut named = doc.clone();
+                named.insert(name, "c");
+                named
+            });
+            let parse = |sent: &Document| parse_before_locks(name, sent, ctx);
+            if let Err(e) = generic::in_order_sent(named.as_ref().unwrap_or(doc), name, parse) {
+                // How many statements a write has is looked at later still.
+                return unnamed.filter(|_| e.code == 16).unwrap_or(e).into_reply();
+            }
+            if let Some(e) = unnamed {
+                return e.into_reply();
+            }
+            // The API a command was sent under is checked once it has parsed,
+            // and a refusal is not logged.
+            if let Err(e) = validate_api(doc, name) {
                 return e.into_reply();
             }
             ctx.parsed = true;
-            // `listDatabases` on another database than `admin` is refused
-            // once it has parsed: logged, but not a connection's first
-            // command (measured 8.2.11, RM-602).
-            if name == "listDatabases" && ctx.db_name != "admin" {
-                return CommandError::new(
-                    13,
-                    "Unauthorized",
-                    "listDatabases may only be run against the admin database.",
-                )
-                .into_reply();
-            }
-            if let Err(e) = session::check_owner(doc, ctx) {
-                return e.into_reply();
-            }
-            // Auth gating + RBAC run after CommandNotFound but before the
-            // handler (mirrors `commands.py::dispatch`), so an unknown command
-            // is still `59` rather than `13` even under `--auth`.
-            if let Err(e) = authorize(name, doc, ctx) {
+            // What mongod checks of a parsed command, in its order (measured
+            // 8.2.11, 2027-01-01): the rest of its options, a fail point,
+            // the database, the caller's privileges, and then the concerns.
+            if let Err(e) = generic::before_auth(doc, name, ctx) {
                 return e.into_reply();
             }
             // Failpoint (`failCommand`): a matching failpoint can block, then
@@ -2367,6 +2459,42 @@ fn dispatch_inner(
                     return reply;
                 }
             }
+            if let Err(e) = generic::refuse_op_only_limit(doc) {
+                return e.into_reply();
+            }
+            if let Some(reply) = generic::help_reply(doc, name) {
+                return reply;
+            }
+            if admin_only {
+                return refuse_database();
+            }
+            if let Err(e) = authorize(name, doc, ctx) {
+                return e.into_reply();
+            }
+            if let Err(e) = generic::after_auth(doc, name, ctx) {
+                return e.into_reply();
+            }
+            // These two read the name ahead of their other fields (measured
+            // 8.2.11: `{compact: "", bogus: 1}` is InvalidNamespace).
+            if matches!(name, "compact" | "distinct") {
+                let refused = unresolved_uuid(ctx)
+                    .or_else(|| collection_name_problem(name, doc, &ctx.db_name));
+                if let Some(e) = refused {
+                    return e.into_reply();
+                }
+            }
+            if let Err(e) = generic::check_late(doc, name) {
+                // mongod has taken a `distinct`'s first lock by now, and
+                // profiles it (RM-607; measured 8.2.11, 2027-01-01).
+                if name == "distinct" {
+                    let _running = lock_manager::enter(ctx.locks.as_ref());
+                    if let Err(e) = lock_manager::global_read() {
+                        return e.into_reply();
+                    }
+                    profiler::mark_reached(ctx);
+                }
+                return e.into_reply();
+            }
             // A node inside its `replSetStepDown` window is a SECONDARY, and
             // mongod refuses writes there with 10107 while still serving
             // reads. Gated on the write-command set so a read is unaffected.
@@ -2388,21 +2516,6 @@ fn dispatch_inner(
                 return CommandError::new(50, "MaxTimeMSExpired", "operation exceeded time limit")
                     .into_reply();
             }
-            // Malformed writeConcern is rejected before a write command runs
-            // (mirrors commands.py, which prepends _validate_write_concern to each
-            // write handler). Reads don't carry a writeConcern.
-            if is_write_concern_command(name) {
-                if let Some(e) = validate_write_concern(doc, name) {
-                    return e.into_reply();
-                }
-            }
-            // What mongod checks of the session fields once the command has
-            // parsed (a `txnNumber` with no `lsid`, `autocommit: true`, ...):
-            // the command is logged, and is not a connection's first command
-            // (measured 8.2.11, RM-386). `session::run` reads them again.
-            if let Err(e) = session::parse(name, doc) {
-                return e.into_reply();
-            }
             // The command has parsed, been authorized and passed its
             // concerns and `maxTimeMS`: it is about to run, which is where
             // mongod's `IngressHandshakeMetrics::onCommandReceived` counts a
@@ -2411,6 +2524,14 @@ fn dispatch_inner(
             // namespace, an oplog write -- counts (measured 8.2.11,
             // 2026-11-10, RM-386).
             handshake::note_command(name, ctx, received);
+            if let Some(e) = unresolved_uuid(ctx) {
+                return e.into_reply();
+            }
+            if names_late(name) {
+                if let Some(e) = collection_name_problem(name, doc, &ctx.db_name) {
+                    return e.into_reply();
+                }
+            }
             // Refuse a direct insert/update/delete on a synthetic read-only view
             // (local.oplog.rs / admin.system.users), mirroring commands.py.
             if let Some(e) = oplog_write_refusal(name, doc, &ctx.db_name) {
@@ -2432,6 +2553,9 @@ fn dispatch_inner(
                     }
                 }
             } else {
+                if let Some(reply) = collection_uuid::refusal(name, doc, ctx) {
+                    return reply;
+                }
                 // `system.buckets.<name>` of a time-series collection.
                 if let Some(reply) = ts_bucket_ns::intercept(name, doc, ctx) {
                     // An `insert` into the buckets ran, and mongod 8.2.11
@@ -3640,7 +3764,18 @@ fn authorize(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), Com
         return Ok(());
     }
     match require_login(name, ctx)? {
-        Some(az) => authz::check(name, doc, &ctx.db_name, &az),
+        Some(az) => match &ctx.by_uuid {
+            // Naming a collection by UUID is a privilege of its own.
+            Some(by_uuid) => {
+                let allowed = az.is_authorized(&privileges::Resource::Cluster, &["useUUID"])
+                    && authz::check(name, doc, &ctx.db_name, &az).is_ok();
+                if allowed {
+                    return Ok(());
+                }
+                Err(authz::unauthorized(&ctx.db_name, &by_uuid.sent))
+            }
+            None => authz::check(name, doc, &ctx.db_name, &az),
+        },
         None => Ok(()),
     }
 }
@@ -3733,146 +3868,132 @@ fn is_pre_auth_command(name: &str) -> bool {
     )
 }
 
-/// `readConcern.level` validation (`commands.py::dispatch`): an invalid level is
-/// `FailedToParse` (9); `snapshot` is `SnapshotUnavailable` (246) on standalone.
-fn validate_read_concern(
+/// A `readConcern` as every command's parser reads it: its fields in the
+/// order they were sent, and then what they mean together (measured 8.2.11,
+/// 2027-01-01).
+pub(crate) fn parse_read_concern(rc: &Document) -> Result<(), CommandError> {
+    let type_name = secantus_core::query::bson_type_name;
+    let invalid = |message: &str| Err(CommandError::new(72, "InvalidOptions", message));
+    let enumeration = |field: &str, value: &str| {
+        Err(CommandError::new(
+            2,
+            "BadValue",
+            format!(
+                "Enumeration value '{value}' for field 'readConcern.{field}' is not a valid value."
+            ),
+        ))
+    };
+    for (key, value) in rc {
+        match (key.as_str(), value) {
+            ("level" | "provenance", Bson::Null) => {}
+            ("level", Bson::String(level)) => {
+                if !VALID_READ_CONCERN_LEVELS.contains(&level.as_str()) {
+                    return enumeration(key, level);
+                }
+            }
+            ("provenance", Bson::String(source)) => {
+                const SOURCES: [&str; 5] = [
+                    "clientSupplied",
+                    "implicitDefault",
+                    "customDefault",
+                    "getLastErrorDefaults",
+                    "internalWriteDefault",
+                ];
+                if !SOURCES.contains(&source.as_str()) {
+                    return enumeration(key, source);
+                }
+            }
+            ("level" | "provenance", v) => {
+                return Err(CommandError::new(
+                    14,
+                    "TypeMismatch",
+                    format!(
+                        "BSON field 'readConcern.{key}' is the wrong type '{}', expected type \
+                         'string'",
+                        type_name(v)
+                    ),
+                ))
+            }
+            ("afterClusterTime" | "atClusterTime", Bson::Timestamp(_)) => {}
+            ("afterClusterTime" | "atClusterTime", v) => {
+                return Err(CommandError::new(
+                    14,
+                    "TypeMismatch",
+                    format!(
+                        "\"{key}\" had the wrong type. Expected 17, found {}",
+                        type_name(v)
+                    ),
+                ))
+            }
+            ("afterOpTime", Bson::Document(time)) => {
+                if !time.contains_key("ts") {
+                    return Err(CommandError::new(
+                        40414,
+                        "IDLFailedToParse",
+                        "BSON field 'OpTimeBase.ts' is missing but a required field",
+                    ));
+                }
+            }
+            ("afterOpTime", _) => {
+                return Err(CommandError::new(
+                    10065,
+                    "Location10065",
+                    "invalid parameter: expected an object (afterOpTime)",
+                ))
+            }
+            _ => {
+                return Err(CommandError::new(
+                    40415,
+                    "IDLUnknownField",
+                    format!("BSON field 'readConcern.{key}' is an unknown field."),
+                ))
+            }
+        }
+    }
+    let null_time = |field: &str| matches!(rc.get(field), Some(Bson::Timestamp(t)) if t.time == 0 && t.increment == 0);
+    if rc.contains_key("afterClusterTime") && rc.contains_key("atClusterTime") {
+        return invalid(
+            "Specifying a timestamp for readConcern snapshot in a causally consistent session is \
+             not allowed. See \
+             https://docs.mongodb.com/manual/core/read-isolation-consistency-recency/\
+             #causal-consistency",
+        );
+    }
+    if rc.contains_key("afterClusterTime")
+        && matches!(rc.get_str("level"), Ok("available" | "linearizable"))
+    {
+        return invalid(
+            "afterClusterTime field can be set only if level is equal to majority, local, or \
+             snapshot",
+        );
+    }
+    if null_time("afterClusterTime") {
+        return invalid("afterClusterTime cannot be a null timestamp");
+    }
+    if rc.contains_key("atClusterTime") && rc.get_str("level") != Ok("snapshot") {
+        return invalid("atClusterTime field can be set only if level is equal to snapshot");
+    }
+    if null_time("atClusterTime") {
+        return invalid("atClusterTime cannot be a null timestamp");
+    }
+    Ok(())
+}
+
+/// Whether the command reads at the level its `readConcern` asks for.
+pub(crate) fn read_concern_level_allowed(
     doc: &Document,
     name: &str,
     ctx: &CommandContext,
 ) -> Result<(), CommandError> {
-    let rc = match doc.get("readConcern") {
-        Some(Bson::Document(rc)) => rc,
-        None | Some(Bson::Null) => return Ok(()),
-        // `find` and `aggregate` report it under their own names.
-        Some(_) if matches!(name, "find" | "aggregate") || lookup(name).is_none() => return Ok(()),
-        Some(other) => {
-            return Err(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "BSON field '{name}.readConcern' is the wrong type '{}', expected type \
-                     'object'",
-                    secantus_core::query::bson_type_name(other)
-                ),
-            ))
-        }
+    let Ok(rc) = doc.get_document("readConcern") else {
+        return Ok(());
     };
-    const FIELDS: [&str; 7] = [
-        "level",
-        "afterClusterTime",
-        "afterOpTime",
-        "atClusterTime",
-        "provenance",
-        "allowTransactionTableSnapshot",
-        "waitLastStableRecoveryTimestamp",
-    ];
-    let level = match rc.get("level") {
-        None | Some(Bson::Null) => None,
-        Some(Bson::String(l)) => Some(l.as_str()),
-        Some(other) => {
-            return Err(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "BSON field 'readConcern.level' is the wrong type '{}', expected type \
-                     'string'",
-                    secantus_core::query::bson_type_name(other)
-                ),
-            ))
-        }
-    };
-    if let Some(l) = level {
-        if !VALID_READ_CONCERN_LEVELS.contains(&l) {
-            return Err(CommandError::new(
-                2,
-                "BadValue",
-                format!(
-                    "Enumeration value '{l}' for field 'readConcern.level' is not a valid value."
-                ),
-            ));
-        }
-    }
-    if let Some(key) = rc.keys().find(|k| !FIELDS.contains(&k.as_str())) {
-        return Err(CommandError::new(
-            40415,
-            "IDLUnknownField",
-            format!("BSON field 'readConcern.{key}' is an unknown field."),
-        ));
-    }
-    // The two cluster times and the provenance (mongod 8.2.11). They were
-    // read as absent when malformed, and a time this server has not reached
-    // yet, or one too old to have a snapshot of, was served as now.
-    for field in ["afterClusterTime", "atClusterTime"] {
-        if let Some(v) = rc.get(field).filter(|v| !matches!(v, Bson::Timestamp(_))) {
-            return Err(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "\"{field}\" had the wrong type. Expected 17, found {}",
-                    secantus_core::query::bson_type_name(v)
-                ),
-            ));
-        }
-    }
-    if let Some(Bson::String(source)) = rc.get("provenance") {
-        const SOURCES: [&str; 5] = [
-            "clientSupplied",
-            "implicitDefault",
-            "customDefault",
-            "getLastErrorDefaults",
-            "internalWriteDefault",
-        ];
-        if !SOURCES.contains(&source.as_str()) {
-            return Err(CommandError::new(
-                2,
-                "BadValue",
-                format!(
-                    "Enumeration value '{source}' for field 'readConcern.provenance' is not a \
-                     valid value."
-                ),
-            ));
-        }
-    }
-    let invalid = |message: String| CommandError::new(72, "InvalidOptions", message);
-    if let Some(Bson::Timestamp(after)) = rc.get("afterClusterTime") {
-        if after.time == 0 && after.increment == 0 {
-            return Err(invalid(
-                "afterClusterTime cannot be a null timestamp".into(),
-            ));
-        }
-        if let Some(now) = ctx.storage.as_ref().map(|s| s.current_cluster_time()) {
-            if (after.time, after.increment) > (now.time, now.increment) {
-                return Err(invalid(format!(
-                    "readConcern afterClusterTime value must not be greater than the current \
-                     clusterTime. Requested clusterTime: {{ ts: Timestamp({}, {}) }}; current \
-                     clusterTime: {{ ts: Timestamp({}, {}) }}",
-                    after.time, after.increment, now.time, now.increment
-                )));
-            }
-        }
-    }
-    if rc.contains_key("afterClusterTime")
-        && !matches!(level, None | Some("local" | "majority" | "snapshot"))
-    {
-        return Err(invalid(
-            "afterClusterTime field can be set only if level is equal to majority, local, or \
-             snapshot"
-                .into(),
-        ));
-    }
-    if let Some(Bson::Timestamp(_)) = rc.get("atClusterTime") {
-        if level != Some("snapshot") {
-            return Err(invalid(
-                "atClusterTime field can be set only if level is equal to snapshot".into(),
-            ));
-        }
-    }
     // A statement of a transaction reads at the transaction's own snapshot,
     // and its read concern is checked with the transaction (`session`).
     if matches!(doc.get("autocommit"), Some(Bson::Boolean(false))) {
         return Ok(());
     }
-    let Some(level) = level.filter(|l| *l != "local") else {
+    let Some(level) = rc.get_str("level").ok().filter(|l| *l != "local") else {
         return Ok(());
     };
     if level == "snapshot" && ctx.replica_set_name.is_none() {
@@ -3893,31 +4014,14 @@ fn validate_read_concern(
     // takes no snapshot (measured 8.2.11).
     let reads = matches!(
         name,
-        "find"
-            | "aggregate"
-            | "distinct"
-            | "count"
-            | "getMore"
-            | "killCursors"
-            | "explain"
-            | "mapReduce"
-            | "mapreduce"
-    );
-    // mongod keeps the history a snapshot needs for five minutes
-    // (`minSnapshotHistoryWindowInSeconds`); this server keeps none older,
-    // so a time before that has no snapshot to read. Said last: a command
-    // that takes no snapshot at all says that first.
-    let too_old = || snapshot::check_at(rc, ctx);
+        "find" | "aggregate" | "distinct" | "count" | "getMore" | "explain"
+    ) || level == "available" && matches!(name, "mapReduce" | "mapreduce");
     let reason = if !reads {
-        // An unknown command is CommandNotFound, whatever it carries.
-        if lookup(name).is_none() {
-            return Ok(());
-        }
         "read concern not supported"
     } else if level == "snapshot" && name == "count" {
         "read concern snapshot not supported"
     } else {
-        return too_old();
+        return Ok(());
     };
     let at: String = ["afterClusterTime", "atClusterTime"]
         .into_iter()
@@ -3938,11 +4042,50 @@ fn validate_read_concern(
     ))
 }
 
+/// Whether the command can read after, or at, the cluster time its
+/// `readConcern` names.
+pub(crate) fn read_concern_time_allowed(
+    doc: &Document,
+    name: &str,
+    ctx: &CommandContext,
+) -> Result<(), CommandError> {
+    let Ok(rc) = doc.get_document("readConcern") else {
+        return Ok(());
+    };
+    let invalid = |message: String| Err(CommandError::new(72, "InvalidOptions", message));
+    if let Some(Bson::Timestamp(after)) = rc.get("afterClusterTime") {
+        if matches!(
+            generic::struct_name(name),
+            "currentOp" | "dbHash" | "mapReduce" | "ping" | "serverStatus" | "validate"
+        ) {
+            return invalid("afterClusterTime is not allowed for this command".into());
+        }
+        if let Some(now) = ctx.storage.as_ref().map(|s| s.current_cluster_time()) {
+            if (after.time, after.increment) > (now.time, now.increment) {
+                return invalid(format!(
+                    "readConcern afterClusterTime value must not be greater than the current \
+                     clusterTime. Requested clusterTime: {{ ts: Timestamp({}, {}) }}; current \
+                     clusterTime: {{ ts: Timestamp({}, {}) }}",
+                    after.time, after.increment, now.time, now.increment
+                ));
+            }
+        }
+    }
+    // mongod keeps the history a snapshot needs for five minutes
+    // (`minSnapshotHistoryWindowInSeconds`); this server keeps none older,
+    // so a time before that has no snapshot to read.
+    if matches!(doc.get("autocommit"), Some(Bson::Boolean(false))) {
+        return Ok(());
+    }
+    snapshot::check_at(rc, ctx)
+}
+
 /// The commands mongod refuses a `writeConcern` on: every one of these
 /// answered `72 Command does not support writeConcern` on 8.2.11
 /// (2026-10-12), and this server ran them. A command not listed was not
 /// measured, and is left alone.
 const NO_WRITE_CONCERN: &[&str] = &[
+    "explain",
     "find",
     "count",
     "distinct",
@@ -3997,10 +4140,21 @@ const NO_WRITE_CONCERN: &[&str] = &[
     "updateSearchIndex",
     "dropSearchIndex",
     "listSearchIndexes",
+    // Measured 2027-01-01.
+    "dbCheck",
+    "features",
+    "filemd5",
+    "invalidateUserCache",
+    "listCommands",
+    "planCacheClear",
+    "planCacheClearFilters",
+    "planCacheListFilters",
+    "planCacheSetFilter",
 ];
 
-fn refuse_write_concern(doc: &Document, name: &str) -> Result<(), CommandError> {
-    if NO_WRITE_CONCERN.contains(&name) && doc.contains_key("writeConcern") {
+pub(crate) fn refuse_write_concern(doc: &Document, name: &str) -> Result<(), CommandError> {
+    let given = !matches!(doc.get("writeConcern"), None | Some(Bson::Null));
+    if given && NO_WRITE_CONCERN.contains(&name) {
         return Err(CommandError::new(
             72,
             "InvalidOptions",
@@ -4015,6 +4169,14 @@ fn refuse_write_concern(doc: &Document, name: &str) -> Result<(), CommandError> 
 /// a command outside API Version 1 is `APIStrictError` (323). The `apiStrict`
 /// aggregation-stage gate lands with the aggregate family.
 fn validate_api(doc: &Document, name: &str) -> Result<(), CommandError> {
+    let given = |key: &str| !matches!(doc.get(key), None | Some(Bson::Null));
+    if !given("apiVersion") && (given("apiStrict") || given("apiDeprecationErrors")) {
+        return Err(CommandError::new(
+            4886600,
+            "Location4886600",
+            "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion",
+        ));
+    }
     if let Some(av) = doc.get("apiVersion").filter(|v| !matches!(v, Bson::Null)) {
         if av.as_str() != Some("1") {
             // mongod's two wordings (measured 8.2.11, 2026-10-12): version
@@ -4534,6 +4696,7 @@ mod tests {
             &doc! {
                 "aggregate": 1,
                 "pipeline": [{"$listLocalSessions": {}}, {"$limit": 1}],
+                "cursor": {},
                 "apiVersion": "1",
                 "apiStrict": true,
             },

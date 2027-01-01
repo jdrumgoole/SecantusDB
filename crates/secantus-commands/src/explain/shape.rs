@@ -267,7 +267,7 @@ pub(crate) fn count(coll: &str, inner: &Document) -> Result<Shape, CommandError>
 
 pub(crate) fn distinct(coll: &str, inner: &Document) -> Result<Shape, CommandError> {
     let key = match inner.get("key") {
-        None => return Err(missing("distinctCommandRequest.key")),
+        None | Some(Bson::Null) => return Err(missing("distinctCommandRequest.key")),
         Some(Bson::String(k)) => k.clone(),
         Some(other) => return Err(wrong_type("distinctCommandRequest.key", other, "string")),
     };
@@ -569,7 +569,12 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
                     taken = i + 1;
                     continue;
                 }
-                shape.skip += n;
+                // Two skips that do not add up to an int64 stay two stages
+                // (measured 8.2.11, 2027-01-01).
+                let Some(sum) = shape.skip.checked_add(n) else {
+                    break;
+                };
+                shape.skip = sum;
                 limit = limit.map(|l| l - n);
             }
             ("$limit", n) if shape.projection.is_none() => {
@@ -578,7 +583,12 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
                     taken = i + 1;
                     continue;
                 }
-                limit = Some(limit.map_or(n, |l| l.min(n)));
+                let n = limit.map_or(n, |l| l.min(n));
+                // So do a skip and a limit.
+                if shape.skip.checked_add(n).is_none() {
+                    break;
+                }
+                limit = Some(n);
             }
             // A projection, as mongod prints it, ends what the query takes:
             // the stages after it stay in the pipeline. One that computes a

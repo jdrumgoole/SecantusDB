@@ -44,13 +44,10 @@ pub fn ok_transaction(_doc: &Document, _ctx: &mut CommandContext) -> HandlerResu
 /// (`LockManager::fsync_lock`): what backup tools pair it with. Measured
 /// 8.2.11, 2026-10-20; this refused the lock.
 pub fn fsync(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    let lock = match doc.get("lock") {
-        Some(Bson::Boolean(b)) => *b,
-        Some(Bson::Int32(n)) => *n != 0,
-        Some(Bson::Int64(n)) => *n != 0,
-        Some(Bson::Double(d)) => *d != 0.0,
-        _ => false,
-    };
+    let lock = doc
+        .get("lock")
+        .and_then(crate::util::truthy_number_or_bool)
+        .unwrap_or(false);
     ctx.storage()?
         .checkpoint_now()
         .map_err(crate::util::command_error)?;

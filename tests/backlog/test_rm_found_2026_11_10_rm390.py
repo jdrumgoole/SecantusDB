@@ -107,6 +107,30 @@ def _write_out_of_time(client: Any, plan: str, op: str, budget: int = 30) -> tup
     return answer
 
 
+def _by_mongod(client: Any, plan: str, op: str, budget: int = 30) -> tuple:
+    """`_write_out_of_time` of the reference, given twice the time again while
+    it wrote nothing. What is asked of mongod is that it stops part-way, not
+    that it starts within a budget: under this suite's twelve workers it
+    deleted none of 100,000 in six runs of 8 ms (2027-01-01). This server's
+    budget is not raised."""
+    for longer in (1, 2, 4, 8):
+        answer = _write_out_of_time(client, plan, op, budget * longer)
+        if answer != (("err", 50), False):
+            break
+    return answer
+
+
+def _seen() -> str:
+    """`SEEN` as text, which pytest prints whole, each run's numbers first."""
+    lines = [
+        f"{who} {r['plan']} {r['op']}: budget {r['budget_ms']} ms, took {r['elapsed_ms']} ms,"
+        f" wrote {r['written']}, load {r['loadavg']}, {r['answer']}"
+        for who, runs in SEEN.items()
+        for r in (runs if isinstance(runs, list) else [runs])
+    ]
+    return "\n".join(["", *lines])
+
+
 def _write_out_of_time_once(client: Any, plan: str, op: str, budget: int = 30) -> tuple:
     """An updateMany (`$inc: {n: 1}`) or a deleteMany of 100,000 documents
     with `maxTimeMS: budget`, its read `plan`: `clustered-index` reads index
@@ -189,9 +213,9 @@ def test_a_write_of_many_out_of_time_keeps_what_it_wrote_whatever_its_plan(
     server read the index's every RecordId before it wrote one, and a
     budget spent there wrote nothing; a bounded read of one field's index
     now reads a page at a time into the write."""
-    theirs = _write_out_of_time(mongod_rs, "clustered-index", op)
-    assert theirs == (("err", 50), True), (theirs, SEEN)
-    assert _write_out_of_time(rust_mongo, "clustered-index", op) == theirs, SEEN
+    theirs = _by_mongod(mongod_rs, "clustered-index", op)
+    assert theirs == (("err", 50), True), f"{theirs} {_seen()}"
+    assert _write_out_of_time(rust_mongo, "clustered-index", op) == theirs, _seen()
 
 
 @pytest.mark.backlog_fixed("RM-390")
@@ -213,13 +237,13 @@ def test_a_contested_write_of_many_out_of_time_keeps_what_it_wrote(
     # write, the behaviour this guards against, costs about 1.25 s in that
     # build, so 150 ms still tells the two apart; mongod 8.2.11 stops
     # part-way at 150 ms too.
-    theirs = _write_out_of_time(mongod_rs, "contested", op, budget=150)
-    assert theirs == (("err", 50), True), (theirs, SEEN)
+    theirs = _by_mongod(mongod_rs, "contested", op, budget=150)
+    assert theirs == (("err", 50), True), f"{theirs} {_seen()}"
     # This server gets 400 ms: at 150 CI's debug build still wrote nothing
     # (PR #2764, 2026-11-15). 400 is about 13 times its first write here and
     # under a third of reading every match first, which costs 1.25 s here
     # and more on CI.
-    assert _write_out_of_time(rust_mongo, "contested", op, budget=400) == theirs, SEEN
+    assert _write_out_of_time(rust_mongo, "contested", op, budget=400) == theirs, _seen()
 
 
 @pytest.mark.backlog_fixed("RM-390")
@@ -233,9 +257,9 @@ def test_a_write_of_many_through_a_compound_index_out_of_time_keeps_what_it_wrot
     whole before the first write, and a budget spent there wrote
     nothing; a filter no index covers whole now reads its one field's
     index a page at a time into the write."""
-    theirs = _write_out_of_time(mongod_rs, "clustered-compound", op)
-    assert theirs == (("err", 50), True), (theirs, SEEN)
-    assert _write_out_of_time(rust_mongo, "clustered-compound", op) == theirs, SEEN
+    theirs = _by_mongod(mongod_rs, "clustered-compound", op)
+    assert theirs == (("err", 50), True), f"{theirs} {_seen()}"
+    assert _write_out_of_time(rust_mongo, "clustered-compound", op) == theirs, _seen()
 
 
 @pytest.mark.backlog_fixed("RM-390")
@@ -249,9 +273,9 @@ def test_a_write_of_many_through_an_in_out_of_time_keeps_what_it_wrote(
     RecordId before the first write, and a budget spent there wrote
     nothing; an `$in` of plain scalars is now read a page at a time into
     the write."""
-    theirs = _write_out_of_time(mongod_rs, "clustered-in", op)
-    assert theirs == (("err", 50), True), (theirs, SEEN)
-    assert _write_out_of_time(rust_mongo, "clustered-in", op) == theirs, SEEN
+    theirs = _by_mongod(mongod_rs, "clustered-in", op)
+    assert theirs == (("err", 50), True), f"{theirs} {_seen()}"
+    assert _write_out_of_time(rust_mongo, "clustered-in", op) == theirs, _seen()
 
 
 @pytest.mark.backlog_fixed("RM-390")
@@ -265,9 +289,9 @@ def test_a_write_of_many_through_an_equality_and_or_or_out_of_time_keeps_what_it
     mongod 8.2.11 writes as its plan returns and stops part-way, and so does
     this server (probed 2026-12-16; the backlog item had these as read
     whole, and none of them was)."""
-    theirs = _write_out_of_time(mongod_rs, plan, op, 8)
-    assert theirs == (("err", 50), True), (theirs, SEEN)
-    assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, SEEN
+    theirs = _by_mongod(mongod_rs, plan, op, 8)
+    assert theirs == (("err", 50), True), f"{theirs} {_seen()}"
+    assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, _seen()
 
 
 @pytest.mark.backlog_fixed("RM-390")
@@ -284,9 +308,9 @@ def test_a_write_of_many_through_the_remaining_shapes_out_of_time_keeps_what_it_
     the planner read every document for the multikey paths of their index
     before the statement's first write (mongod keeps them in its catalog);
     a row that records them, or an index on one geo field, no longer is."""
-    theirs = _write_out_of_time(mongod_rs, plan, op, 8)
-    assert theirs == (("err", 50), True), (theirs, SEEN)
-    assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, SEEN
+    theirs = _by_mongod(mongod_rs, plan, op, 8)
+    assert theirs == (("err", 50), True), f"{theirs} {_seen()}"
+    assert _write_out_of_time(rust_mongo, plan, op, 8) == theirs, _seen()
 
 
 @pytest.mark.backlog_fixed("RM-390")
@@ -302,9 +326,9 @@ def test_a_delete_of_many_through_a_plan_that_cannot_stream_out_of_time_keeps_wh
     read of these plans is that order (`delete_order`), so it deletes as it
     reads
     (`tests/mongod_live/test_delete_order_through_geo_and_regex_plans.py`)."""
-    theirs = _write_out_of_time(mongod_rs, plan, "delete", 8)
-    assert theirs == (("err", 50), True), (theirs, SEEN)
-    assert _write_out_of_time(rust_mongo, plan, "delete", 8) == theirs, SEEN
+    theirs = _by_mongod(mongod_rs, plan, "delete", 8)
+    assert theirs == (("err", 50), True), f"{theirs} {_seen()}"
+    assert _write_out_of_time(rust_mongo, plan, "delete", 8) == theirs, _seen()
 
 
 _MISSING = object()

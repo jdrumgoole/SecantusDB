@@ -1764,6 +1764,9 @@ pub(crate) fn get_more_parse(doc: &Document) -> Result<i64, CommandError> {
     }
     argtypes::require_number(doc, "batchSize", "getMore.batchSize")?;
     argtypes::require_number(doc, "maxTimeMS", "getMore.maxTimeMS")?;
+    if let Some(time) = doc.get("lastKnownCommittedOpTime") {
+        op_time("lastKnownCommittedOpTime", time)?;
+    }
     const FIELDS: &[&str] = &[
         "getMore",
         "collection",
@@ -1780,6 +1783,21 @@ pub(crate) fn get_more_parse(doc: &Document) -> Result<i64, CommandError> {
         ));
     }
     argtypes::require_required_string(doc, "collection", "getMore.collection")?;
+    if let Some(n) = doc.get("batchSize").and_then(as_i64).filter(|n| *n < 0) {
+        return Err(CommandError::new(
+            2,
+            "BadValue",
+            format!("BSON field 'batchSize' value must be >= 0, actual value '{n}'"),
+        ));
+    }
+    let coll = doc.get("collection").and_then(Bson::as_str).unwrap_or("");
+    if coll.is_empty() {
+        return Err(CommandError::new(
+            73,
+            "InvalidNamespace",
+            "Collection names cannot be empty",
+        ));
+    }
     let cursor_id = match doc.get("getMore") {
         Some(Bson::Int64(id)) => *id,
         None | Some(Bson::Null) => {
@@ -1800,21 +1818,6 @@ pub(crate) fn get_more_parse(doc: &Document) -> Result<i64, CommandError> {
             ))
         }
     };
-    if let Some(n) = doc.get("batchSize").and_then(as_i64).filter(|n| *n < 0) {
-        return Err(CommandError::new(
-            2,
-            "BadValue",
-            format!("BSON field 'batchSize' value must be >= 0, actual value '{n}'"),
-        ));
-    }
-    let coll = doc.get("collection").and_then(Bson::as_str).unwrap_or("");
-    if coll.is_empty() {
-        return Err(CommandError::new(
-            73,
-            "InvalidNamespace",
-            "Collection names cannot be empty",
-        ));
-    }
     Ok(cursor_id)
 }
 
@@ -1831,6 +1834,39 @@ pub(crate) fn get_more_inline(doc: &Document, ctx: &mut CommandContext) -> Handl
         }
     }
     Ok(reply)
+}
+
+/// An operation time, `{ts, t}`, as mongod reads one sent to it.
+fn op_time(field: &str, value: &Bson) -> Result<(), CommandError> {
+    let Bson::Document(time) = value else {
+        return Err(CommandError::new(
+            10065,
+            "Location10065",
+            format!("invalid parameter: expected an object ({field})"),
+        ));
+    };
+    match time.get("ts") {
+        Some(Bson::Timestamp(_)) => {}
+        None | Some(Bson::Null) => {
+            return Err(CommandError::new(
+                40414,
+                "IDLFailedToParse",
+                "BSON field 'OpTimeBase.ts' is missing but a required field",
+            ))
+        }
+        Some(other) => {
+            return Err(CommandError::new(
+                14,
+                "TypeMismatch",
+                format!(
+                    "BSON field 'OpTimeBase.ts' is the wrong type '{}', expected type \
+                     'timestamp'",
+                    secantus_core::query::bson_type_name(other)
+                ),
+            ))
+        }
+    }
+    argtypes::require_number(time, "t", "OpTimeBase.t")
 }
 
 /// `getMore` — pull the next batch from a cursor. Non-tailable path; the

@@ -81,8 +81,6 @@ enum Verbosity {
     AllPlans,
 }
 
-const EXPLAIN_FIELDS: &[&str] = &["explain", "verbosity"];
-
 /// The commands mongod knows but will not explain.
 fn known_command(name: &str) -> bool {
     crate::lookup(name).is_some()
@@ -150,6 +148,19 @@ fn collection(inner: &Document, name: &str, db: &str) -> Result<String, CommandE
             "InvalidNamespace",
             format!("Invalid namespace specified: {db}"),
         )),
+        Some(uuid) if crate::is_uuid(uuid) && matches!(name, "find" | "count") => {
+            crate::generic::uuid(name, uuid)?;
+            Err(err(
+                73,
+                "InvalidNamespace",
+                if name == "find" {
+                    "Providing collection UUID for explain is forbidden"
+                } else {
+                    crate::NOT_BY_UUID
+                },
+            ))
+        }
+        Some(uuid) if crate::is_uuid(uuid) => Err(err(73, "InvalidNamespace", crate::NOT_BY_UUID)),
         Some(other) => Err(err(
             73,
             "InvalidNamespace",
@@ -6267,6 +6278,10 @@ fn dry(inner: &Document, name: &str) -> Document {
     for field in ["hint", "min", "max"] {
         out.remove(field);
     }
+    // Looked at as the command runs, which an explained `distinct` does not.
+    if name == "distinct" {
+        out.remove("sampleId");
+    }
     out
 }
 
@@ -6358,6 +6373,7 @@ pub(crate) struct Parsed {
 /// explained command's name and namespace. Every error here is one mongod
 /// answers having taken no lock.
 pub(crate) fn parse(doc: &Document, db: &str) -> Result<Parsed, CommandError> {
+    let verbosity = verbosity_of(doc)?;
     let inner = match doc.get("explain") {
         None | Some(Bson::Null) => {
             return Err(err(
@@ -6378,22 +6394,6 @@ pub(crate) fn parse(doc: &Document, db: &str) -> Result<Parsed, CommandError> {
             ))
         }
     };
-    if let Some(field) = crate::argtypes::unknown_field(doc, EXPLAIN_FIELDS) {
-        return Err(err(
-            40415,
-            "IDLUnknownField",
-            format!("BSON field 'explain.{field}' is an unknown field."),
-        ));
-    }
-    let verbosity = verbosity_of(doc)?;
-    crate::argtypes::require_number(doc, "maxTimeMS", "explain.maxTimeMS")?;
-    if doc.contains_key("writeConcern") {
-        return Err(err(
-            72,
-            "InvalidOptions",
-            "Command does not support writeConcern",
-        ));
-    }
     // An aggregate's own `explain: true` arrives here marked.
     let inline = doc.contains_key("$inline");
     let name = inner.keys().next().cloned().unwrap_or_default();
@@ -6406,29 +6406,40 @@ pub(crate) fn parse(doc: &Document, db: &str) -> Result<Parsed, CommandError> {
             ));
         }
     }
-    if name == "find" {
-        if inner.contains_key("$db") {
-            return Err(err(
-                40413,
-                "IDLDuplicateField",
-                "BSON field 'FindCommandRequest.$db' is a duplicate field",
-            ));
-        }
-        if let Some(id) = inner.get_document("lsid").ok().and_then(|l| l.get("id")) {
-            if !matches!(id, Bson::Binary(_)) {
-                return Err(err(
-                    14,
-                    "TypeMismatch",
-                    format!(
-                        "BSON field 'FindCommandRequest.lsid.id' is the wrong type '{}', \
-                         expected type 'binData'",
-                        bson_type_name(id)
-                    ),
-                ));
-            }
-        }
+    if name == "find" && inner.contains_key("$db") {
+        return Err(err(
+            40413,
+            "IDLDuplicateField",
+            "BSON field 'FindCommandRequest.$db' is a duplicate field",
+        ));
     }
     let lowered = name.to_ascii_lowercase();
+    // The explained command's options are parsed as its own are, and what
+    // they mean together is not looked at: it does not run.
+    if matches!(
+        lowered.as_str(),
+        "aggregate"
+            | "count"
+            | "delete"
+            | "distinct"
+            | "find"
+            | "findandmodify"
+            | "insert"
+            | "mapreduce"
+            | "update"
+    ) {
+        if let Err(refused) = crate::generic::check_explained(&inner, &name) {
+            return Err(crate::generic::first_refusal(
+                &inner,
+                &name,
+                refused,
+                |sent| crate::parse_explained(&name, sent, db),
+            ));
+        }
+        if lowered == "mapreduce" {
+            crate::generic::refuse_raw_data(&inner, &name)?;
+        }
+    }
     match name.as_str() {
         "find" | "count" | "distinct" => {
             collection(&inner, &name, db)?;
@@ -6685,6 +6696,7 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             s
         }
         _ if lowered == "findandmodify" => {
+            crate::generic::refuse_buckets_flag(&inner)?;
             let coll = collection(&inner, &name, &db)?;
             let s = shape::find_and_modify(&coll, &inner)?;
             refuse_view(&coll, ctx)?;
@@ -6854,13 +6866,15 @@ fn listed_aggregate(
     }
     // An explained aggregate takes no write concern, whatever it says and
     // however the explain was asked for (mongod's wording, space and all).
-    if inner.contains_key("writeConcern") {
+    if !matches!(inner.get("writeConcern"), None | Some(Bson::Null)) {
         return Err(err(
             9,
             "FailedToParse",
             "Aggregation explain does not support the'writeConcern' option",
         ));
     }
+    let storage = ctx.storage()?;
+    crate::collection_uuid::aggregate_problem(inner, &ctx.db_name, storage)?;
     let pipeline: Vec<Document> = match inner.get("pipeline") {
         None => {
             return Err(err(
@@ -6898,8 +6912,15 @@ fn listed_aggregate(
         Some(Bson::String(coll)) => Some(coll.clone()),
         _ => None,
     };
-    if target_coll.is_some() {
+    if let Some(coll) = &target_coll {
         checked.insert("aggregate", DRY);
+        // As in the `aggregate`, a view and a time-series collection read on
+        // without the option.
+        if crate::views::is_view(ctx.storage()?, &ctx.db_name, coll)
+            || crate::ts_store::layout_of(ctx.storage()?, &ctx.db_name, coll).is_some()
+        {
+            checked.remove("sampleId");
+        }
     }
     let plan_cache_stats = pipeline
         .first()

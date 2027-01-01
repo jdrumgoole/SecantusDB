@@ -738,16 +738,6 @@ fn write_command_problem(doc: &Document, command: &str, in_sequence: bool) -> Op
                     return Some(e);
                 }
             }
-            "bypassEmptyTsReplacement" => {
-                if let Some(e) = empty_ts_flag_problem(doc) {
-                    return Some(e);
-                }
-            }
-            "stmtId" | "stmtIds" => {
-                if let Some(e) = statement_id_type_problem(command, key, value) {
-                    return Some(e);
-                }
-            }
             "let" if command == "delete" => {
                 if !matches!(value, Bson::Null | Bson::Document(_)) {
                     return Some(wrong_type("delete.let".to_string(), value, "object"));
@@ -779,31 +769,6 @@ fn write_command_problem(doc: &Document, command: &str, in_sequence: bool) -> Op
         return Some(missing(format!("{command}.{array}")));
     }
     None
-}
-
-/// The IDL types of a write's statement ids: `stmtId` is an int and
-/// `stmtIds` an array of ints, a null being no value (mongod 8.2.11 names
-/// an `Int64` or a double `'long'` / `'double'`, expected `'int'`).
-fn statement_id_type_problem(command: &str, key: &str, value: &Bson) -> Option<CommandError> {
-    let wrong = |path: String, v: &Bson, expected: &str| {
-        Some(CommandError::new(
-            14,
-            "TypeMismatch",
-            format!(
-                "BSON field '{path}' is the wrong type '{}', expected type '{expected}'",
-                secantus_core::query::bson_type_name(v)
-            ),
-        ))
-    };
-    match (key, value) {
-        (_, Bson::Null) | ("stmtId", Bson::Int32(_)) => None,
-        ("stmtId", other) => wrong(format!("{command}.stmtId"), other, "int"),
-        ("stmtIds", Bson::Array(ids)) => ids.iter().enumerate().find_map(|(i, id)| match id {
-            Bson::Null | Bson::Int32(_) => None,
-            other => wrong(format!("{command}.stmtIds.{i}"), other, "int"),
-        }),
-        (_, other) => wrong(format!("{command}.stmtIds"), other, "array"),
-    }
 }
 
 /// mongod's `checkOpCountForCommand` on the statement ids of an `insert`,
@@ -891,21 +856,6 @@ pub(crate) fn write_parse_problem(
             .collect(),
         _ => write_statements(doc, array).into_iter().cloned().collect(),
     })
-}
-
-/// `bypassEmptyTsReplacement` is a bool on every write command that takes it.
-fn empty_ts_flag_problem(doc: &Document) -> Option<CommandError> {
-    match doc.get("bypassEmptyTsReplacement") {
-        None | Some(Bson::Null) | Some(Bson::Boolean(_)) => None,
-        Some(other) => Some(CommandError::new(
-            14,
-            "TypeMismatch",
-            format!(
-                "Field 'bypassEmptyTsReplacement' should be a boolean value, but found: {}",
-                secantus_core::query::bson_type_name(other)
-            ),
-        )),
-    }
 }
 
 /// The documents or statements of a write, without the nulls mongod drops.
@@ -1265,51 +1215,16 @@ pub(crate) fn text_query_problem(
         .or_else(|| crate::text::placed_problem(filter))
 }
 
-/// The fields `count` and `distinct` share with every sampled or mirrored
-/// read: a bool `mirrored` and `rawData`, a binData `sampleId`, and an
-/// `encryptionInformation` that has a `schema`. `path` is the name mongod
-/// reports the command's fields under. Measured 8.2.11, 2026-10-12.
-pub(crate) fn read_option_problem(doc: &Document, path: &str) -> Option<CommandError> {
-    for (key, value) in doc {
-        match key.as_str() {
-            "mirrored" | "rawData" if !matches!(value, Bson::Null | Bson::Boolean(_)) => {
-                return Some(CommandError::new(
-                    14,
-                    "TypeMismatch",
-                    format!(
-                        "Field '{key}' should be a boolean value, but found: {}",
-                        secantus_core::query::bson_type_name(value)
-                    ),
-                ))
-            }
-            "sampleId" if !matches!(value, Bson::Null | Bson::Binary(_)) => {
-                return Some(CommandError::new(
-                    14,
-                    "TypeMismatch",
-                    format!(
-                        "BSON field '{path}.sampleId' is the wrong type '{}', expected type \
-                         'binData'",
-                        secantus_core::query::bson_type_name(value)
-                    ),
-                ))
-            }
-            "encryptionInformation" => {
-                if matches!(value, Bson::Document(e) if !e.contains_key("schema")) {
-                    return Some(CommandError::new(
-                        40414,
-                        "IDLFailedToParse",
-                        format!(
-                            "BSON field '{path}.encryptionInformation.schema' is missing but a \
-                             required field"
-                        ),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
+/// The fields `count` takes, beside the ones every command does.
+pub(crate) const COUNT_FIELDS: &[&str] = &[
+    "count",
+    "query",
+    "limit",
+    "skip",
+    "hint",
+    "collation",
+    "fields",
+];
 
 /// `count`'s `limit` as mongod reads it: a whole number that fits 64 bits,
 /// and not the smallest one (its size, which a negative limit means, does
@@ -1833,7 +1748,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let _constant_vars = secantus_core::expr_rewrite::constant_vars(&let_vars);
     // A `let` mongod refuses is reported for each statement it reaches.
     let let_problem = match doc.get("let") {
-        Some(Bson::Document(vars)) => argtypes::let_problem(vars),
+        Some(Bson::Document(vars)) => argtypes::let_problem(vars, true),
         _ => None,
     };
     // Each statement that runs is profiled on its own.
@@ -2247,29 +2162,12 @@ pub(crate) fn count_parse(doc: &Document) -> Result<(), CommandError> {
     argtypes::require_count_limit(doc, "limit")?;
     argtypes::require_number(doc, "skip", "count.skip")?;
     argtypes::require_hint(doc, "hint")?;
-    const FIELDS: &[&str] = &[
-        "count",
-        "query",
-        "limit",
-        "skip",
-        "hint",
-        "collation",
-        "fields",
-        "encryptionInformation",
-        "mirrored",
-        "sampleId",
-        "rawData",
-        "includeQueryStatsMetrics",
-    ];
-    if let Some(key) = argtypes::unknown_field(doc, FIELDS) {
+    if let Some(key) = argtypes::unknown_field(doc, COUNT_FIELDS) {
         return Err(CommandError::new(
             40415,
             "IDLUnknownField",
             format!("BSON field 'count.{key}' is an unknown field."),
         ));
-    }
-    if let Some(problem) = read_option_problem(doc, "count") {
-        return Err(problem);
     }
     if coll.starts_with('.') {
         return Err(CommandError::new(
@@ -2851,16 +2749,6 @@ fn update_command_problem(doc: &Document) -> Option<CommandError> {
     if let Some(key) = argtypes::unknown_field(doc, FIELDS) {
         return Some(unknown(format!("update.{key}")));
     }
-    if let Some(problem) = doc
-        .iter()
-        .filter(|(k, _)| matches!(k.as_str(), "stmtId" | "stmtIds"))
-        .find_map(|(k, v)| statement_id_type_problem("update", k, v))
-    {
-        return Some(problem);
-    }
-    if let Some(problem) = empty_ts_flag_problem(doc) {
-        return Some(problem);
-    }
     if let Err(e) = argtypes::require_bool_or_number(
         doc,
         "bypassDocumentValidation",
@@ -2922,7 +2810,8 @@ fn update_command_problem(doc: &Document) -> Option<CommandError> {
                 )
             })
             .and_then(|()| argtypes::require_hint(statement, "hint"))
-            .and_then(|()| argtypes::require_object(statement, "c", "update.updates.c"));
+            .and_then(|()| argtypes::require_object(statement, "c", "update.updates.c"))
+            .and_then(|()| argtypes::require_object(statement, "sort", "update.updates.sort"));
         if let Err(problem) = typed {
             return Some(problem);
         }
@@ -3037,7 +2926,7 @@ pub(crate) fn update_in(
     // What is wrong with `let`, if anything. mongod reports it against each
     // statement, not the command.
     let let_problem = match doc.get("let") {
-        Some(Bson::Document(vars)) => argtypes::let_problem(vars),
+        Some(Bson::Document(vars)) => argtypes::let_problem(vars, true),
         _ => None,
     };
 
@@ -3238,15 +3127,8 @@ pub(crate) fn update_in(
         let sort_spec = match spec.get("sort") {
             Some(Bson::Document(d)) if crate::text::sort_unread(d, &q_spec) => None,
             Some(Bson::Document(d)) => Some(d.clone()),
-            None => None,
-            Some(_) => {
-                return Ok(CommandError::new(
-                    2,
-                    "BadValue",
-                    "BSON field 'update.updates.sort' is the wrong type",
-                )
-                .into_reply());
-            }
+            // Any other type was refused as the command was parsed.
+            _ => None,
         };
         if sort_spec.is_some() && bool_field(spec, "multi", false) {
             return Ok(CommandError::new(

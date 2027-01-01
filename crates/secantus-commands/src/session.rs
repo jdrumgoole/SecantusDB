@@ -83,72 +83,79 @@ pub(crate) fn binary_subtype_name(subtype: bson::spec::BinarySubtype) -> &'stati
 /// The 16 bytes of a session id document `{id: UUID}`, whose fields are named
 /// under `path` in an error.
 pub(crate) fn session_id(lsid: &Document, path: &str) -> Result<Vec<u8>, CommandError> {
-    let id = match lsid.get("id") {
-        None | Some(Bson::Null) => {
-            return Err(CommandError::new(
-                40414,
-                "IDLFailedToParse",
-                format!("BSON field '{path}.id' is missing but a required field"),
-            ))
+    let id = session_shape(lsid, path)?;
+    txn_number_needs_uuid(lsid)?;
+    Ok(id)
+}
+
+/// [`session_id`], less what mongod checks of it only once the whole command
+/// has parsed. The fields are checked in the order they were sent.
+pub(crate) fn session_shape(lsid: &Document, path: &str) -> Result<Vec<u8>, CommandError> {
+    let mut id = None;
+    for (key, value) in lsid {
+        let here = || format!("{path}.{key}");
+        match (key.as_str(), value) {
+            ("id" | "uid" | "txnNumber" | "txnUUID", Bson::Null) => {}
+            ("id", v) => id = Some(crate::generic::uuid(&here(), v)?.to_vec()),
+            ("txnUUID", v) => {
+                crate::generic::uuid(&here(), v)?;
+            }
+            ("txnNumber", Bson::Int64(_)) => {}
+            ("txnNumber", v) => return Err(wrong_type(&here(), v, "long")),
+            ("uid", Bson::Binary(uid)) if uid.subtype != bson::spec::BinarySubtype::Generic => {
+                return Err(CommandError::new(
+                    14,
+                    "TypeMismatch",
+                    format!(
+                        "BSON field '{path}.uid' is the wrong binData type '{}', expected type \
+                         'general'",
+                        binary_subtype_name(uid.subtype)
+                    ),
+                ));
+            }
+            ("uid", Bson::Binary(uid)) if uid.bytes.len() != DIGEST_LEN => {
+                return Err(CommandError::new(
+                    12,
+                    "UnsupportedFormat",
+                    format!("Unsupported SHA256Block hash length: {}", uid.bytes.len()),
+                ));
+            }
+            ("uid", Bson::Binary(_)) => {}
+            ("uid", v) => return Err(wrong_type(&here(), v, "binData")),
+            _ => {
+                return Err(CommandError::new(
+                    40415,
+                    "IDLUnknownField",
+                    format!("BSON field '{path}.{key}' is an unknown field."),
+                ))
+            }
         }
-        Some(Bson::Binary(b)) => b,
-        Some(other) => return Err(wrong_type(&format!("{path}.id"), other, "binData")),
-    };
-    if id.subtype != bson::spec::BinarySubtype::Uuid {
-        return Err(CommandError::new(
-            14,
-            "TypeMismatch",
-            format!(
-                "BSON field '{path}.id' is the wrong binData type '{}', expected type 'UUID'",
-                binary_subtype_name(id.subtype)
-            ),
-        ));
     }
-    if id.bytes.len() != 16 {
-        return Err(CommandError::new(
-            207,
-            "InvalidUUID",
-            "uuid must be a 16-byte binary field with UUID (4) subtype",
-        ));
-    }
-    for key in lsid.keys() {
-        if !matches!(key.as_str(), "id" | "uid" | "txnNumber" | "txnUUID") {
-            return Err(CommandError::new(
-                40415,
-                "IDLUnknownField",
-                format!("BSON field '{path}.{key}' is an unknown field."),
-            ));
-        }
-    }
-    match lsid.get("uid") {
-        None | Some(Bson::Null) => {}
-        Some(Bson::Binary(uid)) if uid.subtype != bson::spec::BinarySubtype::Generic => {
-            return Err(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "BSON field '{path}.uid' is the wrong binData type '{}', expected type \
-                     'general'",
-                    binary_subtype_name(uid.subtype)
-                ),
-            ));
-        }
-        Some(Bson::Binary(uid)) if uid.bytes.len() != DIGEST_LEN => {
-            return Err(CommandError::new(
-                12,
-                "UnsupportedFormat",
-                format!("Unsupported SHA256Block hash length: {}", uid.bytes.len()),
-            ));
-        }
-        Some(Bson::Binary(_)) => {}
-        Some(uid) => return Err(wrong_type(&format!("{path}.uid"), uid, "binData")),
-    }
+    id.ok_or_else(|| {
+        CommandError::new(
+            40414,
+            "IDLFailedToParse",
+            format!("BSON field '{path}.id' is missing but a required field"),
+        )
+    })
+}
+
+fn txn_number_needs_uuid(lsid: &Document) -> Result<(), CommandError> {
     if lsid.contains_key("txnNumber") && !lsid.contains_key("txnUUID") {
         return Err(invalid_options(
             "Cannot specify txnNumber in lsid without specifying txnUUID",
         ));
     }
-    Ok(id.bytes.clone())
+    Ok(())
+}
+
+/// The commands that run in no transaction and take no transaction number,
+/// and say so before anything else about their session fields.
+fn takes_no_transaction(name: &str) -> bool {
+    matches!(
+        name,
+        "hello" | "isMaster" | "ismaster" | "ping" | "connectionStatus" | "listCommands"
+    )
 }
 
 /// The bytes of a session's UUID and of its owner's SHA-256.
@@ -241,21 +248,13 @@ fn bool_field(doc: &Document, field: &str, command: &str) -> Result<Option<bool>
     }
 }
 
-/// A command's session fields as mongod's IDL parses them, with the command:
-/// their types and the session id's shape. A command refused here never
-/// ran -- no `Slow query` line, not a connection's first command (RM-386,
-/// measured 8.2.11).
-pub(crate) fn parse_fields(name: &str, doc: &Document) -> Result<(), CommandError> {
-    fields(name, doc).map(drop)
-}
-
 type Fields = (Option<Vec<u8>>, Option<i64>, Option<bool>, Option<bool>);
 
 fn fields(name: &str, doc: &Document) -> Result<Fields, CommandError> {
     let owner = struct_name(name);
     let lsid = match doc.get("lsid") {
         None | Some(Bson::Null) => None,
-        Some(Bson::Document(d)) => Some(session_id(d, &format!("{owner}.lsid"))?),
+        Some(Bson::Document(d)) => Some(session_shape(d, &format!("{owner}.lsid"))?),
         Some(other) => return Err(wrong_type(&format!("{owner}.lsid"), other, "object")),
     };
     let txn_number = match doc.get("txnNumber") {
@@ -268,6 +267,60 @@ fn fields(name: &str, doc: &Document) -> Result<Fields, CommandError> {
     Ok((lsid, txn_number, autocommit, start))
 }
 
+/// What mongod checks of a command's session fields before it runs the
+/// command: who owns the session, that this server keeps transactions at
+/// all, and [`parse`].
+pub(crate) fn check(name: &str, doc: &Document, ctx: &CommandContext) -> Result<(), CommandError> {
+    check_owner(doc, ctx)?;
+    refuse_on_standalone(name, doc, ctx)?;
+    let env = parse(name, doc)?;
+    // Killing sessions is no statement of the transaction it is sent in.
+    if env.txn_number.is_none()
+        || matches!(
+            name,
+            "killSessions" | "killAllSessions" | "killAllSessionsByPattern"
+        )
+    {
+        return Ok(());
+    }
+    if !env.in_txn {
+        if is_retryable_write(name) {
+            return Ok(());
+        }
+        return Err(not_a_retryable_write(name));
+    }
+    match forbidden_in_transaction(name, doc, ctx, env.start) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// A standalone mongod refuses every command that carries a `txnNumber`,
+/// before the checks of [`parse`]. The commands that take no transaction
+/// number answer 50889 first, and the commands that kill sessions pass
+/// (measured 8.2.11 without `--replSet`).
+fn refuse_on_standalone(
+    name: &str,
+    doc: &Document,
+    ctx: &CommandContext,
+) -> Result<(), CommandError> {
+    if ctx.replica_set_name.is_some()
+        || takes_no_transaction(name)
+        || matches!(
+            name,
+            "killSessions" | "killAllSessions" | "killAllSessionsByPattern"
+        )
+        || fields(name, doc)?.1.is_none()
+    {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        20,
+        "IllegalOperation",
+        "Transaction numbers are only allowed on a replica set member or mongos",
+    ))
+}
+
 /// Read and check a command's session fields: their parse, and then what
 /// mongod checks of them once the command has parsed, before it runs (a
 /// `txnNumber` with no `lsid`, `autocommit: true`, ...: written to the slow
@@ -275,6 +328,31 @@ fn fields(name: &str, doc: &Document) -> Result<Fields, CommandError> {
 pub(crate) fn parse(name: &str, doc: &Document) -> Result<Envelope, CommandError> {
     let (lsid, txn_number, autocommit, start) = fields(name, doc)?;
 
+    if takes_no_transaction(name) {
+        if autocommit.is_some() {
+            return Err(not_in_transaction(
+                "This command is not supported in transactions",
+            ));
+        }
+        if txn_number.is_some() {
+            return Err(CommandError::new(
+                50889,
+                "Location50889",
+                "It is illegal to provide a txnNumber for this command",
+            ));
+        }
+    }
+    if let Ok(id) = doc.get_document("lsid") {
+        txn_number_needs_uuid(id)?;
+        // A session id with a `txnUUID` is one mongod makes for itself, for
+        // a transaction it runs inside another command.
+        let in_transaction = autocommit == Some(false) && txn_number.is_some();
+        if id.contains_key("txnUUID") && !in_transaction {
+            return Err(invalid_options(
+                "Internal sessions are not supported outside of transactions",
+            ));
+        }
+    }
     if txn_number.is_some() && lsid.is_none() {
         return Err(invalid_options(
             "Transaction number requires a session ID to also be specified",
@@ -303,14 +381,12 @@ pub(crate) fn parse(name: &str, doc: &Document) -> Result<Envelope, CommandError
             "Specifying startTransaction=false is not allowed.",
         ));
     }
-    // A session id with a `txnUUID` is one mongod makes for itself, for a
-    // transaction it runs inside another command.
-    let internal = doc
-        .get_document("lsid")
-        .is_ok_and(|l| l.contains_key("txnUUID"));
-    if internal && autocommit.is_none() {
+    if txn_number.is_some()
+        && autocommit.is_none()
+        && !matches!(doc.get("txnRetryCounter"), None | Some(Bson::Null))
+    {
         return Err(invalid_options(
-            "Internal sessions are not supported outside of transactions",
+            "Cannot specify txnRetryCounter for a retryable write",
         ));
     }
     Ok(Envelope {
@@ -339,13 +415,6 @@ pub(crate) fn run(
     doc: &Document,
     ctx: &mut CommandContext,
 ) -> Document {
-    // A standalone mongod refuses every command that carries a `txnNumber`
-    // (`initializeOperationSessionInfo`, `initialize_operation_session_info.cpp`
-    // in r8.2.11: IllegalOperation, "Transaction numbers are only allowed on
-    // a replica set member or mongos"), after the type parse of the field
-    // and before the checks of `parse`. The commands that take no
-    // transaction number answer 50889 first, and the commands that kill
-    // sessions pass (measured 8.2.11 without `--replSet`).
     if ctx.replica_set_name.is_none()
         && matches!(
             name,
@@ -354,30 +423,8 @@ pub(crate) fn run(
     {
         return crate::run_handler(handler, doc, ctx);
     }
-    if ctx.replica_set_name.is_none()
-        && !matches!(
-            name,
-            "hello"
-                | "isMaster"
-                | "ismaster"
-                | "ping"
-                | "killSessions"
-                | "killAllSessions"
-                | "killAllSessionsByPattern"
-        )
-    {
-        match fields(name, doc) {
-            Ok((_, Some(_), _, _)) => {
-                return CommandError::new(
-                    20,
-                    "IllegalOperation",
-                    "Transaction numbers are only allowed on a replica set member or mongos",
-                )
-                .into_reply();
-            }
-            Err(e) => return e.into_reply(),
-            Ok(_) => {}
-        }
+    if let Err(e) = refuse_on_standalone(name, doc, ctx) {
+        return e.into_reply();
     }
     let env = match parse(name, doc) {
         Ok(mut env) => {
@@ -449,7 +496,7 @@ fn run_checked(
         _ => None,
     };
     if is_ending(name) {
-        if let Some(e) = ending_problem(name, doc, ctx, env) {
+        if let Some(e) = ending_problem(name, ctx, env) {
             return e.into_reply();
         }
         if let (Some(lsid), Some(_), Some(registry)) =
@@ -480,17 +527,6 @@ fn run_checked(
         return crate::run_handler(handler, doc, ctx);
     };
     if !env.in_txn {
-        if matches!(name, "hello" | "isMaster" | "ismaster" | "ping") {
-            return CommandError::new(
-                50889,
-                "Location50889",
-                "It is illegal to provide a txnNumber for this command",
-            )
-            .into_reply();
-        }
-        if !is_retryable_write(name) {
-            return not_a_retryable_write(name).into_reply();
-        }
         if ctx.db_name == "local" && name != "bulkWrite" {
             if let Some(reply) = unreplicated_retryable_write(name, doc, ctx) {
                 return reply;
@@ -510,7 +546,7 @@ fn run_checked(
     ) {
         return crate::run_handler(handler, doc, ctx);
     }
-    if let Some(e) = statement_refusal(name, doc, ctx, env) {
+    if let Some(e) = statement_refusal(doc, env) {
         return e.into_reply();
     }
     let Some(registry) = ctx.transactions.clone() else {
@@ -594,12 +630,7 @@ fn not_a_retryable_write(name: &str) -> CommandError {
 }
 
 /// Why a `commitTransaction` / `abortTransaction` cannot run as sent.
-fn ending_problem(
-    name: &str,
-    doc: &Document,
-    ctx: &CommandContext,
-    env: &Envelope,
-) -> Option<CommandError> {
+fn ending_problem(name: &str, ctx: &CommandContext, env: &Envelope) -> Option<CommandError> {
     if env.txn_number.is_none() {
         return Some(CommandError::new(
             125,
@@ -607,54 +638,12 @@ fn ending_problem(
             format!("{name} must be run within a transaction"),
         ));
     }
-    if !env.in_txn {
-        return Some(not_a_retryable_write(name));
-    }
     if ctx.db_name != "admin" {
         return Some(CommandError::new(
             13,
             "Unauthorized",
             format!("{name} may only be run against the admin database."),
         ));
-    }
-    if env.start {
-        let what = if name == "commitTransaction" {
-            "a commit"
-        } else {
-            "an abort"
-        };
-        return Some(not_in_transaction(format!(
-            "Cannot start a transaction with {what}"
-        )));
-    }
-    if name == "commitTransaction" {
-        const KNOWN: &[&str] = &[
-            "commitTransaction",
-            "lsid",
-            "txnNumber",
-            "txnRetryCounter",
-            "autocommit",
-            "startTransaction",
-            "writeConcern",
-            "readConcern",
-            "comment",
-            "maxTimeMS",
-            "recoveryToken",
-            "commitTimestamp",
-            "apiVersion",
-            "apiStrict",
-            "apiDeprecationErrors",
-        ];
-        if let Some(key) = doc
-            .keys()
-            .find(|k| !k.starts_with('$') && !KNOWN.contains(&k.as_str()))
-        {
-            return Some(CommandError::new(
-                40415,
-                "IDLUnknownField",
-                format!("BSON field 'commitTransaction.{key}' is an unknown field."),
-            ));
-        }
     }
     None
 }
@@ -679,17 +668,27 @@ fn allowed_in_transaction(name: &str) -> bool {
     )
 }
 
-/// Why a command cannot be a statement of a transaction at all. Checked
-/// before the transaction is looked up, so it neither starts nor aborts one.
-fn statement_refusal(
+/// Why a command cannot be a statement of a transaction at all. Checked with
+/// the session's fields, before anything else of the command, so it neither
+/// starts nor aborts one.
+fn forbidden_in_transaction(
     name: &str,
     doc: &Document,
     ctx: &CommandContext,
-    env: &Envelope,
+    start: bool,
 ) -> Option<CommandError> {
+    if is_ending(name) {
+        let what = if name == "commitTransaction" {
+            "a commit"
+        } else {
+            "an abort"
+        };
+        return start
+            .then(|| not_in_transaction(format!("Cannot start a transaction with {what}")));
+    }
     if !allowed_in_transaction(name) {
         return Some(not_in_transaction(match name {
-            "hello" | "isMaster" | "ismaster" | "ping" | "connectionStatus" => {
+            _ if takes_no_transaction(name) => {
                 "This command is not supported in transactions".to_string()
             }
             "count" => "Cannot run 'count' in a multi-document transaction. Please see \
@@ -718,11 +717,18 @@ fn statement_refusal(
             ctx.db_name
         )));
     }
-    if name == "killCursors" && env.start {
+    if name == "killCursors" && start {
         return Some(not_in_transaction(
             "Cannot run killCursors as the first operation in a multi-document transaction.",
         ));
     }
+    None
+}
+
+/// The concerns a statement of a transaction may not carry. Checked before
+/// the transaction is looked up, so a refused one neither starts nor aborts
+/// it.
+fn statement_refusal(doc: &Document, env: &Envelope) -> Option<CommandError> {
     if doc.get("writeConcern").is_some_and(|w| *w != Bson::Null) {
         return Some(invalid_options(
             "writeConcern is not allowed within a multi-statement transaction",
@@ -1050,6 +1056,9 @@ fn statement(
             return Before::Abort(e.into_reply());
         }
         if let Some(reply) = crate::capped_write_in_txn(name, doc, ctx) {
+            return Before::Abort(reply);
+        }
+        if let Some(reply) = crate::collection_uuid::refusal(name, doc, ctx) {
             return Before::Abort(reply);
         }
         if let Some(reply) = crate::views::refusal(name, doc, ctx) {
@@ -2873,6 +2882,44 @@ fn retry_find_and_modify(
 
 // ------------------------------------------------------------ session commands
 
+/// The sessions a command lists, each with its id. `endSessions` and
+/// `refreshSessions` take a null list as an empty one (`null_is_empty`).
+fn listed<'a>(
+    doc: &'a Document,
+    command: &str,
+    owner: &str,
+    entry: &str,
+    null_is_empty: bool,
+) -> Result<Vec<(Vec<u8>, &'a Document)>, CommandError> {
+    let list = match doc.get(command) {
+        Some(Bson::Array(list)) => list,
+        // A null list is no list to the two commands a driver sends at
+        // shutdown, and a missing one to `killSessions`.
+        Some(Bson::Null) if !null_is_empty => {
+            return Err(CommandError::new(
+                40414,
+                "IDLFailedToParse",
+                format!("BSON field '{owner}.{command}' is missing but a required field"),
+            ))
+        }
+        Some(Bson::Null) | None => return Ok(Vec::new()),
+        Some(other) => return Err(wrong_type(&format!("{owner}.{command}"), other, "array")),
+    };
+    list.iter()
+        .enumerate()
+        .map(|(i, item)| match item {
+            Bson::Document(d) => Ok((session_id(d, entry)?, d)),
+            other => Err(wrong_type(&format!("{entry}.{i}"), other, "object")),
+        })
+        .collect()
+}
+
+/// The list of an `endSessions` or `refreshSessions`, as it parses.
+pub(crate) fn parse_listed(doc: &Document, command: &str) -> Result<(), CommandError> {
+    let entry = format!("{command}.{command}FromClient");
+    listed(doc, command, command, &entry, true).map(drop)
+}
+
 /// Check the list of sessions a session command names, returning their keys.
 /// A session of another user's is refused unless the caller may take
 /// `action` on the cluster. `owner` and `entry` are how mongod names the command and one element of
@@ -2886,53 +2933,7 @@ pub(crate) fn listed_sessions(
     entry: &str,
     strict: bool,
 ) -> Result<Vec<Vec<u8>>, CommandError> {
-    let list = match doc.get(command) {
-        Some(Bson::Array(list)) => list,
-        // A null list is no list to the two commands a driver sends at
-        // shutdown, and a missing one to `killSessions`.
-        Some(Bson::Null) if !strict => {
-            return Err(CommandError::new(
-                40414,
-                "IDLFailedToParse",
-                format!("BSON field '{owner}.{command}' is missing but a required field"),
-            ))
-        }
-        Some(Bson::Null) | None => return Ok(Vec::new()),
-        Some(other) => return Err(wrong_type(&format!("{owner}.{command}"), other, "array")),
-    };
-    let mut listed = Vec::new();
-    for (i, item) in list.iter().enumerate() {
-        match item {
-            Bson::Document(d) => listed.push((session_id(d, entry)?, d)),
-            other => return Err(wrong_type(&format!("{entry}.{i}"), other, "object")),
-        }
-    }
-    if strict {
-        const GENERIC: &[&str] = &[
-            "lsid",
-            "txnNumber",
-            "autocommit",
-            "startTransaction",
-            "comment",
-            "maxTimeMS",
-            "readConcern",
-            "writeConcern",
-            "apiVersion",
-            "apiStrict",
-            "apiDeprecationErrors",
-        ];
-        if let Some(key) = doc
-            .keys()
-            .find(|k| *k != command && !k.starts_with('$') && !GENERIC.contains(&k.as_str()))
-        {
-            return Err(CommandError::new(
-                40415,
-                "IDLUnknownField",
-                format!("BSON field '{owner}.{key}' is an unknown field."),
-            ));
-        }
-    }
-    listed
+    listed(doc, command, owner, entry, strict)?
         .into_iter()
         .map(|(id, lsid)| {
             check_uid(lsid, ctx, action)?;
