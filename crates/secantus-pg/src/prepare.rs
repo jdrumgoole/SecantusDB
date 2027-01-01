@@ -179,7 +179,9 @@ impl Drop for TempDir {
 /// that reads, by the extended one, as drivers send them.
 fn converse(client: &mut (impl Read + Write)) -> io::Result<()> {
     let mut hello = 196_608u32.to_be_bytes().to_vec();
-    hello.extend(b"user\0postgres\0database\0postgres\0\0");
+    hello.extend(b"user\0");
+    hello.extend(crate::bootstrap_name().as_bytes());
+    hello.extend(b"\0database\0postgres\0\0");
     client.write_all(&((hello.len() + 4) as u32).to_be_bytes())?;
     client.write_all(&hello)?;
     until_ready(client, "the login")?;

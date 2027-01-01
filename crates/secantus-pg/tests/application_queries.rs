@@ -611,3 +611,305 @@ fn a_union_of_aggregates_is_described() {
         }
     });
 }
+
+/// A WITH RECURSIVE inside an expression, run for each outer row where a
+/// term of it reads one: asyncpg asks for every type it does not know with
+/// one under a CASE, which pgqueuer's first statement needs.
+#[test]
+fn a_recursive_query_in_an_expression_reads_the_outer_row() {
+    with_server(async |dsn| {
+        let client = connect(&dsn).await;
+        client
+            .batch_execute(
+                "create table rt(id int, parent int);
+                 insert into rt values (1, null), (2, 1), (3, 2), (4, null), (5, 4);
+                 create domain d1 as int; create domain d2 as d1",
+            )
+            .await
+            .unwrap();
+        let root = "with recursive a(n, d) as (
+                 select r.parent, 0 from rt r where r.id = rt.id
+                 union all
+                 select r.parent, a.d + 1 from rt r, a where a.n = r.id and r.parent is not null
+             ) select n from a order by d desc limit 1";
+        for (sql, expected) in [
+            (
+                "select (with recursive a(n) as (select 1 union all select n + 1 from a where n < 3)
+                 select max(n) from a)"
+                    .to_string(),
+                vec!["3"],
+            ),
+            (
+                "select g, (with recursive a(n) as (select g union all select n + 1 from a
+                 where n < 3) select max(n) from a) from generate_series(1, 4) g"
+                    .to_string(),
+                vec!["1|3", "2|3", "3|3", "4|4"],
+            ),
+            (
+                format!("select id, ({root}) from rt order by 1"),
+                vec!["1|", "2|1", "3|1", "4|", "5|4"],
+            ),
+            (
+                format!("select id, case when id > 2 then ({root}) end from rt order by 1"),
+                vec!["1|", "2|", "3|1", "4|", "5|4"],
+            ),
+            (
+                "select id from rt where exists (with recursive a(n) as (select rt.parent
+                 union all select r.parent from rt r join a on a.n = r.id)
+                 select 1 from a where n = 1) order by 1"
+                    .to_string(),
+                vec!["2", "3"],
+            ),
+            // A working table read anew at each step, past the few first
+            // scans of a statement.
+            (
+                "select id, (with recursive a(n, d) as (select rt.parent, 0 union
+                 select r.parent, a.d + 1 from a, rt r where a.n = r.id and r.id > 0)
+                 select string_agg(concat(n, ':', d), ' ' order by d) from a) from rt order by 1"
+                    .to_string(),
+                vec!["1|:0", "2|1:0 :1", "3|2:0 1:1 :2", "4|:0", "5|4:0 :1"],
+            ),
+            (
+                "select typname, (with recursive b(oid, depth) as (
+                     select t2.typbasetype, 0 from pg_type t2 where t2.oid = t.oid
+                     union all
+                     select t2.typbasetype, b.depth + 1 from pg_type t2, b
+                     where b.oid = t2.oid and t2.typbasetype != 0
+                 ) select oid from b order by depth desc limit 1)::regtype
+                 from pg_type t where typname in ('d1', 'd2') order by 1"
+                    .to_string(),
+                vec!["d1|integer", "d2|integer"],
+            ),
+        ] {
+            assert_eq!(rows(&client, &sql).await, expected, "{sql}");
+        }
+    });
+}
+
+/// Two values of an OR, one the start of the other, on an indexed column:
+/// LangGraph's store asks for a namespace or anything below it
+/// (`prefix = 'foo' or prefix like 'foo.%'`), and lost everything below.
+#[test]
+fn an_or_of_a_string_and_the_strings_it_starts_reads_both() {
+    with_server(async |dsn| {
+        let client = connect(&dsn).await;
+        client
+            .batch_execute(
+                "create table sx(p text, v int);
+                 insert into sx values ('foo', 1), ('foo.a', 2), ('foo.a.b', 3), ('foob', 4);
+                 create index on sx(p)",
+            )
+            .await
+            .unwrap();
+        for (sql, expected) in [
+            (
+                "select p from sx where p = 'foo' or p like 'foo.%' order by v",
+                vec!["foo", "foo.a", "foo.a.b"],
+            ),
+            (
+                "select p from sx where p = 'foob' or p = 'foo' order by v",
+                vec!["foo", "foob"],
+            ),
+            (
+                "select p from sx where (p = 'foo' or p >= 'foo.a.b') and v > 0 order by p desc",
+                vec!["foob", "foo.a.b", "foo"],
+            ),
+        ] {
+            assert_eq!(rows(&client, sql).await, expected, "{sql}");
+        }
+    });
+}
+
+/// Django groups by a table's key as `GROUP BY 1`, and names its other
+/// columns.
+#[test]
+fn a_key_grouped_by_position_or_by_name_fixes_its_tables_columns() {
+    with_server(async |dsn| {
+        let client = connect(&dsn).await;
+        client
+            .batch_execute(
+                "create table g(id int primary key, a int, c text);
+                 create table gc(id int primary key, g int references g, v int);
+                 insert into g values (1, 1, 'x'), (2, 3, 'y');
+                 insert into gc values (1, 1, 1), (2, 1, 5), (3, 2, 3)",
+            )
+            .await
+            .unwrap();
+        for (sql, expected) in [
+            (
+                "select g.id, g.a, g.c, min(gc.v) from g left join gc on g.id = gc.g
+                 group by 1 order by 1",
+                vec!["1|1|x|1", "2|3|y|3"],
+            ),
+            (
+                "select g.id as x, c, case when a = min(gc.v) then 'min' end
+                 from g join gc on gc.g = g.id group by x having a < 9 order by g.id",
+                vec!["1|x|min", "2|y|min"],
+            ),
+        ] {
+            assert_eq!(rows(&client, sql).await, expected, "{sql}");
+        }
+        // Not the key: the other columns are not fixed.
+        let refused = client
+            .simple_query("select a, c, count(*) from g group by 1")
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code().unwrap().code(), "42803");
+    });
+}
+
+/// A local time beside a `timestamptz` is an instant of the session's zone:
+/// compared as UTC's, Django's lookups by date found nothing.
+#[test]
+fn a_timestamp_beside_a_timestamptz_is_of_the_sessions_zone() {
+    with_server(async |dsn| {
+        let client = connect(&dsn).await;
+        client
+            .batch_execute(
+                "set time zone 'America/Chicago';
+                 create table a(t timestamptz, l timestamp, d date);
+                 insert into a values ('2005-07-27 00:00:00', '2005-07-27', '2005-07-27')",
+            )
+            .await
+            .unwrap();
+        for (sql, expected) in [
+            (
+                "select t = l, l = t, t = d, d = t, t <> l, t < l, t > l, t >= l, t <= l from a",
+                vec!["t|t|t|t|f|f|f|t|t"],
+            ),
+            (
+                "select t between l and l, t in (l), t is distinct from l, t = any(array[l]) from a",
+                vec!["t|t|f|t"],
+            ),
+            (
+                "select count(*) from a where t = '2005-07-27 00:00:00'::timestamp",
+                vec!["1"],
+            ),
+            (
+                "select count(*) from a where t >= '2005-07-27'::date and t <= l",
+                vec!["1"],
+            ),
+            (
+                "select count(*) from a x join a y on x.t = y.l",
+                vec!["1"],
+            ),
+            (
+                "select count(*) from a where exists (select 1 from a b where b.l = a.t)",
+                vec!["1"],
+            ),
+            (
+                "select '2005-07-27 05:00:00+00'::timestamptz = '2005-07-27'::timestamp",
+                vec!["t"],
+            ),
+        ] {
+            assert_eq!(rows(&client, sql).await, expected, "{sql}");
+        }
+        // 2005-07-27 00:00:00, as a timestamp parameter carries it.
+        let day = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_122_422_400);
+        let n: i64 = client
+            .query_one("select count(*) from a where t = $1::timestamp", &[&day])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(n, 1);
+    });
+}
+
+/// `ORDER BY v->'k'` sorts as jsonb does, not by the value's text.
+#[test]
+fn a_jsonb_expression_sorts_as_jsonb() {
+    with_server(async |dsn| {
+        let client = connect(&dsn).await;
+        client
+            .batch_execute(
+                r#"create table jq(id int, v jsonb);
+                 insert into jq values (1, '{"o":9}'), (2, '{"o":-10}'), (3, '{"o":10}'),
+                 (4, '{"o":-2}')"#,
+            )
+            .await
+            .unwrap();
+        for (sql, expected) in [
+            (
+                "select id from jq order by v->'o'",
+                vec!["2", "4", "1", "3"],
+            ),
+            (
+                "select id, row_number() over (order by v->'o') from jq order by id",
+                vec!["1|3", "2|1", "3|4", "4|2"],
+            ),
+            (
+                "select string_agg(id::text, ',' order by v->'o') from jq",
+                vec!["2,4,1,3"],
+            ),
+            (
+                "select v->'o', count(*) from jq group by v->'o' order by v->'o' desc",
+                vec!["10|1", "9|1", "-2|1", "-10|1"],
+            ),
+        ] {
+            assert_eq!(rows(&client, sql).await, expected, "{sql}");
+        }
+    });
+}
+
+/// What Django reads a table's indexes with, and what it changes a key with.
+#[test]
+fn a_migrations_introspection_and_identity_changes() {
+    with_server(async |dsn| {
+        let client = connect(&dsn).await;
+        client
+            .batch_execute(
+                "create table pk1(id int generated by default as identity primary key, a int, b int);
+                 create index pk1d on pk1(b desc, a);
+                 insert into pk1(a) values (1)",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(
+                &client,
+                "select k.key, k.opt, k.n from pg_index i,
+                 unnest(i.indkey, i.indoption) with ordinality k(key, opt, n)
+                 where i.indexrelid = 'pk1d'::regclass order by n",
+            )
+            .await,
+            ["3|3|1", "2|0|2"]
+        );
+        let error = async |sql: &str| {
+            let e = client.simple_query(sql).await.unwrap_err();
+            let e = e.as_db_error().unwrap();
+            format!("{} {}", e.code().code(), e.message())
+        };
+        client
+            .simple_query("alter table pk1 alter column id set generated always")
+            .await
+            .unwrap();
+        assert!(error("insert into pk1(id) values (7)")
+            .await
+            .starts_with("428C9"));
+        client
+            .simple_query("alter table pk1 alter column id drop identity")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(
+                &client,
+                "select attidentity = '', attnotnull, to_regclass('pk1_id_seq') is null
+                 from pg_attribute where attrelid = 'pk1'::regclass and attname = 'id'",
+            )
+            .await,
+            ["t|t|t"]
+        );
+        assert_eq!(
+            error("alter table pk1 alter column id drop identity").await,
+            "55000 column \"id\" of relation \"pk1\" is not an identity column"
+        );
+        client
+            .simple_query("alter table pk1 alter column id drop identity if exists")
+            .await
+            .unwrap();
+        client
+            .simple_query("alter table pk1 alter id add generated by default as identity")
+            .await
+            .unwrap();
+    });
+}

@@ -8,6 +8,8 @@ use tokio_postgres::NoTls;
 fn the_named_bootstrap_superuser_is_a_role_like_any_other() {
     assert!(secantus_pg::name_bootstrap_superuser("app"));
     assert!(!secantus_pg::name_bootstrap_superuser("other"));
+    // It is who a process made ready ahead of need logs in as.
+    secantus_pg::prepare().unwrap();
     let home = tempfile::tempdir().unwrap();
     let server = secantus_pg::PgServer::builder()
         .storage_path(home.path())
