@@ -9,7 +9,7 @@ PostgreSQL and then against this server.
   session's time zone, as `timestamptz_eq_timestamp` and its kind read it. It
   was taken for UTC's, so with `TimeZone` anything else an equality found
   nothing and a range was hours off. The same in `COALESCE`, `CASE`,
-  `GREATEST` and `LEAST` over the two.
+  `GREATEST` and `LEAST` over the two, and between rows (`(id, at) = (1, ...)`).
 - `ORDER BY v->'k'` over `jsonb` (also in a window, an aggregate's `ORDER BY`
   and a grouped query) sorts as `jsonb`, not by the value's text.
 - `GROUP BY 1`, or by an output column's name, where that column is a table's
@@ -18,6 +18,12 @@ PostgreSQL and then against this server.
 - `ALTER TABLE ... ADD COLUMN ... REFERENCES ... DEFERRABLE INITIALLY DEFERRED`
   keeps its `DEFERRABLE`, so the `SET CONSTRAINTS` Django sends after each
   foreign key it adds is no longer refused.
+- A trigger function that reads `OLD` or `NEW` whole where the operation
+  leaves it unassigned (`TG_OP = 'UPDATE' AND OLD IS DISTINCT FROM NEW` in an
+  `INSERT`, or in any statement-level trigger) gets NULL, as since PostgreSQL
+  11; it failed with `column "old" does not exist`, and the write with it.
+- `pg_terminate_backend($1)` with a parameter of no declared type, as pg8000
+  sends one: refused as `pg_terminate_backend(text)`.
 - `unnest(a, b)` over `int2vector` and `oidvector` columns, which reads an
   index's columns from `pg_index`.
 - `ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY [IF EXISTS]` and `SET

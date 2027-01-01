@@ -2473,9 +2473,10 @@ impl Interp<'_> {
                     } else if let Some(rec) = self.record(&name) {
                         // A record as a whole: a value of its row type.
                         bound = Some((record_value(rec), "record".into(), i));
-                    } else if self.unassigned_record(&name) {
+                    } else if self.empty_record(&name) {
                         // Unassigned, it is NULL as a whole (only a field of
-                        // it is 55000).
+                        // it is 55000): a trigger's OLD in an INSERT too, and
+                        // both in a statement-level trigger.
                         bound = Some((Bson::Null, "record".into(), i));
                     }
                 }
@@ -2837,15 +2838,19 @@ impl Interp<'_> {
     /// Is `name` a record variable that nothing has assigned (the
     /// innermost one of that name)?
     fn unassigned_record(&self, name: &str) -> bool {
-        self.trigger.is_none()
-            && matches!(
-                self.named(name).and_then(|d| self.datums.get(d)),
-                Some(Datum::Rec {
-                    rec: None,
-                    row_type: None,
-                    ..
-                })
-            )
+        self.trigger.is_none() && self.empty_record(name)
+    }
+
+    /// [`Self::unassigned_record`], a trigger's NEW and OLD included.
+    fn empty_record(&self, name: &str) -> bool {
+        matches!(
+            self.named(name).and_then(|d| self.datums.get(d)),
+            Some(Datum::Rec {
+                rec: None,
+                row_type: None,
+                ..
+            })
+        )
     }
 
     /// The declared row type of a record variable that is still NULL (the

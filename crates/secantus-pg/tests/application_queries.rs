@@ -805,6 +805,15 @@ fn a_timestamp_beside_a_timestamptz_is_of_the_sessions_zone() {
                 vec!["t|t|t"],
             ),
             (
+                "select count(*) from a where (1, t) = (1, '2005-07-27'::timestamp)",
+                vec!["1"],
+            ),
+            (
+                "select (t, 1) = (l, 1), (d, 1) = (t, 1), (t, 1) in ((l, 2), (d, 1)), (1, t) < (1, l)
+                 from a",
+                vec!["t|t|t|f"],
+            ),
+            (
                 "select count(*) from a x join a y on x.t = y.l",
                 vec!["1"],
             ),
@@ -827,6 +836,80 @@ fn a_timestamp_beside_a_timestamptz_is_of_the_sessions_zone() {
             .unwrap()
             .get(0);
         assert_eq!(n, 1);
+    });
+}
+
+/// A trigger that compares OLD with NEW whole runs for the operations that
+/// leave one of them unassigned (pgqueuer's notifications).
+#[test]
+fn a_triggers_unassigned_record_is_null_as_a_whole() {
+    with_server(async |dsn| {
+        let client = connect(&dsn).await;
+        client
+            .batch_execute(
+                "create table q(id int primary key, a int);
+                 create table seen(n serial, what text);
+                 create function f() returns trigger language plpgsql as $$ begin
+                 if tg_op = 'UPDATE' and old is distinct from new then
+                     insert into seen(what) values ('changed');
+                 else
+                     insert into seen(what) values
+                     (concat_ws(' ', tg_op, old is null, new is null));
+                 end if;
+                 return null; end $$;
+                 create trigger r after insert or update or delete on q
+                 for each row execute function f();
+                 insert into q values (1, 1);
+                 update q set a = 2;
+                 update q set a = 2;
+                 delete from q;
+                 drop trigger r on q;
+                 create trigger s after insert or update or delete on q
+                 for each statement execute function f();
+                 insert into q values (1, 1);
+                 update q set a = 2;
+                 delete from q",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&client, "select what from seen order by n").await,
+            [
+                "INSERT t f",
+                "changed",
+                "UPDATE f f",
+                "DELETE f t",
+                "INSERT t t",
+                "UPDATE t t",
+                "DELETE t t",
+            ]
+        );
+    });
+}
+
+/// A parameter of no type is the pid's `integer`, its timeout left out
+/// (pg8000, which DBOS uses, declares no type for a number).
+#[test]
+fn an_untyped_parameter_is_a_pid_to_terminate() {
+    with_server(async |dsn| {
+        let client = connect(&dsn).await;
+        for sql in [
+            "select pg_terminate_backend($1)",
+            "select pg_cancel_backend($1)",
+        ] {
+            let statement = client.prepare(sql).await.unwrap();
+            assert_eq!(
+                statement.params(),
+                [tokio_postgres::types::Type::INT4],
+                "{sql}"
+            );
+            let sent: bool = client
+                .query_one(&statement, &[&99_999_999_i32])
+                .await
+                .unwrap()
+                .get(0);
+            assert!(!sent, "{sql}");
+        }
     });
 }
 
