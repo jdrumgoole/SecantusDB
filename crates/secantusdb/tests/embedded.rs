@@ -259,6 +259,52 @@ fn a_ttl_index_expires_documents_in_an_embedded_server() {
 }
 
 #[test]
+fn a_server_stopped_before_its_ttl_period_expires_documents_at_its_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |at_start| {
+        Server::builder()
+            .storage_path(dir.path())
+            .ttl_sweep_at_start(at_start)
+            .start()
+            .expect("start")
+    };
+    let server = start(false);
+    let coll = client(&server).database("t").collection::<Document>("ttl");
+    coll.create_index(
+        mongodb::IndexModel::builder()
+            .keys(doc! {"at": 1})
+            .options(
+                mongodb::options::IndexOptions::builder()
+                    .expire_after(Duration::from_secs(0))
+                    .build(),
+            )
+            .build(),
+    )
+    .run()
+    .expect("TTL index");
+    coll.insert_one(doc! {"_id": 1, "at": mongodb::bson::DateTime::from_millis(0)})
+        .run()
+        .unwrap();
+    drop(server);
+    // By default the first pass is one period (a minute) away, as on mongod.
+    let server = start(false);
+    let coll = client(&server).database("t").collection::<Document>("ttl");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(coll.count_documents(doc! {}).run().unwrap(), 1);
+    drop(server);
+    let server = start(true);
+    let coll = client(&server).database("t").collection::<Document>("ttl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while coll.count_documents(doc! {}).run().unwrap() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the expired document was not deleted at the start"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
 fn a_disabled_sweeper_expires_nothing_and_a_zero_period_is_refused() {
     let server = Server::builder().ttl_sweep(None).start().expect("start");
     let coll = client(&server).database("t").collection::<Document>("ttl");

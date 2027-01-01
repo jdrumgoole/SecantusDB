@@ -277,6 +277,7 @@ pub struct Builder {
     test_commands: bool,
     diagnostic_data: bool,
     ttl_sweep: Option<Duration>,
+    ttl_sweep_at_start: bool,
     noop_heartbeat: Option<Duration>,
     sync_on_commit: bool,
     journal_every_write: bool,
@@ -300,6 +301,7 @@ impl Default for Builder {
             test_commands: true,
             diagnostic_data: true,
             ttl_sweep: Some(DEFAULT_TTL_SWEEP),
+            ttl_sweep_at_start: false,
             noop_heartbeat: None,
             sync_on_commit: false,
             journal_every_write: false,
@@ -379,6 +381,15 @@ impl Builder {
     /// a test that waits for an expiry sets a shorter one.
     pub fn ttl_sweep(mut self, every: Option<Duration>) -> Self {
         self.ttl_sweep = every;
+        self
+    }
+
+    /// Whether the TTL monitor makes its first pass as the server starts
+    /// rather than one period later, as mongod does. For a server that is
+    /// stopped while nobody uses it: run for less than a period each time, it
+    /// would never expire a document. Default off.
+    pub fn ttl_sweep_at_start(mut self, on: bool) -> Self {
+        self.ttl_sweep_at_start = on;
         self
     }
 
@@ -556,12 +567,19 @@ impl Builder {
             // Ticked often; the monitor decides whether a pass is due, so
             // `setParameter ttlMonitorSleepSecs` applies to a running server.
             let tick = every.min(Duration::from_millis(500));
+            let mut overdue = self.ttl_sweep_at_start && self.ttl_sweep.is_some();
             sweepers.push(spawn_sweeper(
                 "TTL monitor",
                 tick,
                 stop_sweepers.clone(),
                 move || {
-                    if let Err(e) = storage.ttl_monitor_tick(every) {
+                    let mut pass = storage.ttl_monitor_tick(every).map(|_| ());
+                    if std::mem::take(&mut overdue) && pass.is_ok() {
+                        pass = storage
+                            .prune_ttl_all_collections(bson::DateTime::now())
+                            .map(|_| ());
+                    }
+                    if let Err(e) = pass {
                         eprintln!("secantus-mdb: TTL sweep failed: {e}");
                     }
                 },

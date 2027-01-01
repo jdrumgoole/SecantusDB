@@ -29,6 +29,9 @@ fn main() -> ExitCode {
             .journal_every_write(true)
             .test_commands(false)
             .diagnostic_data(false)
+            // A database awake for less than a minute at a time would never
+            // come to the monitor's first pass.
+            .ttl_sweep_at_start(true)
             .start()
             .map(|s| Box::new(Mdb(s)) as Box<dyn Server>)
             .map_err(|e| e.to_string())
