@@ -169,6 +169,16 @@ pub(crate) fn note_examined(keys: i64, docs: i64, summary: Option<String>) {
     });
 }
 
+/// The running command's read examined this, whatever was noted before.
+pub(crate) fn set_examined((keys, docs): (i64, i64)) {
+    EXAMINED.with(|e| {
+        let mut e = e.borrow_mut();
+        let stats = e.get_or_insert_with(Default::default);
+        stats.keys_examined = keys;
+        stats.docs_examined = docs;
+    });
+}
+
 /// The running command's write read its documents so (RM-359): its
 /// profile entry's `execStats` is made from it once the write is done.
 pub(crate) fn note_write_run(run: Option<crate::explain::stream::WriteRun>) {

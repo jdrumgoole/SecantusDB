@@ -846,6 +846,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut faceted: Option<FacetShape> = None;
     // A `$unionWith` of a collection that closes the pipeline: the
     // collection it reads (RM-1101).
+    let mut unions_ahead = None;
     let mut unioned: Option<String> = None;
     // The pipeline is mongod's EOF plan whole (see [`reads_or_writes_beside`]).
     let mut over_nothing = false;
@@ -1131,6 +1132,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         collation: collation.as_ref(),
                         direct: c == asked,
                         kept: 0,
+                        reads: None,
                         in_union: false,
                     };
                     if let Some(opened) = crate::agg_stream::open(ctx, &ask)? {
@@ -1360,6 +1362,20 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 .is_some_and(|s| stage_name(s) == "$sort"),
                     )? {
                         crate::opdebug::note_examined(keys, docs, None);
+                    } else if crate::ts_store::layout_of(storage, &ctx.db_name, c).is_some()
+                        && !crate::explain::order::is_uncounted()
+                    {
+                        if let Some((keys, docs)) = crate::foreign_reads::time_series_front(
+                            storage,
+                            &ctx.db_name,
+                            c,
+                            &read_pipeline,
+                            hint,
+                            &vars,
+                            collation.as_ref(),
+                        ) {
+                            crate::opdebug::note_examined(keys, docs, None);
+                        }
                     }
                     let sort = sort.filter(|_| window.is_none());
                     crate::explain::order::find(
@@ -1428,6 +1444,31 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     Some(input) => input,
                     None => bytes,
                 };
+                // Unions a `$limit` cuts short ahead of the first stage that
+                // waits examine only what a cursor over them would.
+                if let Some(ahead) = crate::union_reads::cut_short(&read_pipeline)
+                    .filter(|_| !crate::explain::order::is_uncounted())
+                {
+                    let ask = crate::agg_stream::Ask {
+                        db: &ctx.db_name,
+                        coll: c,
+                        ns: &ns,
+                        pipeline: ahead,
+                        hint,
+                        vars: &vars,
+                        batch_size: 0,
+                        command: doc,
+                        collation: collation.as_ref(),
+                        direct: c == asked,
+                        kept: 0,
+                        reads: None,
+                        in_union: false,
+                    };
+                    if let Some((examined, open)) = crate::agg_stream::examined_by(storage, &ask) {
+                        crate::opdebug::set_examined(examined);
+                        unions_ahead = Some(open);
+                    }
+                }
                 // A pipeline mongod's query layer runs whole checks as its
                 // `find` does, which this read has counted (RM-360).
                 if crate::explain::query_layer_takes_whole(
@@ -1776,6 +1817,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             (stops && places.len() == many.len())
                 .then(|| secantus_core::passed::watch(start, places, Vec::new()))
         });
+    crate::union_reads::batched(unions_ahead);
     let result = run_segmented(
         input,
         &working_pipeline,
@@ -1835,6 +1877,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     crate::util::check_results(&result, &ns)?;
     let (first_batch, mut cursor_id) =
         split_docs_into_cursor_checked(result, batch_size, &ns, cursors, false, Some(&prefix))?;
+    let mut unions_later = crate::union_reads::later();
+    let wanted = usize::try_from(batch_size).unwrap_or(DEFAULT_BATCH_SIZE as usize);
+    let (keys, docs) =
+        crate::union_reads::take_due(&mut unions_later, 0, first_batch.len(), wanted);
+    crate::foreign_reads::note(keys, docs);
     let mut sbe_groups = None;
     let mut loads_pinged = false;
     if sbe_front {
@@ -2281,6 +2328,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // Every document was read for the first batch: the cursor's `getMore`s
     // name the command that opened it and repeat its plan (RM-400).
     if cursor_id != 0 {
+        let returned = first_batch.len();
         let has_sort_stage = secantus_core::memlimit::report().has_sort_stage;
         let plan_summary = crate::explain::summary::plan_summary(doc, ctx);
         let counted_checks = secantus_core::deadline::is_pipeline_counted();
@@ -2295,6 +2343,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 .unwrap_or_else(|| sorted_after_sbe.as_ref().map_or(1, |a| a.passing + 1));
             c.tail = tail.or(group_tail);
             c.group_loads = group_loads;
+            c.unions = unions_later;
+            c.returned = returned;
         });
         // Its `getMore`s read the documents the cursor stage loaded, and
         // take no lock of their own (RM-360).
@@ -4320,6 +4370,8 @@ pub(crate) fn run_segmented(
         .any(|s| stage_name(s) == "$unionWith")
         .then(secantus_core::aggregate::keep_left_stores);
     let mut buffer: Vec<Bson> = Vec::new();
+    // What its unions examined, by the stages behind them.
+    let mut unions = crate::union_reads::Tally::of(pipeline);
     // Whether the stage now at is one the slot-based engine runs, as the
     // markers [`secantus_core::sbe::mark`] put in the pipeline say.
     let mut in_sbe = false;
@@ -4436,7 +4488,11 @@ pub(crate) fn run_segmented(
                 // The stages from this one on run after the buffered ones.
                 let _after = secantus_core::aggregate::downstream(&pipeline[at..]);
                 secantus_core::aggregate::carry_stores(carried.take());
+                let input = docs.len();
                 docs = core_run(docs, &buffer, vars, collation, Some(&ns))?;
+                if let Some(unions) = unions.as_mut() {
+                    unions.ran(&buffer, input, docs.len());
+                }
                 carried = secantus_core::aggregate::take_left_stores();
                 buffer.clear();
             }
@@ -4448,18 +4504,39 @@ pub(crate) fn run_segmented(
                 (name == "$facet").then(|| secantus_core::aggregate::facet_ahead(&pipeline[..at]));
             let before = docs.len();
             secantus_core::aggregate::set_left_stores(None);
-            docs = apply_storage_stage(
-                name,
-                spec.as_ref(),
-                docs,
-                db,
-                coll,
-                vars,
-                storage,
-                collation,
-                bypass,
-            )
-            .map_err(|e| match name {
+            if let Some(unions) = unions.as_mut() {
+                if name == "$facet" {
+                    let facets =
+                        crate::union_reads::facets(spec.as_ref().and_then(Bson::as_document));
+                    unions.facet(&facets, before);
+                } else if crate::union_reads::waits(name) {
+                    unions.take_all();
+                }
+            }
+            let run = || {
+                apply_storage_stage(
+                    name,
+                    spec.as_ref(),
+                    docs,
+                    db,
+                    coll,
+                    vars,
+                    storage,
+                    collation,
+                    bypass,
+                )
+            };
+            let ran = match unions.as_mut().filter(|_| name == "$unionWith") {
+                Some(unions) => {
+                    let (ran, read) = crate::foreign_reads::apart(run);
+                    if let Ok(made) = &ran {
+                        unions.union(read, made.len());
+                    }
+                    ran
+                }
+                None => run(),
+            };
+            docs = ran.map_err(|e| match name {
                 "$lookup" | "$graphLookup" | "$unionWith" => joined_error(e, &ns),
                 _ => e,
             })?;
@@ -4535,7 +4612,14 @@ pub(crate) fn run_segmented(
     if !buffer.is_empty() {
         let _after = secantus_core::aggregate::downstream(&[]);
         secantus_core::aggregate::carry_stores(carried.take());
+        let input = docs.len();
         docs = core_run(docs, &buffer, vars, collation, Some(&ns))?;
+        if let Some(unions) = unions.as_mut() {
+            unions.ran(&buffer, input, docs.len());
+        }
+    }
+    if let Some(unions) = unions {
+        unions.end();
     }
     Ok(docs)
 }
@@ -5093,7 +5177,7 @@ fn apply_storage_stage(
             if let Some(e) = fault.flatten() {
                 return Err(e);
             }
-            apply_lookup(spec, docs, db, vars, storage, collation)
+            apply_lookup(spec, docs, db, coll, vars, storage, collation)
         }
         "$graphLookup" => apply_graph_lookup(spec, docs, db, vars, storage, collation),
         "$facet" => apply_facet(spec, docs, db, coll, vars, storage, collation),
@@ -5243,6 +5327,7 @@ fn apply_lookup(
     spec: Option<&Bson>,
     docs: Vec<Document>,
     db: &str,
+    coll: Option<&str>,
     vars: &Vars,
     storage: &dyn crate::storage::Storage,
     collation: Option<&Collation>,
@@ -5282,6 +5367,7 @@ fn apply_lookup(
                 Some(&Bson::Document(local)),
                 docs,
                 &on_db,
+                coll,
                 vars,
                 storage,
                 collation,
@@ -5462,7 +5548,10 @@ fn apply_lookup(
             .ok_or_else(|| bad_value("$lookup requires localField+foreignField or pipeline"))?;
         let leading = foreign_field_has_leading_index(storage, db, from, ff)?;
         let direct = leading && crate::foreign_reads::one_plain_index(storage, db, from, ff)?;
-        if let Some(strategy) = strategy {
+        // Nothing is read for the documents of a collection that is not there.
+        let nothing_there = docs.is_empty()
+            && coll.is_some_and(|c| !storage.collection_exists(db, c).unwrap_or(true));
+        if let Some(strategy) = strategy.filter(|_| !nothing_there) {
             crate::foreign_reads::scanned(storage, db, from, strategy, docs.len());
         }
         for doc in docs {
@@ -6028,12 +6117,8 @@ fn apply_union_with(
     if command_holds_no_lock() {
         unlocked_foreign_read()?;
     }
-    // The command's own pipeline counts what its unions read; one within a
-    // `$facet` or a `$lookup` is counted here.
-    if crate::foreign_reads::is_nested() {
-        let stages = sub_pipeline.map_or(&[][..], Vec::as_slice);
-        crate::foreign_reads::read(storage, db, from, stages, &sys, collation, false)?;
-    }
+    let stages = sub_pipeline.map_or(&[][..], Vec::as_slice);
+    let front = crate::foreign_reads::read_front(storage, db, from, stages, &sys, collation)?;
     // Its read counts the indexes its plan uses, once (RM-966).
     count_foreign_read(
         storage,
@@ -6051,8 +6136,19 @@ fn apply_union_with(
             collation,
         ),
     );
-    let mut foreign: Vec<Document> =
-        collection_documents(storage, db, from, &Document::new(), collation)?;
+    // The documents its query reads, in the order of its plan: which ones a
+    // `$limit` keeps, and what a `$group` finds first, follow from it.
+    let fronted;
+    let (from, sub_pipeline, mut foreign) = match front {
+        Some((base, stages, rows)) => {
+            fronted = (base, stages);
+            (fronted.0.as_str(), Some(&fronted.1), rows)
+        }
+        None => {
+            let all = collection_documents(storage, db, from, &Document::new(), collation)?;
+            (from, sub_pipeline, all)
+        }
+    };
     if let Some(sub) = sub_pipeline {
         let _sub = InSubPipeline::enter(SubPipeline::UnionWith);
         // A `$sort` in the sub-pipeline sets the sort key its own
@@ -8982,7 +9078,7 @@ struct LeadingSort {
 /// The `$sort` mongod puts in front of a leading `$setWindowFields`: `None`
 /// when the pipeline does not start with one that sorts, `Some(None)` when
 /// it sorts by a computed partition, else its partition field and `sortBy`.
-fn window_sort(rest: &[Bson]) -> Option<Option<Document>> {
+pub(crate) fn window_sort(rest: &[Bson]) -> Option<Option<Document>> {
     let spec = rest
         .iter()
         .find(|s| stage_name(s) != secantus_core::sbe::ENGINE_STAGE)?

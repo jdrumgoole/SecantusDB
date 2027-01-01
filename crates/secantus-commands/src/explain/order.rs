@@ -45,6 +45,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// One read of a collection.
+#[derive(Clone, Copy)]
 pub(crate) struct Ask<'a> {
     pub db: &'a str,
     pub coll: &'a str,
