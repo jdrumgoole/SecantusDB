@@ -383,6 +383,38 @@ fn a_clean_close_keeps_the_counts_without_a_walk() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Changing between a standalone and a member opens the store twice more,
+/// by this server itself: the counts are still the close's.
+#[test]
+fn a_change_of_mode_keeps_the_counts_without_a_walk() {
+    let home = temp_home();
+    let open = |member: bool| {
+        Storage::open_with_options(
+            home.to_str().unwrap(),
+            &StorageOptions {
+                replica_set: Some(member),
+                // A member's data is recovered from its oplog.
+                oplog_nonlogged: Some(false),
+                durable: Some(true),
+                ..StorageOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let st = open(true);
+    let docs: Vec<Vec<u8>> = (0..100).map(|i| enc(&doc! {"_id": i})).collect();
+    st.insert("app", "c", docs, true).unwrap();
+    st.close().unwrap();
+    drop(st);
+    for member in [false, false, true] {
+        let st = open(member);
+        assert_eq!(st.size_recounts(), 0, "member: {member}");
+        assert_eq!(kept(&st, "app", "c").records, 100);
+        st.close().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A store that did not close cleanly has no counts to trust: the open
 /// makes them again by one walk, as a mongod replica-set member's startup
 /// recovery does (measured 8.2.11: 1,300 written, the process killed, 1,300
