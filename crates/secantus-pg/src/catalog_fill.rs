@@ -301,32 +301,43 @@ impl PgHandler {
             .collect()
     }
 
-    /// Every user relation's `(oid, name, owner oid)`, as `pg_class` lists
-    /// them.
-    pub(crate) fn relation_owners(&self) -> Vec<(i64, String, i64)> {
-        let Some(def) = Self::virtual_table("pg_class") else {
-            return Vec::new();
+    /// The owner of each relation's row type, by the type's oid: the
+    /// relation's owner, as `pg_class` gives it. `type_owners` is
+    /// [`Self::type_owner_oids`], where a standalone composite's is.
+    fn row_type_owners(&self, type_owners: &[(String, i64)]) -> HashMap<i64, i64> {
+        let roles = self.roles().unwrap_or_default();
+        let owner_oid = |owner: Option<&str>| -> i64 {
+            owner
+                .and_then(|o| roles.iter().find(|r| r.name == o))
+                .map_or(10, |r| r.oid)
         };
-        let (Some(oid_f), Some(name_f), Some(owner_f)) = (
-            def.field_of("oid"),
-            def.field_of("relname"),
-            def.field_of("relowner"),
-        ) else {
-            return Vec::new();
-        };
-        self.virtual_rows("pg_class", &Document::new())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|r| {
-                let oid = r.get(&oid_f).and_then(crate::bson_i64)?;
-                (oid >= 16384).then_some(())?;
-                Some((
-                    oid,
-                    r.get_str(&name_f).ok()?.to_string(),
-                    r.get(&owner_f).and_then(crate::bson_i64)?,
-                ))
-            })
-            .collect()
+        let defs = self.shared_table_defs().unwrap_or_default();
+        let tables: HashMap<&str, &TableDef> =
+            defs.iter().map(|t| (t.name.as_str(), &**t)).collect();
+        let docs = |collection| self.type_catalog_docs(collection).unwrap_or_default();
+        let mut out = HashMap::new();
+        for d in docs(Self::COMPOSITE_COLLECTION).iter() {
+            let (Ok(key), Some(oid)) = (d.get_str("_id"), d.get("oid").and_then(bson_i64)) else {
+                continue;
+            };
+            let owner = if d.get_bool("relation").unwrap_or(false) {
+                owner_oid(tables.get(key).and_then(|t| t.extra.get_str("owner").ok()))
+            } else {
+                let bare = secantus_pgplan::schemas::split_type_key(key).1;
+                type_owners
+                    .iter()
+                    .find(|(n, _)| *n == bare || n == key)
+                    .map_or(10, |(_, o)| *o)
+            };
+            out.insert(oid, owner);
+        }
+        for d in docs(Self::VIEW_COLLECTION).iter() {
+            if let Ok(view) = d.get_str("view").or_else(|_| d.get_str("_id")) {
+                let owner = owner_oid(d.get_str("owner").ok());
+                out.entry(self.view_type_relid(view)).or_insert(owner);
+            }
+        }
+        out
     }
 
     /// `pg_depend`'s rows: `initdb`'s (RP-1329), `plpgsql`'s extension
@@ -1359,8 +1370,14 @@ impl PgHandler {
         if extra.is_empty() || rows.is_empty() {
             return;
         }
-        let field = |c: &str| def.field_of(c);
-        let get = |d: &Document, c: &str| field(c).and_then(|f| d.get(&f).cloned());
+        // Each column's field, named once: a row asks for several per column.
+        let fields: HashMap<&str, String> = def
+            .columns
+            .iter()
+            .rev()
+            .map(|c| (c.name.as_str(), c.field()))
+            .collect();
+        let get = |d: &Document, c: &str| fields.get(c).and_then(|f| d.get(f).cloned());
         let int = |v: Option<Bson>| match v {
             Some(Bson::Int32(i)) => i64::from(i),
             Some(Bson::Int64(i)) => i,
@@ -1425,18 +1442,17 @@ impl PgHandler {
         } else {
             Vec::new()
         };
-        // Every user relation's `(oid, name, owner)`, for the row types'.
-        // Listed when a row first needs it: it is all of `pg_class`, which
-        // a read of one built-in type's row never needs (RP-715).
-        let rel_owners_once = std::cell::OnceCell::new();
-        let rel_owners = || -> &Vec<(i64, String, i64)> {
-            rel_owners_once.get_or_init(|| {
-                if name == "pg_type" {
-                    self.relation_owners()
-                } else {
-                    Vec::new()
-                }
-            })
+        // Every relation's owner, for its row type. Listed when a row first
+        // needs it, which a built-in type's never does (RP-715).
+        let row_type_owners = std::cell::OnceCell::new();
+        // The types a GRANT or REVOKE names, read once for many rows.
+        let type_acls = std::cell::OnceCell::new();
+        let many = rows.len() > 8;
+        let has_type_acl = |type_name: &str| -> bool {
+            !many
+                || type_acls
+                    .get_or_init(|| self.names_with_acl("type"))
+                    .contains(type_name)
         };
         // Each index's access method, by its oid: `relam` (RP-285). Read,
         // from every table's index list, when an index's row first needs it.
@@ -1654,12 +1670,13 @@ impl PgHandler {
         } else {
             HashMap::new()
         };
+        let extra: Vec<(&str, &String)> = extra
+            .iter()
+            .filter_map(|(c, _)| Some((*c, fields.get(c)?)))
+            .collect();
         for row in rows.iter_mut() {
-            for (column, _) in extra {
-                let Some(f) = field(column) else {
-                    continue;
-                };
-                if row.contains_key(&f) {
+            for (column, f) in &extra {
+                if row.contains_key(f) {
                     // A catalog's own row (`catalog_meta`) carries initdb's
                     // filenode; a rewrite since moved it. A mapped
                     // catalog's 0 stays: its move is in the relation map.
@@ -1978,19 +1995,22 @@ impl PgHandler {
                     }
                     ("pg_type", "typisdefined") => Bson::Boolean(true),
                     ("pg_type", "typndims") => Bson::Int32(0),
-                    ("pg_type", "typacl") => self.kind_acl("type", &text(get(row, "typname"))),
+                    ("pg_type", "typacl") => match text(get(row, "typname")) {
+                        n if has_type_acl(&n) => self.kind_acl("type", &n),
+                        _ => Bson::Null,
+                    },
                     // A type's own owner; a relation's row type is the
                     // relation's owner's, an array type its element's.
                     ("pg_type", "typowner") => {
                         let mut name = text(get(row, "typname"));
-                        let mut relid = int(get(row, "typrelid"));
-                        if int(get(row, "typelem")) != 0 {
-                            if let Some(element) = name.strip_prefix('_') {
-                                name = element.to_string();
-                                relid = rel_owners()
-                                    .iter()
-                                    .find(|(_, n, _)| *n == name)
-                                    .map_or(0, |(o, _, _)| *o);
+                        let mut row_type =
+                            (int(get(row, "typrelid")) != 0).then(|| int(get(row, "oid")));
+                        let element = int(get(row, "typelem"));
+                        if element != 0 {
+                            if let Some(n) = name.strip_prefix('_') {
+                                name = n.to_string();
+                                row_type =
+                                    (element >= Self::FIRST_USER_TYPE_OID).then_some(element);
                             }
                         }
                         Bson::Int64(
@@ -1999,13 +2019,10 @@ impl PgHandler {
                                 .find(|(n, _)| *n == name)
                                 .map(|(_, o)| *o)
                                 .or_else(|| {
-                                    if relid == 0 {
-                                        return None;
-                                    }
-                                    rel_owners()
-                                        .iter()
-                                        .find(|(o, _, _)| *o == relid)
-                                        .map(|(_, _, owner)| *owner)
+                                    row_type_owners
+                                        .get_or_init(|| self.row_type_owners(&type_owners))
+                                        .get(&row_type?)
+                                        .copied()
                                 })
                                 .unwrap_or(10),
                         )
@@ -2098,7 +2115,7 @@ impl PgHandler {
                     },
                     _ => continue,
                 };
-                row.insert(f, value);
+                row.insert((*f).clone(), value);
             }
         }
     }

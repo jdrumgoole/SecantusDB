@@ -103,6 +103,20 @@ impl PgHandler {
             .and_then(|b| decode_doc(b).ok())
     }
 
+    /// The names of the objects of `kind` with a recorded ACL.
+    pub(crate) fn names_with_acl(&self, kind: &str) -> std::collections::HashSet<String> {
+        self.storage
+            .find_matching(self.db(), OBJECT_ACL_COLLECTION, &bson::doc! {})
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|b| decode_doc(b).ok())
+            .filter_map(|d| {
+                let (k, name) = d.get_str("_id").ok()?.split_once('\0')?;
+                (k == kind).then(|| name.to_string())
+            })
+            .collect()
+    }
+
     /// `(grantee, privileges, option_privileges)` of an object: its recorded
     /// ACL, else the kind's default.
     fn object_grants(&self, kind: &str, name: &str) -> Vec<(String, Vec<String>, Vec<String>)> {

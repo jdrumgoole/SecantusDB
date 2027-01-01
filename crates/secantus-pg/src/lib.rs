@@ -30875,6 +30875,24 @@ impl PgHandler {
         )
     }
 
+    /// What `pg_type`'s rows as this statement reads them depend on, at
+    /// catalog `version`; `None` when they are not the latest committed
+    /// ones: an open block that changed the catalog, or whose snapshot is
+    /// its own.
+    fn shared_types_key(&self, version: u64) -> Option<SharedTypesKey> {
+        let committed = !self.block_wrote_catalog()
+            && self.pending.types_ref().is_empty()
+            && self.pending.tables_ref().is_empty()
+            && (self.read_committed_now() || !self.transaction_handle_open());
+        committed.then(|| SharedTypesKey {
+            storage: Arc::as_ptr(&self.storage) as usize,
+            db: self.db().to_string(),
+            version,
+            path: secantus_pgplan::schemas::search_path(),
+            role: self.current_role_name(),
+        })
+    }
+
     /// [`Self::catalog_rows_keyed`], built once for a message cycle: rows no
     /// `pinned` leaves out, and maybe others.
     pub(crate) fn catalog_rows_of_cycle(
@@ -30962,6 +30980,19 @@ impl PgHandler {
                 (None, None) => (None, None),
             }
         };
+        // Every type's row, which another message cycle or session built
+        // for the same catalog.
+        let shared = (name == "pg_type" && hit.is_none() && build_key.is_none())
+            .then(|| self.shared_types_key(key.1))
+            .flatten();
+        let hit = hit.or_else(|| {
+            let rows = SharedTypes::get(shared.as_ref()?)?;
+            let mut cache = self.virtual_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, (c, v, g, _)| (*c, *v, *g) == key);
+            let entry = (key.0, key.1, key.2, Arc::clone(&rows));
+            cache.insert(name.to_string(), entry);
+            Some(rows)
+        });
         let rows = match hit {
             Some(rows) => rows,
             None => {
@@ -30994,6 +31025,11 @@ impl PgHandler {
                 });
                 let rows = Arc::new(rows?);
                 if !failed {
+                    // Read in no transaction, whose snapshot could be older
+                    // than the version the key names.
+                    if let Some(k) = shared.filter(|_| !self.storage.in_user_txn()) {
+                        SharedTypes::put(k, &rows);
+                    }
                     let entry = match (&build_key, keyed_name) {
                         (Some(_), Some(k)) => k,
                         _ => name.to_string(),
@@ -74393,6 +74429,50 @@ fn pinned_oid(filter: &Document, field: &str) -> Option<i64> {
 /// `virtual_rows`' cache entry: the message cycle, catalog version and
 /// settings generation it was computed under, and the rows.
 type CachedRows = (u64, u64, u64, Arc<CatalogRows>);
+
+/// What a listing of every `pg_type` row was built for
+/// ([`PgHandler::shared_types_key`]).
+#[derive(PartialEq, Eq)]
+struct SharedTypesKey {
+    storage: usize,
+    db: String,
+    version: u64,
+    path: Vec<String>,
+    role: String,
+}
+
+/// The listings of `pg_type` the sessions share, as PostgreSQL's share the
+/// relation's buffers: a client that looks types up on each new connection
+/// (asyncpg) built every row of the catalog on each.
+struct SharedTypes;
+
+type SharedTypeRows = Mutex<Vec<(SharedTypesKey, Arc<CatalogRows>)>>;
+
+impl SharedTypes {
+    /// Listings kept: one per database, search path and role in use.
+    const KEPT: usize = 8;
+
+    fn rows() -> &'static SharedTypeRows {
+        static ROWS: OnceLock<SharedTypeRows> = OnceLock::new();
+        ROWS.get_or_init(Mutex::default)
+    }
+
+    fn get(key: &SharedTypesKey) -> Option<Arc<CatalogRows>> {
+        let rows = Self::rows().lock().unwrap_or_else(|e| e.into_inner());
+        rows.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, r)| Arc::clone(r))
+    }
+
+    fn put(key: SharedTypesKey, rows: &Arc<CatalogRows>) {
+        let mut kept = Self::rows().lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|(k, _)| k.version >= key.version && *k != key);
+        if kept.len() >= Self::KEPT {
+            kept.remove(0);
+        }
+        kept.push((key, Arc::clone(rows)));
+    }
+}
 
 /// A virtual table's rows ([`PgHandler::catalog_rows`]): those built for
 /// one read, then those that are the same for every read (`pg_attribute`'s
