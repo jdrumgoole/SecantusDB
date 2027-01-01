@@ -71771,8 +71771,14 @@ impl PgHandler {
             return Ok(None);
         }
         let text = encoding::decode(cenc, text).map_err(|b| encoding::undecodable(cenc, b))?;
-        // A `bit` parameter has no length, which the name alone reads as 1.
-        let target = if name == "bit" { "varbit" } else { name };
+        // A `bit` parameter has no length, which the name alone reads as 1;
+        // nor has a `bpchar[]` one, whose elements keep their blanks
+        // (`bpcharin` at typmod -1).
+        let target = match name {
+            "bit" => "varbit",
+            "bpchar[]" => "text[]",
+            name => name,
+        };
         match secantus_pgplan::cast_text_to(&text, target, tz) {
             Ok(v) => Ok(Some(v)),
             Err(e) => match Self::err(&e) {

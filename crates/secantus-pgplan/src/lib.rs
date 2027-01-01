@@ -24273,6 +24273,11 @@ fn restore_bpchar_blanks(source: &Bson, out: Bson) -> Bson {
                 .map(|(s, v)| restore_bpchar_blanks(s, v))
                 .collect(),
         ),
+        (src, out) if arrays::is_bounded(src) && arrays::is_bounded(&out) => {
+            let lower = arrays::lower_bounds(&out);
+            let plain = restore_bpchar_blanks(&arrays::strip(src), arrays::strip(&out));
+            arrays::bounded(plain, &lower)
+        }
         (_, out) => out,
     }
 }
@@ -56193,7 +56198,9 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
         {
             // An array literal's elements, as text, carry the blanks.
             let source_value = match (&source_value, &out) {
-                (Bson::String(_), Bson::Array(_)) => {
+                (Bson::String(_), out)
+                    if matches!(out, Bson::Array(_)) || arrays::is_bounded(out) =>
+                {
                     cast_value(source_value.clone(), "text[]").unwrap_or(source_value)
                 }
                 _ => source_value,
@@ -57245,7 +57252,7 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 let untyped = matches!(n.node.as_ref(), Some(N::AConst(c))
                     if matches!(c.val, Some(pg_query::protobuf::a_const::Val::Sval(_))));
                 if untyped {
-                    return cast_value(v, &element);
+                    return unknown_literal_as(v, &element);
                 }
                 // An element already of the element type is not re-read: an
                 // aclitem naming an oid no role has is carried as the oid
