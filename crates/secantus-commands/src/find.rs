@@ -2292,7 +2292,7 @@ pub(crate) fn split_docs_into_cursor(
 
 /// mongod's internal BSON ceiling (16MB + 16KB): a result document past it
 /// cannot be serialised into a reply at all.
-const BSON_OBJ_MAX_INTERNAL_SIZE: usize = 16 * 1024 * 1024 + 16 * 1024;
+pub(crate) const BSON_OBJ_MAX_INTERNAL_SIZE: usize = 16 * 1024 * 1024 + 16 * 1024;
 
 /// [`split_docs_into_cursor`], byte-budgeted like [`split_into_cursor`] and,
 /// when `oversize_prefix` is given, refusing a document too large to send.

@@ -757,7 +757,7 @@ fn project_unordered(
                 full_document_before_change_mode,
             )?;
         }
-        // Splitting (splitLargeChangeStreamEvents / $changeStreamSplitLargeEvent)
+        // Splitting ($changeStreamSplitLargeEvent)
         // is applied by the caller via `stamp_split_event` so one over-16MB event
         // can expand into several fragments — mirrors `commands.py`'s producer
         // applying `stamp_split_event` to each projected event.
@@ -1159,19 +1159,22 @@ pub fn invalidate_event(trigger: &Document, oplog_entry: &Document) -> Result<Do
     Ok(event)
 }
 
-/// `kBSONObjMaxChangeEventSize`: an event (with its resume token) larger
-/// than this is split.
-const SPLIT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+/// An event that with its resume token is larger than this is split.
+const SPLIT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024 + 8 * 1024;
 
-/// mongod's `splitChangeEvent` (`change_stream_split_event_helpers.cpp`,
-/// 8.2): an event that with its resume token is over 16 MB becomes
-/// fragments. Every field but `_id` goes into exactly one, taken in order of
-/// (the field's BSON size, its name) and packed into a fragment until the
-/// next would take it past 16 MB less the token. Each fragment leads with
-/// its own `_id` -- the event's token with the fragment's number from 0 --
-/// and `splitEvent: {fragment, of}`, numbered from 1. An event under the
-/// limit is returned as it is: mongod 8.2.11 adds no `splitEvent` to an
-/// event it did not split (measured 2026-10-11).
+/// What a fragment counts beyond its own bytes and its token's. This and the
+/// limit are mongod 8.2.11's to the byte, for tokens of two lengths and for
+/// first and second fragments (measured 2027-01-01).
+const FRAGMENT_OVERHEAD: usize = 18;
+
+/// An event over the limit as the fragments `$changeStreamSplitLargeEvent`
+/// sends. Every field but `_id` goes into exactly one, taken in order of (the
+/// field's BSON size, its name) and packed into a fragment until the next
+/// would take it past the limit less the token. Each fragment leads with its
+/// own `_id` -- the event's token with the fragment's number from 0 -- and
+/// `splitEvent: {fragment, of}`, numbered from 1. An event under the limit is
+/// returned as it is: mongod 8.2.11 adds no `splitEvent` to an event it did
+/// not split (measured 2026-10-11).
 pub fn stamp_split_event(event: Document) -> Result<Vec<Document>> {
     let token = match event.get("_id") {
         Some(Bson::Document(t)) => t.clone(),
@@ -1202,13 +1205,14 @@ pub fn stamp_split_event(event: Document) -> Result<Vec<Document>> {
         let mut frag_token = data.clone();
         frag_token.fragment = Some(fragments.len() as i32);
         let mut frag = Document::new();
-        frag.insert("_id", Bson::Document(make_resume_token(&frag_token)?));
+        let frag_token = make_resume_token(&frag_token)?;
+        let own_token_size = encode_doc(&frag_token)?.len();
+        frag.insert("_id", Bson::Document(frag_token));
         let mut se = Document::new();
         se.insert("fragment", (fragments.len() as i32) + 1);
         se.insert("of", 0i32);
         frag.insert("splitEvent", Bson::Document(se));
-        // mongod measures the fragment with its metadata, the token again.
-        let mut size = encode_doc(&frag)?.len() + token_size;
+        let mut size = encode_doc(&frag)?.len() + own_token_size + FRAGMENT_OVERHEAD;
         loop {
             let (field_size, name, value) = it.next().expect("peeked");
             frag.insert(name, value);
@@ -1219,10 +1223,14 @@ pub fn stamp_split_event(event: Document) -> Result<Vec<Document>> {
             }
         }
         if size > max_fragment {
-            return Err(StorageError::Bson(format!(
-                "Splitting change event failed: fragment size {size} is greater than maximum \
-                 allowed fragment size {max_fragment}"
-            )));
+            return Err(StorageError::QueryError {
+                code: 7182500,
+                errmsg: format!(
+                    "Splitting change event failed: fragment size {size} is greater than maximum \
+                     allowed fragment size {max_fragment}"
+                ),
+                exec: false,
+            });
         }
         fragments.push(frag);
     }

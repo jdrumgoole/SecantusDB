@@ -219,7 +219,7 @@ impl StorageAdapter {
                 };
                 if let Some(ev) = event {
                     let trigger = invalidates.then(|| ev.clone());
-                    push_event(&mut events, ev, opts.split_large_events)?;
+                    push_event(&mut events, &ev)?;
                     if let Some(trigger) = trigger {
                         // An invalidating event (drop / rename / dropDatabase on the
                         // watched scope) is followed by a synthesized terminal
@@ -227,7 +227,7 @@ impl StorageAdapter {
                         // `commands.py`'s producer (project → invalidate_event → break).
                         let inv =
                             changestreams::invalidate_event(&trigger, &entry).map_err(map_err)?;
-                        push_event(&mut events, inv, opts.split_large_events)?;
+                        push_event(&mut events, &inv)?;
                         invalidated = true;
                         break;
                     }
@@ -563,6 +563,10 @@ impl CmdStorage for StorageAdapter {
             .downcast_mut::<UserTransactionHandle>()
             .ok_or_else(|| StorageError::Internal("bad transaction handle".into()))?;
         self.inner.rollback_user_transaction(h).map_err(map_err)
+    }
+
+    fn split_change_event(&self, event: Document) -> Result<Vec<Document>, StorageError> {
+        changestreams::stamp_split_event(event).map_err(map_err)
     }
 
     fn change_stream_poll(
@@ -2348,33 +2352,18 @@ impl CmdStorage for StorageAdapter {
     }
 }
 
-/// Translate the WT-free command-layer scope into the storage projector's
-/// `Scope`. Identity-shaped; the split exists only to keep `secantus-commands`
-/// free of the WiredTiger-linked `secantus-storage` crate.
-/// Encode a projected change event into the batch, splitting it into fragments
-/// first when the user opted into `splitLargeChangeStreamEvents` /
-/// `$changeStreamSplitLargeEvent` (one over-16MB event → several fragments, each
-/// a valid event tagged `splitEvent: {fragment, of}`). Mirrors `commands.py`'s
-/// producer applying `stamp_split_event` to every projected / invalidate event.
-fn push_event(
-    events: &mut Vec<Vec<u8>>,
-    ev: Document,
-    split_large_events: bool,
-) -> Result<(), StorageError> {
-    let fragments = if split_large_events {
-        changestreams::stamp_split_event(ev).map_err(map_err)?
-    } else {
-        vec![ev]
-    };
-    for frag in fragments {
-        let mut buf = Vec::new();
-        secantus_commands::bsondoc::write(&frag, &mut buf)
-            .map_err(|e| StorageError::Internal(format!("event encode: {e}")))?;
-        events.push(buf);
-    }
+/// Encode a projected change event into the batch.
+fn push_event(events: &mut Vec<Vec<u8>>, ev: &Document) -> Result<(), StorageError> {
+    let mut buf = Vec::new();
+    secantus_commands::bsondoc::write(ev, &mut buf)
+        .map_err(|e| StorageError::Internal(format!("event encode: {e}")))?;
+    events.push(buf);
     Ok(())
 }
 
+/// Translate the WT-free command-layer scope into the storage projector's
+/// `Scope`. Identity-shaped; the split exists only to keep `secantus-commands`
+/// free of the WiredTiger-linked `secantus-storage` crate.
 fn to_wt_scope(scope: &ChangeStreamScope) -> WtScope {
     match scope {
         ChangeStreamScope::Cluster => WtScope::Cluster,
