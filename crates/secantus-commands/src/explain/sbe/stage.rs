@@ -675,7 +675,7 @@ impl Stage {
                     (Some(l), Some(d)) => Some(l.min(d)),
                     (l, d) => l.or(d),
                 };
-                let (rows, below) = input.run(docs, mine.map(|m| m + skip));
+                let (rows, below) = input.run(docs, mine.map(|m| m.saturating_add(skip)));
                 let out: Vec<Row> = rows
                     .into_iter()
                     .skip(skip)

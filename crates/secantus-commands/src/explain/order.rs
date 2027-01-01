@@ -1557,7 +1557,7 @@ fn planned_stream(
             0
         };
         let paged = Query {
-            skip: skip + front,
+            skip: skip.saturating_add(front),
             limit: if front > 0 { ask.asked.limit } else { limit },
             ..query.clone()
         };
@@ -1604,7 +1604,7 @@ fn unskipped(plan: Node, skip: i64) -> Node {
     let within = |input: Box<Node>| Box::new(unskipped(*input, skip));
     match plan {
         Node::Skip(_, input) => *input,
-        Node::Limit(n, input) => Node::Limit(n + skip, within(input)),
+        Node::Limit(n, input) => Node::Limit(n.saturating_add(skip), within(input)),
         Node::Projection { name, spec, input } => Node::Projection {
             name,
             spec,
