@@ -54,6 +54,90 @@ pub(crate) struct Partners {
     reads: Option<HashSet<String>>,
     /// The rows, each of the cells it reads alone, and once.
     rows: Vec<Document>,
+    /// A joined key of the other side, and the integers one of which it
+    /// equals in any row that meets the condition, when that is told: what
+    /// PostgreSQL looks up in an index on it (`BitmapOr`).
+    keys: Option<(String, HashSet<i64>)>,
+}
+
+/// One key all `arms` of an OR, or one of an AND, pin, with the integers
+/// they pin it to.
+fn pinned(
+    e: &pg_query::protobuf::Node,
+    slot: &dyn Fn(&pg_query::protobuf::Node) -> Option<String>,
+    rows: &[Document],
+) -> Option<(String, HashSet<i64>)> {
+    use pg_query::protobuf::{AExprKind, BoolExprType};
+    use pg_query::NodeEnum as N;
+    match e.node.as_ref()? {
+        N::BoolExpr(b) => match BoolExprType::try_from(b.boolop).ok()? {
+            BoolExprType::AndExpr => b.args.iter().find_map(|a| pinned(a, slot, rows)),
+            BoolExprType::OrExpr => {
+                let mut arms = b.args.iter().map(|a| pinned(a, slot, rows));
+                let (key, mut values) = arms.next()??;
+                for arm in arms {
+                    let (k, v) = arm?;
+                    if k != key {
+                        return None;
+                    }
+                    values.extend(v);
+                }
+                Some((key, values))
+            }
+            _ => None,
+        },
+        N::AExpr(a) => {
+            let any = match AExprKind::try_from(a.kind).ok()? {
+                AExprKind::AexprOp => false,
+                AExprKind::AexprOpAny => true,
+                _ => return None,
+            };
+            let [name] = a.name.as_slice() else {
+                return None;
+            };
+            if !matches!(name.node.as_ref(), Some(N::String(s)) if s.sval == "=") {
+                return None;
+            }
+            let (l, r) = (slot(a.lexpr.as_deref()?)?, slot(a.rexpr.as_deref()?)?);
+            // Which side is the partners': the one their rows hold.
+            let held = |k: &str| rows.iter().any(|d| d.contains_key(k));
+            let (key, from) = match (held(&l), held(&r)) {
+                (false, true) => (l, r),
+                (true, false) if !any => (r, l),
+                _ => return None,
+            };
+            let mut values = HashSet::new();
+            for row in rows {
+                match row.get(&from) {
+                    None | Some(Bson::Null) => {}
+                    Some(Bson::Array(items)) if any => {
+                        for v in items {
+                            match v {
+                                Bson::Null => {}
+                                v => {
+                                    values.insert(integer(v)?);
+                                }
+                            }
+                        }
+                    }
+                    Some(v) if !any => {
+                        values.insert(integer(v)?);
+                    }
+                    Some(_) => return None,
+                }
+            }
+            Some((key, values))
+        }
+        _ => None,
+    }
+}
+
+fn integer(v: &Bson) -> Option<i64> {
+    match v {
+        Bson::Int32(n) => Some(i64::from(*n)),
+        Bson::Int64(n) => Some(*n),
+        _ => None,
+    }
 }
 
 impl Partners {
@@ -64,12 +148,32 @@ impl Partners {
             expr,
             reads,
             rows: Vec::new(),
+            keys: None,
         };
         for row in rows {
             let row = out.read_of(row);
             if !out.rows.contains(&row) {
                 out.rows.push(row);
             }
+        }
+        if let secantus_pgplan::ColumnExpr::Row {
+            expr,
+            fields,
+            params,
+            ..
+        } = &out.expr
+        {
+            // A field is the parameter numbered past the expression's own.
+            let slot = |n: &pg_query::protobuf::Node| match n.node.as_ref()? {
+                pg_query::NodeEnum::ParamRef(p) => {
+                    let at = usize::try_from(p.number)
+                        .ok()?
+                        .checked_sub(params.len() + 1)?;
+                    fields.get(at).map(|(_, key, _)| key.clone())
+                }
+                _ => None,
+            };
+            out.keys = pinned(expr, &slot, &out.rows);
         }
         out
     }
@@ -85,6 +189,15 @@ impl Partners {
     /// Can `row` be joined to one of the rows? The join decides what this
     /// cannot: a condition that fails fails there.
     pub(crate) fn has(&self, row: &Document) -> bool {
+        if let Some((key, values)) = &self.keys {
+            if row
+                .get(key)
+                .and_then(integer)
+                .is_some_and(|v| !values.contains(&v))
+            {
+                return false;
+            }
+        }
         let row = self.read_of(row);
         self.rows.iter().any(|partner| {
             let mut pair = row.clone();

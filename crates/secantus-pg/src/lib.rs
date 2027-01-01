@@ -30900,13 +30900,36 @@ impl PgHandler {
         Some(rows.filtered(filter, Document::clone))
     }
 
+    /// The name of the one relation whose row type a read of `pg_class`
+    /// pins (`reltype = $1`): found by the type's oid, where PostgreSQL
+    /// scans the catalog and building every row of it costs far more.
+    /// `None` when that is not told -- a view's type, which has no document
+    /// of its own.
+    fn row_type_relname(&self, filter: &Document) -> Option<String> {
+        static FIELD: OnceLock<Option<String>> = OnceLock::new();
+        let field = FIELD
+            .get_or_init(|| Self::virtual_table("pg_class").and_then(|d| d.field_of("reltype")))
+            .as_ref()?;
+        let oid = pinned_oid(filter, field).filter(|o| *o >= Self::FIRST_USER_TYPE_OID)?;
+        let docs = self.type_catalog_docs(Self::COMPOSITE_COLLECTION).ok()?;
+        let type_oid = |d: &Document| d.get("oid").and_then(bson_i64);
+        match self.composite_docs_by(&docs, type_oid, oid).as_slice() {
+            [d] => {
+                let key = d.get_str("_id").ok()?;
+                Some(secantus_pgplan::schemas::split_key(key).1.to_string())
+            }
+            _ => None,
+        }
+    }
+
     /// Rows of one virtual table that include every one `filter` matches.
     fn virtual_rows_to_filter(&self, name: &str, filter: &Document) -> Option<Arc<CatalogRows>> {
         // `pg_class` by name: the rows of relations of that name alone, as
         // its relname index reads them (RP-1768). Built for this read, and
         // not cached: it is a few rows.
         if name == "pg_class" && catalog_key(name, filter).is_none() {
-            if let Some(relname) = pinned_relname(filter) {
+            let relname = pinned_relname(filter).or_else(|| self.row_type_relname(filter));
+            if let Some(relname) = relname {
                 CLASS_NAME_PIN.with(|p| *p.borrow_mut() = Some(relname));
                 let rows = self.catalog_rows_keyed(name, None);
                 CLASS_NAME_PIN.with(|p| *p.borrow_mut() = None);
@@ -31843,6 +31866,10 @@ impl PgHandler {
                     })
                     .unwrap_or_default();
                 let row_types = self.composites().unwrap_or_default();
+                let mut row_type_oids: HashMap<&str, i64> = HashMap::new();
+                for (n, oid, _) in row_types.iter() {
+                    row_type_oids.entry(n).or_insert(*oid);
+                }
                 let type_owners = self.type_owner_oids();
                 let mut rows = Vec::new();
                 let indexes = self.index_relations();
@@ -31893,10 +31920,9 @@ impl PgHandler {
                     );
                     d.insert(f("relnatts"), Bson::Int32(i32::from(t.natts())));
                     // Its row type, the composite every table has.
-                    if let (Some(field), Some((_, oid, _))) = (
-                        def.field_of("reltype"),
-                        row_types.iter().find(|(n, _, _)| *n == t.name),
-                    ) {
+                    if let (Some(field), Some(oid)) =
+                        (def.field_of("reltype"), row_type_oids.get(t.name.as_str()))
+                    {
                         d.insert(field, Bson::Int64(*oid));
                     }
                     // A typed table's type (`CREATE TABLE ... OF type`).
