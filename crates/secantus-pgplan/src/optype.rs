@@ -1766,6 +1766,61 @@ fn trigram_operator(op: &str, ty: &str) -> bool {
         && crate::extension_visible("pg_trgm")
 }
 
+/// Note the operands of `e` to read in the session's time zone: a date or a
+/// timestamp beside a `timestamptz` is an instant only there
+/// (`timestamp2timestamptz_opt_overflow`, under `timestamptz_eq_timestamp`
+/// and its kind). Compared as they are stored, a local time is taken for
+/// UTC's -- the same one where the session is in UTC, and no cast is needed.
+fn zone_operands(
+    e: &pg_query::protobuf::AExpr,
+    kind: Option<pg_query::protobuf::AExprKind>,
+    op: &str,
+    scope: &Scope,
+) {
+    use pg_query::protobuf::AExprKind as K;
+    if e.location < 0
+        || !matches!(
+            op,
+            "=" | "<>"
+                | "!="
+                | "<"
+                | "<="
+                | ">"
+                | ">="
+                | "BETWEEN"
+                | "NOT BETWEEN"
+                | "BETWEEN SYMMETRIC"
+                | "NOT BETWEEN SYMMETRIC"
+        )
+        || crate::session_zone_is_utc()
+    {
+        return;
+    }
+    let (Some(l), Some(r)) = (e.lexpr.as_deref(), e.rexpr.as_deref()) else {
+        return;
+    };
+    let base = |t: Option<String>| t.map(crate::domain_base);
+    let rights: Vec<Option<String>> = match (kind, r.node.as_ref()) {
+        (Some(K::AexprOpAny | K::AexprOpAll), _) => vec![any_element_type(r, scope)],
+        (_, Some(N::List(items))) => items
+            .items
+            .iter()
+            .map(|i| base(operand_type(i, scope)))
+            .collect(),
+        _ => vec![base(operand_type(r, scope))],
+    };
+    let left = base(operand_type(l, scope));
+    let zoned = |t: &Option<String>| t.as_deref() == Some("timestamptz");
+    let local = |t: &Option<String>| matches!(t.as_deref(), Some("date" | "timestamp"));
+    if !zoned(&left) && !rights.iter().any(zoned) {
+        return;
+    }
+    let rights: Vec<bool> = rights.iter().map(local).collect();
+    if local(&left) || rights.contains(&true) {
+        ZONED_OPERANDS.with(|z| z.borrow_mut().push((e.location, local(&left), rights)));
+    }
+}
+
 /// What the left and the right operand of an operator are cast to.
 type OperandCasts = (Option<&'static str>, Option<&'static str>);
 
@@ -2091,6 +2146,7 @@ fn check_aexpr(e: &pg_query::protobuf::AExpr, scope: &Scope) -> Result<()> {
         }
     }
     type_unknown_operands(e, kind, &op, scope)?;
+    zone_operands(e, kind, &op, scope);
     if kind == Some(K::AexprOp) && e.location >= 0 {
         let side = |n: Option<&pg_query::protobuf::Node>| n.and_then(|n| operand_type(n, scope));
         let casts = operand_casts(
@@ -3828,6 +3884,11 @@ thread_local! {
     /// an operand to cast (`operand_casts`).
     static OPERAND_CASTS: std::cell::RefCell<Vec<(i32, OperandCasts)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// While `check` walks a statement: each comparison, by its location,
+    /// whose left operand or whose right ones are local times to read in the
+    /// session's time zone (`zone_operands`).
+    static ZONED_OPERANDS: std::cell::RefCell<Vec<(i32, bool, Vec<bool>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// One pair of a row comparison, its operator resolved as `make_op`
@@ -3871,11 +3932,13 @@ pub(crate) fn check_and_type_row_literals(
     ROW_LITERALS.with(|r| r.borrow_mut().clear());
     UNKNOWN_PARAMS.with(|p| p.borrow_mut().clear());
     OPERAND_CASTS.with(|c| c.borrow_mut().clear());
+    ZONED_OPERANDS.with(|z| z.borrow_mut().clear());
     let checked = check(node, lookup);
     let casts = OPERAND_CASTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let found = ROW_LITERALS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let zoned = ZONED_OPERANDS.with(|z| std::mem::take(&mut *z.borrow_mut()));
     checked?;
-    if found.is_empty() && casts.is_empty() {
+    if found.is_empty() && casts.is_empty() && zoned.is_empty() {
         return Ok(());
     }
     let cast = |n: &mut pg_query::protobuf::Node, ty: &str| {
@@ -3903,6 +3966,36 @@ pub(crate) fn check_and_type_row_literals(
                             if let (Some(n), Some(ty)) = (n.as_deref_mut(), ty) {
                                 cast(n, ty);
                             }
+                        }
+                    }
+                    if let Some((_, l, rs)) = zoned.iter().find(|(at, ..)| *at == e.location) {
+                        if let (Some(n), true) = (e.lexpr.as_deref_mut(), l) {
+                            cast(n, "timestamptz");
+                        }
+                        use pg_query::protobuf::AExprKind as K;
+                        let array =
+                            matches!(K::try_from(e.kind), Ok(K::AexprOpAny | K::AexprOpAll));
+                        match e.rexpr.as_deref_mut() {
+                            Some(pg_query::protobuf::Node {
+                                node: Some(N::List(items)),
+                            }) if !array => {
+                                for (n, local) in items.items.iter_mut().zip(rs) {
+                                    if *local {
+                                        cast(n, "timestamptz");
+                                    }
+                                }
+                            }
+                            Some(n) if rs.contains(&true) => {
+                                cast(
+                                    n,
+                                    if array {
+                                        "timestamptz[]"
+                                    } else {
+                                        "timestamptz"
+                                    },
+                                );
+                            }
+                            _ => {}
                         }
                     }
                     e.lexpr

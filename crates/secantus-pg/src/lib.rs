@@ -12547,7 +12547,13 @@ impl PgHandler {
                         Nulls::Last => Ordering::Less,
                     },
                     (Some(x), Some(y)) => {
-                        let c = compare_values(x, y);
+                        let c = match (agg.group_by[key.group_index].pg_type.as_str(), x, y) {
+                            ("jsonb", Bson::String(a), Bson::String(b)) => {
+                                secantus_pgplan::json::jsonb_compare(a, b)
+                                    .unwrap_or_else(|| compare_values(x, y))
+                            }
+                            _ => compare_values(x, y),
+                        };
                         if key.ascending {
                             c
                         } else {
@@ -40140,6 +40146,29 @@ impl PgHandler {
                 }
                 return Ok(Some(action.clone()));
             }
+            // `ATExecSetIdentity` and `ATExecDropIdentity`.
+            A::SetIdentity { column, .. } | A::DropIdentity { column, .. } => {
+                let Some(c) = def.column(column) else {
+                    return Err(missing_column(column));
+                };
+                if c.identity.is_none() {
+                    let what = format!(
+                        "column \"{column}\" of relation \"{table}\" is not an identity column"
+                    );
+                    if matches!(
+                        action,
+                        A::DropIdentity {
+                            missing_ok: true,
+                            ..
+                        }
+                    ) {
+                        self.notice("00000", format!("{what}, skipping"), None);
+                        return Ok(None);
+                    }
+                    return Err(Self::user_error("55000", what));
+                }
+                return Ok(Some(action.clone()));
+            }
             A::ClusterOn(Some(index)) => {
                 self.cluster_keys(table, index)?;
                 return Ok(Some(action.clone()));
@@ -40590,7 +40619,15 @@ impl PgHandler {
             | A::OfType(_)
             | A::RelOptions(_)
             | A::ColumnStorage { .. }
+            | A::SetIdentity { .. }
             | A::ColumnStatistics { .. } => Ok(()),
+            // The sequence goes with the identity it was made for.
+            A::DropIdentity { column, .. } => {
+                if let Some(seq) = before.column(column).and_then(|c| c.sequence.clone()) {
+                    self.drop_sequence_storage(&seq, "could not drop the sequence")?;
+                }
+                Ok(())
+            }
             // The identity's sequence, owned by the column, typed by it.
             A::AddIdentity {
                 column, options, ..

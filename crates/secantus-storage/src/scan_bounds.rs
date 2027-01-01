@@ -116,6 +116,16 @@ impl Stretch {
         }
     }
 
+    /// Where a low or a high end stands among the values themselves: a value
+    /// follows the edge of its own rank, and a string comes before the
+    /// strings it starts, which [`Stretch::hi_pos`] counts as its own.
+    fn order(end: &End) -> (&[u8], bool) {
+        match end {
+            End::Floor(r) => (std::slice::from_ref(r), false),
+            End::Key(k) => (&k.sort, true),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.hi_pos().is_some_and(|hi| self.lo_pos() >= hi)
     }
@@ -696,11 +706,18 @@ fn union(mut all: Vec<Stretch>) -> Vec<Stretch> {
     let mut out: Vec<Stretch> = Vec::with_capacity(all.len());
     for s in all {
         match out.last_mut() {
-            Some(last) if last.hi_pos().is_none_or(|h| s.lo_pos() <= h) => {
-                let further = match (last.hi_pos(), s.hi_pos()) {
+            // `'foo'` and `'foobar'` are two points: the index key of the
+            // first has an end of its own, before the second's.
+            Some(last)
+                if match (&last.hi, &s.lo) {
+                    (None, _) | (_, None) => true,
+                    (Some(h), Some(l)) => Stretch::order(l) <= Stretch::order(h),
+                } =>
+            {
+                let further = match (&last.hi, &s.hi) {
                     (None, _) => false,
                     (_, None) => true,
-                    (Some(a), Some(b)) => b > a,
+                    (Some(a), Some(b)) => Stretch::order(b) > Stretch::order(a),
                 };
                 if further {
                     last.hi = s.hi;
@@ -910,6 +927,48 @@ mod tests {
                 vec![Span { lo: None, hi: None }]
             );
         }
+    }
+
+    /// `p = 'foo' or p = 'foobar'`: the second starts with the first, and
+    /// was taken for a part of it, so its rows were never read.
+    #[test]
+    fn a_string_does_not_cover_the_strings_it_starts() {
+        let arms = doc! {"$or": [
+            {"p": "foo"},
+            {"p": {"$gte": "foob", "$lt": "fooc"}},
+            {"p": "zoo"},
+        ]};
+        let b = for_filter(&arms, "p", false).expect("bounds");
+        assert_eq!(b.stretches.len(), 3);
+        let shape = crate::ixkeys::KeyShape::new(
+            &doc! {"p": 1},
+            None,
+            secantus_core::order::BinDataOrder::Mongod,
+        );
+        let spans = to_key_spans(&b, 1, &shape, 0).unwrap();
+        for v in ["foo", "foob", "foobar", "zoo"] {
+            let k = shape.field_bytes(0, &Bson::String(v.into())).unwrap();
+            assert!(
+                spans.iter().any(|s| s.lo.as_ref().is_none_or(|l| *l <= k)
+                    && s.hi.as_ref().is_none_or(|h| k < *h)),
+                "{v}"
+            );
+        }
+        // Overlapping ranges are one stretch, to the further end.
+        let b = for_filter(
+            &doc! {"$or": [
+                {"p": {"$gte": "a", "$lte": "foo"}},
+                {"p": {"$gte": "b", "$lte": "foobar"}},
+            ]},
+            "p",
+            false,
+        )
+        .expect("bounds");
+        assert_eq!(b.stretches.len(), 1);
+        assert_eq!(
+            b.stretches[0].hi,
+            Some(End::Key(key(&Bson::String("foobar".into())).unwrap()))
+        );
     }
 
     #[test]

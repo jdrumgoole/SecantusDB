@@ -206,6 +206,61 @@ fn idents_agree(rows: &[CatalogRow], placements: &HashMap<(String, String), Plac
             .all(|r| placements.get(&(r.db.clone(), r.coll.clone())) == Some(&placement_of(r)))
 }
 
+/// Split each row's `ns` where the registry does. The catalog's own rule is
+/// the first `.`, and a PostgreSQL database may have one in its name
+/// (`create database "app.db"`): `app.db.t` read as `db.t` of `app` is a
+/// namespace the registry does not have, and a store so read looked written
+/// by another server after every crash, which refused it. The table's ident
+/// says which of two such names (`t` of `a.b`, `b.t` of `a`) a row is.
+fn name_as_registered(rows: &mut [CatalogRow], placements: &HashMap<(String, String), Placement>) {
+    let dotted: HashMap<(String, &str), &(String, String)> = placements
+        .iter()
+        .filter(|((db, _), _)| db.contains('.'))
+        .map(|(name, p)| ((format!("{}.{}", name.0, name.1), p.ident.as_str()), name))
+        .collect();
+    if dotted.is_empty() {
+        return;
+    }
+    for r in rows {
+        let ident = r.entry.get_str("ident").unwrap_or_default();
+        if let Some((db, coll)) = dotted.get(&(format!("{}.{}", r.db, r.coll), ident)) {
+            (r.db, r.coll) = (db.clone(), coll.clone());
+        }
+    }
+}
+
+/// The namespaces [`idents_agree`] finds the two to differ over, and how.
+fn disagreements(
+    rows: &[CatalogRow],
+    placements: &HashMap<(String, String), Placement>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut listed = HashSet::new();
+    for r in rows {
+        let ns = format!("{}.{}", r.db, r.coll);
+        if ns == OPLOG_NS {
+            continue;
+        }
+        let key = (r.db.clone(), r.coll.clone());
+        match placements.get(&key) {
+            None => out.push(format!("{ns} is in the catalog only")),
+            Some(ours) if *ours != placement_of(r) => {
+                out.push(format!("{ns}: {ours:?} and {:?}", placement_of(r)));
+            }
+            Some(_) => {}
+        }
+        if !listed.insert(key) {
+            out.push(format!("{ns} is in the catalog twice"));
+        }
+    }
+    for (db, coll) in placements.keys() {
+        if !listed.contains(&(db.clone(), coll.clone())) {
+            out.push(format!("{db}.{coll} is in the registry only"));
+        }
+    }
+    out
+}
+
 /// This server's index rows of `(db, coll)`: name -> payload.
 fn index_rows(session: &Session, db: &str, coll: &str) -> Result<Vec<(String, Document)>> {
     let cur = session.open_cursor(IDX_TABLE, None)?;
@@ -684,13 +739,21 @@ pub(crate) fn reconcile(
     if last == LastWriter::ThisServer {
         return Ok(Reconciled::default());
     }
-    let rows = catalog_rows(session)?;
+    let mut rows = catalog_rows(session)?;
     let placements: HashMap<(String, String), Placement> = mdb_catalog::all_placements(session)?
         .into_iter()
         .map(|(d, c, p)| ((d, c), p))
         .collect();
+    name_as_registered(&mut rows, &placements);
     if last == LastWriter::Unknown && idents_agree(&rows, &placements) {
         return Ok(Reconciled::default());
+    }
+    if last == LastWriter::Unknown {
+        eprintln!(
+            "secantus-storage: after an unclean stop the registry and the catalog \
+             disagree: {}",
+            disagreements(&rows, &placements).join("; ")
+        );
     }
     let findings = crate::store_format::catalog_findings_after(session, &replayed)?;
     if !findings.is_empty() {

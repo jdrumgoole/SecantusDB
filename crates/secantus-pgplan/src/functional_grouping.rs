@@ -86,6 +86,43 @@ fn resolve(c: &pb::ColumnRef, rels: &[Rel]) -> Option<(usize, String)> {
     }
 }
 
+/// The column the `n`th output column is, for `GROUP BY n`
+/// (`findTargetlistEntrySQL92`): Django groups by a key this way. Not
+/// counted past a `*`, which stands for several.
+fn output_at<'a>(s: &'a pb::SelectStmt, k: &pb::AConst) -> Option<&'a pb::ColumnRef> {
+    let Some(pb::a_const::Val::Ival(n)) = k.val.as_ref() else {
+        return None;
+    };
+    let at = usize::try_from(n.ival).ok()?.checked_sub(1)?;
+    let outputs = s.target_list.get(..=at)?;
+    let column = outputs.last().and_then(output_column)?;
+    outputs
+        .iter()
+        .filter_map(output_column)
+        .all(|c| names(c).is_some())
+        .then_some(column)
+}
+
+/// The column an output column's name stands for in GROUP BY, where no FROM
+/// item has a column of that name.
+fn output_named<'a>(s: &'a pb::SelectStmt, c: &pb::ColumnRef) -> Option<&'a pb::ColumnRef> {
+    let [name] = names(c)?.try_into().ok()?;
+    s.target_list
+        .iter()
+        .find(|t| matches!(t.node.as_ref(), Some(N::ResTarget(rt)) if rt.name == name))
+        .and_then(output_column)
+}
+
+fn output_column(t: &pb::Node) -> Option<&pb::ColumnRef> {
+    match t.node.as_ref() {
+        Some(N::ResTarget(rt)) => match rt.val.as_ref()?.node.as_ref() {
+            Some(N::ColumnRef(c)) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The statement with each functionally dependent column the query names
 /// added to its GROUP BY, or `None` when nothing changes.
 pub(crate) fn rewrite(
@@ -106,9 +143,14 @@ pub(crate) fn rewrite(
     for g in &s.group_clause {
         match g.node.as_ref() {
             Some(N::ColumnRef(c)) => {
-                if let Some(r) = resolve(c, &rels) {
-                    grouped.push(r);
-                }
+                let named = resolve(c, &rels).or_else(|| match output_named(s, c) {
+                    Some(c) => resolve(c, &rels),
+                    None => None,
+                });
+                grouped.extend(named);
+            }
+            Some(N::AConst(k)) => {
+                grouped.extend(output_at(s, k).and_then(|c| resolve(c, &rels)));
             }
             Some(N::GroupingSet(_)) => return Ok(None),
             _ => {}

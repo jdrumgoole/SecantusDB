@@ -1,10 +1,31 @@
-### PostgreSQL server: queries of LangGraph, LangChain, DBOS, Keyv and Feathers
+### PostgreSQL server: queries of LangGraph, LangChain, DBOS, Keyv, Feathers and Django
 
 Found by running the unchanged test suites of these applications against
 PostgreSQL and then against this server.
 
 #### Fixed
 
+- A `timestamp` or a `date` compared with a `timestamptz` is an instant of the
+  session's time zone, as `timestamptz_eq_timestamp` and its kind read it. It
+  was taken for UTC's, so with `TimeZone` anything else an equality found
+  nothing and a range was hours off.
+- `ORDER BY v->'k'` over `jsonb` (also in a window, an aggregate's `ORDER BY`
+  and a grouped query) sorts as `jsonb`, not by the value's text.
+- `GROUP BY 1`, or by an output column's name, where that column is a table's
+  primary key: the table's other columns may be selected.
+- `unnest(a, b)` over `int2vector` and `oidvector` columns, which reads an
+  index's columns from `pg_index`.
+- `ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY [IF EXISTS]` and `SET
+  GENERATED { ALWAYS | BY DEFAULT }`.
+- An indexed text column with an `OR` of a value and something that starts
+  with it: `p = 'foo' or p = 'foobar'` and `p = 'foo' or p like 'foo.%'`
+  answered the `foo` rows only.
+- `WITH RECURSIVE` in an expression (`select (with recursive ...)`, also under
+  a `CASE`, reading the outer row or not) is run instead of refused. asyncpg
+  sends one for every type it does not know.
+- A correlated subquery or an SQL function run for several rows of one
+  statement, with a `WITH RECURSIVE` or a materialized `WITH` item in it, read
+  the rows an earlier run's item had made.
 - PL/pgSQL substitutes a variable for a column reference only, as
   PostgreSQL's parser hook does. A parameter that shared its name with a
   column an `INSERT` or an `UPDATE` writes, an alias, a `WITH` item, a window
