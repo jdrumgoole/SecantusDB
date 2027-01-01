@@ -1,6 +1,6 @@
 """What ``$lookup`` and ``$graphLookup`` find in the collection they join, and
 what those reads examine, compared with mongod (measured 8.2.11,
-2027-01-01). ``includeQueryStatsMetrics`` shows the counts."""
+2027-01-01). The profiler shows the counts."""
 
 from __future__ import annotations
 
@@ -128,16 +128,23 @@ def _settle(value: Any) -> None:
             _settle(inner)
 
 
+def _examined(db: Any, coll: str) -> tuple[int, int]:
+    """What the last operation on ``coll`` examined, from its profile entry."""
+    last = db["system.profile"].find_one({"ns": f"{db.name}.{coll}"}, sort=[("$natural", -1)])
+    return last.get("keysExamined", 0), last.get("docsExamined", 0)
+
+
 def _ran(client: Any, db: Any, command: dict[str, Any]) -> Any:
+    db.command("profile", 2)
     with _raw(client) as send:
-        reply = send({**command, "includeQueryStatsMetrics": True}, db.name)
+        reply = send(command, db.name)
     if isinstance(reply, list):
         return reply
-    metrics = reply["cursor"]["metrics"]
     docs = reply["cursor"]["firstBatch"]
+    examined = _examined(db, command["aggregate"])
     if "$graphLookup" in repr(command):
         _settle(docs)
-    return docs, metrics["keysExamined"], metrics["docsExamined"]
+    return docs, *examined
 
 
 def _aggregate(coll: str, pipeline: list[dict[str, Any]], **more: Any) -> dict[str, Any]:
@@ -188,17 +195,16 @@ def test_a_later_batch_counts_what_it_reads(rust_mongo: Any, mongod: Any, shape:
         db = _seed(client, "batches")
         db.many.insert_many([{"_id": i, "k": i % 4} for i in range(1200)])
         before = uses(db)
-        option = {"includeQueryStatsMetrics": True}
-        command = _aggregate("many", pipeline, **option)
+        command = _aggregate("many", pipeline)
+        db.command("profile", 2)
         examined = []
         with _raw(client) as send:
             reply = send({**command, "cursor": {"batchSize": 500}}, db.name)["cursor"]
             while True:
-                metrics = reply["metrics"]
-                examined.append((metrics["keysExamined"], metrics["docsExamined"]))
+                examined.append(_examined(db, "many"))
                 if not reply["id"]:
                     break
-                more = {"getMore": reply["id"], "collection": "many", "batchSize": 500, **option}
+                more = {"getMore": reply["id"], "collection": "many", "batchSize": 500}
                 reply = send(more, db.name)["cursor"]
         if shape == "graph":
             # mongod reads ahead by batch; the sum is what the join cost.

@@ -7,8 +7,8 @@ each side, a `$graphLookup` of four depths over `_id` went from 9.4 seconds to
 0.2, and a `$lookup` matching on a `let` variable from 3.3 seconds to 1.2.
 
 What these reads examine is now in the command's `keysExamined` and
-`docsExamined`: in the profiler, the slow-query log and
-`includeQueryStatsMetrics`. Only the command's own collection was counted.
+`docsExamined`, in the profiler and the slow-query log. Only the command's own
+collection was counted.
 
 #### Fixed
 
@@ -31,3 +31,7 @@ What these reads examine is now in the command's `keysExamined` and
   `explain`, inside `$and`, `$or`, `$nor` and `$elemMatch` too:
   `{a: {$in: [3, 3], $ne: 3}}` reads nothing. The regexes of an `$in` are
   listed as they were written.
+- `distinct` on a time-series collection reports what it examined in the
+  profiler and the slow-query log.
+- `numInterruptChecks` in the slow-query line of a `distinct` on a missing
+  collection was one too many.

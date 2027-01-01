@@ -1295,8 +1295,6 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
         .map(|(began, now)| now - began);
     drop(planning);
     drop(counting);
-    let worked = started.elapsed().saturating_sub(ctx.awaited.get());
-    query_stats::include_metrics(name, doc, &mut reply, ctx, worked);
     // What the operation sorted is counted as it ends, and a cursor it
     // leaves open keeps what it reported, which the cursor's next operation
     // reports again (RM-400). An `explain` counts nothing (measured 8.2.11).
