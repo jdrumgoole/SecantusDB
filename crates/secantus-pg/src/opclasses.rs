@@ -264,7 +264,7 @@ impl PgHandler {
                 method: *method,
                 schema: "pg_catalog".into(),
                 name: name.clone(),
-                owner: "postgres".into(),
+                owner: Self::bootstrap_role_name(),
                 builtin: true,
             })
             .collect();

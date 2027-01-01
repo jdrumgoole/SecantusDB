@@ -658,6 +658,8 @@ struct BackendActivity {
     /// `active`, `idle`, `idle in transaction`, `idle in transaction (aborted)`.
     state: &'static str,
     query: String,
+    /// In `pg_sleep`, which waits on the `PgSleep` event.
+    sleeping: bool,
 }
 
 impl BackendEntry {
@@ -683,6 +685,7 @@ impl BackendEntry {
                 state_change: None,
                 state: "idle",
                 query: String::new(),
+                sleeping: false,
             }),
         }
     }
@@ -4461,6 +4464,21 @@ fn reserved_role_name(name: &str, detail: &str) -> PgWireResult<()> {
     Err(PgWireError::UserError(Box::new(info)))
 }
 
+static BOOTSTRAP_NAME: OnceLock<String> = OnceLock::new();
+
+/// Name the bootstrap superuser of every store this process serves, as
+/// `initdb --username` does of a cluster's: the role of oid 10, which is
+/// `postgres` otherwise. Nothing of a store says it, so a store is to be
+/// served under one name. To be called before the first server starts;
+/// `false` once a name is settled.
+pub fn name_bootstrap_superuser(name: &str) -> bool {
+    BOOTSTRAP_NAME.set(name.to_string()).is_ok()
+}
+
+fn bootstrap_name() -> &'static str {
+    BOOTSTRAP_NAME.get_or_init(|| "postgres".to_string())
+}
+
 #[derive(Clone, Debug)]
 struct RoleInfo {
     oid: i64,
@@ -4486,7 +4504,7 @@ impl RoleInfo {
     fn bootstrap() -> Self {
         RoleInfo {
             oid: Self::BOOTSTRAP_OID,
-            name: "postgres".to_string(),
+            name: bootstrap_name().to_string(),
             superuser: true,
             inherit: true,
             createrole: true,
@@ -25448,27 +25466,51 @@ impl PgHandler {
             .map(|p| p.oid)
     }
 
+    /// Keep `doc` as `collection`'s one row of `id`, or drop the row (`None`).
+    /// The row is replaced where it stands: taken out and put back, two
+    /// sessions recording one table's size (`CREATE INDEX IF NOT EXISTS`
+    /// twice at once) both found it gone, and the second failed.
     fn put_comment_doc(
         &self,
         collection: &'static str,
         id: &str,
         doc: Option<Document>,
     ) -> PgWireResult<()> {
+        const WHAT: &str = "could not record the comment";
         self.ensure_collection(collection)?;
-        self.storage
-            .delete_matching(
-                self.db(),
-                collection,
-                &bson::doc! {"_id": id},
-                0,
-                &secantus_core::vars::Vars::new(),
-                None,
-            )
-            .map_err(|e| Self::storage_err("could not record the comment", e))?;
         if let Some(d) = doc {
             let bytes =
                 encode_doc(&d).map_err(|e| Self::storage_err("could not encode the comment", e))?;
-            self.insert_checked(collection, vec![bytes], "could not record the comment")?;
+            let key = Bson::String(id.to_string());
+            let replace = || {
+                self.storage
+                    .replace_by_id(self.db(), collection, &key, &bytes)
+                    .map_err(|e| Self::storage_err(WHAT, e))
+            };
+            if !replace()? {
+                let (_, errors) = self
+                    .storage
+                    .insert(self.db(), collection, vec![bytes.clone()], true)
+                    .map_err(|e| Self::storage_err(WHAT, e))?;
+                // Another session recorded it in between: this one's is later.
+                if let Some(first) = errors.first() {
+                    if first.get_i32("code") != Ok(11000) || !replace()? {
+                        let text = first.get_str("errmsg").unwrap_or("a document was rejected");
+                        return Err(Self::storage_err(WHAT, text));
+                    }
+                }
+            }
+        } else {
+            self.storage
+                .delete_matching(
+                    self.db(),
+                    collection,
+                    &bson::doc! {"_id": id},
+                    0,
+                    &secantus_core::vars::Vars::new(),
+                    None,
+                )
+                .map_err(|e| Self::storage_err(WHAT, e))?;
         }
         // `pg_class` shows what is recorded of a table's size (RP-196): a
         // listing cached before is stale now.
@@ -26549,7 +26591,9 @@ impl PgHandler {
     fn role_by_name_or_oid(&self, v: &Bson) -> PgWireResult<String> {
         let session = self.session_user_name();
         let by_oid = |oid: i64| -> Option<String> {
-            if oid == 10 {
+            // A session of a user no role is (`trust_unknown_users`) is the
+            // bootstrap superuser's.
+            if oid == RoleInfo::BOOTSTRAP_OID && !matches!(self.role(&session), Ok(Some(_))) {
                 return Some(session.clone());
             }
             self.roles()
@@ -33973,9 +34017,18 @@ impl PgHandler {
                             d.insert(field("wait_event_type"), "Lock");
                             d.insert(field("wait_event"), kind.wait_event());
                         }
+                        // Idle, it waits for its client; in `pg_sleep`, for
+                        // the time to pass.
                         None => {
-                            d.insert(field("wait_event_type"), Bson::Null);
-                            d.insert(field("wait_event"), Bson::Null);
+                            let (kind, event) = if a.state.starts_with("idle") {
+                                (Bson::from("Client"), Bson::from("ClientRead"))
+                            } else if a.sleeping {
+                                (Bson::from("Timeout"), Bson::from("PgSleep"))
+                            } else {
+                                (Bson::Null, Bson::Null)
+                            };
+                            d.insert(field("wait_event_type"), kind);
+                            d.insert(field("wait_event"), event);
                         }
                     }
                     d.insert(field("state"), a.state);
@@ -43775,6 +43828,13 @@ impl PgHandler {
                 column: arg(1),
             });
         }
+        if name == "pg_notify" {
+            let arg = |i: usize| args.get(i).cloned().unwrap_or(Bson::Null);
+            return self.resolve_const_col(&secantus_pgplan::ConstCol::PgNotify {
+                channel: arg(0),
+                payload: arg(1),
+            });
+        }
         if name == "set_config" {
             let Some(Bson::String(setting)) = args.first() else {
                 return Ok(Bson::Null);
@@ -45138,15 +45198,24 @@ impl PgHandler {
         }
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.min(3600.0));
-        loop {
+        let sleeping = |now: bool| {
+            let mut a = self.backend.activity.lock();
+            a.as_mut().unwrap_or_else(|e| e.get_mut()).sleeping = now;
+        };
+        sleeping(true);
+        let slept = loop {
             self.send_live_notices();
-            self.check_cancel()?;
+            if let Err(e) = self.check_cancel() {
+                break Err(e);
+            }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return Ok(());
+                break Ok(());
             }
             blocking_wait(|| std::thread::sleep(left.min(std::time::Duration::from_millis(5))));
-        }
+        };
+        sleeping(false);
+        slept
     }
 
     /// The poll a lock wait runs: a cancel or `statement_timeout` ends it, and
@@ -51595,11 +51664,14 @@ impl PgHandler {
                 .collect()),
             Statement::ValuesConstant(vc) => Ok(self.values_fields(vc)),
             Statement::SetOp(inner) => self.set_op_fields(&inner.left),
-            _ => Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".into(),
-                "0A000".into(),
-                "this query is not supported on one side of a set operation".into(),
-            )))),
+            // An aggregate's side is described as it is on its own.
+            other => match self.describe_planned(other.clone())? {
+                Some(fields) => Ok(fields),
+                None => Err(Self::user_error(
+                    "0A000",
+                    "this query is not supported on one side of a set operation".into(),
+                )),
+            },
         }
     }
 
@@ -54704,7 +54776,11 @@ impl PgHandler {
                 Ok(vec![Response::Execution(Tag::new("ALTER DATABASE"))])
             }
 
-            Statement::DropDatabase { name, if_exists } => {
+            Statement::DropDatabase {
+                name,
+                if_exists,
+                force,
+            } => {
                 self.refuse_in_transaction_block("DROP DATABASE")?;
                 let Some(info) = self.databases.lookup(&self.storage, &name)? else {
                     if if_exists {
@@ -54721,6 +54797,16 @@ impl PgHandler {
                         format!("database \"{name}\" does not exist"),
                     ))));
                 };
+                let me = self.current_role_name();
+                if !self.is_superuser(&me)
+                    && info.owner != me
+                    && !self.role_is_member(&me, &info.owner)
+                {
+                    return Err(Self::user_error(
+                        "42501", // insufficient_privilege
+                        format!("must be owner of database {name}"),
+                    ));
+                }
                 if info.is_template {
                     return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                         "ERROR".into(),
@@ -54752,6 +54838,9 @@ impl PgHandler {
                         format!("There are {subscriptions} subscriptions.")
                     });
                     return Err(PgWireError::UserError(Box::new(e)));
+                }
+                if force {
+                    self.terminate_other_sessions(&info.name)?;
                 }
                 // `CountOtherDBBackends`: a database another session is on
                 // is not dropped out from under it (RP-344).
@@ -62379,20 +62468,20 @@ impl PgHandler {
                 let me = self.session_user_name();
                 let mut to_drop = Vec::new();
                 for name in &names {
-                    if name == "postgres" || is_predefined_role(name) {
+                    if *name == me {
+                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                            "ERROR".into(),
+                            "55006".into(), // object_in_use
+                            "current user cannot be dropped".to_string(),
+                        ))));
+                    }
+                    if name == bootstrap_name() || is_predefined_role(name) {
                         return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                             "ERROR".into(),
                             "2BP01".into(), // dependent_objects_still_exist
                             format!(
                                 "cannot drop role {name} because it is required by the database system"
                             ),
-                        ))));
-                    }
-                    if *name == me {
-                        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                            "ERROR".into(),
-                            "55006".into(), // object_in_use
-                            "current user cannot be dropped".to_string(),
                         ))));
                     }
                     if self.role(name)?.is_some() {
@@ -71499,9 +71588,19 @@ fn decode_parameter(
                         "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
                     ))));
                 }
-                Ok(Bson::String(
-                    encoding::decode(cenc, bytes).map_err(|b| encoding::undecodable(cenc, b))?,
-                ))
+                let text =
+                    encoding::decode(cenc, bytes).map_err(|b| encoding::undecodable(cenc, b))?;
+                // `namerecv` does not cut a name too long, as `namein` does.
+                if ty == Some(&Type::NAME) && text.len() > 63 {
+                    let mut info = ErrorInfo::new(
+                        "ERROR".to_owned(),
+                        "42622".to_owned(),
+                        "identifier too long".to_owned(),
+                    );
+                    info.detail = Some("Identifier must be less than 64 characters.".to_owned());
+                    return Err(PgWireError::UserError(Box::new(info)));
+                }
+                Ok(Bson::String(text))
             }
             // `bytea` is raw bytes on the wire -- stored verbatim as Binary.
             Some(17) => Ok(secantus_pgplan::bytea::to_binary(bytes.to_vec())),
@@ -71738,6 +71837,8 @@ fn decode_parameter(
         encoding::decode(cenc, bytes).map_err(|b| encoding::undecodable(cenc, b))?,
     );
     match ty.map(|t| t.oid()) {
+        // An untyped parameter beside a `name` column is one too.
+        Some(19) => Ok(Bson::String(secantus_pgplan::name_in(text.into_owned()))),
         Some(oid @ (21 | 23)) => match text.parse::<i32>() {
             Ok(v) if oid == 23 || i16::try_from(v).is_ok() => Ok(Bson::Int32(v)),
             // Blanks around it, or the type's own refusal.
@@ -71780,7 +71881,7 @@ fn decode_parameter(
         Some(16) => {
             secantus_pgplan::cast_text_to(&text, "bool", tz).map_err(|e| PgHandler::err(&e))
         }
-        Some(25) | Some(1043) | Some(19) | Some(1042) => Ok(Bson::String(text.into_owned())),
+        Some(25) | Some(1043) | Some(1042) => Ok(Bson::String(text.into_owned())),
         Some(17) => secantus_pgplan::bytea::parse_text(&text)
             .map(secantus_pgplan::bytea::to_binary)
             .map_err(|e| PgHandler::err(&e)),

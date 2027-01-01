@@ -1029,10 +1029,11 @@ pub enum Statement {
         rename: Option<String>,
         owner: Option<String>,
     },
-    /// `DROP DATABASE [IF EXISTS] <name>`.
+    /// `DROP DATABASE [IF EXISTS] <name> [WITH (FORCE)]`.
     DropDatabase {
         name: String,
         if_exists: bool,
+        force: bool,
     },
     /// `SHOW name` -- one row, one text column named canonically.
     Show(String),
@@ -1836,13 +1837,19 @@ impl UntypedTargets {
 impl SetOpSelect {
     /// The output column names -- the left side's, as PostgreSQL has it.
     pub fn output_names(&self) -> Vec<String> {
-        match self.left.as_ref() {
-            Statement::Select(sel) => sel.columns.iter().map(|(out, _)| out.clone()).collect(),
-            Statement::SelectConstant(sc) => sc.columns.iter().map(|(n, ..)| n.clone()).collect(),
-            Statement::ValuesConstant(vc) => vc.names.clone(),
-            Statement::SetOp(inner) => inner.output_names(),
-            _ => Vec::new(),
-        }
+        set_op_side_names(&self.left)
+    }
+}
+
+/// The output column names of a query that is a side of a set operation.
+fn set_op_side_names(side: &Statement) -> Vec<String> {
+    match side {
+        Statement::Select(sel) => sel.columns.iter().map(|(out, _)| out.clone()).collect(),
+        Statement::Aggregate(agg) => agg.select.iter().map(|(out, _)| out.clone()).collect(),
+        Statement::SelectConstant(sc) => sc.columns.iter().map(|(n, ..)| n.clone()).collect(),
+        Statement::ValuesConstant(vc) => vc.names.clone(),
+        Statement::SetOp(inner) => inner.output_names(),
+        _ => Vec::new(),
     }
 }
 
@@ -8404,9 +8411,11 @@ fn plan_node(
                 options,
             })
         }
+        // FORCE is the one option the grammar takes.
         N::DropdbStmt(d) => Ok(Statement::DropDatabase {
             name: d.dbname.clone(),
             if_exists: d.missing_ok,
+            force: !d.options.is_empty(),
         }),
         // `CREATE TYPE name AS (field type, ...)` -- a composite type.
         N::CompositeTypeStmt(ct) => {
@@ -25728,13 +25737,7 @@ fn plan_set_operation(
 
     // The output columns are the left side's, so an ORDER BY term resolves
     // against them -- by position (`ORDER BY 1`) or by output name.
-    let names: Vec<String> = match &left {
-        Statement::Select(sel) => sel.columns.iter().map(|(out, _)| out.clone()).collect(),
-        Statement::SelectConstant(sc) => sc.columns.iter().map(|(n, ..)| n.clone()).collect(),
-        Statement::ValuesConstant(vc) => vc.names.clone(),
-        Statement::SetOp(inner) => inner.output_names(),
-        _ => Vec::new(),
-    };
+    let names = set_op_side_names(&left);
     let mut order = Vec::new();
     for item in &s.sort_clause {
         let Some(N::SortBy(sb)) = item.node.as_ref() else {
@@ -26424,12 +26427,30 @@ fn plan_aggregate_item(
     // An expression whose type only planning it gives (`sum(r - r)` over a
     // range): the aggregate must take it.
     if let (Some(ColumnExpr::Row { .. }), Some(t), true) = (&expr, &ty, func != AggFunc::User) {
-        if t != "text" && funcsig::resolves(&name, std::slice::from_ref(t)) == Some(false) {
-            set_error_location(f.location);
-            return Err(Error::UndefinedFunction(format!(
-                "function {name}({}) does not exist",
-                display_type(t)
-            )));
+        if t != "text" {
+            // With every argument's type: `string_agg(i::varchar, ',')`.
+            let mut types = vec![t.clone()];
+            for (i, (arg, lit)) in f
+                .args
+                .iter()
+                .zip(call_arg_types(f, params))
+                .enumerate()
+                .skip(1)
+            {
+                let typed = match lit.as_str() {
+                    "unknown" => None,
+                    _ => resolve(arg, format!("__agg{index}_arg{i}"))?.1,
+                };
+                types.push(typed.unwrap_or_else(|| "unknown".to_string()));
+            }
+            if funcsig::resolves(&name, &types) == Some(false) {
+                set_error_location(f.location);
+                let types: Vec<String> = types.iter().map(|t| display_type(t)).collect();
+                return Err(Error::UndefinedFunction(format!(
+                    "function {name}({}) does not exist",
+                    types.join(", ")
+                )));
+            }
         }
     }
     item.field = Some(field);
@@ -26504,7 +26525,7 @@ fn plan_aggregate_item(
         // FUNCTION, not an unsupported one.
         return Err(Error::UndefinedFunction(format!(
             "function string_agg({}, unknown) does not exist",
-            item.source_type.as_deref().unwrap_or("unknown")
+            display_type(item.source_type.as_deref().unwrap_or("unknown"))
         )));
     }
     // PostgreSQL 15 has no `min` / `max` over these types (none of them is
@@ -28416,6 +28437,20 @@ fn materialize_recursive_with(
     params: &mut Vec<Bson>,
     run: SubqueryRunner<'_>,
 ) -> Result<()> {
+    // Each item run is in scope for the subqueries of the items after it.
+    let depth = VISIBLE_CTES.with(|v| v.borrow().len());
+    let out = run_recursive_with_items(with, budgets, lookup, params, run);
+    VISIBLE_CTES.with(|v| v.borrow_mut().truncate(depth));
+    out
+}
+
+fn run_recursive_with_items(
+    with: &mut pg_query::protobuf::WithClause,
+    budgets: &[(String, usize)],
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &mut Vec<Bson>,
+    run: SubqueryRunner<'_>,
+) -> Result<()> {
     #[allow(clippy::type_complexity)]
     let mut done: Vec<(
         String,
@@ -28551,6 +28586,8 @@ fn materialize_recursive_with(
             node: Some(N::SelectStmt(Box::new(table))),
         }));
         c.aliascolnames = names;
+        let ran = cte.clone();
+        VISIBLE_CTES.with(|v| v.borrow_mut().push(ran));
     }
     with.recursive = false;
     Ok(())
@@ -29981,27 +30018,11 @@ fn resolve_sublinks_in_select_scoped(
     // the lowering as an unresolved `SubLink` and be refused for the wrong
     // reason.
     if let Some(with) = s.with_clause.as_mut() {
-        for cte in &mut with.ctes {
-            if let Some(N::CommonTableExpr(c)) = cte.node.as_mut() {
-                if let Some(N::SelectStmt(body)) =
-                    c.ctequery.as_deref_mut().and_then(|q| q.node.as_mut())
-                {
-                    resolve_sublinks_in_select(body, lookup, params, run)?;
-                }
-            }
-        }
-        // Visible to the subqueries in the rest of this statement -- pushed
-        // now, with their bodies RESOLVED, so a subquery that copies them in
-        // never resolves them a second time.
+        resolve_cte_bodies(with, lookup, params, run)?;
         if !with.recursive {
             if let Ok(defs) = cte_defs(with) {
                 register_materialized_ctes(s, &defs);
             }
-            let Some(with) = s.with_clause.as_ref() else {
-                return Ok(());
-            };
-            let ctes = with.ctes.clone();
-            VISIBLE_CTES.with(|v| v.borrow_mut().extend(ctes));
         }
     }
     // The WITH items this query's FROM may name, its own included: a
@@ -32797,11 +32818,7 @@ fn collect_from_names(item: &pg_query::protobuf::Node, out: &mut Vec<String>) {
                 out.push(a.aliasname.clone());
             }
         }
-        Some(N::RangeFunction(rf)) => {
-            if let Some(a) = rf.alias.as_ref() {
-                out.push(a.aliasname.clone());
-            }
-        }
+        Some(N::RangeFunction(rf)) => out.extend(correlated::range_function_visible_name(rf)),
         Some(N::JoinExpr(j)) => {
             for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
                 collect_from_names(side, out);
@@ -33134,6 +33151,34 @@ fn with_visible_ctes(s: &pg_query::protobuf::SelectStmt) -> Result<pg_query::pro
     Ok(substitute_ctes(s, &defs))
 }
 
+/// Resolve the subqueries of each of a WITH's items, in order. An item is
+/// pushed onto `VISIBLE_CTES` once its own are RESOLVED, so the subqueries
+/// of the items after it see it (`with i as (...), l as (select ... where
+/// exists (select 1 from i)) ...`), as do those of the statement, and one
+/// that copies it in never resolves it a second time. A recursive WITH's
+/// items are not pushed: they are run before the statement is planned. The
+/// caller truncates.
+fn resolve_cte_bodies(
+    with: &mut pg_query::protobuf::WithClause,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &mut Vec<Bson>,
+    run: SubqueryRunner<'_>,
+) -> Result<()> {
+    for cte in &mut with.ctes {
+        if let Some(N::CommonTableExpr(c)) = cte.node.as_mut() {
+            if let Some(N::SelectStmt(body)) =
+                c.ctequery.as_deref_mut().and_then(|q| q.node.as_mut())
+            {
+                resolve_sublinks_in_select(body, lookup, params, run)?;
+            }
+        }
+        if !with.recursive {
+            VISIBLE_CTES.with(|v| v.borrow_mut().push(cte.clone()));
+        }
+    }
+    Ok(())
+}
+
 /// Push a WITH's items onto `VISIBLE_CTES` for the subqueries resolved
 /// next; `resolve` resolves their bodies' own subqueries first, which a
 /// caller that has already resolved them skips. The caller truncates.
@@ -33151,15 +33196,7 @@ fn push_visible_ctes(
         return Ok(());
     }
     if resolve {
-        for cte in &mut with.ctes {
-            if let Some(N::CommonTableExpr(c)) = cte.node.as_mut() {
-                if let Some(N::SelectStmt(body)) =
-                    c.ctequery.as_deref_mut().and_then(|q| q.node.as_mut())
-                {
-                    resolve_sublinks_in_select(body, lookup, params, run)?;
-                }
-            }
-        }
+        return resolve_cte_bodies(with, lookup, params, run);
     }
     let ctes = with.ctes.clone();
     VISIBLE_CTES.with(|v| v.borrow_mut().extend(ctes));
@@ -33263,7 +33300,9 @@ fn substitute_in_from(
             if !r.schemaname.is_empty() || !r.catalogname.is_empty() {
                 return;
             }
-            let Some((name, body, colnames)) = defs.iter().find(|(n, _, _)| *n == r.relname) else {
+            // The nearest of two of one name: `defs` has the outermost first.
+            let Some((name, body, colnames)) = defs.iter().rev().find(|(n, _, _)| *n == r.relname)
+            else {
                 return;
             };
             // The reference's own alias wins (`from c as x`); without one the
@@ -51597,6 +51636,16 @@ fn coerce_unknown_operand(
             });
         }
     }
+    // Beside a `name` an unknown is one too, read by `namein`.
+    if op != "||" && text.len() > 63 && typed_node.is_some_and(|n| static_type(n, typed) == "name")
+    {
+        let coerced = Bson::String(name_in(text.clone()));
+        return Ok(if r_bare {
+            (lhs, coerced)
+        } else {
+            (coerced, rhs)
+        });
+    }
     // Beside a NULL array an unknown is that array type: `null::int[] ||
     // '{3}'` is array_cat's `{3}`.
     if op == "||" && *typed == Bson::Null {
@@ -60194,6 +60243,19 @@ fn lower_scalar_array(
     } else {
         rhs
     };
+    // An untyped array beside a `name` column is a `name[]` (`name_operand`).
+    let rhs = match rhs {
+        Bson::Array(items) if elem_type == "name" && unknown_operand(rexpr) => Bson::Array(
+            items
+                .into_iter()
+                .map(|i| match i {
+                    Bson::String(s) => Bson::String(name_in(s)),
+                    other => other,
+                })
+                .collect(),
+        ),
+        other => other,
+    };
     // A vector column meets each vector as the int array it is stored as,
     // not as the text it is carried as inside the array (RP-575).
     let rhs = if vectors::is_vector(elem_type) {
@@ -60751,16 +60813,19 @@ fn lower_in(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document> {
     // comparison: against `text` it is `texteq` over the `rtrim`med column,
     // so `f in ('xy  '::text)` finds nothing (RP-793).
     let text_wins = items.len() == 1;
+    // A list with a `text` member is a list of `text`, so its untyped
+    // members are no `name`s either.
+    let untyped = items.iter().all(|i| unknown_operand(Some(i)));
     let mut values = Vec::new();
     let mut saw_null = false;
     for item in items {
-        let v = bpchar_operand(
-            def,
-            &field,
-            Some(item),
-            const_value(item, params)?,
-            text_wins,
-        );
+        let v = const_value(item, params)?;
+        let v = if untyped {
+            name_operand(def, &field, Some(item), v)
+        } else {
+            v
+        };
+        let v = bpchar_operand(def, &field, Some(item), v, text_wins);
         let v = coerce_to_column(def, &field, reg_oid_operand(v))?;
         if v == Bson::Null {
             saw_null = true;
@@ -60863,6 +60928,25 @@ fn bpchar_operand(
         value
     } else {
         Bson::String(text.trim_end_matches(' ').to_string())
+    }
+}
+
+/// The constant a `name` column meets: an untyped literal or parameter is a
+/// `name` too, read by `namein`, which keeps 63 bytes. So `indexname =
+/// '<the 70 characters it was created with>'` finds the index, whose name
+/// was cut when it was made. One declared `text` or `varchar` is compared
+/// whole, by `nameeqtext`.
+fn name_operand(
+    def: &TableDef,
+    field: &str,
+    node: Option<&pg_query::protobuf::Node>,
+    value: Bson,
+) -> Bson {
+    match value {
+        Bson::String(s) if field_type(def, field) == Some("name") && unknown_operand(node) => {
+            Bson::String(name_in(s))
+        }
+        other => other,
     }
 }
 
@@ -60994,6 +61078,7 @@ fn comparison_operand(
     node: Option<&pg_query::protobuf::Node>,
     value: Bson,
 ) -> Result<Bson> {
+    let value = name_operand(def, field, node, value);
     let value = bpchar_operand(def, field, node, value, true);
     let value = match regtype_oid(&value).or_else(|| regclass_oid(&value)) {
         Some(oid) => Bson::Int64(oid),
@@ -61025,7 +61110,8 @@ fn lower_between(e: &AExpr, def: &TableDef, params: &[Bson]) -> Result<Document>
         }
     }
     let bound = |n: &pg_query::protobuf::Node| -> Result<Bson> {
-        let v = bpchar_operand(def, &field, Some(n), const_value(n, params)?, true);
+        let v = name_operand(def, &field, Some(n), const_value(n, params)?);
+        let v = bpchar_operand(def, &field, Some(n), v, true);
         coerce_to_column(def, &field, v)
     };
     let lo = bound(&bounds[0])?;

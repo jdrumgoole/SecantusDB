@@ -17,8 +17,8 @@
 //! becomes the field's value. A column reference that names both a variable
 //! and a FROM item's column is 42702, as `#variable_conflict error` has it.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bson::Bson;
 use serde_json::Value;
@@ -2244,6 +2244,46 @@ fn expr_query(e: &Value) -> Option<(&str, u64)> {
     ))
 }
 
+/// Where each column reference of the statement `text` starts, by byte:
+/// every `ColumnRef` of its parse tree, wherever it stands. `None` for a
+/// text that does not parse, which the server then refuses. A pure function
+/// of the text, kept for the next run of it.
+fn column_reference_starts(text: &str) -> Option<Arc<HashSet<i64>>> {
+    const MAX_ENTRIES: usize = 4096;
+    type Memo = HashMap<String, Option<Arc<HashSet<i64>>>>;
+    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+    fn collect(v: &Value, out: &mut HashSet<i64>) {
+        match v {
+            Value::Object(fields) => {
+                for (name, v) in fields {
+                    if name == "ColumnRef" {
+                        out.extend(v.get("location").and_then(Value::as_i64));
+                    }
+                    collect(v, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
+            _ => {}
+        }
+    }
+    let memo = MEMO.get_or_init(Default::default);
+    if let Some(found) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(text) {
+        return found.clone();
+    }
+    let found = pg_query::parse(text).ok().and_then(|p| {
+        let tree = serde_json::to_value(&p.protobuf).ok()?;
+        let mut starts = HashSet::new();
+        collect(&tree, &mut starts);
+        Some(Arc::new(starts))
+    });
+    let mut memo = memo.lock().unwrap_or_else(|e| e.into_inner());
+    if memo.len() >= MAX_ENTRIES {
+        memo.clear();
+    }
+    memo.insert(text.to_string(), found.clone());
+    found
+}
+
 impl Interp<'_> {
     fn set_found(&mut self, found: bool) {
         if let Some(n) = self.found_no {
@@ -2262,46 +2302,14 @@ impl Interp<'_> {
         let scan = pg_query::scan(text).map_err(|e| PlError::new("42601", e.to_string()))?;
         let tokens = scan.tokens;
         // PL/pgSQL substitutes a variable through the parser's ColumnRef
-        // hook, and a FROM item's alias is no column reference: `from
-        // s.st r` keeps its alias `r` though a record variable shares the
-        // name (RP-982). Each aliased relation's alias token, by byte
-        // offset: the relation's name from its location, an optional AS,
-        // then the alias.
-        let alias_starts: std::collections::HashSet<u32> = pg_query::parse(text)
-            .ok()
-            .map(|p| {
-                p.protobuf
-                    .nodes()
-                    .into_iter()
-                    .filter_map(|(n, _, _, _)| match n {
-                        pg_query::NodeRef::RangeVar(rv) if rv.alias.is_some() => {
-                            u32::try_from(rv.location).ok()
-                        }
-                        _ => None,
-                    })
-                    .filter_map(|at| {
-                        let mut j = tokens.iter().position(|t| t.start as u32 == at)?;
-                        while tokens
-                            .get(j + 1)
-                            .and_then(|t| text.get(t.start as usize..t.end as usize))
-                            == Some(".")
-                        {
-                            j += 2;
-                        }
-                        j += 1;
-                        let word = |k: usize| {
-                            tokens
-                                .get(k)
-                                .and_then(|t| text.get(t.start as usize..t.end as usize))
-                        };
-                        if word(j).is_some_and(|w| w.eq_ignore_ascii_case("as")) {
-                            j += 1;
-                        }
-                        tokens.get(j).map(|t| t.start as u32)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // hook: a name anywhere else -- an INSERT's or a SET's column, an
+        // alias, a WITH item, a type -- is never one.
+        let references = column_reference_starts(text);
+        let is_reference = |t: &pg_query::protobuf::ScanToken| {
+            references
+                .as_ref()
+                .is_none_or(|at| at.contains(&i64::from(t.start)))
+        };
         let tok = |i: usize| -> Option<&str> {
             let t = tokens.get(i)?;
             text.get(t.start as usize..t.end as usize)
@@ -2331,7 +2339,11 @@ impl Interp<'_> {
             let prev_dot = i > 0 && tok(i - 1) == Some(".");
             let next = tok(i + 1);
             let mut bound: Option<(Bson, String, usize)> = None;
-            if let (Some(name), false) = (ident(i), prev_dot) {
+            let current_of = i >= 2
+                && tok(i - 2).is_some_and(|w| w.eq_ignore_ascii_case("current"))
+                && tok(i - 1).is_some_and(|w| w.eq_ignore_ascii_case("of"));
+            let name = ident(i).filter(|_| !prev_dot && (is_reference(t) || current_of));
+            if let Some(name) = name {
                 if next == Some(".") {
                     if let Some(field) = ident(i + 2) {
                         if let Some((v, ty)) = self.record_field(&name, &field) {
@@ -2437,9 +2449,7 @@ impl Interp<'_> {
                             }
                         }
                     }
-                } else if !matches!(next, Some("(" | "=>" | ":="))
-                    && !alias_starts.contains(&(t.start as u32))
-                {
+                } else if !matches!(next, Some("(" | "=>" | ":=")) {
                     // A named argument's name (`p(r => r)`) is not a column
                     // reference, so not a variable either.
                     if let Some((v, ty)) = self.scalar(&name) {
@@ -2501,9 +2511,6 @@ impl Interp<'_> {
             }
             // `WHERE CURRENT OF c` names the portal the cursor variable
             // holds, as PL/pgSQL passes it.
-            let current_of = i >= 2
-                && tok(i - 2).is_some_and(|w| w.eq_ignore_ascii_case("current"))
-                && tok(i - 1).is_some_and(|w| w.eq_ignore_ascii_case("of"));
             if let (Some((Bson::String(portal), _, last)), true) = (bound.as_ref(), current_of) {
                 out.push_str(&text[cursor..t.start as usize]);
                 out.push_str(&secantus_pgplan::scalar::quote_identifier(portal));
@@ -2558,7 +2565,39 @@ impl Interp<'_> {
                 .as_ref()
                 .is_some_and(|c| c.iter().any(|n| n == col))
         };
+        let ambiguous = |name: &str, location: i32| {
+            let mut e = PlError::new("42702", format!("column reference \"{name}\" is ambiguous"));
+            e.detail =
+                Some("It could refer to either a PL/pgSQL variable or a table column.".into());
+            e.from_sql = true;
+            e.position = u32::try_from(text[..location.max(0) as usize].chars().count() + 1)
+                .ok()
+                .and_then(std::num::NonZeroU32::new);
+            e
+        };
         for (node, _, _, _) in parsed.protobuf.nodes() {
+            // `ON CONFLICT (id)`: `resolve_unique_index_expr` makes a column
+            // reference of each bare name, which the hook then sees.
+            if let pg_query::NodeRef::InsertStmt(ins) = node {
+                let infer = ins
+                    .on_conflict_clause
+                    .as_ref()
+                    .and_then(|c| c.infer.as_ref());
+                for elem in infer.iter().flat_map(|i| &i.index_elems) {
+                    if let Some(N::IndexElem(x)) = elem.node.as_ref() {
+                        let rel = ins.relation.as_ref().map(|r| match r.schemaname.as_str() {
+                            "" => r.relname.clone(),
+                            schema => format!("{schema}.{}", r.relname),
+                        });
+                        if self.scalar(&x.name).is_some()
+                            && rel.is_some_and(|rel| has_column(&rel, &x.name))
+                        {
+                            let at = infer.map_or(-1, |i| i.location);
+                            return Err(ambiguous(&x.name, at));
+                        }
+                    }
+                }
+            }
             // The FROM items a statement's expressions see, by refname.
             let mut items: Vec<(String, String)> = Vec::new();
             let (from, scope): (
@@ -2622,20 +2661,7 @@ impl Interp<'_> {
                         _ => false,
                     };
                     if conflict {
-                        let mut e = PlError::new(
-                            "42702",
-                            format!("column reference \"{}\" is ambiguous", words.join(".")),
-                        );
-                        e.detail = Some(
-                            "It could refer to either a PL/pgSQL variable or a table column."
-                                .into(),
-                        );
-                        e.from_sql = true;
-                        e.position =
-                            u32::try_from(text[..c.location.max(0) as usize].chars().count() + 1)
-                                .ok()
-                                .and_then(std::num::NonZeroU32::new);
-                        return Err(e);
+                        return Err(ambiguous(&words.join("."), c.location));
                     }
                 }
             }

@@ -222,7 +222,7 @@ impl PgHandler {
         self.roles()
             .ok()
             .and_then(|rs| rs.into_iter().find(|r| r.oid == 10).map(|r| r.name))
-            .unwrap_or_else(|| "postgres".to_string())
+            .unwrap_or_else(Self::bootstrap_role_name)
     }
 
     /// The row of `catalog` whose `column` is `name`, if it lists one,
@@ -436,7 +436,7 @@ impl PgHandler {
             if name == "public" {
                 "pg_database_owner".to_string()
             } else {
-                "postgres".to_string()
+                Self::bootstrap_role_name()
             }
         })
     }
