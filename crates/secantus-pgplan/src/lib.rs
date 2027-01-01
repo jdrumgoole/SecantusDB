@@ -157,6 +157,7 @@ pub mod datum_size;
 pub mod domains;
 pub mod dtparse;
 mod enum_order;
+pub use enum_order::TextOrder;
 mod errpos;
 pub mod escape_strings;
 pub mod event_triggers;
@@ -27663,9 +27664,32 @@ fn distinct_on_over_expressions(
     if !s.group_clause.is_empty() || has_aggregate(s) {
         return None;
     }
-    if s.distinct_clause
+    // An output named as the column another output reads (`a AS k, f AS a`):
+    // an ORDER BY of either is an output's position here, where its name
+    // would read the other.
+    let bare_column = |rt: &pg_query::protobuf::ResTarget| match rt.val.as_deref()?.node.as_ref()? {
+        N::ColumnRef(c) if c.fields.len() == 1 => column_ref_name(c),
+        _ => None,
+    };
+    let outputs: Vec<&pg_query::protobuf::ResTarget> = s
+        .target_list
         .iter()
-        .all(|k| matches!(k.node.as_ref(), Some(N::ColumnRef(_))))
+        .filter_map(|t| match t.node.as_ref() {
+            Some(N::ResTarget(rt)) => Some(&**rt),
+            _ => None,
+        })
+        .collect();
+    let shadowed = outputs.iter().any(|named| {
+        !named.name.is_empty()
+            && bare_column(named).as_deref() != Some(named.name.as_str())
+            && outputs
+                .iter()
+                .any(|rt| bare_column(rt).as_deref() == Some(named.name.as_str()))
+    });
+    if !shadowed
+        && s.distinct_clause
+            .iter()
+            .all(|k| matches!(k.node.as_ref(), Some(N::ColumnRef(_))))
     {
         return None;
     }
@@ -28067,8 +28091,8 @@ fn distinct_then_sorted(
         };
         targets
             .iter()
-            .position(|rt| named(rt))
-            .or_else(|| targets.iter().position(|rt| column(rt)))
+            .position(named)
+            .or_else(|| targets.iter().position(column))
             .or_else(|| {
                 targets
                     .iter()
@@ -28349,7 +28373,12 @@ fn run_select(
         lookup,
         &p,
     )?;
-    let rows = run(&plan)?;
+    // A plan to describe the statement by needs the columns alone.
+    let rows = if calls_volatile(sel) && !PLANNING_TO_EXECUTE.with(|p| p.get()) {
+        Vec::new()
+    } else {
+        run(&plan)?
+    };
     let cols = sub_plan_def(&plan, lookup)?
         .columns
         .iter()
@@ -31820,30 +31849,13 @@ const VOLATILE_FUNCTIONS: &[&str] = &[
     "pg_current_xact_id_if_assigned",
 ];
 
+/// Whether running `s`, its CTEs and derived tables included, may do
+/// something: it calls a volatile function.
 fn calls_volatile(s: &pg_query::protobuf::SelectStmt) -> bool {
-    let mut probe = s.clone();
-    let mut found = false;
-    let mut check = |n: &mut pg_query::protobuf::Node| -> Result<()> {
-        if let Some(N::FuncCall(f)) = n.node.as_ref() {
-            if func_name(f).is_some_and(|name| VOLATILE_FUNCTIONS.contains(&name.as_str())) {
-                found = true;
-            }
-        }
-        Ok(())
-    };
-    for n in probe.target_list.iter_mut() {
-        let _ = walk_expr(n, &mut check);
-    }
-    for n in [
-        probe.where_clause.as_deref_mut(),
-        probe.having_clause.as_deref_mut(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let _ = walk_expr(n, &mut check);
-    }
-    found
+    select_any_node(
+        s,
+        &|n| matches!(n, pg_query::NodeRef::FuncCall(f) if join_removal::volatile_call(f)),
+    )
 }
 
 /// PostgreSQL's `transformSubLink` check of a subquery's width (RP-452),
@@ -32222,10 +32234,12 @@ fn resolve_one_sublink(
                             || domains::user_domain(base).is_some()
                             || !length_typmods(base, typmod).is_empty()
                     };
-                    if let Some(t) = ty
-                        .as_deref()
-                        .filter(|t| !cast(t) && !matches!(*t, "" | "unknown" | "record"))
-                    {
+                    // An instant under a cast to its own type at a modifier is
+                    // no local time, which a bare parameter would be read as.
+                    if let Some(t) = ty.as_deref().filter(|t| {
+                        (!cast(t) || *t == "timestamptz")
+                            && !matches!(*t, "" | "unknown" | "record")
+                    }) {
                         declare_sublink_param(params.len() - 1, t);
                     }
                     Ok(match ty.as_deref() {
@@ -36596,7 +36610,14 @@ fn plan_select_rest(
                 // ... order by d` and `... row_number() over (...) as rn
                 // order by rn` both depend on it, and without it the second
                 // one had no way to sort by the window it had just computed.
-                match columns.iter().position(|(out, _)| *out == col) {
+                // A qualified name is no output's: `select f as a ... order
+                // by t.a` sorts by the column.
+                let qualified = c.fields.len() > 1 && def.field_of(&col).is_some();
+                let output_named = columns
+                    .iter()
+                    .position(|(out, _)| *out == col)
+                    .filter(|_| !qualified);
+                match output_named {
                     Some(i) => {
                         constant = constant_target(i);
                         output = Some(i);
@@ -38933,7 +38954,17 @@ fn finish_aggregate(
             Some(N::ColumnRef(c)) => {
                 let col = column_ref_name(c)
                     .ok_or_else(|| Error::Unsupported("this ORDER BY expression".into()))?;
-                match select.iter().find(|(out, _)| *out == col).map(|(_, o)| *o) {
+                // A qualified name is the source column alone.
+                let source = (c.fields.len() > 1)
+                    .then(|| {
+                        group_by
+                            .iter()
+                            .position(|k| k.expr.is_none() && k.name == col)
+                    })
+                    .flatten()
+                    .map(OutputCol::Group);
+                let output = || select.iter().find(|(out, _)| *out == col).map(|(_, o)| *o);
+                match source.or_else(output) {
                     Some(OutputCol::Group(i)) => i,
                     Some(OutputCol::Agg(_) | OutputCol::Expr(_) | OutputCol::Grouping(_)) => {
                         return Err(Error::Unsupported(
@@ -50454,7 +50485,12 @@ pub fn catalog_param_types_opt(
                 .filter(|(alias, _)| qualifier.is_none_or(|q| q == alias))
                 .filter_map(|(_, t)| column_type(t, ColumnRef::Name(&bare)));
             match found.next() {
-                Some(first) => found.all(|t| t == first).then_some(first),
+                // Nor whether it is a subquery's output of the name, which
+                // has the type of what it stands for (`from (select b as k
+                // from t) x where k = 'a'`, `t` having a `k` too).
+                Some(first) => (found.all(|t| t == first)
+                    && (qualifier.is_some() || !output_hides_column(&parsed, &bare)))
+                .then_some(first),
                 None => subselect_column_type(&parsed, &bare),
             }
         };
@@ -50803,6 +50839,36 @@ pub fn without_typmod(name: &str) -> String {
         }
         _ => name.to_string(),
     }
+}
+
+/// Whether an output of the statement's subqueries or CTEs is called `name`
+/// and is something else than a column of that name.
+fn output_hides_column(parsed: &pg_query::protobuf::ParseResult, name: &str) -> bool {
+    let is_name = |n: &pg_query::protobuf::Node| matches!(n.node.as_ref(), Some(N::String(s)) if s.sval == name);
+    let hides = |names: &[pg_query::protobuf::Node], body: Option<&pg_query::protobuf::Node>| {
+        let Some(N::SelectStmt(sel)) = body.and_then(|b| b.node.as_ref()) else {
+            return false;
+        };
+        names.iter().any(is_name)
+            || sel.target_list.iter().any(|t| {
+                matches!(t.node.as_ref(), Some(N::ResTarget(rt)) if rt.name == name
+                && !matches!(
+                    rt.val.as_deref().and_then(|v| v.node.as_ref()),
+                    Some(N::ColumnRef(c)) if c.fields.last().is_some_and(is_name)
+                ))
+            })
+    };
+    parsed
+        .nodes()
+        .into_iter()
+        .any(|(node, _, _, _)| match node {
+            pg_query::NodeRef::RangeSubselect(rs) => hides(
+                rs.alias.as_ref().map_or(&[], |a| a.colnames.as_slice()),
+                rs.subquery.as_deref(),
+            ),
+            pg_query::NodeRef::CommonTableExpr(c) => hides(&c.aliascolnames, c.ctequery.as_deref()),
+            _ => false,
+        })
 }
 
 /// The type of column `name` of a subquery or VALUES list in FROM, where

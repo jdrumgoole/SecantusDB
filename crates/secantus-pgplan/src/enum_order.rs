@@ -553,6 +553,36 @@ pub(crate) fn enum_labels(ty: &str) -> Option<Vec<String>> {
     user_enum(ty).map(|(_, labels)| labels)
 }
 
+/// How the values of a type carried as text sort, where that is not as text.
+pub enum TextOrder {
+    /// By the labels' declared positions.
+    Enum(Vec<String>),
+    /// An `inet` or a `cidr`, as `network_cmp` has it.
+    Network,
+}
+
+impl TextOrder {
+    /// The order of the type named `ty`, or `None` when it has none of its own.
+    pub fn of(ty: &str) -> Option<TextOrder> {
+        if matches!(ty, "inet" | "cidr") {
+            return Some(TextOrder::Network);
+        }
+        enum_labels(ty).map(TextOrder::Enum)
+    }
+
+    /// A value that compares as `text` does in the type.
+    pub fn key(&self, text: &str) -> Option<Bson> {
+        match self {
+            TextOrder::Enum(labels) => labels
+                .iter()
+                .position(|l| l == text)
+                .and_then(|p| i64::try_from(p).ok())
+                .map(Bson::Int64),
+            TextOrder::Network => crate::net::sort_key(text).map(Bson::String),
+        }
+    }
+}
+
 /// The enum a column's declared type names, if any.
 /// A type nothing below rewrites a comparison or an ordering of: built in,
 /// and no enum, network type, range, multirange or citext. A pseudo-type
@@ -3176,9 +3206,15 @@ impl Rewriter<'_> {
                 kids.extend(e.rexpr.as_deref_mut());
             }
             Some(N::BoolExpr(b)) => kids.extend(b.args.iter_mut()),
-            Some(N::FuncCall(f)) => kids.extend(f.args.iter_mut()),
+            Some(N::FuncCall(f)) => {
+                kids.extend(f.args.iter_mut());
+                kids.extend(f.agg_filter.as_deref_mut());
+            }
             Some(N::TypeCast(t)) => kids.extend(t.arg.as_deref_mut()),
             Some(N::NullTest(t)) => kids.extend(t.arg.as_deref_mut()),
+            Some(N::BooleanTest(t)) => kids.extend(t.arg.as_deref_mut()),
+            Some(N::NamedArgExpr(a)) => kids.extend(a.arg.as_deref_mut()),
+            Some(N::AIndirection(i)) => kids.extend(i.arg.as_deref_mut()),
             Some(N::CoalesceExpr(c)) => kids.extend(c.args.iter_mut()),
             Some(N::MinMaxExpr(m)) => kids.extend(m.args.iter_mut()),
             Some(N::RowExpr(r)) => kids.extend(r.args.iter_mut()),
@@ -3334,6 +3370,140 @@ fn nested(
     }
 }
 
+/// A `*`'s columns over one FROM item, each with the reference that reads it
+/// (`expandNSItemAttrs`): a join's merged columns first, then the left side's
+/// and the right side's. `None` for an item `defs` lacks or a join with a
+/// name of its own.
+fn starred_columns(
+    item: &pg_query::protobuf::Node,
+    defs: &[(String, TableDef)],
+) -> Option<Vec<(String, pg_query::protobuf::Node)>> {
+    use pg_query::protobuf::JoinType;
+    let named = |alias: Option<&pg_query::protobuf::Alias>| alias.map(|a| a.aliasname.clone());
+    match item.node.as_ref()? {
+        N::RangeVar(rv) => relation_columns(
+            &named(rv.alias.as_ref()).unwrap_or_else(|| rv.relname.clone()),
+            defs,
+        ),
+        N::RangeSubselect(rs) => relation_columns(&named(rs.alias.as_ref())?, defs),
+        N::JoinExpr(j) if j.alias.is_none() => {
+            let left = starred_columns(j.larg.as_deref()?, defs)?;
+            let right = starred_columns(j.rarg.as_deref()?, defs)?;
+            let has = |side: &[(String, pg_query::protobuf::Node)], name: &str| {
+                side.iter().any(|(n, _)| n == name)
+            };
+            let merged: Vec<String> = if j.is_natural {
+                left.iter()
+                    .filter(|(n, _)| has(&right, n))
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            } else {
+                j.using_clause
+                    .iter()
+                    .filter_map(|n| match n.node.as_ref() {
+                        Some(N::String(s)) => Some(s.sval.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            // The left side's column, where the join keeps every left row.
+            let of_left = matches!(
+                JoinType::try_from(j.jointype),
+                Ok(JoinType::JoinInner | JoinType::JoinLeft)
+            );
+            let mut out = Vec::new();
+            for name in &merged {
+                let (_, column) = left.iter().find(|(n, _)| n == name)?;
+                let column = if of_left {
+                    column.clone()
+                } else {
+                    reference(&[name])
+                };
+                out.push((name.clone(), column));
+            }
+            out.extend(
+                left.into_iter()
+                    .chain(right)
+                    .filter(|(n, _)| !merged.contains(n)),
+            );
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// The columns of the FROM item called `name`, each with its reference.
+fn relation_columns(
+    name: &str,
+    defs: &[(String, TableDef)],
+) -> Option<Vec<(String, pg_query::protobuf::Node)>> {
+    let (_, def) = defs.iter().find(|(n, _)| n == name)?;
+    Some(
+        def.columns
+            .iter()
+            .map(|c| (c.name.clone(), reference(&[name, &c.name])))
+            .collect(),
+    )
+}
+
+fn reference(parts: &[&str]) -> pg_query::protobuf::Node {
+    pg_query::protobuf::Node {
+        node: Some(N::ColumnRef(pg_query::protobuf::ColumnRef {
+            fields: parts
+                .iter()
+                .map(|v| pg_query::protobuf::Node {
+                    node: Some(N::String(pg_query::protobuf::String {
+                        sval: v.to_string(),
+                    })),
+                })
+                .collect(),
+            location: -1,
+        })),
+    }
+}
+
+/// The expression at each output position, a `*` or an `x.*` standing for its
+/// relation's columns. It ends at a star whose columns are not told.
+fn target_positions(
+    s: &pg_query::protobuf::SelectStmt,
+    defs: &[(String, TableDef)],
+) -> Vec<pg_query::protobuf::Node> {
+    let mut out = Vec::new();
+    for t in &s.target_list {
+        let Some(val) = (match t.node.as_ref() {
+            Some(N::ResTarget(rt)) => rt.val.as_deref(),
+            _ => None,
+        }) else {
+            break;
+        };
+        if !crate::optype::is_star(val) {
+            out.push(val.clone());
+            continue;
+        }
+        let starred = match val.node.as_ref() {
+            Some(N::ColumnRef(c)) => match c.fields.as_slice() {
+                [_] => s
+                    .from_clause
+                    .iter()
+                    .map(|f| starred_columns(f, defs))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|items| items.concat()),
+                [q, _] => match q.node.as_ref() {
+                    Some(N::String(q)) => relation_columns(&q.sval, defs),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(starred) = starred else {
+            break;
+        };
+        out.extend(starred.into_iter().map(|(_, n)| n));
+    }
+    out
+}
+
 /// Rewrite a SELECT so its enum ordering is the declaration's; `None` when
 /// it has nothing enum-ordered in it.
 pub(crate) fn rewrite(
@@ -3372,6 +3542,7 @@ pub(crate) fn rewrite(
             _ => None,
         })
         .collect();
+    let positions = target_positions(&out, &defs);
     for item in &mut out.sort_clause {
         let Some(N::SortBy(sb)) = item.node.as_mut() else {
             continue;
@@ -3381,8 +3552,8 @@ pub(crate) fn rewrite(
                 Some(a_const::Val::Ival(i)) => usize::try_from(i.ival)
                     .ok()
                     .and_then(|i| i.checked_sub(1))
-                    .and_then(|i| targets.get(i))
-                    .map(|(_, v)| v.clone()),
+                    .and_then(|i| positions.get(i))
+                    .cloned(),
                 _ => None,
             },
             // An output column's name, before any input column's: its
@@ -3435,6 +3606,23 @@ pub(crate) fn rewrite(
                 sb.node = Some(Box::new(t));
             }
         }
+    }
+    // A computed key is the expression the select list has: both are
+    // rewritten (`group by m < 'happy'`).
+    fn computed_keys(g: &mut pg_query::protobuf::Node, r: &mut Rewriter) -> Result<()> {
+        match g.node.as_mut() {
+            Some(N::GroupingSet(set)) => {
+                for g in &mut set.content {
+                    computed_keys(g, r)?;
+                }
+                Ok(())
+            }
+            None | Some(N::ColumnRef(_) | N::AConst(_)) => Ok(()),
+            Some(_) => r.expr(g),
+        }
+    }
+    for g in &mut out.group_clause {
+        computed_keys(g, &mut r)?;
     }
     // `GROUP BY` a column of a NONDETERMINISTIC collation groups what the
     // collation calls equal: by its key, answering the group's FIRST value in

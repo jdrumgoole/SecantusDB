@@ -3413,10 +3413,16 @@ fn walk(n: &pg_query::protobuf::Node, scope: &Scope, cx: &Cx) -> Result<()> {
             }
             aggregate_clause_on_plain_function(f, scope)?;
         }
-        // A FROM subquery sees the outer query only when it is LATERAL.
+        // A FROM subquery sees the items beside it only when it is LATERAL,
+        // and the queries around its own either way.
         N::RangeSubselect(rs) => {
             if let Some(N::SelectStmt(sel)) = rs.subquery.as_deref().and_then(|n| n.node.as_ref()) {
-                check_select(sel, &cx.ctes, cx.lookup, rs.lateral.then_some(scope))?;
+                let outer = if rs.lateral {
+                    Some(scope)
+                } else {
+                    scope.parent
+                };
+                check_select(sel, &cx.ctes, cx.lookup, outer)?;
             }
         }
         N::AIndirection(ind) => {

@@ -761,7 +761,9 @@ pub(crate) fn plan_join_source(
     let outer_ec = EC_PLAN.with(|p| p.replace(ec));
     let outer_whole = WHOLE_ROW_REFS.with(|p| p.replace(whole_row_names(s)));
     let outer_system = SYSTEM_REFS.with(|p| p.replace(system_column_names(s)));
+    let outer_empty = EMPTY_JOIN.with(|e| e.replace(keeps_no_row(s, params)));
     let built = build_tree(s, lookup, params);
+    EMPTY_JOIN.with(|e| e.set(outer_empty));
     SHARED_NAMES.with(|p| *p.borrow_mut() = outer_shared);
     HIDDEN_REUSED.with(|p| *p.borrow_mut() = outer_hidden);
     PUSHDOWN.with(|p| *p.borrow_mut() = outer_pushdown);
@@ -806,6 +808,40 @@ pub(crate) fn plan_join_source(
         .map(|(_, p)| *p)
         .collect();
     finish_join_source(&rest, tree, scope, lookup, params, &placed, nullable_strict)
+}
+
+thread_local! {
+    /// Whether the join being planned is one [`keeps_no_row`] tells of: its
+    /// leaves are read `WHERE false`.
+    static EMPTY_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn false_const() -> pg_query::protobuf::Node {
+    pg_query::protobuf::Node {
+        node: Some(N::AConst(pg_query::protobuf::AConst {
+            isnull: false,
+            location: -1,
+            val: Some(pg_query::protobuf::a_const::Val::Boolval(
+                pg_query::protobuf::Boolean { boolval: false },
+            )),
+        })),
+    }
+}
+
+/// Whether a WHERE conjunct that is false or NULL by itself drops every row
+/// of `s`, which PostgreSQL then plans as a `Result` with `One-Time Filter:
+/// false` (`relation_excluded_by_constraints`): no relation of it is read.
+fn keeps_no_row(s: &pg_query::protobuf::SelectStmt, params: &[Bson]) -> bool {
+    let Some(w) = s.where_clause.as_deref() else {
+        return false;
+    };
+    let mut conjuncts = Vec::new();
+    split_and(w, &mut conjuncts);
+    conjuncts.iter().any(|c| {
+        !crate::initplan::reads_init_plan(c)
+            && crate::folds_to_constant(c)
+            && matches!(crate::constant_where(c, params), Ok(false))
+    })
 }
 
 /// The names of `s`'s FROM that `checkNameSpaceConflicts` lets two items
@@ -1834,6 +1870,26 @@ fn build_item(
             // LATERAL with nothing to its left is an ordinary subquery.
             let mut rs = rs.clone();
             rs.lateral = false;
+            // A subquery of a join that keeps no row is read `WHERE false`.
+            if EMPTY_JOIN.with(std::cell::Cell::get) {
+                let mut body = (*rs).clone();
+                body.alias = Some(pg_query::protobuf::Alias {
+                    aliasname: "__empty".into(),
+                    colnames: Vec::new(),
+                });
+                rs.subquery = Some(Box::new(pg_query::protobuf::Node {
+                    node: Some(N::SelectStmt(Box::new(pg_query::protobuf::SelectStmt {
+                        target_list: vec![star_target()],
+                        from_clause: vec![pg_query::protobuf::Node {
+                            node: Some(N::RangeSubselect(Box::new(body))),
+                        }],
+                        where_clause: Some(Box::new(false_const())),
+                        limit_option: pg_query::protobuf::LimitOption::Default as i32,
+                        op: pg_query::protobuf::SetOperation::SetopNone as i32,
+                        ..Default::default()
+                    }))),
+                }));
+            }
             // Named as a whole row: planned as `SELECT *, s FROM (...) s`,
             // its row (a record, a view's row type) a column of its own.
             let alias = rs.alias.as_ref().map(|a| a.aliasname.clone());
@@ -3106,6 +3162,11 @@ fn leaf_filtered(
     aliases: &mut Vec<String>,
     filter: Option<pg_query::protobuf::Node>,
 ) -> Result<(JoinNode, Scope)> {
+    let filter = if EMPTY_JOIN.with(std::cell::Cell::get) {
+        Some(false_const())
+    } else {
+        filter
+    };
     // Taken before anything nested plans, which may build leaves of its own.
     let bare_alias = BARE_FUNCTION_ALIAS.with(|b| b.replace(false));
     // A table's whole row, when the query names it as one and no column of

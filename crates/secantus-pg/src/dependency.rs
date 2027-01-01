@@ -493,6 +493,48 @@ impl PgHandler {
         Ok(())
     }
 
+    /// `ALTER COLUMN ... TYPE` refuses a column a view, a rule, a trigger's
+    /// definition or a policy reads (`RememberAllDependentForRebuilding`):
+    /// none of them is made again for the new type.
+    pub(crate) fn refuse_retype_under_dependents(
+        &self,
+        table: &str,
+        def: &secantus_pgcatalog::TableDef,
+        name: &str,
+    ) -> PgWireResult<()> {
+        let Some(at) = def.columns.iter().position(|c| c.name == name) else {
+            return Ok(());
+        };
+        let depend = self.depend_rows();
+        for column in self.column_addresses(table, i64::from(def.attnum(at))) {
+            for d in depend
+                .by_referenced
+                .get(&(column.0, column.1))
+                .into_iter()
+                .flatten()
+                .filter(|d| d.referenced == column)
+            {
+                let used = match d.object.0 {
+                    2618 => "by a view or rule",       // pg_rewrite
+                    2620 => "in a trigger definition", // pg_trigger
+                    3256 => "in a policy definition",  // pg_policy
+                    _ => continue,
+                };
+                let mut info = pgwire::error::ErrorInfo::new(
+                    "ERROR".into(),
+                    "0A000".into(), // feature_not_supported
+                    format!("cannot alter type of a column used {used}"),
+                );
+                let (class, oid, sub) = d.object;
+                info.detail = self
+                    .describe_object(class, oid, sub)?
+                    .map(|object| format!("{object} depends on column \"{name}\""));
+                return Err(pgwire::error::PgWireError::UserError(Box::new(info)));
+            }
+        }
+        Ok(())
+    }
+
     /// What depends on the extension `name` or a member of it:
     /// `performDeletion` refuses it under RESTRICT, and under CASCADE names
     /// each and drops it, what depends on another first.

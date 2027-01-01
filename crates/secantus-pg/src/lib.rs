@@ -12750,6 +12750,11 @@ impl PgHandler {
         // and the groups do not arrive in PostgreSQL's (HashAggregate /
         // GroupAggregate) order. Over them a stable sort matched more
         // (b67_grouping_sets' ROLLUP rows, RP-028).
+        let text_orders: Vec<Option<secantus_pgplan::TextOrder>> = agg
+            .group_by
+            .iter()
+            .map(|k| secantus_pgplan::TextOrder::of(&k.pg_type))
+            .collect();
         #[allow(clippy::type_complexity)]
         let order_cmp = |a: &(Vec<Option<Bson>>, Vec<Bson>), b: &(Vec<Option<Bson>>, Vec<Bson>)| {
             for key in &agg.order {
@@ -12769,6 +12774,18 @@ impl PgHandler {
                             ("jsonb", Bson::String(a), Bson::String(b)) => {
                                 secantus_pgplan::json::jsonb_compare(a, b)
                                     .unwrap_or_else(|| compare_values(x, y))
+                            }
+                            // `bpcharcmp` ignores the blanks a computed key
+                            // carries.
+                            ("bpchar", Bson::String(a), Bson::String(b)) => {
+                                a.trim_end_matches(' ').cmp(b.trim_end_matches(' '))
+                            }
+                            (_, Bson::String(a), Bson::String(b)) => {
+                                let order = text_orders[key.group_index].as_ref();
+                                match order.and_then(|o| o.key(a).zip(o.key(b))) {
+                                    Some((a, b)) => compare_values(&a, &b),
+                                    None => compare_values(x, y),
+                                }
                             }
                             _ => compare_values(x, y),
                         };
@@ -41623,6 +41640,9 @@ impl PgHandler {
         before: &TableDef,
     ) -> PgWireResult<()> {
         use secantus_pgplan::AlterTableAction as A;
+        if let A::AlterType { column, .. } = action {
+            self.refuse_retype_under_dependents(table, before, column)?;
+        }
         // A retyped column's vector indexes are built again for its new
         // dimensions (`ATPostAlterTypeCleanup`).
         if let A::AlterType { column, .. } = action {
@@ -52897,7 +52917,29 @@ impl PgHandler {
     ) -> PgWireResult<(SchemaAndRows, Vec<Option<i32>>)> {
         let side_rows = |stmt: &Statement, planned: &[Option<i32>]| match stmt {
             Statement::SetOp(inner) => self.set_op_rows_located(inner),
-            other => Ok((self.rows_with_schema(other)?, planned.to_vec())),
+            other => {
+                let (schema, mut rows) = self.rows_with_schema(other)?;
+                // A grouped `char(n)` column, and a `min` or `max` of one, is
+                // kept trimmed and its field has no modifier here: the rows
+                // take their blanks back as the side's.
+                if let Statement::Aggregate(agg) = other {
+                    let def =
+                        secantus_pgplan::aggregate_output_def(agg).map_err(|e| Self::err(&e))?;
+                    for (i, c) in def.columns.iter().enumerate() {
+                        if c.pg_type != "bpchar" || c.typmod <= 4 {
+                            continue;
+                        }
+                        let width = usize::try_from(c.typmod - 4).unwrap_or(0);
+                        for row in &mut rows {
+                            if let Some(Some(Bson::String(t))) = row.get_mut(i) {
+                                let len = t.chars().count();
+                                t.extend(std::iter::repeat_n(' ', width.saturating_sub(len)));
+                            }
+                        }
+                    }
+                }
+                Ok(((schema, rows), planned.to_vec()))
+            }
         };
         let ((left_schema, left), left_at) = side_rows(&set.left, &set.left_locations)?;
         let ((right_schema, right), right_at) = side_rows(&set.right, &set.right_locations)?;
@@ -53000,6 +53042,18 @@ impl PgHandler {
             .map(|f| *f.datatype() == Type::BPCHAR)
             .collect();
         let is_bpchar = |i: usize| bpchar_cols.get(i).copied().unwrap_or(false);
+        // An enum orders by its labels' declared positions (`enum_cmp`), a
+        // network address by `network_cmp`; both are carried as text.
+        let column_keys: Vec<Option<secantus_pgplan::TextOrder>> = schema
+            .iter()
+            .map(|f| secantus_pgplan::TextOrder::of(f.datatype().name()))
+            .collect();
+        let sort_value = |i: usize, v: &Bson| -> Option<Bson> {
+            match (v, column_keys.get(i).and_then(Option::as_ref)) {
+                (Bson::String(t), Some(order)) => order.key(t),
+                _ => None,
+            }
+        };
         let unpadded = |i: usize, v: Option<&Bson>| -> Option<Bson> {
             match v {
                 Some(Bson::String(t)) if is_bpchar(i) => {
@@ -53071,10 +53125,14 @@ impl PgHandler {
                                 (true, true) => Ordering::Equal,
                                 (true, false) => Ordering::Greater,
                                 (false, true) => Ordering::Less,
-                                (false, false) => compare_values(
-                                    &unpadded(i, l).unwrap_or(Bson::Null),
-                                    &unpadded(i, r).unwrap_or(Bson::Null),
-                                ),
+                                (false, false) => {
+                                    let value = |v: Option<&Bson>| {
+                                        v.and_then(|v| sort_value(i, v))
+                                            .or_else(|| unpadded(i, v))
+                                            .unwrap_or(Bson::Null)
+                                    };
+                                    compare_values(&value(l), &value(r))
+                                }
                             };
                             if ord != Ordering::Equal {
                                 return ord;
@@ -53202,7 +53260,10 @@ impl PgHandler {
                                     &Bson::String(b.trim_end_matches(' ').to_string()),
                                 )
                             }
-                            _ => compare_values(l, r),
+                            _ => compare_values(
+                                sort_value(key.index, l).as_ref().unwrap_or(l),
+                                sort_value(key.index, r).as_ref().unwrap_or(r),
+                            ),
                         };
                         if key.ascending {
                             cmp
