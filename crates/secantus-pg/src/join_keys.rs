@@ -11,7 +11,7 @@
 //! join itself, its order and its ON are unchanged: they only see fewer rows.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bson::{Bson, Document};
 use pgwire::error::PgWireResult;
@@ -42,6 +42,57 @@ pub(crate) enum Keys {
     Only(Document),
     /// Nothing: no row of the table joined to it has a key.
     Nothing,
+    /// The rows that meet a condition with one of these rows.
+    Partners(std::sync::Arc<Partners>),
+}
+
+/// The rows of a join's one side, and the condition it is joined on.
+#[derive(Debug)]
+pub(crate) struct Partners {
+    expr: secantus_pgplan::ColumnExpr,
+    /// The joined keys the condition reads; `None` when that cannot be told.
+    reads: Option<HashSet<String>>,
+    /// The rows, each of the cells it reads alone, and once.
+    rows: Vec<Document>,
+}
+
+impl Partners {
+    pub(crate) fn new(expr: secantus_pgplan::ColumnExpr, rows: &[Document]) -> Self {
+        let mut keys = HashSet::new();
+        let reads = secantus_pgplan::joins::expr_reads(&expr, &mut keys).then_some(keys);
+        let mut out = Partners {
+            expr,
+            reads,
+            rows: Vec::new(),
+        };
+        for row in rows {
+            let row = out.read_of(row);
+            if !out.rows.contains(&row) {
+                out.rows.push(row);
+            }
+        }
+        out
+    }
+
+    /// The cells of `row` the condition reads.
+    fn read_of(&self, row: &Document) -> Document {
+        row.iter()
+            .filter(|(k, _)| JoinRows::carries(self.reads.as_ref(), k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Can `row` be joined to one of the rows? The join decides what this
+    /// cannot: a condition that fails fails there.
+    pub(crate) fn has(&self, row: &Document) -> bool {
+        let row = self.read_of(row);
+        self.rows.iter().any(|partner| {
+            let mut pair = row.clone();
+            pair.extend(partner.iter().map(|(k, v)| (k.clone(), v.clone())));
+            secantus_pgplan::apply_row_expr_in_place(&self.expr, &mut pair)
+                .map_or(true, |v| matches!(v, Bson::Boolean(true)))
+        })
+    }
 }
 
 pub(crate) type JoinKeys = HashMap<String, Keys>;
@@ -63,6 +114,13 @@ pub(crate) fn with_keys<T>(keys: std::sync::Arc<JoinKeys>, f: impl FnOnce() -> T
     }
     let _restore = Restore(Some(KEYS.with(|c| c.replace(keys))));
     f()
+}
+
+/// [`with_keys`] with `alias` read for `key` besides.
+pub(crate) fn with_key<T>(alias: String, key: Keys, f: impl FnOnce() -> T) -> T {
+    let mut keys = KEYS.with(|c| JoinKeys::clone(&c.borrow()));
+    keys.insert(alias, key);
+    with_keys(keys.into(), f)
 }
 
 fn alias_of(columns: &[(String, String)]) -> Option<&str> {
@@ -326,6 +384,8 @@ impl PgHandler {
                         continue;
                     }
                     Some(Keys::Only(extra)) => both(&tables[f].sel.filter, extra),
+                    // Only a catalog has partners, which is no such table.
+                    Some(Keys::Partners(_)) => continue,
                     None => tables[f].sel.filter.clone(),
                 };
                 if let std::collections::hash_map::Entry::Vacant(e) = read.entry(f) {

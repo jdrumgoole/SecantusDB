@@ -49,6 +49,7 @@ mod catalog_btree;
 mod catalog_facts;
 mod catalog_fill;
 mod catalog_heap;
+mod catalog_leaf;
 mod catalog_meta;
 mod catalog_objects;
 mod catalog_order;
@@ -13167,11 +13168,12 @@ impl PgHandler {
 
     /// A system catalog leaf of a join read as PostgreSQL reads it on the
     /// inner side of a nested loop: through the catalog's oid index, for the
-    /// one key the other side's rows hold (RP-1768). `pg_attribute JOIN
+    /// keys the other side's rows hold (RP-1768). `pg_attribute JOIN
     /// pg_class ON c.oid = a.attrelid WHERE c.relname = 't'` scans
     /// `pg_class_relname_nsp_index` and then `pg_attribute_relid_attnum_index`
     /// for that relation's oid, and reads no other relation's attributes;
-    /// built whole, every relation's were.
+    /// built whole, every relation's were. Of several keys every row is
+    /// built, and the keys' own are joined.
     ///
     /// `leaf` is joined on `leaf_key` to `other_key` of `other`, the rows of
     /// the join's other side, already read. The caller has checked that a
@@ -13180,8 +13182,8 @@ impl PgHandler {
     /// those rows out is exact: the rows read are those the full read would
     /// have joined, in its order. `None` -- read the leaf as usual -- unless
     /// the leaf is a plain read of a catalog whose oid index the key leads
-    /// (`catalog_key`) and the other side holds at most one key, every key
-    /// an integer; with none, the leaf has no row to give.
+    /// (`catalog_key`) and every key of the other side is an integer; with
+    /// none, the leaf has no row to give.
     pub(crate) fn catalog_probe_rows(
         &self,
         leaf: &secantus_pgplan::joins::JoinNode,
@@ -13227,23 +13229,26 @@ impl PgHandler {
         if catalog_key(&sel.table, &bson::doc! { stored.clone(): 0_i64 }).is_none() {
             return Ok(None);
         }
-        let mut key: Option<i64> = None;
+        let mut keys = std::collections::BTreeSet::new();
         for row in other {
-            let k = match row.get(other_key) {
+            keys.insert(match row.get(other_key) {
                 None | Some(Bson::Null) => continue,
                 Some(Bson::Int32(n)) => i64::from(*n),
                 Some(Bson::Int64(n)) => *n,
                 Some(_) => return Ok(None),
-            };
-            match key {
-                Some(seen) if seen != k => return Ok(None),
-                _ => key = Some(k),
-            }
+            });
         }
-        let Some(key) = key else {
-            return Ok(Some(Vec::new()));
+        let mut keys = keys.into_iter();
+        let pin = match (keys.next(), keys.next()) {
+            (None, _) => return Ok(Some(Vec::new())),
+            (Some(key), None) => bson::doc! { stored: key },
+            // The catalog's rows are built whole for several, and these
+            // alone are joined.
+            (Some(a), Some(b)) => {
+                let keys: Vec<i64> = [a, b].into_iter().chain(keys).collect();
+                bson::doc! { stored: { "$in": keys } }
+            }
         };
-        let pin = bson::doc! { stored: key };
         let mut probed = sel.clone();
         probed.filter = if sel.filter.is_empty() {
             pin
@@ -13309,10 +13314,11 @@ impl PgHandler {
             JoinNode::Leaf { plan, def, columns } => {
                 // Only the rows the tables joined to it have a key for.
                 let narrowed: Statement;
-                let plan: &Statement = match (plan.as_ref(), join_keys::keys_of(columns)) {
+                let read_for = join_keys::keys_of(columns);
+                let plan: &Statement = match (plan.as_ref(), &read_for) {
                     (_, Some(join_keys::Keys::Nothing)) => return Ok(Vec::new()),
                     (Statement::Select(sel), Some(join_keys::Keys::Only(extra))) => {
-                        narrowed = Statement::Select(join_keys::narrowed(sel, &extra));
+                        narrowed = Statement::Select(join_keys::narrowed(sel, extra));
                         &narrowed
                     }
                     (plan, _) => plan,
@@ -13358,6 +13364,14 @@ impl PgHandler {
                         !columns.iter().any(|(_, field)| *field == f)
                     })
                     .collect();
+                if row_id_key.is_none() {
+                    if let Some(mut rows) = self.catalog_leaf_rows(plan, def, &columns)? {
+                        if let Some(join_keys::Keys::Partners(p)) = &read_for {
+                            rows.retain(|r| p.has(r));
+                        }
+                        return Ok(rows);
+                    }
+                }
                 let docs = match &row_id_key {
                     Some((sel, _)) => self.materialise_with_row_ids(sel, def)?,
                     None => self.materialise_sub_cells(plan, def, Some(&skip))?,
@@ -13427,7 +13441,14 @@ impl PgHandler {
                 // drops is read through its oid index for the other side's
                 // key (`catalog_probe_rows`, RP-1768): that side is read
                 // first.
-                let (lrows, probed_right) = self.catalog_probed_sides(*kind, left, right, equi)?;
+                let (lrows, probed_right) = match Self::catalog_partners(node) {
+                    Some((alias, expr)) => {
+                        let rrows = self.join_rows(right)?;
+                        let lrows = self.join_rows_for_partners(left, alias, expr, &rrows)?;
+                        (lrows, Some(rrows))
+                    }
+                    None => self.catalog_probed_sides(*kind, left, right, equi)?,
+                };
                 if let JoinNode::Lateral {
                     sql,
                     params,
@@ -29996,6 +30017,27 @@ impl PgHandler {
     /// pipeline tests count (empty here -- the statement store lives in the
     /// wire layer and holds nothing a client named).
     fn virtual_table(name: &str) -> Option<TableDef> {
+        // Its name alone decides it, and each read of a catalog asks several
+        // times: made once. A TOAST table's name holds an oid, of which
+        // there is no end.
+        static MADE: OnceLock<std::sync::RwLock<HashMap<String, Arc<TableDef>>>> = OnceLock::new();
+        if !Self::may_be_virtual(name) {
+            return None;
+        }
+        let made = MADE.get_or_init(std::sync::RwLock::default);
+        if let Some(def) = made.read().unwrap_or_else(|e| e.into_inner()).get(name) {
+            return Some(TableDef::clone(def));
+        }
+        let def = Self::make_virtual_table(name)?;
+        if !Self::is_toast_table_name(name) {
+            made.write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(name.to_string(), Arc::new(def.clone()));
+        }
+        Some(def)
+    }
+
+    fn make_virtual_table(name: &str) -> Option<TableDef> {
         let mut def = Self::virtual_table_base(name)?;
         // The columns clients read that are PostgreSQL's constant (or
         // simply derived) values; `fill_catalog_columns` sets them.
@@ -30826,11 +30868,21 @@ impl PgHandler {
         name: &str,
         filter: &Document,
     ) -> PgWireResult<Option<Vec<Document>>> {
+        self.virtual_rows_read(name, filter, Document::clone)
+    }
+
+    /// What `of` takes of each row [`Self::virtual_rows_checked`] gives.
+    pub(crate) fn virtual_rows_read<R>(
+        &self,
+        name: &str,
+        filter: &Document,
+        of: impl FnMut(&Document) -> R,
+    ) -> PgWireResult<Option<Vec<R>>> {
         let outer = CATALOG_FILL_ERROR.with(|e| e.borrow_mut().take());
-        let rows = self.virtual_rows(name, filter);
+        let rows = self.virtual_rows_to_filter(name, filter);
         match CATALOG_FILL_ERROR.with(|e| e.replace(outer)) {
             Some(e) => Err(e),
-            None => Ok(rows),
+            None => Ok(rows.map(|rows| rows.filtered(filter, of))),
         }
     }
 
@@ -30844,6 +30896,12 @@ impl PgHandler {
     /// a function ran, a `SET ROLE` -- reads afresh. Relations whose rows
     /// move with data (sequences, large objects, activity) are not cached.
     fn virtual_rows(&self, name: &str, filter: &Document) -> Option<Vec<Document>> {
+        let rows = self.virtual_rows_to_filter(name, filter)?;
+        Some(rows.filtered(filter, Document::clone))
+    }
+
+    /// Rows of one virtual table that include every one `filter` matches.
+    fn virtual_rows_to_filter(&self, name: &str, filter: &Document) -> Option<Arc<CatalogRows>> {
         // `pg_class` by name: the rows of relations of that name alone, as
         // its relname index reads them (RP-1768). Built for this read, and
         // not cached: it is a few rows.
@@ -30852,11 +30910,11 @@ impl PgHandler {
                 CLASS_NAME_PIN.with(|p| *p.borrow_mut() = Some(relname));
                 let rows = self.catalog_rows_keyed(name, None);
                 CLASS_NAME_PIN.with(|p| *p.borrow_mut() = None);
-                return Some(rows?.filtered(filter));
+                return rows.map(Arc::new);
             }
         }
         let pinned = catalog_key(name, filter);
-        Some(self.catalog_rows_of_cycle(name, pinned)?.filtered(filter))
+        self.catalog_rows_of_cycle(name, pinned)
     }
 
     /// What catalog rows built now may be read under: the message cycle, the
@@ -74493,10 +74551,10 @@ impl CatalogRows {
         self.built.iter().chain(self.fixed.iter())
     }
 
-    /// Copies of the rows `filter` matches, in order.
-    fn filtered(&self, filter: &Document) -> Vec<Document> {
+    /// What `of` takes of each row `filter` matches, in order.
+    fn filtered<R>(&self, filter: &Document, of: impl FnMut(&Document) -> R) -> Vec<R> {
         if filter.is_empty() {
-            return self.iter().cloned().collect();
+            return self.iter().map(of).collect();
         }
         let empty = secantus_core::vars::Vars::new();
         // Large scalar `$in` / `$nin` lists hashed once for these rows.
@@ -74504,7 +74562,7 @@ impl CatalogRows {
         let _in_sets = secantus_core::query::InSetsGuard::install(&in_sets);
         self.iter()
             .filter(|d| secantus_core::query::matches(d, filter, &empty, None).unwrap_or(false))
-            .cloned()
+            .map(of)
             .collect()
     }
 }

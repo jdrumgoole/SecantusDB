@@ -2210,6 +2210,9 @@ jobs:
           # Timestamps, defaults and intervals stored by every write, with
           # PostgreSQL 15's answers recorded. Binary only.
           files="$files tests/test_rust_pg_stored_timestamps.py"
+          # DDL and a client's type lookup cost the same beside 400 tables
+          # as beside none. Binary only.
+          files="$files tests/test_rust_pg_ddl_growth.py"
           else
           files=""
           # The DIFFERENTIAL suite, whole: 836 cases against the PostgreSQL 14

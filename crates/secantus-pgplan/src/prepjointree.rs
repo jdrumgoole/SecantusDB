@@ -30,6 +30,9 @@
 //! USING, NATURAL or aliased join, a LATERAL item. A rewritten query that
 //! does not plan is planned as written, so an error is always the written
 //! query's own.
+//!
+//! A subquery that stays one is still not computed whole: the query's
+//! conditions on it alone move into it ([`subquery_push_qual`]).
 
 use super::subquery_pullup::{and_args, and_of, string_fields, string_node};
 use super::*;
@@ -95,9 +98,16 @@ pub(crate) fn plan(
     if FALLBACKS.with(std::cell::Cell::get) >= MAX_FALLBACKS {
         return Some(written());
     }
-    let Some(pulled) = pull_up(s, lookup, params) else {
+    let pulled = pull_up(s, lookup, params);
+    let pushed = subquery_push_qual::push_down(pulled.as_ref().unwrap_or(s), lookup, params);
+    let Some(pulled) = pushed.or(pulled) else {
         return Some(written());
     };
+    // Planning a FROM item with a side effect runs it, so such a query is
+    // planned once (RP-476). What was pushed into it plans (`push_down`).
+    if from_calls_volatile(&pulled) {
+        return Some(plan_select(&pulled, lookup, params));
+    }
     let joins = crate::joins::planned_joins_len();
     let warnings = crate::warnings_len();
     let notices = crate::fts::notices_len();
@@ -167,17 +177,17 @@ fn pull_up(
 /// One FROM item of a query level: the name it is read under, where it is
 /// (its index in the FROM list, then 0 for a join's left side and 1 for its
 /// right), and whether a join above it can null-extend it.
-struct Item<'a> {
-    name: String,
-    path: Vec<usize>,
-    nullable: bool,
-    node: &'a Node,
+pub(super) struct Item<'a> {
+    pub(super) name: String,
+    pub(super) path: Vec<usize>,
+    pub(super) nullable: bool,
+    pub(super) node: &'a Node,
     columns: std::cell::OnceCell<Option<Vec<String>>>,
 }
 
 impl Item<'_> {
     /// Its columns, when they can be told.
-    fn columns(
+    pub(super) fn columns(
         &self,
         lookup: &dyn Fn(&str) -> Option<TableDef>,
         params: &[Bson],
@@ -273,7 +283,7 @@ fn body_columns(
 }
 
 /// `Some(None)` for `*`, `Some(Some(rel))` for `rel.*`.
-fn star_of(val: &Node) -> Option<Option<&str>> {
+pub(super) fn star_of(val: &Node) -> Option<Option<&str>> {
     let Some(N::ColumnRef(c)) = val.node.as_ref() else {
         return None;
     };
@@ -291,7 +301,7 @@ fn star_of(val: &Node) -> Option<Option<&str>> {
 /// than an item's column: two items of one name, a LATERAL item or a
 /// function that reads the items before it, an aliased join, and -- `plain`
 /// -- a USING or NATURAL one, which merges columns.
-fn items_of(from: &[Node], plain: bool) -> Option<Vec<Item<'_>>> {
+pub(super) fn items_of(from: &[Node], plain: bool) -> Option<Vec<Item<'_>>> {
     fn add<'a>(
         n: &'a Node,
         path: Vec<usize>,
@@ -392,7 +402,7 @@ fn is_simple(body: &SelectStmt) -> bool {
 /// May an output with this node in it be moved and evaluated where its
 /// column is read? Not one that returns a set or is volatile (a sublink's
 /// own text included), nor a sublink still unresolved.
-fn is_movable(val: &Node) -> bool {
+pub(super) fn is_movable(val: &Node) -> bool {
     if correlated::has_volatile_call(val) {
         return false;
     }
@@ -425,6 +435,67 @@ fn sql_is_stable(sql: &str) -> bool {
         }
         _ => false,
     })
+}
+
+/// The FROM items of a subquery's body, for the references in it: `named`
+/// is the name each item goes by from now on.
+pub(super) struct Scope<'a> {
+    pub(super) items: &'a [Item<'a>],
+    pub(super) named: &'a dyn Fn(&str) -> String,
+    pub(super) lookup: &'a dyn Fn(&str) -> Option<TableDef>,
+    pub(super) params: &'a [Bson],
+}
+
+impl Scope<'_> {
+    /// The item and the column a reference in the body reads.
+    fn bind(&self, c: &ColumnRef) -> Option<Vec<Node>> {
+        let parts = string_fields(c)?;
+        let (item, col) = match parts.as_slice() {
+            [col] => {
+                let mut owner = None;
+                for i in self.items {
+                    if i.columns(self.lookup, self.params)?.contains(col) {
+                        if owner.is_some() {
+                            return None;
+                        }
+                        owner = Some(i);
+                    }
+                }
+                (owner?, col)
+            }
+            [rel, col] => {
+                let i = self.items.iter().find(|i| i.name == *rel)?;
+                if !i.columns(self.lookup, self.params)?.contains(col) {
+                    return None;
+                }
+                (i, col)
+            }
+            _ => return None,
+        };
+        Some(vec![
+            string_node(&(self.named)(&item.name)),
+            string_node(col),
+        ])
+    }
+
+    /// `n` with every column qualified, or `None` where one cannot be.
+    pub(super) fn qualified(&self, n: &Node) -> Option<Node> {
+        let mut n = n.clone();
+        let mut ok = true;
+        walk_expr(&mut n, &mut |x| {
+            match x.node.as_mut() {
+                Some(N::ColumnRef(c)) => match self.bind(c) {
+                    Some(fields) => c.fields = fields,
+                    None => ok = false,
+                },
+                Some(N::SubLink(_)) => ok = false,
+                _ => {}
+            }
+            Ok(())
+        })
+        .ok()?;
+        ok.then_some(n)
+    }
 }
 
 /// What the subquery `rs` merges as, its relations' names kept clear of
@@ -464,49 +535,11 @@ fn pulled(
             .find(|(o, _)| o == old)
             .map_or_else(|| old.to_string(), |(_, n)| n.clone())
     };
-    // The item and the column a reference in the body reads.
-    let bind = |c: &ColumnRef| -> Option<Vec<Node>> {
-        let parts = string_fields(c)?;
-        let (item, col) = match parts.as_slice() {
-            [col] => {
-                let mut owner = None;
-                for i in &items {
-                    if i.columns(lookup, params)?.contains(col) {
-                        if owner.is_some() {
-                            return None;
-                        }
-                        owner = Some(i);
-                    }
-                }
-                (owner?, col)
-            }
-            [rel, col] => {
-                let i = items.iter().find(|i| i.name == *rel)?;
-                if !i.columns(lookup, params)?.contains(col) {
-                    return None;
-                }
-                (i, col)
-            }
-            _ => return None,
-        };
-        Some(vec![string_node(&named(&item.name)), string_node(col)])
-    };
-    let qualified = |n: &Node| -> Option<Node> {
-        let mut n = n.clone();
-        let mut ok = true;
-        walk_expr(&mut n, &mut |x| {
-            match x.node.as_mut() {
-                Some(N::ColumnRef(c)) => match bind(c) {
-                    Some(fields) => c.fields = fields,
-                    None => ok = false,
-                },
-                Some(N::SubLink(_)) => ok = false,
-                _ => {}
-            }
-            Ok(())
-        })
-        .ok()?;
-        ok.then_some(n)
+    let scope = Scope {
+        items: &items,
+        named: &named,
+        lookup,
+        params,
     };
     let mut outputs: Vec<(String, Node)> = Vec::new();
     for t in &body.target_list {
@@ -540,7 +573,7 @@ fn pulled(
         } else {
             rt.name.clone()
         };
-        outputs.push((name, resolved_literal(qualified(val)?)?));
+        outputs.push((name, resolved_literal(scope.qualified(val)?)?));
     }
     let given = renamed(
         outputs.iter().map(|(n, _)| n.clone()).collect(),
@@ -550,7 +583,7 @@ fn pulled(
         o.0 = name;
     }
     let quals = match body.where_clause.as_deref() {
-        Some(w) => Some(qualified(w)?),
+        Some(w) => Some(scope.qualified(w)?),
         None => None,
     };
     let mut from = body.from_clause.clone();
@@ -566,7 +599,7 @@ fn pulled(
     })
 }
 
-fn column_node(rel: &str, col: &str) -> Node {
+pub(super) fn column_node(rel: &str, col: &str) -> Node {
     Node {
         node: Some(N::ColumnRef(ColumnRef {
             fields: vec![string_node(rel), string_node(col)],
@@ -578,7 +611,7 @@ fn column_node(rel: &str, col: &str) -> Node {
 /// An output that is a literal of no type is `text` as a subquery's column
 /// (`resolveTargetListUnknowns`), and would take its context's type where
 /// the column is read. A parameter's type is the column's too: `None`.
-fn resolved_literal(val: Node) -> Option<Node> {
+pub(super) fn resolved_literal(val: Node) -> Option<Node> {
     use pg_query::protobuf::a_const::Val;
     let unknown = match val.node.as_ref() {
         Some(N::AConst(a)) => a.isnull || matches!(a.val, Some(Val::Sval(_))),
@@ -861,7 +894,7 @@ fn merged(
     (!bare_left).then_some(out)
 }
 
-fn conjoined(first: Option<Node>, then: Node) -> Node {
+pub(super) fn conjoined(first: Option<Node>, then: Node) -> Node {
     let mut args = Vec::new();
     if let Some(f) = first {
         and_args(f, &mut args);
@@ -883,7 +916,7 @@ fn is_plain(e: &Node) -> bool {
 }
 
 /// The FROM item at `path`.
-fn slot_at<'a>(from: &'a mut [Node], path: &[usize]) -> Option<&'a mut Node> {
+pub(super) fn slot_at<'a>(from: &'a mut [Node], path: &[usize]) -> Option<&'a mut Node> {
     let (first, rest) = path.split_first()?;
     let mut n = from.get_mut(*first)?;
     for side in rest {

@@ -1687,7 +1687,7 @@ impl PgHandler {
                             .is_some_and(|n| n != 0)
                     {
                         if let Some(n) = filenodes.get(&int(get(row, "oid"))) {
-                            row.insert(f.clone(), Bson::Int64(*n));
+                            row.insert((*f).clone(), Bson::Int64(*n));
                         }
                     }
                     continue;

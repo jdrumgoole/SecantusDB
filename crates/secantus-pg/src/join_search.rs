@@ -52,6 +52,9 @@ thread_local! {
     /// (`JoinRows::where_modelled`).
     static WHERE_MODELLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Those conjuncts as join filters (`JoinRows::where_filters`).
+    /// The join that WHERE is over, by address: compared, never read.
+    static WHERE_TREE: std::cell::Cell<*const secantus_pgplan::joins::JoinNode> =
+        const { std::cell::Cell::new(std::ptr::null()) };
     static WHERE_FILTERS: std::cell::RefCell<Vec<secantus_pgplan::joins::JoinFilter>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// The aliases of the join source being read in FROM order, its range
@@ -213,11 +216,24 @@ fn from_order(join: &secantus_pgplan::joins::JoinRows) -> Vec<String> {
     out
 }
 
+/// The WHERE's conditions over two or more tables, when `node` is the whole
+/// join it is over: a join beneath it may be on an outer join's nullable
+/// side, where a row left out is another NULL-extended one.
+pub(crate) fn where_filters(
+    node: &secantus_pgplan::joins::JoinNode,
+) -> Vec<secantus_pgplan::joins::JoinFilter> {
+    if WHERE_TREE.with(std::cell::Cell::get) != std::ptr::from_ref(node) {
+        return Vec::new();
+    }
+    WHERE_FILTERS.with(|c| c.borrow().clone())
+}
+
 /// Run `f` with the join source `join`'s WHERE recorded for the search.
 pub(crate) fn with_join_where<T>(
     join: &secantus_pgplan::joins::JoinRows,
     f: impl FnOnce() -> T,
 ) -> T {
+    let outer_tree = WHERE_TREE.with(|c| c.replace(std::ptr::from_ref(&join.tree)));
     let outer_eq = WHERE_SPANS_EQUALITY.with(|c| c.replace(join.where_spans_equality));
     let outer_aliases = WHERE_SPAN_ALIASES.with(|c| c.replace(join.where_span_aliases.clone()));
     let outer_filters = WHERE_FILTERS.with(|c| c.replace(join.where_filters.clone()));
@@ -227,6 +243,7 @@ pub(crate) fn with_join_where<T>(
     let outer_order = FROM_ORDER.with(|c| c.replace(from_order(join)));
     let outer_needed = NEEDED.with(|n| n.replace(Some(join.needed.clone())));
     let out = with_projection(join.project.clone(), f);
+    WHERE_TREE.with(|c| c.set(outer_tree));
     WHERE_SPANS_EQUALITY.with(|c| c.set(outer_eq));
     WHERE_SPAN_ALIASES.with(|c| *c.borrow_mut() = outer_aliases);
     WHERE_FILTERS.with(|c| *c.borrow_mut() = outer_filters);
@@ -242,6 +259,7 @@ pub(crate) fn with_join_where<T>(
 /// the context [`with_join_where`] gave it: a join `f` runs (a subquery in
 /// the select above) has a WHERE and a projection of its own.
 pub(crate) fn outside_join_where<T>(f: impl FnOnce() -> T) -> T {
+    let tree = WHERE_TREE.with(|c| c.replace(std::ptr::null()));
     let spans_equality = WHERE_SPANS_EQUALITY.with(std::cell::Cell::take);
     let span_aliases = WHERE_SPAN_ALIASES.with(std::cell::RefCell::take);
     let filters = WHERE_FILTERS.with(std::cell::RefCell::take);
@@ -251,6 +269,7 @@ pub(crate) fn outside_join_where<T>(f: impl FnOnce() -> T) -> T {
     let order = FROM_ORDER.with(std::cell::RefCell::take);
     let needed = NEEDED.with(std::cell::RefCell::take);
     let out = with_projection(None, f);
+    WHERE_TREE.with(|c| c.set(tree));
     WHERE_SPANS_EQUALITY.with(|c| c.set(spans_equality));
     WHERE_SPAN_ALIASES.with(|c| *c.borrow_mut() = span_aliases);
     WHERE_FILTERS.with(|c| *c.borrow_mut() = filters);

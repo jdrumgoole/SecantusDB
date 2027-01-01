@@ -224,6 +224,7 @@ pub mod pgp_pub;
 mod prepjointree;
 pub mod privileges;
 mod prune_outputs;
+mod subquery_push_qual;
 pub use nodetostring::target::index_column_names;
 pub use prune_outputs::figure_colname;
 mod pullup;
@@ -16795,15 +16796,20 @@ pub(crate) fn is_expanded_system_view(alias: &str) -> bool {
     EXPANDED_SYSTEM_VIEWS.with(|e| e.borrow().iter().any(|a| a == alias))
 }
 
-/// The view a FROM subquery under `alias` was expanded from, and its oid.
-fn expanded_view_oid(alias: &str) -> Option<i64> {
-    let view = EXPANDED_VIEWS.with(|e| {
+/// The view a FROM subquery under `alias` was expanded from.
+fn expanded_view_name(alias: &str) -> Option<String> {
+    EXPANDED_VIEWS.with(|e| {
         e.borrow()
             .iter()
             .rev()
             .find(|(a, _)| a == alias)
             .map(|(_, v)| v.clone())
-    })?;
+    })
+}
+
+/// The view a FROM subquery under `alias` was expanded from, and its oid.
+fn expanded_view_oid(alias: &str) -> Option<i64> {
+    let view = expanded_view_name(alias)?;
     PLAN_VIEW_OIDS
         .with(|v| v.borrow().get(&view).copied())
         .or_else(|| system_views::oid(&view))
