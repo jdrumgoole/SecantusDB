@@ -2005,6 +2005,7 @@ fn build_read(
             sort: query.sort.as_ref(),
             projection: query.projection.as_ref(),
             cached: tries,
+            with_stages: sbe,
             ..Default::default()
         },
     };
@@ -5290,7 +5291,7 @@ impl AggStream {
                 let joined = crate::aggregate::lookup_filter(doc, local, foreign);
                 format!(
                     "joins:{foreign}:{:x}",
-                    crate::explain::plan_cache::joined_shape(&joined, None).unwrap_or(0)
+                    crate::explain::plan_cache::joined_shape(&joined, None, None).unwrap_or(0)
                 )
             }),
             shape,

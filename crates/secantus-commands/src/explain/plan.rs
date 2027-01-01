@@ -142,13 +142,18 @@ fn planning_checks(node: &Node, distinct_without_query: bool) {
         fn scans(node: &Node) -> Option<usize> {
             match node {
                 Node::CollScan { .. } => Some(0),
-                Node::IxScan(scan) | Node::DistinctScan(scan, ..) => Some(usize::from(!scan.whole)),
+                Node::IxScan(scan) | Node::CountScan(scan) | Node::DistinctScan(scan, ..) => {
+                    Some(usize::from(!scan.whole))
+                }
                 Node::Fetch { input, .. }
                 | Node::Sort { input, .. }
                 | Node::Skip(_, input)
                 | Node::Limit(_, input)
                 | Node::Projection { input, .. }
-                | Node::SortKeyGenerator(input) => scans(input),
+                | Node::SortKeyGenerator(input)
+                | Node::Count(input)
+                | Node::Update(input)
+                | Node::Delete { input, .. } => scans(input),
                 Node::Or(inputs) | Node::AndSorted(inputs) | Node::SortMerge { inputs, .. } => {
                     inputs.iter().map(scans).sum::<Option<usize>>()
                 }
@@ -327,6 +332,11 @@ pub(crate) fn group_scan_checks(q: &Query, catalog: &[Arc<IndexInfo>], found: Gr
 /// [`planning_checks`]).
 pub(crate) fn plan_is_cached() {
     CACHE_SERVED.with(|c| c.set(true));
+}
+
+/// Whether the operation has its planning checks still to make.
+pub(crate) fn checks_owed() -> bool {
+    !CHECKED.with(std::cell::Cell::get)
 }
 
 /// The operation plans again, as mongod's `$unionWith` does for its

@@ -1282,6 +1282,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 // plan cache too (RM-363), its trial bounded
                                 // by the front's skip and limit.
                                 cached: true,
+                                with_stages: sbe_read,
                                 distinct: None,
                                 sbe: sbe_read,
                                 no_fields,
@@ -1358,6 +1359,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 sort,
                                 projection: front.projection.as_ref(),
                                 cached: true,
+                                with_stages: sbe_read,
                                 distinct: None,
                                 sbe: sbe_read,
                                 no_fields,
