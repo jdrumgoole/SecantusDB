@@ -168,6 +168,25 @@ pub fn prepare(home: &Path) -> Result<StoreKind> {
     }
 }
 
+/// The number of the newest file of WiredTiger's log in the store at `home`,
+/// 0 with none. Every open of a store, by this server, mongod or any other,
+/// begins a new one, so it tells whether another server opened the store
+/// since this one closed it: a standalone mongod leaves no other trace, as
+/// it writes no oplog.
+pub(crate) fn newest_log(home: &str) -> i64 {
+    let Ok(files) = fs::read_dir(Path::new(home).join(JOURNAL_DIR)) else {
+        return 0;
+    };
+    files
+        .flatten()
+        .filter_map(|f| {
+            let name = f.file_name();
+            name.to_str()?.strip_prefix("WiredTigerLog.")?.parse().ok()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// The WiredTiger connection config with the log moved to `journal/` and
 /// snappy-compressed, as mongod opens it. Every `log=(...)` clause gains
 /// `path` and `compressor` unless it already names them; a config without
@@ -362,7 +381,11 @@ pub fn mongod_store_findings(home: &Path) -> std::result::Result<Vec<String>, St
 /// whenever another server (mongod) wrote the store, before this server
 /// writes to it.
 pub(crate) fn catalog_findings(session: &secantus_wt::Session) -> Result<Vec<String>> {
-    catalog_findings_after(session, &crate::adopt::Replayed::default())
+    catalog_findings_after(
+        session,
+        &crate::adopt::Replayed::default(),
+        &crate::adopt::Registry::default(),
+    )
 }
 
 /// Whether `ident` is one mongod gives a table of `kind`, `collection` or
@@ -384,10 +407,12 @@ fn is_table_of(ident: &str, kind: &str) -> bool {
 /// [`catalog_findings`] of the catalog as crash recovery's replay leaves it:
 /// an index or collection an oplog entry after the recovery point drops is
 /// not judged, as mongod's restart replays the drop before it serves
-/// anything (RM-756).
+/// anything (RM-756). Nor is an index, or a collection's options, that `ours`
+/// lists as the catalog does: this server made it, and served it.
 pub(crate) fn catalog_findings_after(
     session: &secantus_wt::Session,
     replayed: &crate::adopt::Replayed,
+    ours: &crate::adopt::Registry,
 ) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut idents: Vec<(String, String)> = Vec::new();
@@ -435,7 +460,7 @@ pub(crate) fn catalog_findings_after(
             .and_then(|o| o.get_document("timeseries").ok())
             .cloned();
         if let Ok(options) = md.get_document("options") {
-            for (option, _) in options {
+            for (option, _) in options.iter().filter(|_| !ours.has_options(&ns, options)) {
                 if !SERVED_COLLECTION_OPTIONS.contains(&option.as_str()) {
                     out.push(format!("{ns}'s collection option {option}"));
                 }
@@ -449,7 +474,7 @@ pub(crate) fn catalog_findings_after(
                 continue;
             };
             let name = spec.get_str("name").unwrap_or("");
-            if replayed.drops_index(&ns, name) {
+            if replayed.drops_index(&ns, name) || ours.has_index(&ns, name, spec) {
                 continue;
             }
             if let Some(ts) = &ts {
@@ -523,7 +548,10 @@ pub(crate) fn catalog_findings_after(
         Ok(docs)
     };
     for config in docs("local.system.replset")? {
-        let members = config.get_array("members").map_or(0, Vec::len);
+        // (One without `members` is no configuration: mongod writes none.)
+        let Ok(members) = config.get_array("members").map(Vec::len) else {
+            continue;
+        };
         if members != 1 {
             out.push(format!(
                 "a local.system.replset configuration of {members} members (set {:?}); a \
