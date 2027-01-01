@@ -93,13 +93,15 @@ fn visit(n: &mut Node) -> Result<()> {
 /// `transformFuncCall` then `ParseFuncOrColumn` for one call.
 fn call(f: &mut FuncCall) -> Result<()> {
     // The arguments, and a WITHIN GROUP's ordering, which is analysed as
-    // more arguments.
-    for a in f.args.iter_mut() {
-        walk_expr(a, &mut visit)?;
+    // more arguments. Copies are walked: `visit` empties a call it has
+    // analysed, and this one is resolved by its arguments' types (a nested
+    // `timezone('UTC', now())` left with none was typed text).
+    for a in &f.args {
+        walk_expr(&mut a.clone(), &mut visit)?;
     }
     if f.agg_within_group {
-        for a in f.agg_order.iter_mut() {
-            walk_expr(a, &mut visit)?;
+        for a in &f.agg_order {
+            walk_expr(&mut a.clone(), &mut visit)?;
         }
     }
     if let Some(missing) = refused_call_name(f) {

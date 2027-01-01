@@ -720,3 +720,52 @@ fn a_returned_star_is_expanded_beside_a_join() {
     });
     server.stop();
 }
+
+/// A call in a DEFAULT is resolved by what the calls inside it return
+/// (PostgreSQL 15.20 accepts each, and refuses the last as written here).
+/// The inner call was emptied first, and `timezone()` typed as text.
+#[test]
+fn a_default_resolves_a_call_by_its_inner_calls_type() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut server = start(dir.path());
+    let rt = Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let dsn = server.dsn();
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        let connection = tokio::spawn(connection);
+        client
+            .batch_execute(
+                "create table nested_default (
+                    id int,
+                    a timestamptz default date_trunc('sec', now() at time zone 'UTC'),
+                    b float8 default date_part('year', timezone('UTC', '2020-06-01Z'::timestamptz)),
+                    c int default length(upper(lower('Abc')))
+                );
+                 insert into nested_default (id) values (1)",
+            )
+            .await
+            .expect("nested defaults");
+        let row = client
+            .query_one(
+                "select a = date_trunc('sec', a), b, c from nested_default",
+                &[],
+            )
+            .await
+            .expect("row");
+        assert!(row.get::<_, bool>(0));
+        assert_eq!(row.get::<_, f64>(1), 2020.0);
+        assert_eq!(row.get::<_, i32>(2), 3);
+        let refused = client
+            .batch_execute("create table nested_refused (a int default length(length('abc')))")
+            .await
+            .expect_err("length(integer)");
+        let refused = refused.as_db_error().expect("a server error");
+        assert_eq!(refused.code().code(), "42883");
+        assert_eq!(refused.message(), "function length(integer) does not exist");
+        drop(client);
+        connection.await.expect("join").expect("connection");
+    });
+    server.stop();
+}

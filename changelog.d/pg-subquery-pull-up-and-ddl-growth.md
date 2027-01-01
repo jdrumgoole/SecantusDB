@@ -22,3 +22,4 @@ A subquery in FROM, a view or a CTE read once is now merged into the query, as P
 - `secantusd-pg`: a CTE read both by a write in its WITH and by the query runs once where its body holds a subquery. It ran once for each, so `nextval` drew twice and the query joined to nothing: pgqueuer's enqueue wrote its jobs and returned none.
 - `secantusd-pg`: `NOTIFY` reaches the listeners of its own database only. It reached every session listening on the channel, whatever database it was connected to.
 - `secantusd-pg`: `RETURNING t.*` of an `UPDATE` or `DELETE` whose FROM holds a join returns the table's columns. It returned one column of the whole row.
+- `secantusd-pg`: a DEFAULT such as `date_trunc('sec', now() at time zone 'UTC')` is accepted. The call inside was typed as `text`, and `CREATE TABLE` answered 42883.
