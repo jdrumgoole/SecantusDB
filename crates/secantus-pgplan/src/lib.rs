@@ -43699,12 +43699,7 @@ fn quote_type_path(name: &str) -> String {
 /// A composite type's resolution NAME by oid -- the reverse of
 /// `user_composite_oid`, for rendering its regtype.
 fn user_composite_name(oid: i64) -> Option<String> {
-    deferred::read(&PLAN_USER_COMPOSITES, |t| {
-        t.items
-            .iter()
-            .find(|(_, o, _)| *o == oid)
-            .map(|(n, _, _)| n.clone())
-    })
+    type_of_oid(&PLAN_USER_COMPOSITES, &FIND_USER_COMPOSITE, oid)
 }
 
 /// The key of the one-field document a `regclass` VALUE is carried as -- the
@@ -45301,12 +45296,75 @@ pub fn take_warnings() -> Vec<(String, String)> {
 /// thread. The wire layer reads them from the shared store per statement.
 pub fn set_user_types(types: Vec<(String, i64, Vec<String>)>) {
     PLAN_USER_TYPES.with(|t| t.set(NamedTable::new(types)));
+    FIND_USER_TYPE.with(|f| *f.borrow_mut() = None);
 }
 
-/// The user types `build` lists, listed at the first lookup (see
-/// [`deferred`]).
-pub fn defer_user_types(build: impl FnOnce() -> Vec<(String, i64, Vec<String>)> + 'static) {
+/// The user types `build` lists, listed at the first lookup `find` does not
+/// answer (see [`deferred`]). `find` answers only what the list would.
+pub fn defer_user_types(
+    build: impl FnOnce() -> Vec<(String, i64, Vec<String>)> + 'static,
+    find: FindType<Vec<String>>,
+) {
     PLAN_USER_TYPES.with(|t| t.defer(move || NamedTable::new(build())));
+    FIND_USER_TYPE.with(|f| *f.borrow_mut() = Some(std::rc::Rc::new(find)));
+}
+
+/// Finds one type of a published table without listing the others, as
+/// PostgreSQL reads one `pg_type` row by its name or its oid
+/// (`SearchSysCache`): every table has a row type there, so the first
+/// statement to name one after any DDL grew with the schema. `None` where
+/// it cannot tell, and then the list does.
+pub struct FindType<T> {
+    /// The type of a resolution name.
+    pub by_name: Box<dyn Fn(&str) -> Option<(i64, T)>>,
+    /// The resolution name of a type's oid.
+    pub by_oid: Box<dyn Fn(i64) -> Option<String>>,
+}
+
+type FindTypeSlot<T> = std::cell::RefCell<Option<std::rc::Rc<FindType<T>>>>;
+
+thread_local! {
+    static FIND_USER_TYPE: FindTypeSlot<Vec<String>> = const { std::cell::RefCell::new(None) };
+    static FIND_USER_COMPOSITE: FindTypeSlot<CompositeFields> =
+        const { std::cell::RefCell::new(None) };
+}
+
+type NamedTypes<T> = deferred::Slot<NamedTable<(String, i64, T)>>;
+
+/// The type `target` resolves to in the table `slot` publishes.
+fn type_named<T: Clone>(
+    slot: &'static std::thread::LocalKey<NamedTypes<T>>,
+    find: &'static std::thread::LocalKey<FindTypeSlot<T>>,
+    target: &str,
+) -> Option<(i64, T)> {
+    let table = slot.with(deferred::Slot::current);
+    if !table.is_made() {
+        let find = find.with(|f| f.borrow().clone());
+        if let Some(hit) = find.and_then(|f| (f.by_name)(target)) {
+            return Some(hit);
+        }
+    }
+    table.get().named(target).map(|(_, o, t)| (*o, t.clone()))
+}
+
+/// The name of the type `oid` in the table `slot` publishes.
+fn type_of_oid<T: Clone>(
+    slot: &'static std::thread::LocalKey<NamedTypes<T>>,
+    find: &'static std::thread::LocalKey<FindTypeSlot<T>>,
+    oid: i64,
+) -> Option<String> {
+    let table = slot.with(deferred::Slot::current);
+    if !table.is_made() {
+        let find = find.with(|f| f.borrow().clone());
+        if let Some(hit) = find.and_then(|f| (f.by_oid)(oid)) {
+            return Some(hit);
+        }
+    }
+    let items = &table.get().items;
+    items
+        .iter()
+        .find(|(_, o, _)| *o == oid)
+        .map(|(n, _, _)| n.clone())
 }
 
 /// Entries named by their first field, with each name's first position: a
@@ -45462,12 +45520,17 @@ pub fn is_standalone_composite(name: &str) -> bool {
 /// Composite types: `(resolution name, oid, [(field name, field type)])`.
 pub fn set_user_composites(composites: Vec<CompositeType>) {
     PLAN_USER_COMPOSITES.with(|t| t.set(NamedTable::new(composites)));
+    FIND_USER_COMPOSITE.with(|f| *f.borrow_mut() = None);
 }
 
-/// The composite types `build` lists, at the first lookup (see
-/// [`deferred`]).
-pub fn defer_user_composites(build: impl FnOnce() -> Vec<CompositeType> + 'static) {
+/// The composite types `build` lists, at the first lookup `find` does not
+/// answer, as for [`defer_user_types`].
+pub fn defer_user_composites(
+    build: impl FnOnce() -> Vec<CompositeType> + 'static,
+    find: FindType<CompositeFields>,
+) {
     PLAN_USER_COMPOSITES.with(|t| t.defer(move || NamedTable::new(build())));
+    FIND_USER_COMPOSITE.with(|f| *f.borrow_mut() = Some(std::rc::Rc::new(find)));
 }
 
 /// A row type's `char(n)` field widths, by resolution name.
@@ -45577,14 +45640,7 @@ fn user_composite(name: &str) -> Option<(i64, CompositeFields)> {
     if cooking.is_some() {
         return cooking;
     }
-    deferred::read(&PLAN_USER_COMPOSITES, |t| {
-        // No composite type, nothing to resolve the name for (RP-131).
-        if t.items.is_empty() {
-            return None;
-        }
-        t.named(&target)
-            .map(|(_, oid, fields)| (*oid, fields.clone()))
-    })
+    type_named(&PLAN_USER_COMPOSITES, &FIND_USER_COMPOSITE, &target)
 }
 
 /// Does `target` name a `pg_catalog` type (`oid`, `text[]`, `"char"`,
@@ -46173,11 +46229,7 @@ fn user_type_oid(name: &str) -> Option<i64> {
     }
     let target = canonical_type_ref(name);
     (!names_catalog_type(&target))
-        .then(|| {
-            deferred::read(&PLAN_USER_TYPES, |t| {
-                t.named(&target).map(|(_, oid, _)| *oid)
-            })
-        })
+        .then(|| type_named(&PLAN_USER_TYPES, &FIND_USER_TYPE, &target).map(|(oid, _)| oid))
         .flatten()
         .or_else(|| user_range_oid(name))
         .or_else(|| user_multirange_oid(name))
@@ -46232,10 +46284,7 @@ fn user_enum(name: &str) -> Option<(i64, Vec<String>)> {
     if names_catalog_type(&target) {
         return None;
     }
-    deferred::read(&PLAN_USER_TYPES, |t| {
-        t.named(&target)
-            .map(|(_, oid, labels)| (*oid, labels.clone()))
-    })
+    type_named(&PLAN_USER_TYPES, &FIND_USER_TYPE, &target)
 }
 
 /// A user type's NAME by oid -- the reverse door, for rendering a regtype
@@ -46246,15 +46295,10 @@ pub fn user_type_name(oid: i64) -> Option<String> {
     if let Some(name) = domains::domain_name_of_oid(oid) {
         return Some(name);
     }
-    deferred::read(&PLAN_USER_TYPES, |t| {
-        t.items
-            .iter()
-            .find(|(_, o, _)| *o == oid)
-            .map(|(n, _, _)| n.clone())
-    })
-    .or_else(|| user_range_name(oid))
-    .or_else(|| user_multirange_name(oid))
-    .or_else(|| user_base_type_name(oid))
+    type_of_oid(&PLAN_USER_TYPES, &FIND_USER_TYPE, oid)
+        .or_else(|| user_range_name(oid))
+        .or_else(|| user_multirange_name(oid))
+        .or_else(|| user_base_type_name(oid))
 }
 
 /// A custom range type's resolution NAME by oid -- for rendering `pg_typeof`

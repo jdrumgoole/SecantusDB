@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bson::Document;
 use secantus_pgcatalog::TableDef;
@@ -20,7 +20,7 @@ use crate::triggers::DeferredTrigger;
 /// A user type created (`Some(doc)`) or dropped (`None`) in the open
 /// transaction, overlaid on the committed catalog. Keyed by
 /// `(catalog collection, doc _id)`.
-pub(crate) type UncommittedTypes = HashMap<(&'static str, String), Option<Document>>;
+pub(crate) type UncommittedTypes = HashMap<(&'static str, String), Option<Arc<Document>>>;
 
 /// What the open transaction has written to the catalog and not yet
 /// committed. Later statements in the SAME transaction consult it on top of

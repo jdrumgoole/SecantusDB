@@ -3691,10 +3691,21 @@ fn a_catalog_type_lookup_derives_no_deferred_composite_table() {
     }
     let derived = std::rc::Rc::new(std::cell::Cell::new(0));
     let counter = std::rc::Rc::clone(&derived);
-    defer_user_composites(move || {
-        counter.set(counter.get() + 1);
-        vec![("Text".into(), 67_101, vec![("a".into(), "int4".into())])]
-    });
+    let of = |n: &str| (n == "one").then(|| (67_100, vec![("b".into(), "text".into())]));
+    defer_user_composites(
+        move || {
+            counter.set(counter.get() + 1);
+            vec![("Text".into(), 67_101, vec![("a".into(), "int4".into())])]
+        },
+        FindType {
+            by_name: Box::new(of),
+            by_oid: Box::new(|o| (o == 67_100).then(|| "one".to_string())),
+        },
+    );
+    // One type is found without listing the others.
+    assert_eq!(user_composite_oid("one"), Some(67_100));
+    assert_eq!(user_composite_name(67_100).as_deref(), Some("one"));
+    assert_eq!(derived.get(), 0, "one type's lookup derived the table");
     for name in ["oid", "text[]", "\"char\"", "pg_node_tree"] {
         assert_eq!(user_composite_oid(name), None, "{name}");
     }

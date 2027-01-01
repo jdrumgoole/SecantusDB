@@ -482,10 +482,14 @@ impl RelationSources {
                 .any(|d| d.get_str("_id").is_ok() && PgHandler::composite_relid(d).is_some())
         });
         in_docs
-            || self
-                .indexes()
-                .iter()
-                .any(|ix| Self::index_key(ix).starts_with(prefix))
+            || match &self.block {
+                // An index is in its table's schema.
+                Some(block) => block.defs.iter().any(|t| t.name.starts_with(prefix)),
+                None => self
+                    .indexes()
+                    .iter()
+                    .any(|ix| Self::index_key(ix).starts_with(prefix)),
+            }
             || self.views.iter().any(|(n, _)| n.starts_with(prefix))
             || self.sequences.iter().any(|(n, _)| n.starts_with(prefix))
     }
@@ -7921,39 +7925,73 @@ impl PgHandler {
         // it while `to_regtype('t')` does not (matching PostgreSQL).
         {
             let docs = Arc::clone(&composite_docs);
+            let find = {
+                let enums = enums.clone();
+                let (named, of_oid) = self.composite_finders(&composite_docs);
+                let enum_of_oid: HashMap<i64, String> = enums
+                    .iter()
+                    .rev()
+                    .map(|(n, o, _)| (*o, n.clone()))
+                    .collect();
+                let enums: HashMap<String, (i64, Vec<String>)> = enums
+                    .into_iter()
+                    .rev()
+                    .map(|(n, o, labels)| (n, (o, labels)))
+                    .collect();
+                secantus_pgplan::FindType {
+                    by_name: Box::new(move |n| {
+                        enums
+                            .get(n)
+                            .cloned()
+                            .or_else(|| named(n).map(|(oid, _)| (oid, Vec::new())))
+                    }),
+                    by_oid: Box::new(move |o| enum_of_oid.get(&o).cloned().or_else(|| of_oid(o))),
+                }
+            };
             let views: Vec<_> = view_rows
                 .iter()
                 .map(|(r, oid, _)| (r.clone(), *oid, Vec::new()))
                 .collect();
-            secantus_pgplan::defer_user_types(move || {
-                let mut types = enums;
-                types.extend(
-                    Self::composite_listing(docs)
-                        .iter()
-                        .map(|(schema, name, oid, _)| {
+            secantus_pgplan::defer_user_types(
+                move || {
+                    let mut types = enums;
+                    types.extend(Self::composite_listing(docs).iter().map(
+                        |(schema, name, oid, _)| {
                             (Self::type_resolution(schema, name), *oid, Vec::new())
-                        }),
-                );
-                types.extend(views);
-                types
-            });
+                        },
+                    ));
+                    types.extend(views);
+                    types
+                },
+                find,
+            );
         }
         // The field metadata rides its own channel so a composite VALUE cast
         // (`'(1,x)'::testcomp`) resolves each field's type; the empty label
         // list above keeps it OUT of the enum arm.
         {
             let docs = Arc::clone(&composite_docs);
-            secantus_pgplan::defer_user_composites(move || {
-                let mut composites: Vec<secantus_pgplan::CompositeType> =
-                    Self::composite_listing(docs)
-                        .iter()
-                        .map(|(schema, name, oid, fields)| {
-                            (Self::type_resolution(schema, name), *oid, fields.clone())
-                        })
-                        .collect();
-                composites.extend(view_rows);
-                composites
-            });
+            let (named, of_oid) = self.composite_finders(&composite_docs);
+            let find = secantus_pgplan::FindType {
+                by_name: Box::new(move |n| {
+                    named(n).map(|(oid, d)| (oid, Self::composite_fields(&d)))
+                }),
+                by_oid: Box::new(of_oid),
+            };
+            secantus_pgplan::defer_user_composites(
+                move || {
+                    let mut composites: Vec<secantus_pgplan::CompositeType> =
+                        Self::composite_listing(docs)
+                            .iter()
+                            .map(|(schema, name, oid, fields)| {
+                                (Self::type_resolution(schema, name), *oid, fields.clone())
+                            })
+                            .collect();
+                    composites.extend(view_rows);
+                    composites
+                },
+                find,
+            );
         }
         // A table row type's `char(n)` widths, which a text literal cast to it
         // pads to.
@@ -15643,8 +15681,8 @@ impl PgHandler {
                         d.get_str("_id").unwrap_or_default().cmp(id.as_str())
                     });
                     match (doc, at) {
-                        (Some(d), Ok(i)) => merged[i] = Arc::new(d.clone()),
-                        (Some(d), Err(i)) => merged.insert(i, Arc::new(d.clone())),
+                        (Some(d), Ok(i)) => merged[i] = Arc::clone(d),
+                        (Some(d), Err(i)) => merged.insert(i, Arc::clone(d)),
                         (None, Ok(i)) => {
                             merged.remove(i);
                         }
@@ -15998,7 +16036,7 @@ impl PgHandler {
         }
         self.pending
             .types()
-            .insert((collection, id.to_string()), doc);
+            .insert((collection, id.to_string()), doc.map(Arc::new));
     }
 
     /// Every composite type: `(name, oid, [(field, type_name)])`, name-sorted.
@@ -16158,8 +16196,20 @@ impl PgHandler {
     /// map of every relation, rebuilt after each catalog write, made a
     /// `CREATE TABLE` grow with the schema (RP-928).
     fn relation_oid(&self, name: &str) -> Option<i64> {
-        let comps = self.type_catalog_docs(Self::COMPOSITE_COLLECTION).ok()?;
         let views = self.type_catalog_docs(Self::VIEW_COLLECTION).ok()?;
+        // The open block's own row, which needs no merge of its rows into
+        // the committed ones.
+        let own = self
+            .pending
+            .types_ref()
+            .get(&(Self::COMPOSITE_COLLECTION, name.to_string()))
+            .cloned();
+        let comps = match own {
+            Some(d) => Arc::new(d.into_iter().collect()),
+            None => self
+                .committed_type_catalog_docs(Self::COMPOSITE_COLLECTION)
+                .ok()?,
+        };
         Self::relation_oid_of(&comps, &views, name)
     }
 
@@ -16208,6 +16258,56 @@ impl PgHandler {
             (v == oid).then(|| n.to_string())
         }));
         Some((names, oid))
+    }
+
+    /// The lookups of one composite type of `docs`, by its resolution name
+    /// and by its oid, each answering what [`Self::composite_listing`]'s
+    /// first type of it would, or `None` where that is not told.
+    #[allow(clippy::type_complexity)]
+    fn composite_finders(
+        &self,
+        docs: &CatalogDocs,
+    ) -> (
+        impl Fn(&str) -> Option<(i64, Arc<Document>)> + 'static,
+        impl Fn(i64) -> Option<String> + 'static,
+    ) {
+        fn resolution(d: &Document) -> String {
+            PgHandler::type_resolution(
+                d.get_str("schema").unwrap_or("public"),
+                d.get_str("composite").unwrap_or_default(),
+            )
+        }
+        fn type_oid(d: &Document) -> Option<i64> {
+            d.get("oid").and_then(bson_i64)
+        }
+        let by_name = {
+            let docs = Arc::clone(docs);
+            move |name: &str| {
+                // The `_id` is the relation's key, which carries `public.`
+                // where a catalog relation has the name; the resolution
+                // name where a catalog type has.
+                let bare = name.strip_prefix("public.").unwrap_or(name);
+                [name, bare, &format!("public.{bare}")]
+                    .into_iter()
+                    .find_map(|id| {
+                        let at = docs
+                            .binary_search_by(|d| d.get_str("_id").unwrap_or_default().cmp(id))
+                            .ok()?;
+                        let d = docs.get(at)?;
+                        (resolution(d) == name).then(|| Some((type_oid(d)?, Arc::clone(d))))?
+                    })
+            }
+        };
+        let handler = self.this.get().cloned();
+        let docs = Arc::clone(docs);
+        let by_oid = move |oid: i64| {
+            let h = handler.as_ref().and_then(std::sync::Weak::upgrade)?;
+            match h.composite_docs_by(&docs, type_oid, oid).as_slice() {
+                [d] => Some(resolution(d)),
+                _ => None,
+            }
+        };
+        (by_name, by_oid)
     }
 
     /// The composite documents `oid_of` maps to `oid` (their relation oid,

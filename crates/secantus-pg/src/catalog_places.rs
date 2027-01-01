@@ -64,9 +64,6 @@ pub(crate) struct Row {
     /// Neither deleted by a committed transaction nor written by one that
     /// rolled back.
     pub(crate) live: bool,
-    /// The statement's object it belongs to (a table's oid), by which a
-    /// DROP finds it.
-    group: i64,
 }
 
 impl Row {
@@ -96,6 +93,9 @@ struct Catalog {
     /// Each row's position by an index and its key's leading column: a
     /// scan finds its rows without walking the rest.
     by_lead: HashMap<(i64, String), Vec<usize>>,
+    /// The rows of each statement's object (a table's oid), by position:
+    /// a DROP finds them here, not by walking every row ever written.
+    by_group: HashMap<i64, Vec<usize>>,
     /// By backend pid, the pages its open transaction marked a deletion
     /// or an update on: what its end settles, rather than every page that
     /// holds an unsettled deleter, of which the catalog keeps more the
@@ -357,12 +357,12 @@ fn enter(cat: &mut Catalog, ctid: i64, group: i64, w: &Write, x: &Xacts) -> usiz
             .or_default()
             .push(row);
     }
+    cat.by_group.entry(group).or_default().push(row);
     cat.rows.push(Row {
         ctid,
         versions: vec![(ctid, w.len)],
         keys: w.keys.clone(),
         live: true,
-        group,
     });
     row
 }
@@ -401,6 +401,7 @@ fn catalog(cats: &mut HashMap<i64, Catalog>, oid: i64) -> Option<&mut Catalog> {
             heap: crate::catalog_heap::initdb_heap_model(oid)?,
             rows: Vec::new(),
             by_lead: HashMap::new(),
+            by_group: HashMap::new(),
             marked: HashMap::new(),
         });
     }
@@ -422,9 +423,8 @@ pub(crate) fn drop_group(store: usize, db: i64, pid: i32, group: i64, catalogs: 
         else {
             continue;
         };
-        let rows: Vec<usize> = (0..cat.rows.len())
-            .filter(|i| cat.rows[*i].live && cat.rows[*i].group == group)
-            .collect();
+        let mut rows = cat.by_group.get(&group).cloned().unwrap_or_default();
+        rows.retain(|i| cat.rows[*i].live);
         for row in rows {
             cat.delete(row, pid, xid, &x);
         }
@@ -483,7 +483,8 @@ pub(crate) fn end_xact(store: usize, pid: i32, commit: bool) {
         }
         if let Some(cats) = st.dbs.get_mut(&(store, db)) {
             for cat in cats.values_mut() {
-                for r in cat.rows.iter_mut().filter(|r| r.group == group) {
+                for i in cat.by_group.get(&group).into_iter().flatten() {
+                    let r = &mut cat.rows[*i];
                     r.live = false;
                     if aborted {
                         for (ctid, len) in &r.versions {

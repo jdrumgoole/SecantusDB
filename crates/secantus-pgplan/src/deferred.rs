@@ -39,6 +39,11 @@ impl<T> Deferred<T> {
         }
     }
 
+    /// Has the value been made?
+    pub fn is_made(&self) -> bool {
+        self.value.get().is_some()
+    }
+
     /// The value, made now if it has not been.
     pub fn get(&self) -> &T {
         self.value.get_or_init(|| {
