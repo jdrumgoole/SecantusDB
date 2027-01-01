@@ -19,15 +19,31 @@ answers the command's help, and `createIndexes` checks its `commitQuorum`.
 - `find`, `count`, `distinct` and `listIndexes` by UUID.
 - `help: true` on every command.
 - `dropTarget` as a UUID in `renameCollection`.
+- `create` takes `temp`, `recordIdsReplicated` and `clusteredIndex: false`, and
+  refuses `encryptedFields` by name: Queryable Encryption collections are not
+  supported.
 
 #### Changed
 
 - `createIndexes` refuses a `commitQuorum` one member cannot give, one out of
   range, and any on a standalone server or in `local`. It now takes a number of
   any type, and `null`.
+- The values inside a field are checked when the field is: a bad value in
+  `create`, `setDefaultRWConcern`, `setQuerySettings`, `createSearchIndexes`,
+  `dropConnections`, `createUser`, `createRole`, `bulkWrite` and others is
+  reported ahead of anything wrong in a later field.
+- `let` is checked before a command runs, in `find`, `aggregate`, `update`,
+  `delete` and `findAndModify`: a name mongod does not allow, a value that
+  reads a document's field (`$$ROOT` and `$getField` included), and a variable
+  that has no value yet, such as `$$NOW` in a `find`.
+- `createIndexes` refuses an index that matches an existing one apart from
+  options that do not tell two indexes apart (error 85), where it built a
+  second copy. A conflict is reported before a bad `expireAfterSeconds`.
 
 #### Fixed
 
+- Creating a `2dsphere` index that already exists is no longer error 86: as on
+  mongod, nothing happens.
 - `mapReduce` in the counting form that runs without JavaScript ignored
   `query`, `sort` and `limit`, and counted every document. It also ignored
   `finalize` and `collation`, which are now refused by name.

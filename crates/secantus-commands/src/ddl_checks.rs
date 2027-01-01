@@ -3,6 +3,7 @@
 //! wrong type or shape. Each answer was measured on mongod 8.2.11 with
 //! `tools/probes/ddl_admin_commands.py`.
 
+use crate::util::truthy_number_or_bool;
 use crate::CommandError;
 use bson::{Bson, Document};
 use secantus_core::query::bson_type_name;
@@ -163,14 +164,18 @@ pub(crate) fn pre_images(doc: &Document, cmd: &str) -> Result<(), CommandError> 
         return Ok(());
     };
     let path = format!("{cmd}.{field}");
-    match spec.get("enabled") {
-        None => return Err(missing(&format!("{path}.enabled"))),
-        Some(Bson::Boolean(_)) => {}
-        Some(other) => return Err(wrong_type(&format!("{path}.enabled"), other, "bool")),
+    for (key, value) in spec {
+        match (key.as_str(), value) {
+            ("enabled", Bson::Boolean(_) | Bson::Null) => {}
+            ("enabled", other) => {
+                return Err(wrong_type(&format!("{path}.enabled"), other, "bool"))
+            }
+            _ => return Err(unknown(&format!("{path}.{key}"))),
+        }
     }
-    match spec.keys().find(|k| *k != "enabled") {
-        Some(extra) => Err(unknown(&format!("{path}.{extra}"))),
-        None => Ok(()),
+    match spec.get("enabled") {
+        None | Some(Bson::Null) => Err(missing(&format!("{path}.enabled"))),
+        _ => Ok(()),
     }
 }
 
@@ -180,6 +185,157 @@ pub(crate) fn string(doc: &Document, cmd: &str, field: &str) -> Result<(), Comma
         None | Some(Bson::Null | Bson::String(_)) => Ok(()),
         Some(other) => Err(wrong_type(&format!("{cmd}.{field}"), other, "string")),
     }
+}
+
+/// What mongod finds wrong with one option of `create` as it reads it, its
+/// inner fields in the order sent: looked at ahead of the fields after it
+/// (measured 8.2.12, 2027-01-01).
+pub(crate) fn create_field(key: &str, value: &Bson) -> Result<(), CommandError> {
+    let path = format!("create.{key}");
+    if *value == Bson::Null && key != "clusteredIndex" {
+        return Ok(());
+    }
+    let mut one = Document::new();
+    one.insert(key, value.clone());
+    let doc = match value {
+        Bson::Document(d) => Some(d),
+        _ => None,
+    };
+    let bad = |message: String| Err(CommandError::new(2, "BadValue", message));
+    match (key, value, doc) {
+        ("timeseries", _, Some(spec)) => crate::timeseries::parse_problem(spec),
+        ("collation", _, Some(given)) => {
+            let refused = secantus_core::collation::parse_strict(
+                given,
+                secantus_core::collation::Context::CREATE,
+            )
+            .map_err(crate::util::collation_error);
+            match refused {
+                // Whether ICU has the locale is asked as the command runs.
+                Err(e) if matches!(e.code, 14 | 40414 | 40415) => Err(e),
+                Err(e) if e.errmsg.starts_with("BSON field '") => Err(e),
+                Err(e) if e.errmsg.starts_with("Enumeration value") => Err(e),
+                _ => Ok(()),
+            }
+        }
+        ("clusteredIndex", _, Some(spec)) => {
+            for (k, v) in spec.iter().filter(|(_, v)| **v != Bson::Null) {
+                let path = format!("{path}.{k}");
+                match (k.as_str(), v) {
+                    ("key", Bson::Document(_)) | ("name", Bson::String(_)) => {}
+                    ("key", v) => return Err(wrong_type(&path, v, "object")),
+                    ("name", v) => return Err(wrong_type(&path, v, "string")),
+                    ("unique", _) => crate::argtypes::require_bool_or_number(spec, k, &path)?,
+                    ("v", _) => crate::argtypes::require_number(spec, k, &path)?,
+                    _ => return Err(unknown(&path)),
+                }
+            }
+            for field in ["key", "unique"] {
+                if matches!(spec.get(field), None | Some(Bson::Null)) {
+                    return Err(missing(&format!("{path}.{field}")));
+                }
+            }
+            Ok(())
+        }
+        // The legacy form is a boolean, which a number stands for.
+        ("clusteredIndex", v, _) if truthy_number_or_bool(v).is_some() => Ok(()),
+        ("clusteredIndex", v, _) => Err(CommandError::new(
+            14,
+            "TypeMismatch",
+            format!(
+                "BSON field '{path}' is the wrong type '{}', expected types '[bool]'",
+                bson_type_name(v)
+            ),
+        )),
+        ("changeStreamPreAndPostImages", ..) => pre_images(&one, "create"),
+        ("indexOptionDefaults", _, Some(defaults)) => {
+            for (k, v) in defaults {
+                match (k.as_str(), v) {
+                    ("storageEngine", Bson::Document(engines)) => {
+                        if let Some((engine, _)) =
+                            engines.iter().find(|(_, v)| v.as_document().is_none())
+                        {
+                            return bad(format!(
+                                "'storageEngine.{engine}' must be an embedded document"
+                            ));
+                        }
+                    }
+                    ("storageEngine", Bson::Null) => {}
+                    ("storageEngine", v) => {
+                        return Err(wrong_type(&format!("{path}.{k}"), v, "object"))
+                    }
+                    _ => return Err(unknown(&format!("{path}.{k}"))),
+                }
+            }
+            Ok(())
+        }
+        ("validationLevel", Bson::String(s), _)
+            if !matches!(s.as_str(), "off" | "strict" | "moderate") =>
+        {
+            bad(format!(
+                "Enumeration value '{s}' for field '{path}' is not a valid value."
+            ))
+        }
+        ("validationAction", Bson::String(s), _)
+            if !matches!(s.as_str(), "error" | "warn" | "errorAndLog") =>
+        {
+            bad(format!(
+                "Enumeration value '{s}' for field '{path}' is not a valid value."
+            ))
+        }
+        ("viewOn", Bson::String(s), _) if s.is_empty() => bad("'viewOn' cannot be empty".into()),
+        ("temp" | "recordIdsReplicated", ..) => {
+            crate::argtypes::require_bool_or_number(&one, key, &path)
+        }
+        ("encryptedFields", _, Some(spec)) => encrypted_fields(spec, &path),
+        ("encryptedFields", v, None) => Err(wrong_type(&path, v, "object")),
+        _ => Ok(()),
+    }
+}
+
+/// `create`'s `encryptedFields`, whose own fields are checked before the
+/// option is refused.
+fn encrypted_fields(spec: &Document, path: &str) -> Result<(), CommandError> {
+    for (k, v) in spec.iter().filter(|(_, v)| **v != Bson::Null) {
+        let path = format!("{path}.{k}");
+        match (k.as_str(), v) {
+            ("escCollection" | "ecocCollection" | "eccCollection", Bson::String(_)) => {}
+            ("escCollection" | "ecocCollection" | "eccCollection", v) => {
+                return Err(wrong_type(&path, v, "string"))
+            }
+            ("strEncodeVersion", Bson::Int32(_)) => {}
+            ("strEncodeVersion", v) => return Err(wrong_type(&path, v, "int")),
+            ("fields", Bson::Array(fields)) => {
+                for (i, field) in fields.iter().enumerate() {
+                    let Bson::Document(field) = field else {
+                        return Err(wrong_type(&format!("{path}.{i}"), field, "object"));
+                    };
+                    for (k, v) in field.iter().filter(|(_, v)| **v != Bson::Null) {
+                        let path = format!("{path}.{k}");
+                        match (k.as_str(), v) {
+                            ("keyId", Bson::Binary(_)) | ("path" | "bsonType", Bson::String(_)) => {
+                            }
+                            ("keyId", v) => return Err(wrong_type(&path, v, "binData")),
+                            ("path" | "bsonType", v) => return Err(wrong_type(&path, v, "string")),
+                            ("queries", _) => {}
+                            _ => return Err(unknown(&path)),
+                        }
+                    }
+                    for wanted in ["keyId", "path"] {
+                        if matches!(field.get(wanted), None | Some(Bson::Null)) {
+                            return Err(missing(&format!("{path}.{wanted}")));
+                        }
+                    }
+                }
+            }
+            ("fields", v) => return Err(wrong_type(&path, v, "array")),
+            _ => return Err(unknown(&path)),
+        }
+    }
+    if matches!(spec.get("fields"), None | Some(Bson::Null)) {
+        return Err(missing(&format!("{path}.fields")));
+    }
+    Ok(())
 }
 
 /// The options of `create` mongod refuses on sight.
@@ -197,19 +353,25 @@ pub(crate) fn create(doc: &Document) -> Result<(), CommandError> {
     if doc.contains_key("autoIndexId") {
         return Err(unknown("create.autoIndexId"));
     }
-    if doc.contains_key("temp") {
+    let given = |field: &str| !matches!(doc.get(field), None | Some(Bson::Null));
+    if given("temp") {
         return Err(CommandError::new(
             72,
             "InvalidOptions",
             "the 'temp' field is an invalid option",
         ));
     }
-    if let Some(fields) = object(doc, "create", "encryptedFields")? {
-        if !fields.contains_key("fields") {
-            return Err(missing("create.encryptedFields.fields"));
-        }
+    if given("encryptedFields") {
+        return Err(CommandError::new(
+            115,
+            "CommandNotSupported",
+            "'encryptedFields' is not supported: this server has no Queryable Encryption",
+        ));
     }
-    if doc.contains_key("recordIdsReplicated") {
+    if doc
+        .get("recordIdsReplicated")
+        .is_some_and(crate::util::truthy)
+    {
         return Err(CommandError::new(
             115,
             "CommandNotSupported",
@@ -226,19 +388,41 @@ pub(crate) fn create(doc: &Document) -> Result<(), CommandError> {
             return Err(problem);
         }
     }
+    let given = |field: &str| !matches!(doc.get(field), None | Some(Bson::Null));
     match doc.get("clusteredIndex") {
         None | Some(Bson::Null) => {}
-        Some(Bson::Document(spec)) => {
-            if !spec.contains_key("unique") {
+        Some(spec)
+            if spec.as_document().is_some() || truthy_number_or_bool(spec) == Some(false) =>
+        {
+            if spec
+                .as_document()
+                .is_some_and(|s| !s.contains_key("unique"))
+            {
                 return Err(missing("create.clusteredIndex.unique"));
             }
-            if !matches!(doc.get("size"), None | Some(Bson::Null)) {
+            if given("size") {
                 return Err(CommandError::new(
                     6_049_200,
                     "Location6049200",
                     "'size' field for capped collections is not allowed on clustered \
                      collections. Did you mean 'capped: true' with 'expireAfterSeconds'?",
                 ));
+            }
+            // `false` asks for an ordinary collection (mongod 8.2.11).
+            let refused = match spec {
+                Bson::Document(_) => None,
+                _ if given("timeseries") => Some(
+                    "Invalid option 'clusteredIndex: false': clustered index can't be disabled \
+                     for timeseries collection",
+                ),
+                _ if given("expireAfterSeconds") => Some(
+                    "'expireAfterSeconds' can be used only for clustered collections or \
+                     timeseries collections",
+                ),
+                _ => None,
+            };
+            if let Some(message) = refused {
+                return Err(CommandError::new(72, "InvalidOptions", message));
             }
         }
         Some(_) => {
@@ -404,7 +588,7 @@ pub(crate) fn coll_mod_on(doc: &Document, options: &Document) -> Option<CommandE
     }
     if let Ok(index) = doc.get_document("index") {
         let given = |f: &str| !matches!(index.get(f), None | Some(Bson::Null));
-        if given("name") && given("keyPattern") {
+        if given("name") && given("keyPattern") && !options.contains_key("viewOn") {
             return refused("Cannot specify both key pattern and name.");
         }
         if options.contains_key("timeseries") {

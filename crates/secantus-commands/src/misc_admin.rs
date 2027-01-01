@@ -60,7 +60,10 @@ pub(crate) fn parse_drop_connections(doc: &Document) -> Result<(), CommandError>
             .find(|(_, host)| !matches!(host, Bson::String(_)))
         {
             Some((i, other)) => Err(wrong_type(&format!("{PATH}.{i}"), other, "string")),
-            None => Ok(()),
+            None => hosts
+                .iter()
+                .filter_map(Bson::as_str)
+                .try_for_each(host_and_port),
         },
         None | Some(Bson::Null) => Err(CommandError::new(
             40414,
@@ -68,6 +71,44 @@ pub(crate) fn parse_drop_connections(doc: &Document) -> Result<(), CommandError>
             format!("BSON field '{PATH}' is missing but a required field"),
         )),
         Some(other) => Err(wrong_type(PATH, other, "array")),
+    }
+}
+
+/// Whether `text` names a host, as mongod's `HostAndPort` reads one
+/// (measured 8.2.12).
+fn host_and_port(text: &str) -> Result<(), CommandError> {
+    let refused = |message: String| Err(CommandError::new(9, "FailedToParse", message));
+    let (host, port) = if text.starts_with('[') {
+        let Some(end) = text.find(']') else {
+            return refused(format!(
+                "ipv6 address is missing closing ']' in hostname in {text}"
+            ));
+        };
+        (&text[1..end], text[end + 1..].strip_prefix(':'))
+    } else {
+        match text.split_once(':') {
+            Some((_, rest)) if rest.contains(':') => {
+                return refused(format!(
+                    "More than one ':' detected. If this is an ipv6 address, it needs to be \
+                     surrounded by '[' and ']'; {text}"
+                ))
+            }
+            Some((host, port)) => (host, Some(port)),
+            None => (text, None),
+        }
+    };
+    if host.is_empty() {
+        return refused(format!(
+            "Empty host component parsing HostAndPort from \"{text}\""
+        ));
+    }
+    let Some(port) = port else { return Ok(()) };
+    match crate::params::startup_integer::<i32>(port) {
+        Err(problem) => refused(problem.to_string()),
+        Ok(1..=65535) => Ok(()),
+        Ok(n) => refused(format!(
+            "Port number {n} out of range parsing HostAndPort from \"{text}\""
+        )),
     }
 }
 

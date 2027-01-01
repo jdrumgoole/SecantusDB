@@ -552,6 +552,19 @@ pub fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // listIndexes echo mongod's shape. Built before create so an invalid spec
     // rejects without leaving a half-created collection. Mirrors commands.py.
     if let Some(ci) = doc.get("clusteredIndex").and_then(Bson::as_document) {
+        if let Some(v) = ci.get("v").filter(|v| as_i64(v).is_some_and(|n| n != 2)) {
+            return Ok(CommandError::new(
+                5_979_704,
+                "Location5979704",
+                format!(
+                    "Invalid clusteredIndex specification {{ v: {v}, key: {{ _id: 1 }}, name: \
+                     \"{}\", unique: true }}; cannot create a clusteredIndex with v={v}",
+                    ci.get_str("name").unwrap_or("_id_"),
+                    v = as_i64(v).unwrap_or(0),
+                ),
+            )
+            .into_reply());
+        }
         let key_ok = ci.get_document("key").is_ok_and(|k| {
             k.len() == 1
                 && k.get("_id").is_some_and(|v| {
@@ -566,7 +579,7 @@ pub fn create(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             )
             .into_reply());
         }
-        if ci.get_bool("unique") != Ok(true) {
+        if !ci.get("unique").is_some_and(crate::util::truthy) {
             return Ok(CommandError::new(
                 5979700,
                 "Location5979700",
@@ -825,6 +838,10 @@ pub(crate) fn coll_mod_parse(doc: &Document) -> Result<(), CommandError> {
         "collMod.changeStreamPreAndPostImages",
     )?;
     argtypes::require_string(doc, "viewOn", "collMod.viewOn")?;
+    if doc.get_str("viewOn") == Ok("") {
+        return Err(CommandError::new(2, "BadValue", "'viewOn' cannot be empty"));
+    }
+    argtypes::require_array_of_objects(doc, "pipeline", "collMod.pipeline")?;
     if let Some(e) = validation_enum_problem(doc, "collMod") {
         return Err(e);
     }
@@ -1094,6 +1111,22 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let indexes = storage
             .list_indexes(&ctx.db_name, &coll)
             .map_err(command_error)?;
+        let names_one = ["name", "keyPattern"]
+            .iter()
+            .any(|f| given_in(index_spec, f).is_some());
+        // Before the index is looked for (mongod 8.2.11).
+        if names_one
+            && !["expireAfterSeconds", "hidden", "unique", "prepareUnique"]
+                .iter()
+                .any(|f| given_in(index_spec, f).is_some())
+        {
+            return Ok(CommandError::new(
+                72,
+                "InvalidOptions",
+                "no expireAfterSeconds, hidden, unique, or prepareUnique field",
+            )
+            .into_reply());
+        }
         let target = match find_coll_mod_index(
             &indexes,
             index_spec,
@@ -1104,17 +1137,6 @@ fn coll_mod_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             Ok(t) => t,
             Err(e) => return Ok(e.into_reply()),
         };
-        if !["expireAfterSeconds", "hidden", "unique", "prepareUnique"]
-            .iter()
-            .any(|f| given_in(index_spec, f).is_some())
-        {
-            return Ok(CommandError::new(
-                72,
-                "InvalidOptions",
-                "no expireAfterSeconds, hidden, unique, or prepareUnique field",
-            )
-            .into_reply());
-        }
         let target_name = target.get_str("name").unwrap_or("").to_string();
         let mut log_change = |field: &str, new: Bson, old: Option<Bson>| {
             let (new_doc, old_doc) = index_logged
@@ -2406,6 +2428,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
         .get_collection_options(&ctx.db_name, &coll)
         .ok()
         .and_then(|o| crate::timeseries::Fields::of(&o));
+    let mut ttl_refused = None;
     for spec in &specs {
         if let Bson::Document(s) = spec {
             if let Some(problem) = ts_partial_fields.as_ref().and_then(|f| {
@@ -2417,6 +2440,9 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
             }
             if let Some(problem) = index_spec_problem(s) {
                 return Ok(problem.into_reply());
+            }
+            if ttl_refused.is_none() {
+                ttl_refused = ttl_problem(s);
             }
             // A spec with no name, too, before the collection is created
             // (RM-150, measured 8.2.11: mongod leaves no collection behind).
@@ -2433,6 +2459,11 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
                 .into_reply());
             }
         }
+    }
+
+    if let Some(refused) = ttl_refused {
+        let conflict = conflict_before_ttl(storage, &ctx.db_name, &coll, &specs)?;
+        return Ok(conflict.unwrap_or(refused).into_reply());
     }
 
     if let Some(e) = commit_quorum_problem(doc, ctx)? {
@@ -2719,7 +2750,7 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
         }
-        if let Some(e) = index_conflict(&existing, &name, &key, &spec) {
+        if let Some(e) = index_conflict(&existing, &name, &key, &with_geo_version(&spec)) {
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
         }
@@ -2778,13 +2809,13 @@ fn create_indexes_inner(doc: &Document, ctx: &mut CommandContext) -> HandlerResu
             undo_request(storage, &ctx.db_name, &coll, created_coll, &built_here)?;
             return Ok(e.into_reply());
         }
+        if exists {
+            any_existed = true;
+            continue;
+        }
         if hybrid {
-            if exists {
-                any_existed = true;
-            } else {
-                built_here.push(spec.clone());
-                planned.push((name, key, spec));
-            }
+            built_here.push(spec.clone());
+            planned.push((name, key, spec));
             continue;
         }
         let outcome = storage.create_index(&ctx.db_name, &coll, &name, &key, &spec);
@@ -5192,10 +5223,18 @@ fn index_spec_problem(spec: &Document) -> Option<CommandError> {
              with text indexes"
         )));
     }
+    None
+}
+
+/// What is wrong with a spec's TTL: one field, and a non-negative 32-bit
+/// number of seconds. mongod looks at it only once no index of the request
+/// conflicts with one the collection has (measured 8.2.11, 2027-01-01).
+fn ttl_problem(spec: &Document) -> Option<CommandError> {
+    let text = argtypes::render_stage_value(&Bson::Document(spec.clone()));
+    let key = spec.get_document("key").ok()?;
     if let Err(e) = argtypes::require_index_spec_ttl(spec, "expireAfterSeconds") {
         return Some(e);
     }
-    // TTL: one field, and a non-negative 32-bit number of seconds.
     if let Some(seconds) = spec.get("expireAfterSeconds") {
         let ttl = |why: &str| {
             CommandError::new(
@@ -5375,7 +5414,7 @@ fn conflict_spec_text(spec: &Document) -> String {
 fn equivalent_spec_text(spec: &Document) -> String {
     let mut out = Document::new();
     out.insert("v", 2i32);
-    let trailing = |k: &str| matches!(k, "expireAfterSeconds" | "hidden" | "storageEngine");
+    let trailing = |k: &str| !IDENTIFYING_OPTIONS.contains(&k) && k != "prepareUnique";
     let listed =
         |k: &str| !matches!(k, "v" | "key" | "name" | "ns") && !INDEX_CATALOG_ONLY.contains(&k);
     for (k, v) in spec.iter().filter(|(k, _)| listed(k) && !trailing(k)) {
@@ -5387,7 +5426,7 @@ fn equivalent_spec_text(spec: &Document) -> String {
     if let Some(n) = spec.get("name") {
         out.insert("name", n.clone());
     }
-    for (k, v) in spec.iter().filter(|(k, _)| trailing(k)) {
+    for (k, v) in spec.iter().filter(|(k, _)| listed(k) && trailing(k)) {
         out.insert(k.clone(), v.clone());
     }
     argtypes::render_stage_value(&Bson::Document(out))
@@ -5413,11 +5452,90 @@ pub(crate) const INDEX_CATALOG_ONLY: &[&str] = &[
     "keyTail",
 ];
 
+/// The options that, with its key, say which index a spec is: two that
+/// differ only in others (`bits`, `hidden`, a TTL, ...) are equivalent, and a
+/// collection has one of them (measured 8.2.11, 2027-01-01).
+const IDENTIFYING_OPTIONS: &[&str] = &[
+    "collation",
+    "partialFilterExpression",
+    "sparse",
+    "unique",
+    "wildcardProjection",
+];
+
+/// `spec` as mongod quotes one that was asked for: a `2dsphere` index's
+/// version is settled by then.
+fn with_geo_version(spec: &Document) -> Document {
+    let mut spec = spec.clone();
+    let geo = spec
+        .get_document("key")
+        .is_ok_and(|k| k.values().any(|v| v.as_str() == Some("2dsphere")));
+    if geo && !spec.contains_key("2dsphereIndexVersion") {
+        spec.insert("2dsphereIndexVersion", 3i32);
+    }
+    spec
+}
+
+/// The conflict of any of `specs` with an index the collection has, looked
+/// for when one of them has a TTL mongod refuses: it reads that one as the
+/// longest there is until it knows none conflicts.
+fn conflict_before_ttl(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    specs: &[Bson],
+) -> Result<Option<CommandError>, CommandError> {
+    let existing = storage.list_indexes(db, coll).map_err(command_error)?;
+    for spec in specs.iter().filter_map(Bson::as_document) {
+        let (Ok(key), Ok(name)) = (spec.get_document("key"), spec.get_str("name")) else {
+            continue;
+        };
+        let mut asked = spec.clone();
+        if let Some(seconds) = spec.get("expireAfterSeconds") {
+            let kept = matches!(
+                seconds,
+                Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_)
+            )
+            .then(|| as_i64(seconds))
+            .flatten()
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|n| *n >= 0 && !matches!(seconds, Bson::Double(d) if d.is_nan()));
+            asked.insert("expireAfterSeconds", kept.unwrap_or(i32::MAX));
+        }
+        for flag in ["unique", "prepareUnique", "hidden"] {
+            match asked.get(flag).and_then(crate::util::truthy_number_or_bool) {
+                Some(true) => {
+                    asked.insert(flag, true);
+                }
+                Some(false) => {
+                    asked.remove(flag);
+                }
+                None => {}
+            }
+        }
+        let collation = match spec.get_document("collation") {
+            Ok(given) => secantus_core::collation::parse(given),
+            Err(_) => crate::util::default_collation(storage, db, coll),
+        };
+        match collation {
+            Some(c) => asked.insert("collation", c.spec().clone()),
+            None => asked.remove("collation"),
+        };
+        if let Some(e) = index_conflict(&existing, name, key, &with_geo_version(&asked)) {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
+}
+
 fn index_options(spec: &Document) -> Document {
     spec.iter()
         .filter(|(k, _)| {
             !matches!(k.as_str(), "v" | "key" | "name" | "ns")
                 && !INDEX_CATALOG_ONLY.contains(&k.as_str())
+                // The version an index was built with is not looked at:
+                // asking again for a `2dsphere` index creates nothing.
+                && !matches!(k.as_str(), "2dsphereIndexVersion" | "textIndexVersion")
                 // mongod compares two specs without `background`, and
                 // `sparse: false` is no `sparse` (8.2.11, RM-788).
                 && k.as_str() != "background"
@@ -5486,16 +5604,11 @@ fn index_conflict(
             .get_document("key")
             .is_ok_and(|k| docs_equal_by_value(k, key));
         let same_opts = docs_equal_by_value(&index_options(idx), &wanted);
-        // Options that do not change WHICH index it is: the same name and key
-        // with only these different is an equivalent index, 85.
+        // The same name and key with only options that do not say WHICH index
+        // it is different is an equivalent index, 85.
         let identity = |d: &Document| -> Document {
             d.iter()
-                .filter(|(k, _)| {
-                    !matches!(
-                        k.as_str(),
-                        "expireAfterSeconds" | "hidden" | "prepareUnique" | "storageEngine"
-                    )
-                })
+                .filter(|(k, _)| IDENTIFYING_OPTIONS.contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
@@ -7236,6 +7349,10 @@ pub(crate) const CREATE_KNOWN_OPTIONS: &[&str] = &[
     "maxTimeMS",
     // mongorestore sends the source collection's full `_id_` spec.
     "idIndex",
+    // Refused by name (`ddl_checks::create`), not as unknown fields.
+    "encryptedFields",
+    "recordIdsReplicated",
+    "temp",
     // Legacy / deprecated but tolerated.
     "autoIndexId",
     "flags",

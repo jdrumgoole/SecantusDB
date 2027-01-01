@@ -217,7 +217,7 @@ pub(crate) fn server_status_section(ctx: &CommandContext) -> Document {
 
 /// The settings a command sends, parsed as mongod's IDL parses them: types
 /// checked, unknown fields dropped, the fields in mongod's order.
-fn parse_settings(v: Option<&Bson>) -> Result<Document, CommandError> {
+pub(crate) fn parse_settings(v: Option<&Bson>) -> Result<Document, CommandError> {
     let settings = match v {
         None | Some(Bson::Null) => {
             return Err(error(
@@ -307,6 +307,13 @@ fn parse_index_hint(spec: &Bson) -> Result<Option<Document>, CommandError> {
     let Bson::Document(spec) = spec else {
         return Err(error(9, "'indexHints' must be an object or an array"));
     };
+    // What is missing is told in this order, once what was sent is fine.
+    if !spec.contains_key("ns") && !spec.contains_key("allowedIndexes") {
+        return Err(error(
+            40414,
+            "BSON field 'IndexHintSpec.allowedIndexes' is missing but a required field",
+        ));
+    }
     let ns = match spec.get("ns") {
         None => {
             return Err(error(

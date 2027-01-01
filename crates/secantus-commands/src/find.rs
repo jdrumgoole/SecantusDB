@@ -725,7 +725,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         _ => Ok(None),
     };
     let mut natural_hint = if text { None } else { natural_sort()? };
-    argtypes::require_let_names(doc)?;
+    argtypes::require_let(doc)?;
     // An undefined `$$variable` is a PARSE error (17276), not the storage
     // layer's generic "unsupported construct" BadValue.
     {

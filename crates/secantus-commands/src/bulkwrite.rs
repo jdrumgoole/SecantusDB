@@ -348,6 +348,7 @@ fn op_problem(op: &Document) -> Result<&'static str, CommandError> {
         "insert" => "insert",
         "update" => "update",
         "delete" => "delete",
+        "" => return Err(unknown_field("bulkWrite")),
         other => return Err(unknown_field(&format!("bulkWrite.{other}"))),
     };
     let fields = op_fields(kind);

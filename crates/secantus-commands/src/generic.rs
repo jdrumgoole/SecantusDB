@@ -260,19 +260,47 @@ fn own_field(command: &str, key: &str, value: &Bson) -> Result<(), CommandError>
             typed(matches!(value, Bson::Boolean(_)), "type 'bool'")
         }
         ("commitTransaction" | "abortTransaction", "recoveryToken")
-        | ("setDefaultRWConcern", "defaultReadConcern" | "defaultWriteConcern")
-        | ("setQuerySettings", "settings")
         | ("updateSearchIndex", "definition") => {
             typed(matches!(value, Bson::Document(_)), "type 'object'")
         }
+        // What is inside is looked at with the field, ahead of those after it.
+        ("setDefaultRWConcern", "defaultReadConcern" | "defaultWriteConcern") => {
+            match value {
+                // That it names `w` is checked once every field is read.
+                Bson::Document(wc) if key == "defaultWriteConcern" => {
+                    crate::rwconcern::parse_write_concern(wc).map(drop)
+                }
+                _ => {
+                    let mut one = Document::new();
+                    one.insert(key, value.clone());
+                    crate::rwconcern::parse_defaults(&one).map(drop)
+                }
+            }
+        }
+        ("setQuerySettings", "settings") => {
+            crate::query_settings::parse_settings(Some(value)).map(drop)
+        }
+        ("dropConnections", "hostAndPort") => {
+            let mut one = Document::new();
+            one.insert(key, value.clone());
+            crate::misc_admin::parse_drop_connections(&one)
+        }
+        ("createSearchIndexes", "indexes") => search_indexes(value),
+        ("profile", "filter")
+            if !matches!(value, Bson::Document(_)) && value.as_str() != Some("unset") =>
+        {
+            Err(CommandError::new(
+                2,
+                "BadValue",
+                "Expected an object, or the string 'unset'.",
+            ))
+        }
+        ("create", _) => crate::ddl_checks::create_field(key, value),
         ("commitTransaction", "commitTimestamp") => {
             typed(matches!(value, Bson::Timestamp(_)), "type 'timestamp'")
         }
         ("updateSearchIndex" | "dropSearchIndex" | "listSearchIndexes", "id" | "name") => {
             typed(matches!(value, Bson::String(_)), "type 'string'")
-        }
-        ("createSearchIndexes", "indexes") => {
-            typed(matches!(value, Bson::Array(_)), "type 'array'")
         }
         ("compact" | "autoCompact", "freeSpaceTargetMB") => {
             free_space_target_mb(command, value).map(|_| ())
@@ -327,6 +355,33 @@ fn own_field(command: &str, key: &str, value: &Bson) -> Result<(), CommandError>
 }
 
 /// A field of `distinct`, whose parser calls itself by another name.
+/// `createSearchIndexes`' `indexes`, each entry's fields with it.
+fn search_indexes(value: &Bson) -> Result<(), CommandError> {
+    const PATH: &str = "createSearchIndexes.indexes";
+    let Bson::Array(indexes) = value else {
+        return Err(wrong_type(PATH, value, "type 'array'"));
+    };
+    for (i, index) in indexes.iter().enumerate() {
+        let Bson::Document(index) = index else {
+            return Err(wrong_type(&format!("{PATH}.{i}"), index, "type 'object'"));
+        };
+        for (key, value) in index {
+            let (fits, expected) = match key.as_str() {
+                "definition" => (matches!(value, Bson::Document(_)), "type 'object'"),
+                "name" | "type" => (matches!(value, Bson::String(_)), "type 'string'"),
+                _ => return Err(unknown(&format!("{PATH}.{key}"))),
+            };
+            if !fits && *value != Bson::Null {
+                return Err(wrong_type(&format!("{PATH}.{key}"), value, expected));
+            }
+        }
+        if given(index, "definition").is_none() {
+            return Err(missing(&format!("{PATH}.definition")));
+        }
+    }
+    Ok(())
+}
+
 fn distinct_field(key: &str, value: &Bson, fits: bool, expected: &str) -> Result<(), CommandError> {
     if fits {
         return Ok(());
@@ -543,11 +598,36 @@ fn about_a_field(e: &CommandError, command: &str) -> bool {
         | "releaseMemory"
         | "removeQuerySettings"
         | "renameCollection"
-        | "setClusterParameter") => format!("BSON field '{c}.{c}"),
+        | "setClusterParameter"
+        | "setQuerySettings") => format!("BSON field '{c}.{c}"),
         _ => String::new(),
     };
     let own = !argument.is_empty() && e.errmsg.starts_with(&argument);
-    let of_a_field = matches!(e.code, 14 | 40415)
+    // A field missing from inside one that was sent; one the command itself
+    // wants may yet follow.
+    let missing_inside = e.code == 40414
+        && e.errmsg
+            .split('\'')
+            .nth(1)
+            .is_some_and(|path| path.split('.').count() > 2);
+    // A field's own refusals that do not name it.
+    let worded = [
+        "Hint must be a string or an object",
+        "Update argument must be either an object or an array",
+        "The limit field in delete objects must be 0 or 1",
+        "limit value is not a valid number",
+        "'viewOn' cannot be empty",
+        "Role name must be either",
+        "RoleName must contain",
+        "BSON field 'OpTimeBase.ts' is missing",
+    ]
+    .iter()
+    .any(|m| e.errmsg.starts_with(m))
+        // There it is the command's own argument, read last.
+        && !(command == "rolesInfo" && e.errmsg.starts_with("Role"));
+    let of_a_field = matches!(e.code, 14 | 10065 | 40415)
+        || worded
+        || missing_inside
         || e.code == 2
             && (e.errmsg.starts_with("BSON field '") || e.errmsg.starts_with("Enumeration value"));
     of_a_field && !own
@@ -683,6 +763,7 @@ fn field(command: &str, key: &str, value: &Bson) -> Result<(), CommandError> {
                 if !matches!(
                     (name, key),
                     ("mapReduce", _)
+                        | ("create", "clusteredIndex")
                         | ("collStats", "verbose")
                         | ("renameCollection", "dropTarget")
                 ) =>

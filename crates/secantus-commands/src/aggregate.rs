@@ -365,6 +365,21 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if let Err(e) = crate::list_catalog::spec_problem(&pipeline) {
         return Ok(e.into_reply());
     }
+    // The stages have names: the collation and then `let` are read before
+    // what the stages hold, save the collections two of them name (mongod
+    // 8.2.11).
+    for stage in &pipeline {
+        if matches!(stage_name(stage), "$merge" | "$graphLookup") {
+            if let Some((code, m)) = argtypes::stage_spec_error(std::slice::from_ref(stage)) {
+                if m.contains("into' is missing") || m.starts_with("missing 'from' option") {
+                    let name = crate::util::error_code_name(code);
+                    return Ok(CommandError::new(code, name, m).into_reply());
+                }
+            }
+        }
+    }
+    crate::util::requested_collation(doc)?;
+    argtypes::require_let(doc)?;
     if let Err(e) = source_stage_problem(&pipeline, &ctx.db_name, coll.as_deref()) {
         return Ok(e.into_reply());
     }

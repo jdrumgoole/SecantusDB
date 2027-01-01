@@ -80,6 +80,8 @@ fn seconds(path: &str, field: &str, v: &Bson) -> Result<i64, CommandError> {
             ))
         }
     };
+    // mongod holds it in an int.
+    let n = n.clamp(i32::MIN.into(), i32::MAX.into());
     for (bad, bound, sign) in [(n < 1, 1i64, ">="), (n > 31536000, 31536000, "<=")] {
         if bad {
             return Err(CommandError::new(
@@ -135,12 +137,22 @@ fn stored(time: &str, meta: Option<&str>, gran: Option<&str>, span: Option<i64>)
     secantus_core::viewdefs::stored_timeseries(time, meta, gran, span)
 }
 
-/// Validate `create`'s `timeseries` document and the options beside it.
-/// `Ok(None)` when the command defines no time-series collection.
-pub(crate) fn definition(command: &Document, ns: &str) -> Result<Option<Document>, CommandError> {
-    let Some(Bson::Document(spec)) = command.get("timeseries") else {
-        return Ok(None);
-    };
+/// What is wrong inside `create`'s `timeseries` document itself, looked at
+/// as the command is parsed.
+pub(crate) fn parse_problem(spec: &Document) -> Result<(), CommandError> {
+    parse_spec(spec).map(drop)
+}
+
+/// The fields of `create`'s `timeseries` document.
+struct Spec {
+    time: String,
+    meta: Option<String>,
+    gran: Option<String>,
+    span: Option<i64>,
+    rounding: Option<i64>,
+}
+
+fn parse_spec(spec: &Document) -> Result<Spec, CommandError> {
     const PATH: &str = "create.timeseries";
     let (mut time, mut meta, mut gran) = (None, None, None);
     let (mut span, mut rounding) = (None, None);
@@ -164,6 +176,28 @@ pub(crate) fn definition(command: &Document, ns: &str) -> Result<Option<Document
             format!("BSON field '{PATH}.timeField' is missing but a required field"),
         ));
     };
+    Ok(Spec {
+        time,
+        meta,
+        gran,
+        span,
+        rounding,
+    })
+}
+
+/// Validate `create`'s `timeseries` document and the options beside it.
+/// `Ok(None)` when the command defines no time-series collection.
+pub(crate) fn definition(command: &Document, ns: &str) -> Result<Option<Document>, CommandError> {
+    let Some(Bson::Document(spec)) = command.get("timeseries") else {
+        return Ok(None);
+    };
+    let Spec {
+        time,
+        meta,
+        gran,
+        span,
+        rounding,
+    } = parse_spec(spec)?;
     for other in [
         "capped",
         "validator",

@@ -1719,7 +1719,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let _constant_vars = secantus_core::expr_rewrite::constant_vars(&let_vars);
     // A `let` mongod refuses is reported for each statement it reaches.
     let let_problem = match doc.get("let") {
-        Some(Bson::Document(vars)) => argtypes::let_problem(vars),
+        Some(Bson::Document(vars)) => argtypes::let_problem(vars, true),
         _ => None,
     };
     // Each statement that runs is profiled on its own.
@@ -2739,7 +2739,8 @@ fn update_command_problem(doc: &Document) -> Option<CommandError> {
                 )
             })
             .and_then(|()| argtypes::require_hint(statement, "hint"))
-            .and_then(|()| argtypes::require_object(statement, "c", "update.updates.c"));
+            .and_then(|()| argtypes::require_object(statement, "c", "update.updates.c"))
+            .and_then(|()| argtypes::require_object(statement, "sort", "update.updates.sort"));
         if let Err(problem) = typed {
             return Some(problem);
         }
@@ -2854,7 +2855,7 @@ pub(crate) fn update_in(
     // What is wrong with `let`, if anything. mongod reports it against each
     // statement, not the command.
     let let_problem = match doc.get("let") {
-        Some(Bson::Document(vars)) => argtypes::let_problem(vars),
+        Some(Bson::Document(vars)) => argtypes::let_problem(vars, true),
         _ => None,
     };
 
@@ -3030,15 +3031,8 @@ pub(crate) fn update_in(
         // `src/secantus/commands.py`.
         let sort_spec = match spec.get("sort") {
             Some(Bson::Document(d)) => Some(d.clone()),
-            None => None,
-            Some(_) => {
-                return Ok(CommandError::new(
-                    2,
-                    "BadValue",
-                    "BSON field 'update.updates.sort' is the wrong type",
-                )
-                .into_reply());
-            }
+            // Any other type was refused as the command was parsed.
+            _ => None,
         };
         if sort_spec.is_some() && bool_field(spec, "multi", false) {
             return Ok(CommandError::new(

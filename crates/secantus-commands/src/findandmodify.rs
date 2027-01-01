@@ -98,6 +98,26 @@ pub(crate) fn parse(doc: &Document) -> Result<(), CommandError> {
     }
     argtypes::require_array_of_objects(doc, "arrayFilters", "findAndModify.arrayFilters")?;
     argtypes::require_hint(doc, "hint")?;
+    // An `update` that is no update says so before what it does not go with.
+    match doc.get("update") {
+        None | Some(Bson::Document(_)) => {}
+        Some(Bson::Array(stages)) => {
+            if !stages.iter().all(|s| matches!(s, Bson::Document(_))) {
+                return Err(CommandError::new(
+                    14,
+                    "TypeMismatch",
+                    "Each element of the 'pipeline' array must be an object",
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(CommandError::new(
+                9,
+                "FailedToParse",
+                "Update argument must be either an object or an array",
+            ))
+        }
+    }
     // `new` and `remove` follow `upsert` above into the bool-OR-number family,
     // not the strict bool that `update.updates.multi` uses.
     argtypes::require_bool_or_number(doc, "new", "findAndModify.new")?;
@@ -168,16 +188,6 @@ pub(crate) fn contradiction(doc: &Document) -> Result<(), CommandError> {
             "FailedToParse",
             "Cannot specify both upsert=true and remove=true ",
         ));
-    }
-    // An `update` that is neither a document nor a pipeline is not an update.
-    if let Some(u) = update {
-        if !matches!(u, Bson::Document(_) | Bson::Array(_)) {
-            return Err(CommandError::new(
-                9,
-                "FailedToParse",
-                "Update argument must be either an object or an array",
-            ));
-        }
     }
     if !is_remove && update.is_none() {
         return Err(CommandError::new(
@@ -321,7 +331,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         }
     }
     if let Some(Bson::Document(vars)) = doc.get("let") {
-        if let Some((code, errmsg)) = argtypes::let_problem(vars) {
+        if let Some((code, errmsg)) = argtypes::let_problem(vars, true) {
             return Ok(
                 CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
             );
