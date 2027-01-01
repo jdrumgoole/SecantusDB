@@ -9190,7 +9190,7 @@ fn leading_sort(rest: &[Bson], nothing_lifted: bool) -> LeadingSort {
         at += 1;
     }
     if let Some(limit) = stage(at, "$limit").and_then(whole).filter(|n| *n > 0) {
-        out.limit = limit + skip.unwrap_or(0);
+        out.limit = limit.saturating_add(skip.unwrap_or(0));
     }
     out
 }

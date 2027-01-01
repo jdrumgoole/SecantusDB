@@ -4835,7 +4835,9 @@ fn tried_by(
 /// both run out together, since it does not sort. With the answer, the
 /// rounds the trial ran, and how many plans ran out in its last.
 fn counted(found: &Access, walk: &Access, q: &Query, trial: &Trial) -> Option<(bool, i64, i64)> {
-    let need = q.skip + if q.limit > 0 { q.limit } else { 101 };
+    let need = q
+        .skip
+        .saturating_add(if q.limit > 0 { q.limit } else { 101 });
     let once = |a: &Access| matches!(&a.scan, Node::IxScan(ix) if !ix.index.is_multikey() && ix.filter.is_none());
     let one_run = matches!(&found.scan, Node::IxScan(ix) if {
         let mut open = false;
@@ -6625,7 +6627,7 @@ fn wrap(a: Access, q: &Query) -> Node {
     // A spent limit is a limit of 0: a sort keeps the documents the skip
     // takes, and nothing past them (measured 8.2.11, RM-10022: `SKIP` 5 over
     // `SORT` of 5).
-    let absorbed = (q.limit > 0 || q.spent).then_some(q.limit + q.skip);
+    let absorbed = (q.limit > 0 || q.spent).then_some(q.limit.saturating_add(q.skip));
     let keeps_metadata = keeps_metadata(q, q_projection);
     let sort_node = |input: Node, on_keys: bool| Node::Sort {
         pattern: blocking.cloned().unwrap_or_default(),
