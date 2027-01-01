@@ -142,7 +142,13 @@ impl FileStore {
                 Err(e) if e.kind() == ErrorKind::NotFound && tries < 100 => {
                     tries += 1;
                     match self.make(dir) {
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        // Also said of a directory that was there and has gone
+                        // since. It is not the object that exists.
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::NotFound | ErrorKind::AlreadyExists
+                            ) => {}
                         made => made?,
                     }
                 }
