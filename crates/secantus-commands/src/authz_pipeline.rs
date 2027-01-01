@@ -184,6 +184,12 @@ pub(crate) fn walk(
                     }
                 }
             }
+            // Every database's collections from `admin`, one's from it
+            // (measured 8.2.11, 2027-01-01, each cluster action alone).
+            "$listClusterCatalog" if db == "admin" => {
+                need(needs, Resource::Cluster, &["listClusterCatalog"]);
+            }
+            "$listClusterCatalog" => need(needs, ns(db, ""), &["listCollections"]),
             // Everyone's sessions, or those of anyone but the caller.
             "$listLocalSessions" | "$listSessions" => {
                 let spec = spec.as_document();

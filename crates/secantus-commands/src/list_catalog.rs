@@ -29,45 +29,17 @@ pub(crate) fn set_member(member: bool) {
     SET_MEMBER.with(|m| m.set(member));
 }
 
-/// What mongod refuses first about a `$listCatalog` in `pipeline`
-/// (8.2.11), before it looks at where the stage stands: a specification
-/// that is not `{}` (6200600).
-pub(crate) fn spec_problem(pipeline: &[Bson]) -> Result<(), CommandError> {
-    for stage in pipeline {
-        let Some(spec) = stage.as_document().and_then(|d| d.get(STAGE)) else {
-            continue;
-        };
-        if !matches!(spec, Bson::Document(d) if d.is_empty()) {
-            return Err(CommandError::new(
-                6200600,
-                "Location6200600",
-                "The $listCatalog stage specification must be an empty object",
-            ));
-        }
-    }
-    Ok(())
+/// Whether the server running this thread's pipeline is a set member.
+pub(crate) fn is_set_member() -> bool {
+    SET_MEMBER.with(Cell::get)
 }
 
-/// Where mongod lets a `$listCatalog` stand (8.2.11): first (40602), and
-/// collectionless only on `admin` (73).
-pub(crate) fn place_problem(
-    pipeline: &[Bson],
-    db: &str,
-    coll: Option<&str>,
-) -> Result<(), CommandError> {
+/// A `$listCatalog` runs first (40602), behind a view's own stages too.
+pub(crate) fn place_problem(pipeline: &[Bson]) -> Result<(), CommandError> {
     let named = |stage: &Bson| stage.as_document().is_some_and(|d| d.contains_key(STAGE));
-    if pipeline.iter().skip(1).any(named) {
-        return Err(not_first());
-    }
-    match pipeline.first().filter(|stage| named(stage)) {
-        None => Ok(()),
-        Some(_) if coll.is_none() && db != "admin" => Err(CommandError::new(
-            73,
-            "InvalidNamespace",
-            "Collectionless $listCatalog must be run against the 'admin' database with \
-             {aggregate: 1}",
-        )),
-        Some(_) => Ok(()),
+    match pipeline.iter().skip(1).any(named) {
+        true => Err(not_first()),
+        false => Ok(()),
     }
 }
 
