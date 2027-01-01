@@ -5615,9 +5615,9 @@ pub(crate) fn uses_variable(stage: &Bson, let_spec: Option<&Document>) -> bool {
 }
 
 /// How many leading stages of a `$lookup`'s sub-pipeline come to the same for
-/// each of its `outer` documents: those that read no `let` variable and make
+/// each of its outer documents: those that read no `let` variable and make
 /// no random choice (measured 8.2.11, 2026-12-31).
-fn runs_once(sub: &[Bson], let_spec: Option<&Document>, outer: usize) -> usize {
+fn runs_once(sub: &[Bson], let_spec: Option<&Document>) -> usize {
     fn names(stage: &Bson, wanted: &dyn Fn(&str) -> bool) -> bool {
         match stage {
             Bson::Document(d) => d.iter().any(|(k, v)| wanted(k) || names(v, wanted)),
@@ -5633,7 +5633,7 @@ fn runs_once(sub: &[Bson], let_spec: Option<&Document>, outer: usize) -> usize {
     // A stage that reads what an earlier one left beside its documents (a
     // sort key, a text score) runs in one pipeline with it.
     let beside = |k: &str| k == "$meta" || k.starts_with("$_internal");
-    let apart = outer > 1 && !sub[once..].iter().any(|stage| names(stage, &beside));
+    let apart = !sub[once..].iter().any(|stage| names(stage, &beside));
     if once == sub.len() || apart {
         once
     } else {
@@ -6198,7 +6198,8 @@ impl<'a> Tried<'a> {
 type Joined = (std::rc::Rc<Vec<Document>>, usize);
 
 /// The result of a `$lookup`'s pipeline that is the same for every outer
-/// document, kept while the pools are ([`keep_pools`]) or for one run.
+/// document, or of its leading stages that are, kept while the pools are
+/// ([`keep_pools`]) or for one run.
 struct Same {
     key: Option<Vec<u8>>,
     result: Option<Joined>,
@@ -6855,11 +6856,11 @@ fn apply_lookup(
     // made is kept, as mongod's sub-pipeline cache does.
     let front = match sub_pipeline {
         Some(sub) if !once && (local_field.is_none() || foreign_field.is_none()) => {
-            runs_once(sub, let_spec, docs.len())
+            runs_once(sub, let_spec)
         }
         _ => 0,
     };
-    let mut made: Option<Vec<Document>> = None;
+    let mut ahead = (front > 0).then(|| Same::of(spec));
     let mut sorts: Option<(Option<SubSort>, Option<SubSort>)> = None;
     let mut tried = Tried::of(storage, db, spec, sub_pipeline.map(|v| &**v));
     let each_filter = |doc: &Document| match (local_field, foreign_field) {
@@ -6901,6 +6902,7 @@ fn apply_lookup(
             // both are present, else the whole collection), then run the inner
             // pipeline over them.
             let sub_vars = bind(&doc)?;
+            let made = ahead.as_ref().and_then(Same::kept);
             let candidates: Vec<Document> = match (local_field, foreign_field, &made) {
                 (Some(lf), Some(ff), _) => lookup_joined(
                     &foreign,
@@ -6908,7 +6910,7 @@ fn apply_lookup(
                     &lookup_filter(&doc, lf, ff),
                     collation,
                 )?,
-                (_, _, Some(made)) => secantus_core::aggregate::copied(made)?,
+                (_, _, Some((made, _))) => secantus_core::aggregate::copied(made)?,
                 _ => secantus_core::aggregate::copied(&foreign)?,
             };
             let _sub = InSubPipeline::enter(SubPipeline::Lookup);
@@ -6933,14 +6935,14 @@ fn apply_lookup(
                 let sort = sort.as_ref();
                 run_sub(docs, stages, sort, names, &sub_vars, storage, collation)
             };
-            let ahead = match &made {
-                None if front > 0 => run(candidates, &sub[..front], sort_ahead).and_then(|docs| {
-                    made = Some(secantus_core::aggregate::copied(&docs)?);
+            let begun = match ahead.as_mut().filter(|_| made.is_none()) {
+                Some(ahead) => run(candidates, &sub[..front], sort_ahead).and_then(|docs| {
+                    ahead.keep(&docs, 0)?;
                     Ok(docs)
                 }),
-                _ => Ok(candidates),
+                None => Ok(candidates),
             };
-            let ran = ahead.and_then(|docs| run(docs, &sub[front..], sort));
+            let ran = begun.and_then(|docs| run(docs, &sub[front..], sort));
             let hit = limit.hit();
             drop(limit);
             match ran {
