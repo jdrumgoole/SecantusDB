@@ -338,6 +338,7 @@ pub(crate) fn plans_table_scan(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
         wanted: None,
         sbe: false,
         implies: &implies,
@@ -434,6 +435,7 @@ pub(crate) fn bucket_access(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
         wanted: None,
         sbe: false,
         implies: &implies,
@@ -1393,6 +1395,7 @@ fn plan_for(
         batch_size: s.batch_size.is_some(),
         keys_only: false,
         no_fields,
+        projected: s.kind == Kind::Find && s.projection.as_ref().is_some_and(|p| !p.is_empty()),
         wanted: None,
         sbe,
         implies: &implies,
@@ -1894,6 +1897,7 @@ pub(crate) fn distinct_group_read(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: true,
         wanted: None,
         sbe: false,
         implies: &implied,
@@ -1996,6 +2000,7 @@ fn plan_group_read(
             batch_size: false,
             keys_only: false,
             no_fields: false,
+            projected: false,
             wanted: None,
             sbe: false,
             implies: &implied,
@@ -2084,6 +2089,7 @@ fn hinted_distinct(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
         wanted: None,
         sbe: false,
         implies: implied,
@@ -2095,6 +2101,7 @@ fn hinted_distinct(
         let read = Query {
             sort: asked.sort.as_ref(),
             projection: asked.projection.as_ref(),
+            projected: asked.projection.as_ref().is_some_and(|p| !p.is_empty()),
             ..q
         };
         return Ok((plan::plan(&read, catalog), Vec::new()));
@@ -3572,7 +3579,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             let group_sort_seek = front
                 .group
                 .as_ref()
-                .filter(|_| tried.len() <= 1 && front.lookups.is_empty() && !front.group_first)
+                .filter(|_| front.lookups.is_empty() && !front.group_first)
                 .and_then(|_| {
                     s.sort
                         .as_ref()

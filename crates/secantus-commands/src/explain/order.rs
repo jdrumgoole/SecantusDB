@@ -920,6 +920,7 @@ fn consult<'a>(
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
+        projected: projected(ask),
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -1356,6 +1357,7 @@ pub(crate) fn through_cache(storage: &dyn Storage, ask: &Ask) -> Result<(), Stor
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
+        projected: projected(ask),
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -1553,6 +1555,7 @@ fn planned_stream(
         batch_size,
         keys_only: false,
         no_fields: ask.asked.no_fields,
+        projected: projection.is_some_and(|p| !p.is_empty()) || projected(ask),
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -1968,6 +1971,7 @@ pub(crate) fn ordered_rows(storage: &dyn Storage, ask: &Ask) -> Result<Option<Ro
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
+        projected: projected(ask),
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -2306,6 +2310,7 @@ fn untried_plan(storage: &dyn Storage, ask: &Ask) -> Option<Node> {
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
+        projected: projected(ask),
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -2709,6 +2714,7 @@ pub(crate) fn count_index_use(storage: &dyn Storage, ask: &Ask, uses: Uses) -> O
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
+        projected: projected(ask),
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,
@@ -2882,6 +2888,15 @@ fn distinct_scans(storage: &dyn Storage, ask: &Ask, key: &str) -> bool {
     scans(&node)
 }
 
+/// Whether the read has a projection (`plan::Query::projected`), as the
+/// branches of a `distinct`'s rooted `$or` are planned (measured 8.2.11,
+/// 2027-01-01: `{$or: [{_id: 3, a: 3}, {k: 1}]}` over `a_1` and `k_1` counts
+/// 11, a `find` 8).
+pub(super) fn projected(ask: &Ask) -> bool {
+    ask.asked.projection.is_some_and(|p| !p.is_empty())
+        || (ask.asked.distinct.is_some() && ask.filter.len() == 1 && ask.filter.contains_key("$or"))
+}
+
 /// `ask` as the planner takes it, with nothing asked of the results.
 fn plain_query<'q>(
     ask: &'q Ask,
@@ -2904,6 +2919,7 @@ fn plain_query<'q>(
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
+        projected: projected(ask),
         wanted: None,
         sbe: ask.asked.sbe,
         implies,
@@ -3608,6 +3624,7 @@ fn counted_tried(
         batch_size: false,
         keys_only: false,
         no_fields: ask.asked.no_fields,
+        projected: matches!(planned, Planned::Distinct(_)) && projected(ask),
         wanted: None,
         sbe: ask.asked.sbe,
         implies: &implied,

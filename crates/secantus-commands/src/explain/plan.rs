@@ -463,6 +463,11 @@ pub(crate) struct Query<'a> {
     /// documents: its bounds are as tight as a `count`'s, though it is
     /// planned and tried as a `find` (measured 8.2.11, RM-862).
     pub no_fields: bool,
+    /// The query has a projection of its own, whether or not `projection`
+    /// gives it to be planned: an equality on a unique index then leaves its
+    /// other plans to be tried ([`candidate_uses`]). A `findAndModify`'s
+    /// `fields` is none (measured 8.2.11, 2027-01-01).
+    pub projected: bool,
     /// A field the command wants from the index itself (`distinct`'s key).
     pub wanted: Option<&'a str>,
     /// Whether the query implies an index's partial filter.
@@ -2141,13 +2146,13 @@ fn candidate_uses(
         .flat_map(|ix| uses_of(ix, leaves, parts, q))
         .filter(|u| u.leads)
         .collect();
-    // `QueryPlannerIXSelect::stripUnneededAssignments`: under an AND, the
-    // first equality an index that is unique on its one field serves is the
-    // plan, every other assignment cleared with nothing to try against it
-    // (mongod r8.2.11, `planner_ixselect.cpp`; measured: `{_id: 3, a: 3}`
-    // with `a_1` reports no rejected plans). A query that is one predicate
-    // is no AND, and keeps every index it could read.
-    if parts.len() >= 2 {
+    // Under an AND, the first equality an index that is unique on its one
+    // field serves is the plan, with nothing to try against it (measured
+    // 8.2.11: `{_id: 3, a: 3}` with `a_1` reports no rejected plans). A query
+    // that is one predicate is no AND, and keeps every index it could read,
+    // and so does one with a projection (measured 2027-01-01: with `{a: 1}`
+    // the same query tries `a_1` and the two intersected).
+    if parts.len() >= 2 && !q.projected {
         for leaf in leaves.iter().filter(|l| !l.derived) {
             if leaf.pred.len() != 1 || !leaf.pred.contains_key("$eq") {
                 continue;
@@ -2165,6 +2170,28 @@ fn candidate_uses(
         }
     }
     uses
+}
+
+/// Whether an equality on a unique index leaves a query over `parts` no
+/// other plan, its `$or`s' included ([`candidate_uses`]; measured 8.2.11,
+/// 2027-01-01: `{_id: 3, $or: [{a: 3}, {s: 1}]}` over `a_1` and `s_1`).
+fn read_by_unique(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> bool {
+    if parts.len() < 2 || q.hint != Hint::None {
+        return false;
+    }
+    let leaves = leaves_of(parts);
+    matches!(
+        candidate_uses(&leaves, parts, q, catalog).as_slice(),
+        [only] if only.index.unique
+            && only.index.key.len() == 1
+            && !q.projected
+            && leaves.iter().any(|l| {
+                !l.derived
+                    && l.pred.len() == 1
+                    && l.pred.contains_key("$eq")
+                    && only.index.position(&l.path) == Some(0)
+            })
+    )
 }
 
 /// The index access for a conjunction, if any index is worth reading.
@@ -3977,6 +4004,7 @@ fn hinted_scan_exists(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
         wanted: None,
         implies,
         oplog: OplogRead::No,
@@ -4444,6 +4472,9 @@ fn or_plans(parts: &[Document], q: &Query, catalog: &[Arc<IndexInfo>]) -> Vec<Ac
     // is planned whole, under a sort (RM-1108).
     let whole_or = q.sort.is_some() && matches!(parts, [only] if only.contains_key("$or"));
     if parts.len() < 2 && !whole_or {
+        return ors;
+    }
+    if parts.iter().any(|p| p.contains_key("$or")) && read_by_unique(parts, q, catalog) {
         return ors;
     }
     for (at, part) in parts.iter().enumerate() {
@@ -5204,12 +5235,27 @@ fn distinct_candidates(
         },
         catalog,
     );
+    // So are two indexes' points intersected (measured 8.2.11, 2027-01-01:
+    // `{a: 3, s: 21}` over `a_1` and `s_1`).
+    let crossed = index_plans(
+        parts,
+        &Query {
+            wanted: None,
+            ..bare.clone()
+        },
+        catalog,
+        None,
+    )
+    .into_iter()
+    .map(|(a, _)| a)
+    .filter(|a| matches!(a.scan, Node::AndSorted { .. }));
     ors.into_iter()
         .map(|a| wrap(a, bare))
         .chain(
             uses.into_iter()
                 .map(|u| distinct_of(access_of(u, parts, bare), key, bare)),
         )
+        .chain(crossed.map(|a| wrap(a, bare)))
         .chain(scan.map(|s| wrap(s, bare)))
         .collect()
 }
@@ -5541,31 +5587,9 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
     // counts three singles and two pairs).
     let partial_dropped = usable.len() != indexes.len();
     let usable = expand_wildcards(&usable, &parts);
-    // `QueryPlannerIXSelect::stripUnneededAssignments`: under an AND, the
-    // first equality an index unique on its one field serves is the plan,
-    // every other index's assignment cleared before the enumerator sees it
-    // (as [`candidate_uses`] does for the plans it lists; measured 8.2.11,
-    // 2026-12-11: `{_id: 1, x: 1}` over `_id_` and `x_1` counts 5 sorted by
-    // `x` or not, the one scan and the planner's check).
-    let usable = if parts.len() >= 2 && q.hint == Hint::None {
-        let leaves = leaves_of(&parts);
-        let unique = leaves
-            .iter()
-            .filter(|l| !l.derived && l.pred.len() == 1 && l.pred.contains_key("$eq"))
-            .find_map(|l| {
-                usable.iter().find(|ix| {
-                    ix.unique
-                        && ix.key.len() == 1
-                        && ix.position(&l.path) == Some(0)
-                        && ix.clustered.is_none()
-                })
-            });
-        match unique {
-            Some(ix) => vec![ix.clone()],
-            None => usable,
-        }
-    } else {
-        usable
+    let usable = match q.hint {
+        Hint::None => served_by(&parts, usable, q.projected),
+        _ => usable,
     };
     if usable.iter().any(|ix| {
         // A hashed field is the enumerator's like any other: an equality
@@ -5621,10 +5645,39 @@ fn enumerated_scans(q: &Query, catalog: &[Arc<IndexInfo>], node: Option<&Node>) 
             if partial_dropped {
                 return None;
             }
-            return rooted_or_scans(branches, &usable, node, q.hint != Hint::None, q.collation);
+            return rooted_or_scans(branches, &usable, node, q);
         }
     }
     and_scans(&parts, &usable, q.collation, true)?
+}
+
+/// The indexes of `usable` the enumerator is offered for an AND of `parts`.
+/// With no projection, the first equality an index unique on its one field
+/// serves is the plan, and no other is enumerated (as [`candidate_uses`]
+/// does for the plans it lists; measured 8.2.11, 2026-12-11: `{_id: 1, x:
+/// 1}` over `_id_` and `x_1` counts 5 sorted by `x` or not, the one scan and
+/// the planner's check).
+fn served_by(
+    parts: &[Document],
+    usable: Vec<Arc<IndexInfo>>,
+    projected: bool,
+) -> Vec<Arc<IndexInfo>> {
+    if parts.len() < 2 || projected {
+        return usable;
+    }
+    let unique = leaves_of(parts)
+        .iter()
+        .filter(|l| !l.derived && l.pred.len() == 1 && l.pred.contains_key("$eq"))
+        .find_map(|l| {
+            usable.iter().find(|ix| {
+                ix.unique
+                    && ix.key.len() == 1
+                    && ix.position(&l.path) == Some(0)
+                    && ix.clustered.is_none()
+            })
+        })
+        .cloned();
+    unique.map_or(usable, |ix| vec![ix])
 }
 
 /// Whether a plan reads the whole of an index (its scan has no bounds).
@@ -5738,9 +5791,9 @@ fn rooted_or_scans(
     branches: &[Bson],
     usable: &[Arc<IndexInfo>],
     node: Option<&Node>,
-    hinted: bool,
-    collation: Option<&Collation>,
+    q: &Query,
 ) -> Option<usize> {
+    let (hinted, collation) = (q.hint != Hint::None, q.collation);
     fn composed(node: &Node) -> Option<usize> {
         match node {
             Node::IxScan(scan) => Some(scan.built),
@@ -5763,7 +5816,8 @@ fn rooted_or_scans(
         if parts.iter().any(|c| c.contains_key("$or")) {
             return None;
         }
-        match and_scans(&parts, usable, collation, false)? {
+        let own = served_by(&parts, usable.to_vec(), hinted || q.projected);
+        match and_scans(&parts, &own, collation, false)? {
             // A hint is no subplanner's (`canUseSubplanning`): the query is
             // planned whole, and only the plan it builds counts scans
             // (measured 8.2.11, 2026-12-10, RM-1102: `{$or: [{x: 3}, {x:

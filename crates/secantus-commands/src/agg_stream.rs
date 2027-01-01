@@ -5519,7 +5519,10 @@ impl AggStream {
             crate::explain::plan_cache::forced_set(storage, &self.db, &sub.from, &spec_key, 0, 0);
         }
         // What the trial or the cached plan's run did to the cache entry.
-        if let Some((plan, need, true)) = inner.plan.take() {
+        // A point read on `_id` is never cached (measured 8.2.11,
+        // 2027-01-01: each of a join's reads on `_id` plans alone).
+        let point = crate::explain::is_id_point(&bound.filter);
+        if let Some((plan, need, true)) = inner.plan.take().filter(|_| !point) {
             crate::explain::order::settle_forced(
                 storage,
                 &self.db,

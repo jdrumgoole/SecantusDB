@@ -39,6 +39,9 @@ def _seed(client: Any) -> None:
     db.ts.insert_many(
         [{"t": _START + datetime.timedelta(minutes=i * 30), "m": i % 3, "x": i} for i in range(30)]
     )
+    db.two.insert_many([{"_id": i, "a": i % 5, "b": i % 4} for i in range(40)])
+    db.two.create_index("a")
+    db.two.create_index([("a", 1), ("b", 1)])
     views = {
         "v": ("c", [{"$match": {"a": {"$gt": 0}}}]),
         "v_project": ("v", [{"$project": {"a": 1}}]),
@@ -264,3 +267,39 @@ def test_a_join_and_a_sub_pipeline_of_its_shape_share_a_plan(
         *(_aggregate("big", *join) for join in joins),
         _aggregate("big", _ONE, _sub(foreign, {"$match": {"b": 1}})),
     )
+
+
+@pytest.mark.parametrize(
+    ("foreign", "pipeline"),
+    [
+        ("v_group", []),
+        ("v_group", [{"$match": {"_id": 1}}]),
+        ("c", [_BY_A]),
+        ("c", [_ONE, _BY_A]),
+        ("c", [_BY_A, {"$match": {"_id": 1}}]),
+        ("c", [_SET, _BY_A]),
+        ("c", [{"$sort": {"s": 1}}]),
+    ],
+    ids=str,
+)
+def test_a_sub_pipeline_that_groups(
+    seeded: tuple[Any, Any], foreign: str, pipeline: list[Any]
+) -> None:
+    _compare(seeded, _aggregate("f", _sub(foreign, *pipeline)))
+
+
+@pytest.mark.parametrize("field", ["_id", "a"])
+@pytest.mark.parametrize("foreign", ["v", "v_group", "v_lookup", "v_missing"])
+def test_a_join_over_a_view(seeded: tuple[Any, Any], foreign: str, field: str) -> None:
+    join = {"$lookup": {"from": foreign, "localField": "b", "foreignField": field, "as": "q"}}
+    _compare(seeded, _aggregate("f", join))
+
+
+@pytest.mark.parametrize("batch", [None, 0])
+@pytest.mark.parametrize("sort", [{"a": 1}, {"a": 1, "b": 1}, {"a": -1, "b": -1}], ids=str)
+@pytest.mark.parametrize("match", [{"a": {"$gt": 1}}, {"a": 1}, {"a": {"$gt": 1}, "b": 1}], ids=str)
+def test_a_sorted_group_tries_every_index(
+    seeded: tuple[Any, Any], match: dict[str, Any], sort: dict[str, int], batch: int | None
+) -> None:
+    group = {"$group": {"_id": "$a", "f": {"$first": "$b"}}}
+    _compare(seeded, _aggregate("two", {"$match": match}, {"$sort": sort}, group, batch=batch))
