@@ -413,3 +413,87 @@ fn a_merged_subquery_answers_as_postgresql_does() {
         wrong.join("\n")
     );
 }
+
+/// A merged view's tables are still read with its owner's rights, a
+/// subquery's with the reader's, and a table's policies still hold
+/// (PostgreSQL 16's answers, the same in 15).
+#[test]
+fn a_merged_view_keeps_its_owners_rights_and_policies() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut server = start(dir.path());
+    let rt = Runtime::new().expect("runtime");
+    let denied = |message: &str| Answer::Error("42501".into(), message.into());
+    let rows = |columns: &str, rows: &[&str]| {
+        Answer::Rows(
+            columns.into(),
+            rows.iter().map(|r| (*r).to_string()).collect(),
+        )
+    };
+    let cases = [
+        (
+            "select * from pv_v where id = 1",
+            rows("id int4, u text", &["1 | X"]),
+        ),
+        (
+            "select * from pv_n where id = 1",
+            denied("permission denied for view pv_n"),
+        ),
+        (
+            "select * from pv_i where id = 1",
+            denied("permission denied for table pv_t"),
+        ),
+        (
+            "select * from (select id from pv_t) x where id = 1",
+            denied("permission denied for table pv_t"),
+        ),
+        (
+            "select * from (select * from pv_r) x where id = 2",
+            rows("id int4, o text", &[]),
+        ),
+        (
+            "select * from (select * from pv_r) x where id = 1",
+            rows("id int4, o text", &["1 | pv_b"]),
+        ),
+        (
+            "select * from (select id, count(*) n from pv_r group by id) x where id = 2",
+            rows("id int4, n int8", &[]),
+        ),
+        (
+            "select * from pv_rv where id = 2",
+            rows("id int4, o text", &["2 | z"]),
+        ),
+    ];
+    rt.block_on(async {
+        let dsn = server.dsn();
+        let (owner, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        let connection = tokio::spawn(connection);
+        owner
+            .batch_execute(
+                "create role pv_b login;
+                 create table pv_t (id int primary key, s text);
+                 insert into pv_t values (1, 'x'), (2, 'y');
+                 create view pv_v as select id, upper(s) u from pv_t;
+                 create view pv_n as select id from pv_t;
+                 create view pv_i with (security_invoker = true) as select id from pv_t;
+                 grant select on pv_v, pv_i to pv_b;
+                 create table pv_r (id int, o text);
+                 insert into pv_r values (1, 'pv_b'), (2, 'z');
+                 alter table pv_r enable row level security;
+                 create policy pp on pv_r using (o = current_user);
+                 grant select on pv_r to pv_b;
+                 create view pv_rv as select * from pv_r;
+                 grant select on pv_rv to pv_b;
+                 set role pv_b",
+            )
+            .await
+            .expect("setup");
+        for (sql, expected) in &cases {
+            assert_eq!(&answer(&owner, sql).await, expected, "{sql}");
+        }
+        drop(owner);
+        connection.await.expect("join").expect("connection");
+    });
+    server.stop();
+}
