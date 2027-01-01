@@ -1000,15 +1000,25 @@ pub(crate) fn absorb_matches(mut rest: Vec<Bson>) -> Absorbed {
     }
 }
 
+thread_local! {
+    /// The port of the server running this thread's pipeline.
+    static PORT: std::cell::Cell<u16> = const { std::cell::Cell::new(27017) };
+}
+
+/// Say which port the server running this thread's pipeline listens on.
+pub(crate) fn serving_on(port: u16) {
+    PORT.with(|p| p.set(port));
+}
+
 /// `$planCacheStats`: the collection's cache entries, the latest used first,
 /// those `matched` keeps (a `$match` right after the stage is absorbed into
 /// it and sees the entry before `host` is added), each with this server's
-/// `host`.
+/// `host`. `command_ns` is the namespace of the command it runs in.
 pub(crate) fn stats_stage(
     storage: &dyn crate::storage::Storage,
     db: &str,
     coll: &str,
-    host: &str,
+    command_ns: &str,
     matched: &dyn Fn(&Document) -> Result<bool, crate::CommandError>,
 ) -> Result<Vec<Document>, crate::CommandError> {
     let ns = format!("{db}.{coll}");
@@ -1019,18 +1029,19 @@ pub(crate) fn stats_stage(
                 50933,
                 "Location50933",
                 format!(
-                    "Executor error during aggregate command on namespace: {ns} :: caused by :: \
-                     collection '{ns}' does not exist"
+                    "Executor error during aggregate command on namespace: {command_ns} :: \
+                     caused by :: collection '{ns}' does not exist"
                 ),
             )
         })?;
+    let host = format!("{}:{}", crate::dbhash::host_name(), PORT.with(|p| p.get()));
     let mut out = Vec::new();
     for e in entries(&place) {
         let mut d = to_doc(&e);
         if !matched(&d)? {
             continue;
         }
-        d.insert("host", host);
+        d.insert("host", &host);
         out.push(d);
     }
     Ok(out)

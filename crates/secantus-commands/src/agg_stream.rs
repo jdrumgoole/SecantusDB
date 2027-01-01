@@ -5990,7 +5990,8 @@ impl AggStream {
         // Under `notablescan` too, whose check of the read is the whole
         // pipeline's.
         let plain = self.notablescan.is_none()
-            && from.is_some_and(|c| {
+            // One with no name is refused there.
+            && from.filter(|c| !c.is_empty()).is_some_and(|c| {
                 storage
                     .get_collection_options(&self.db, c)
                     .map_or(true, |o| {
