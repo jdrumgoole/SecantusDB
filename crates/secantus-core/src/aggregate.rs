@@ -4243,7 +4243,7 @@ impl Drop for InputShape {
 }
 
 thread_local! {
-    /// Whether the pipeline running on this thread is an UPDATE's
+    /// Whether the pipeline running on this thread is an update's or a change stream's
     /// (`with_whole_input_documents`).
     static WHOLE_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

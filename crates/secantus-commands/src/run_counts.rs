@@ -33,6 +33,8 @@ pub struct RunCounts {
     retryable_writes: AtomicI64,
     /// Change streams opened with `showExpandedEvents`.
     expanded_streams: AtomicI64,
+    /// Change events split, and those too large to send.
+    large_events: [AtomicI64; 2],
     /// The waits for a write concern, and their milliseconds.
     waits: [AtomicI64; 2],
     /// The writes under a stored default that this member alone cannot
@@ -169,10 +171,25 @@ impl RunCounts {
         self.expanded_streams.fetch_add(1, Relaxed);
     }
 
-    /// `metrics.changeStreams`. The events split, and those too large for
-    /// that, are not counted here.
+    pub(crate) fn split_event(&self) {
+        self.large_events[0].fetch_add(1, Relaxed);
+    }
+
+    /// A change stream ended with `error`, counted when an event was too
+    /// large to send.
+    pub(crate) fn stream_failed(&self, error: &crate::CommandError) {
+        if error.code == 10334 {
+            self.large_events[1].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// `metrics.changeStreams`.
     pub(crate) fn change_streams(&self) -> Document {
-        doc! { "showExpandedEvents": load(&self.expanded_streams) }
+        doc! {
+            "largeEventsFailed": load(&self.large_events[1]),
+            "largeEventsSplit": load(&self.large_events[0]),
+            "showExpandedEvents": load(&self.expanded_streams),
+        }
     }
 
     /// `metrics.apiVersions`.

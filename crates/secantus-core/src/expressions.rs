@@ -3455,6 +3455,20 @@ fn op_index_of_array(arg: &Bson, ctx: &Ctx) -> R {
 
 // --- strings ------------------------------------------------------------
 
+/// mongod holds no string of 16 MB or more: making one is an error, whether
+/// or not it would have been returned.
+/// Its slot-based engine has no such limit (`$group` by the length of one).
+pub(crate) fn fits_a_string(size: usize) -> Result<(), Fallback> {
+    const LIMIT: usize = 1 << 24;
+    if size < LIMIT || crate::sbe::active() {
+        return Ok(());
+    }
+    Err(Fallback::mongo(
+        10334,
+        format!("RCString too large. Requires size={size} < limit={LIMIT}"),
+    ))
+}
+
 fn op_concat(arg: &Bson, ctx: &Ctx) -> R {
     // Bytes, so a string that is not UTF-8 joins as it is (RM-222).
     let mut out: Vec<u8> = Vec::new();
@@ -3481,6 +3495,7 @@ fn op_concat(arg: &Bson, ctx: &Ctx) -> R {
             }
         }
     }
+    fits_a_string(out.len())?;
     Ok(bytes_string(out))
 }
 
@@ -10340,7 +10355,9 @@ fn op_replace(arg: &Bson, ctx: &Ctx, all: bool) -> R {
         else {
             return Ok(Bson::Null);
         };
-        return Ok(bytes_string(crate::rawstr::replace(input, find, with, all)));
+        let out = crate::rawstr::replace(input, find, with, all);
+        fits_a_string(out.len())?;
+        return Ok(bytes_string(out));
     }
     let (Bson::String(input), Bson::String(find), Bson::String(rep)) = (iv, fv, rv) else {
         return Ok(Bson::Null);
@@ -10350,6 +10367,7 @@ fn op_replace(arg: &Bson, ctx: &Ctx, all: bool) -> R {
     } else {
         input.replacen(&find, &rep, 1)
     };
+    fits_a_string(out.len())?;
     Ok(Bson::String(out))
 }
 

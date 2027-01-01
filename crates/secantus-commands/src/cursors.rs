@@ -129,6 +129,19 @@ pub trait CursorProducer: Send {
 /// invalidated; `fatal_error` carries a getMore-time projection error (code 280).
 type TailableBatch = (Vec<Vec<u8>>, i64, bool, Option<CommandError>);
 
+/// How many of `events` one batch holds: it stops before it passes 16 MB, and
+/// always takes one.
+pub(crate) fn fitting<'a>(events: impl Iterator<Item = &'a Vec<u8>>) -> usize {
+    let mut bytes = 0usize;
+    events
+        .enumerate()
+        .take_while(|(at, event)| {
+            bytes += event.len();
+            *at == 0 || bytes <= crate::MAX_GETMORE_BATCH_BYTES
+        })
+        .count()
+}
+
 /// Options for a tailable (change-stream) cursor registration.
 #[derive(Default)]
 pub struct TailableOptions {
@@ -145,6 +158,8 @@ pub struct TailableOptions {
     /// `invalidate` event, while a plain tail gets a `QueryPlanKilled`
     /// "collection dropped" error. Mirrors `cursors._Entry.change_stream`.
     pub change_stream: bool,
+    /// The stream ended in an event of `initial_remaining`.
+    pub invalidated: bool,
 }
 
 struct Entry {
@@ -920,7 +935,7 @@ impl CursorRegistry {
                 producer: Some(producer),
                 position_seq: opts.position_seq,
                 collection_uuid: opts.collection_uuid,
-                invalidated: false,
+                invalidated: opts.invalidated,
                 final_event_pending: false,
                 last_token: None,
                 fatal_error: None,
@@ -1251,7 +1266,7 @@ impl CursorRegistry {
         } else {
             batch_size as usize
         };
-        let take = want.min(e.remaining.len());
+        let take = fitting(e.remaining.iter().take(want));
         let batch: Vec<Vec<u8>> = e.remaining.drain(..take).collect();
         let position = e.position_seq;
         // The producer's fatal error sits after every event it buffered,
@@ -1271,7 +1286,9 @@ impl CursorRegistry {
         } else {
             None
         };
-        let closed = (e.invalidated || fatal.is_some()) && e.remaining.is_empty();
+        // A batch its last event fills says nothing of the end: the next
+        // getMore is empty and closes the stream (mongod 8.2.11).
+        let closed = (e.invalidated && !full || fatal.is_some()) && e.remaining.is_empty();
         if closed {
             self.finish(&mut inner, cursor_id);
         }
@@ -1834,6 +1851,8 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let max_time_ms = doc.get("maxTimeMS").and_then(as_i64).unwrap_or(1000).max(0) as u64;
         let deadline = Instant::now() + Duration::from_millis(max_time_ms);
         let mut awaited = Duration::ZERO;
+        // Read now: a stream that ends in this batch takes it along.
+        let last_token = cursors.last_token(cursor_id);
 
         let mut batch;
         let mut position;
@@ -1920,6 +1939,9 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // cursor was already dropped in the registry). mongod leads the reply
         // with the error's labels.
         if let Some(err) = fatal {
+            if let Some(stats) = &ctx.top_stats {
+                stats.status.runs.stream_failed(&err);
+            }
             let labelled = err.code == 280;
             let mut reply = err.into_reply();
             if labelled {
@@ -1943,8 +1965,24 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // token). Emitting a fresh high-water token there replaced a real token
         // — carrying its `ns` and `documentKey` — with a positional one whose
         // both fields are empty.
+        //
+        // A batch that was not filled read on to `position`, and its token is
+        // a mark there when that is past its last event; one filled to the
+        // size asked for stops at its last event (measured 8.2.11).
+        let wanted = batch_size.unwrap_or(DEFAULT_BATCH_SIZE as i64);
+        let read_on = !closed
+            && batch.len() as i64 != wanted
+            && cursors
+                .info(cursor_id)
+                .is_ok_and(|info| !info.has_remaining);
         let pbrt = match post_batch_resume_token(&batch) {
             Some(tok) => {
+                let mark = read_on
+                    .then(|| storage.high_water_mark_token(position))
+                    .and_then(|bytes| secantus_core::bsondoc::from_bytes(&bytes).ok())
+                    .map(Bson::Document)
+                    .filter(|mark| token_position(mark) > token_position(&tok));
+                let tok = mark.unwrap_or(tok);
                 cursors.remember_last_token(cursor_id, &tok);
                 Some(tok)
             }
@@ -1957,7 +1995,9 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         .ok()
                         .map(Bson::Document)
                 };
-                match (hwm, cursors.last_token(cursor_id)) {
+                match (hwm, last_token) {
+                    // The stream ended in the event sent last.
+                    (_, Some(l)) if closed => Some(l),
                     // Only move forward: a high-water mark at or behind the
                     // last delivered event would rewind the client's token.
                     (Some(h), Some(l)) if token_position(&h) > token_position(&l) => Some(h),
