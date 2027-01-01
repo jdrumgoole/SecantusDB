@@ -21,3 +21,4 @@ A subquery in FROM, a view or a CTE read once is now merged into the query, as P
 - `secantusd-pg`: a `LIMIT` or `OFFSET` in a LATERAL or correlated subquery may read the outer row (it answered 42P10), and an untyped parameter beside `IS DISTINCT FROM`, in `NULLIF`, or beside `min`, `max` or `count` in `COALESCE` or `CASE` is described with its partner's type, not `text`. Both stopped pgqueuer's dequeue.
 - `secantusd-pg`: a CTE read both by a write in its WITH and by the query runs once where its body holds a subquery. It ran once for each, so `nextval` drew twice and the query joined to nothing: pgqueuer's enqueue wrote its jobs and returned none.
 - `secantusd-pg`: `NOTIFY` reaches the listeners of its own database only. It reached every session listening on the channel, whatever database it was connected to.
+- `secantusd-pg`: `RETURNING t.*` of an `UPDATE` or `DELETE` whose FROM holds a join returns the table's columns. It returned one column of the whole row.

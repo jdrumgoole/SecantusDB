@@ -648,3 +648,75 @@ fn a_cte_read_by_a_write_and_by_the_query_runs_once() {
     });
     server.stop();
 }
+
+/// `RETURNING q.*` of a write whose FROM holds a join is that item's
+/// columns (PostgreSQL 15.20's answers). It was one column of the whole row,
+/// and no column of it could be read from a WITH (pgqueuer's dequeue).
+#[test]
+fn a_returned_star_is_expanded_beside_a_join() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut server = start(dir.path());
+    let rt = Runtime::new().expect("runtime");
+    let cases: [(&str, &str, &[&str]); 6] = [
+        (
+            "with c as (update rt q set b = 'u' from rt e left join rt f on f.id = e.id
+             where q.id = e.id returning q.*) select id, b from c order by 1",
+            "id int4, b text",
+            &["1 | u", "2 | u", "3 | u"],
+        ),
+        (
+            "update rt q set b = f.i::text from rt e join (values (1)) f(i) on f.i = e.id
+             where q.id = e.id returning q.*",
+            "id int4, b text",
+            &["1 | 1"],
+        ),
+        (
+            "update rt q set b = 'v' from rt e left join (values (1)) f(i) on f.i = e.id
+             where q.id = e.id and q.id = 2 returning f.*, q.*",
+            "i int4, id int4, b text",
+            &["~ | 2 | v"],
+        ),
+        (
+            "update rt q set b = 'w' from rt e left join (values (1)) f(i) on f.i = e.id
+             where q.id = e.id and q.id = 2 returning *",
+            "id int4, b text, id int4, b text, i int4",
+            &["2 | w | 2 | v | ~"],
+        ),
+        (
+            "update rt q set b = 'x' from rt e join rt f using (id)
+             where q.id = e.id and q.id = 2 returning q.*, f.*",
+            "id int4, b text, id int4, b text",
+            &["2 | x | 2 | w"],
+        ),
+        (
+            "delete from rt q using rt e left join rt f on f.id = e.id
+             where q.id = e.id and q.id = 3 returning q.*, e.*",
+            "id int4, b text, id int4, b text",
+            &["3 | u | 3 | u"],
+        ),
+    ];
+    rt.block_on(async {
+        let dsn = server.dsn();
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        let connection = tokio::spawn(connection);
+        client
+            .batch_execute(
+                "create table rt (id int, b text);
+                 insert into rt values (1, 'a'), (2, 'b'), (3, 'c')",
+            )
+            .await
+            .expect("setup");
+        for (sql, columns, rows) in cases {
+            let expected = Answer::Rows(
+                columns.into(),
+                rows.iter().map(|r| (*r).to_string()).collect(),
+            );
+            assert_eq!(answer(&client, sql).await, expected, "{sql}");
+        }
+        drop(client);
+        connection.await.expect("join").expect("connection");
+    });
+    server.stop();
+}

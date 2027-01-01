@@ -52,6 +52,25 @@ fn star_of(n: &pg_query::protobuf::Node) -> Option<Option<String>> {
     }
 }
 
+/// The FROM items of `item` as a `q.*` names them: a join's are its sides'
+/// (`addNSItemToQuery` adds each), an aliased one's its own. `merged` is set
+/// where a join merges columns, which a bare `*` then has once.
+fn leaves<'a>(
+    item: &'a pg_query::protobuf::Node,
+    merged: &mut bool,
+    out: &mut Vec<&'a pg_query::protobuf::Node>,
+) {
+    match item.node.as_ref() {
+        Some(N::JoinExpr(j)) if j.alias.is_none() => {
+            *merged |= j.is_natural || !j.using_clause.is_empty();
+            for side in [j.larg.as_deref(), j.rarg.as_deref()].into_iter().flatten() {
+                leaves(side, merged, out);
+            }
+        }
+        _ => out.push(item),
+    }
+}
+
 /// Expand the stars in `returning`. A list whose FROM items cannot all be
 /// typed here is left as it was; a `q.*` naming none of them is 42P01.
 pub(crate) fn expand(
@@ -82,7 +101,15 @@ pub(crate) fn expand(
         target_name,
         target.columns.iter().map(|c| c.name.clone()).collect(),
     )];
+    let mut from_items = Vec::new();
+    let mut merged = false;
     for item in from {
+        leaves(item, &mut merged, &mut from_items);
+    }
+    if merged && returning.iter().any(|n| matches!(star_of(n), Some(None))) {
+        return Ok(());
+    }
+    for item in from_items {
         let Some((names, def)) = correlated::from_item_def(item, lookup, params) else {
             return Ok(());
         };
