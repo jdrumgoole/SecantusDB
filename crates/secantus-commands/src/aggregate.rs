@@ -827,6 +827,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // A `$unionWith` of a collection that closes the pipeline: the
     // collection it reads (RM-1101).
     let mut unioned: Option<String> = None;
+    // The pipeline is mongod's EOF plan whole (see [`reads_or_writes_beside`]).
+    let mut over_nothing = false;
     drop(accesses);
     // A view and a time-series collection read on without the option.
     if let Some(c) = &coll {
@@ -1069,20 +1071,12 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // (RM-360), as a `find`'s.
                 if !crate::stats_admin::has_stats(storage, &ctx.db_name, c) {
                     crate::explain::plans_nothing();
-                    // A `$sample` of nothing has no cursor stage to take a
-                    // buffer or to tick (RM-1101).
-                    if c == asked
-                        && !crate::explain::order::is_uncounted()
+                    over_nothing = !crate::explain::order::is_uncounted()
                         && !doc.contains_key("autocommit")
-                        && read_pipeline.len() == 1
-                        && stage_name(&read_pipeline[0]) == "$sample"
-                    {
-                        secantus_core::deadline::pipeline_counted();
-                    }
+                        && !reads_or_writes_beside(&read_pipeline);
                 } else if let Some(e) = pushed_meta_sort_projection_problem(c, &read_pipeline) {
                     return Err(e);
-                } else if c == asked
-                    && !crate::explain::order::is_uncounted()
+                } else if !crate::explain::order::is_uncounted()
                     && !doc.contains_key("autocommit")
                     && crate::ts_buckets::bucketed(storage, &ctx.db_name, c).is_none()
                 {
@@ -1104,7 +1098,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     }
                 }
                 let checks_before_planning = secantus_core::deadline::interrupt_checks();
-                if geonear_candidate_none || leads_geo_near {
+                if (geonear_candidate_none || leads_geo_near) && !over_nothing {
                     let ask = crate::agg_stream::Ask {
                         db: &ctx.db_name,
                         coll: c,
@@ -1130,7 +1124,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 }
                 // Asked for a first batch of none, mongod runs nothing until
                 // the first `getMore` (measured 8.2.11, 2026-10-25).
-                if batch_size == 0 {
+                if batch_size == 0 && over_nothing {
+                    plan_checked_unless_express(doc, ctx, checks_before_planning);
+                } else if batch_size == 0 {
                     // It still plans the pipeline's front, and so makes its
                     // planner's checks: a pipeline its query layer takes
                     // whole counts them as a `find` of no batch does (5, one
@@ -1144,6 +1140,16 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         hint,
                         collation.as_ref(),
                     ) {
+                        if sbe_read {
+                            crate::explain::front_planned_unread(
+                                storage,
+                                &ctx.db_name,
+                                c,
+                                &read_pipeline,
+                                hint,
+                                collation.as_ref(),
+                            );
+                        }
                         plan_checked_unless_express(doc, ctx, checks_before_planning);
                         secantus_core::deadline::pipeline_counted();
                     }
@@ -1152,8 +1158,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     // counts the same 5; its `getMore` takes no lock of its
                     // own, the cursor stage taking a global IS per buffer
                     // (RM-360, measured 8.2.11 2026-11-18).
-                    let sorted_after_sbe = c == asked
-                        && !crate::explain::order::is_uncounted()
+                    let sorted_after_sbe = !crate::explain::order::is_uncounted()
                         && !doc.contains_key("autocommit")
                         && crate::ts_buckets::bucketed(storage, &ctx.db_name, c).is_none()
                         && sort_after_cursor_stage(
@@ -1166,6 +1171,14 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         )
                         .is_some();
                     if sorted_after_sbe {
+                        crate::explain::front_planned_unread(
+                            storage,
+                            &ctx.db_name,
+                            c,
+                            &read_pipeline,
+                            hint,
+                            collation.as_ref(),
+                        );
                         plan_checked_unless_express(doc, ctx, checks_before_planning);
                         secantus_core::deadline::pipeline_counted();
                     }
@@ -1174,7 +1187,6 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     // same front: the command's own checks are the planner's
                     // 5 (measured 8.2.11 2026-12-16).
                     let projected_after_group = !sorted_after_sbe
-                        && c == asked
                         && !crate::explain::order::is_uncounted()
                         && !doc.contains_key("autocommit")
                         && crate::ts_buckets::bucketed(storage, &ctx.db_name, c).is_none()
@@ -1188,6 +1200,14 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         )
                         .is_some();
                     if projected_after_group {
+                        crate::explain::front_planned_unread(
+                            storage,
+                            &ctx.db_name,
+                            c,
+                            &read_pipeline,
+                            hint,
+                            collation.as_ref(),
+                        );
                         plan_checked_unless_express(doc, ctx, checks_before_planning);
                         secantus_core::deadline::pipeline_counted();
                     }
@@ -1262,6 +1282,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 // plan cache too (RM-363), its trial bounded
                                 // by the front's skip and limit.
                                 cached: true,
+                                with_stages: sbe_read,
                                 distinct: None,
                                 sbe: sbe_read,
                                 no_fields,
@@ -1338,6 +1359,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                                 sort,
                                 projection: front.projection.as_ref(),
                                 cached: true,
+                                with_stages: sbe_read,
                                 distinct: None,
                                 sbe: sbe_read,
                                 no_fields,
@@ -1405,7 +1427,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     {
                         secantus_core::deadline::pipeline_counted();
                     }
-                } else if c == asked
+                } else if !over_nothing
                     && crate::ts_buckets::bucketed(storage, &ctx.db_name, c).is_none()
                 {
                     sorted_after_sbe = sort_after_cursor_stage(
@@ -1853,11 +1875,20 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // cursor stage and the `$sort` is pulled once for each document and once
     // more for the end, as the cursor stage is (measured 2026-11-18:
     // `[{$addFields}, {$sort}]` over 300 documents ticks 703 times).
-    let other_loader = sorted_after_sbe.is_some()
+    let other_loader = over_nothing
+        || sorted_after_sbe.is_some()
         || projected_after_sbe.is_some()
         || faceted.is_some()
         || unioned.is_some()
         || sampled_at_random.is_some();
+    // Under the query's own limit the first buffer takes it all, whatever
+    // the stages behind it make of it (measured 8.2.11, 2027-01-01).
+    let first_buffer = match coll.as_deref() {
+        Some(c) if crate::explain::pipeline_canonical(c, &read_pipeline).limit > 0 => {
+            usize::MAX / 2
+        }
+        _ => CURSOR_STAGE_FIRST_BUFFER,
+    };
     let mut ticks_left = None;
     let mut tail: Option<crate::cursors::TickTail> = None;
     if let Some(AfterCursorStage {
@@ -1914,7 +1945,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     .collect(),
             });
         let total = if limited { input_len } else { total };
-        let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
+        let (mut loaded, mut asked) = (0usize, first_buffer);
         // A transaction's statement holds its global lock to the end: each
         // buffer the cursor stage loads takes it again recursively, which
         // is no grant and so no check (`Locker::_lockBegin`), and its ticket
@@ -1922,11 +1953,11 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         while !doc.contains_key("autocommit") {
             crate::lock_manager::let_statement_ticket_go();
             crate::lock_manager::global_read()?;
-            loaded += asked;
+            loaded = loaded.saturating_add(asked);
             if loaded > total {
                 break;
             }
-            asked *= 2;
+            asked = asked.saturating_mul(2);
         }
         let wanted = if batch_size < 0 {
             DEFAULT_BATCH_SIZE as usize
@@ -2032,7 +2063,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // pulls early, which this does not model).
         let pinging = loads_pinged;
         if !in_txn || pinging {
-            let mut loads = crate::cursors::GroupLoads::new(groups, CURSOR_STAGE_FIRST_BUFFER);
+            let mut loads = crate::cursors::GroupLoads::new(groups, first_buffer);
             loads.grants = !in_txn;
             loads.pings = pinging;
             loads.pull(pulls)?;
@@ -2256,6 +2287,18 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     if batch_size == 0 && cursor_id == 0 {
         cursor_id = crate::find::open_cursor(cursors, &ns, Vec::new(), false)?;
     }
+    if over_nothing {
+        secantus_core::deadline::pipeline_counted();
+        // Its `getMore` locks nothing either.
+        if cursor_id != 0 {
+            let origin = doc.clone();
+            cursors.update_counts(cursor_id, |c| {
+                c.origin = Some(origin);
+                c.ticks = Some(secantus_core::deadline::FRESH_TICKS);
+            });
+            cursors.set_locks_internally(cursor_id);
+        }
+    }
     // A cursor that still holds the executor of the pipeline's first read
     // ends when an index that read uses is dropped (mongod 8.2.11: 175 on
     // the `getMore`); one whose executor was read to the end does not.
@@ -2293,6 +2336,27 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             "ns": ns,
         },
         "ok": 1.0,
+    })
+}
+
+/// Whether a stage of `pipeline`, or of a `$facet` of it, reads another
+/// collection whatever it is given, or writes one. Without one, a pipeline
+/// over a collection that is not there is mongod's EOF plan whole: no cursor
+/// stage loads a buffer, no stage ticks, and a `getMore` takes no lock
+/// (measured 8.2.11, 2027-01-01: 3 checks and one global lock whatever the
+/// stages, or under `batchSize: 0` 4, then 2 and none).
+fn reads_or_writes_beside(pipeline: &[Bson]) -> bool {
+    pipeline.iter().filter_map(Bson::as_document).any(|stage| {
+        stage.iter().any(|(name, spec)| match name.as_str() {
+            "$unionWith" | "$out" | "$merge" => true,
+            "$facet" => spec.as_document().is_some_and(|facets| {
+                facets
+                    .values()
+                    .filter_map(Bson::as_array)
+                    .any(|p| reads_or_writes_beside(p))
+            }),
+            _ => false,
+        })
     })
 }
 

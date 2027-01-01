@@ -57,9 +57,9 @@ pub(crate) use node::Node;
 use node::{num, Stats};
 pub(crate) use parsed::parsed_query;
 pub(crate) use plan::{
-    begin_operation, is_id_point, near_refusal, plan_is_cached, planned_apart,
+    begin_operation, is_id_point, near_refusal, plan_is_cached, plan_untried, planned_apart,
     planned_collection_scan, planned_scans, planning_scope, planning_spent, plans_again,
-    plans_nothing, refused_plan, replanned, wildcard_hint_refusal,
+    plans_nothing, refused_plan, replanned, wildcard_hint_refusal, without_checks,
 };
 use plan::{Hint, Query};
 use secantus_core::collation::Collation;
@@ -338,6 +338,7 @@ pub(crate) fn plans_table_scan(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
         wanted: None,
         sbe: false,
         implies: &implies,
@@ -434,6 +435,7 @@ pub(crate) fn bucket_access(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
         wanted: None,
         sbe: false,
         implies: &implies,
@@ -921,15 +923,18 @@ pub(crate) fn query_layer_takes_whole(
         return true;
     }
     let hoisted = hoist::hoist_matches(pipeline);
-    let grouped = hoisted.iter().all(|s| {
+    // A `$project` ahead of the first `$group` is run with it (measured
+    // 8.2.11, 2027-01-01).
+    let name = |s: &Bson| {
         s.as_document()
-            .and_then(|d| d.keys().next())
-            .is_some_and(|k| {
-                matches!(
-                    k.as_str(),
-                    "$match" | "$group" | "$sort" | "$skip" | "$limit"
-                )
-            })
+            .and_then(|d| d.keys().next().cloned())
+            .unwrap_or_default()
+    };
+    let first_group = hoisted.iter().position(|s| name(s) == "$group");
+    let grouped = hoisted.iter().enumerate().all(|(i, s)| match &*name(s) {
+        "$match" | "$group" | "$sort" | "$skip" | "$limit" => true,
+        "$project" => first_group.is_some_and(|g| i < g),
+        _ => false,
     });
     grouped && sbe_pushdown(storage, db, coll, &hoisted, hint, collation) == Some(hoisted.len())
 }
@@ -1390,6 +1395,7 @@ fn plan_for(
         batch_size: s.batch_size.is_some(),
         keys_only: false,
         no_fields,
+        projected: s.kind == Kind::Find && s.projection.as_ref().is_some_and(|p| !p.is_empty()),
         wanted: None,
         sbe,
         implies: &implies,
@@ -1556,6 +1562,42 @@ fn cache_view(
         .filter(|e| e.active)
         .map(|e| e.solution);
     Some(CacheView { key, active })
+}
+
+/// The front of `pipeline` over `coll` is about to be planned without being
+/// read (an `aggregate` with `batchSize: 0` whose `$group` mongod's
+/// slot-based engine runs): its checks are those of the plan cache's active
+/// entry when it has one, else of every candidate (measured 8.2.11,
+/// 2027-01-01).
+pub(crate) fn front_planned_unread(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    pipeline: &[Bson],
+    hint: Option<&Bson>,
+    collation: Option<&Collation>,
+) {
+    let stages: Vec<Document> = pipeline
+        .iter()
+        .map_while(|s| s.as_document().cloned())
+        .collect();
+    let Ok(mut s) = shape::find(coll, &doc! { "find": coll }) else {
+        return;
+    };
+    shape::absorb(&mut s, &stages);
+    if s.filter.is_empty() {
+        return;
+    }
+    let canonical = parsed::parsed_query_under(&s.filter, collation);
+    let unhinted = hint.is_none_or(|h| h.as_document().is_some_and(|d| d.is_empty()));
+    let cached = unhinted
+        && cache_view(storage, db, &s, &canonical, collation, &stages)
+            .is_some_and(|v| v.active.is_some());
+    if cached {
+        plan_is_cached();
+    } else {
+        plan_untried();
+    }
 }
 
 /// The plan cache key of the query `s` plans, made from the catalog alone:
@@ -1814,6 +1856,74 @@ pub(crate) fn distinct_group_read(
     hint: Option<&Bson>,
     collation: Option<&Collation>,
 ) -> Result<Option<DistinctGroupRead>, crate::storage::StorageError> {
+    // A sub-pipeline's own entry serves it (`plan_cache::forced_run`).
+    let served = plan::take_cache_served();
+    let mut cached = false;
+    let read = plan::without_checks(|| {
+        plan_group_read(storage, db, coll, pipeline, hint, collation, &mut cached)
+    })?;
+    cached |= served && read.is_some();
+    if read.is_none() && !tries_distinct_group(storage, db, coll, pipeline) {
+        return Ok(read);
+    }
+    let stages: Vec<Document> = pipeline
+        .iter()
+        .map_while(|s| s.as_document().cloned())
+        .collect();
+    let Ok(mut s) = shape::find(coll, &doc! { "find": coll }) else {
+        return Ok(read);
+    };
+    shape::absorb(&mut s, &stages);
+    let catalog = catalog(storage, db, coll, None)?;
+    let canonical = parsed::parsed_query_under(&s.filter, collation);
+    let implied =
+        plan::answered_once(|partial: &Document| storage.query_implies_partial(&s.filter, partial));
+    let Ok(hint) = resolve_hint(hint, &catalog) else {
+        return Ok(read);
+    };
+    let q = Query {
+        canonical: &canonical,
+        sort: None,
+        projection: None,
+        skip: 0,
+        limit: 0,
+        spent: false,
+        hint,
+        collation,
+        min_max: false,
+        clustered_ends: None,
+        return_key: false,
+        show_record_id: false,
+        batch_size: false,
+        keys_only: false,
+        no_fields: false,
+        projected: true,
+        wanted: None,
+        sbe: false,
+        implies: &implied,
+        oplog: plan::OplogRead::No,
+        trial: None,
+    };
+    let found = match &read {
+        Some(r) if cached => plan::GroupScan::Cached(&r.plan),
+        Some(_) => plan::GroupScan::Planned,
+        None => plan::GroupScan::Refused,
+    };
+    plan::group_scan_checks(&q, &catalog, found);
+    Ok(read)
+}
+
+/// [`distinct_group_read`] without its interrupt checks. `cached` is set
+/// when the plan cache's active entry gives the plan.
+fn plan_group_read(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+    pipeline: &[Bson],
+    hint: Option<&Bson>,
+    collation: Option<&Collation>,
+    cached: &mut bool,
+) -> Result<Option<DistinctGroupRead>, crate::storage::StorageError> {
     let stages: Vec<Document> = pipeline
         .iter()
         .map_while(|s| s.as_document().cloned())
@@ -1854,6 +1964,8 @@ pub(crate) fn distinct_group_read(
         };
         if active.is_some() {
             order::note_followed();
+            // A hinted query's plan is never the cache's.
+            *cached = hint.is_none_or(|h| h.as_document().is_some_and(|d| d.is_empty()));
         }
         let vars = secantus_core::vars::Vars::new();
         let ask = order::Ask {
@@ -1888,6 +2000,7 @@ pub(crate) fn distinct_group_read(
             batch_size: false,
             keys_only: false,
             no_fields: false,
+            projected: false,
             wanted: None,
             sbe: false,
             implies: &implied,
@@ -1976,6 +2089,7 @@ fn hinted_distinct(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: false,
         wanted: None,
         sbe: false,
         implies: implied,
@@ -1983,7 +2097,14 @@ fn hinted_distinct(
         trial: None,
     };
     let Kind::Distinct(key) = &asked.kind else {
-        return Ok((Node::Eof(""), Vec::new()));
+        // A plan the `$group`'s scans are tried against.
+        let read = Query {
+            sort: asked.sort.as_ref(),
+            projection: asked.projection.as_ref(),
+            projected: asked.projection.as_ref().is_some_and(|p| !p.is_empty()),
+            ..q
+        };
+        return Ok((plan::plan(&read, catalog), Vec::new()));
     };
     // What a trial would have listed: `distinct_group_with` tries them.
     let choices = plan::distinct_choices(&q, catalog, key)
@@ -2246,10 +2367,18 @@ fn distinct_group_with(
                     Node::DistinctScan(ix, ..) if serving.contains(&ix.index.name) => {
                         grouped(r.plan.clone()).map(|(n, _)| n)
                     }
-                    // A DISTINCT_SCAN that does not give the sort, or a plan
-                    // that would have to sort: not modelled.
+                    // An index that does not give the sort is read as any
+                    // query reads it, and sorted (measured 8.2.11,
+                    // 2027-01-01).
+                    read if s.sort.is_some() => match index_read(&read) {
+                        Some(name) => {
+                            let mut hinted = s.clone();
+                            hinted.hint = Some(Bson::String(name.to_string()));
+                            Some(plan(&hinted)?.0)
+                        }
+                        None => None,
+                    },
                     Node::DistinctScan(..) => None,
-                    _ if s.sort.is_some() => None,
                     _ => Some(projected(r.plan.clone())),
                 };
                 plans = plans.zip(tried).map(|(mut v, n)| {
@@ -3450,7 +3579,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
             let group_sort_seek = front
                 .group
                 .as_ref()
-                .filter(|_| tried.len() <= 1 && front.lookups.is_empty() && !front.group_first)
+                .filter(|_| front.lookups.is_empty() && !front.group_first)
                 .and_then(|_| {
                     s.sort
                         .as_ref()

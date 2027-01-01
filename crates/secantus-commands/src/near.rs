@@ -185,6 +185,9 @@ pub(crate) struct Asked<'a> {
     /// plan cache (`explain::plan_cache`); a read made only to learn about
     /// the plan does not.
     pub cached: bool,
+    /// The read is the front of a pipeline whose next stages mongod's
+    /// slot-based engine takes with it: its plan cache key holds them.
+    pub with_stages: bool,
     /// `distinct`'s key, part of the plan cache key.
     pub distinct: Option<&'a str>,
     /// The read is an aggregate's front that mongod runs in SBE

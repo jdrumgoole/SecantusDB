@@ -60,6 +60,7 @@ pub(crate) fn scan_values(
         batch_size: false,
         keys_only: false,
         no_fields: false,
+        projected: super::order::projected(ask),
         wanted: None,
         sbe: false,
         implies: &implied,
