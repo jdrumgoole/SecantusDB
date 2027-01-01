@@ -80,6 +80,8 @@ fn seconds(path: &str, field: &str, v: &Bson) -> Result<i64, CommandError> {
             ))
         }
     };
+    // mongod holds it in an int.
+    let n = n.clamp(i32::MIN.into(), i32::MAX.into());
     for (bad, bound, sign) in [(n < 1, 1i64, ">="), (n > 31536000, 31536000, "<=")] {
         if bad {
             return Err(CommandError::new(
@@ -135,35 +137,76 @@ fn stored(time: &str, meta: Option<&str>, gran: Option<&str>, span: Option<i64>)
     secantus_core::viewdefs::stored_timeseries(time, meta, gran, span)
 }
 
-/// Validate `create`'s `timeseries` document and the options beside it.
-/// `Ok(None)` when the command defines no time-series collection.
-pub(crate) fn definition(command: &Document, ns: &str) -> Result<Option<Document>, CommandError> {
-    let Some(Bson::Document(spec)) = command.get("timeseries") else {
-        return Ok(None);
-    };
-    const PATH: &str = "create.timeseries";
+/// What is wrong inside `create`'s `timeseries` document itself, looked at
+/// as the command is parsed.
+pub(crate) fn parse_problem(spec: &Document) -> Result<(), CommandError> {
+    parse_spec(spec, "create.timeseries").map(drop)
+}
+
+/// The same of the `timeseries` a stage takes, named by `path`; `null` is
+/// none.
+pub(crate) fn check_options_at(spec: &Bson, path: &str) -> Result<(), CommandError> {
+    match spec {
+        Bson::Document(spec) => parse_spec(spec, path).map(drop),
+        Bson::Null => Ok(()),
+        other => Err(crate::umc::wrong_type(path, other, "type 'object'")),
+    }
+}
+
+/// The fields of `create`'s `timeseries` document.
+struct Spec {
+    time: String,
+    meta: Option<String>,
+    gran: Option<String>,
+    span: Option<i64>,
+    rounding: Option<i64>,
+}
+
+fn parse_spec(spec: &Document, path: &str) -> Result<Spec, CommandError> {
     let (mut time, mut meta, mut gran) = (None, None, None);
     let (mut span, mut rounding) = (None, None);
     for (k, v) in spec {
         match k.as_str() {
-            "timeField" => time = string_field(PATH, k, v)?,
-            "metaField" => meta = string_field(PATH, k, v)?,
-            "granularity" => gran = granularity(PATH, v)?,
-            "bucketMaxSpanSeconds" if !matches!(v, Bson::Null) => span = Some(seconds(PATH, k, v)?),
+            "timeField" => time = string_field(path, k, v)?,
+            "metaField" => meta = string_field(path, k, v)?,
+            "granularity" => gran = granularity(path, v)?,
+            "bucketMaxSpanSeconds" if !matches!(v, Bson::Null) => span = Some(seconds(path, k, v)?),
             "bucketRoundingSeconds" if !matches!(v, Bson::Null) => {
-                rounding = Some(seconds(PATH, k, v)?)
+                rounding = Some(seconds(path, k, v)?)
             }
             "bucketMaxSpanSeconds" | "bucketRoundingSeconds" => {}
-            _ => return Err(unknown(PATH, k)),
+            _ => return Err(unknown(path, k)),
         }
     }
     let Some(time) = time else {
         return Err(CommandError::new(
             40414,
             "IDLFailedToParse",
-            format!("BSON field '{PATH}.timeField' is missing but a required field"),
+            format!("BSON field '{path}.timeField' is missing but a required field"),
         ));
     };
+    Ok(Spec {
+        time,
+        meta,
+        gran,
+        span,
+        rounding,
+    })
+}
+
+/// Validate `create`'s `timeseries` document and the options beside it.
+/// `Ok(None)` when the command defines no time-series collection.
+pub(crate) fn definition(command: &Document, ns: &str) -> Result<Option<Document>, CommandError> {
+    let Some(Bson::Document(spec)) = command.get("timeseries") else {
+        return Ok(None);
+    };
+    let Spec {
+        time,
+        meta,
+        gran,
+        span,
+        rounding,
+    } = parse_spec(spec, "create.timeseries")?;
     for other in [
         "capped",
         "validator",

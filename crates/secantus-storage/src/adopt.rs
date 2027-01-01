@@ -119,11 +119,11 @@ pub(crate) enum LastWriter {
     /// since: its registry is the catalog.
     ThisServer,
     /// This server's store, which another server opened after this one
-    /// closed it cleanly (the oplog has moved past the close's marker).
+    /// closed it cleanly (the oplog or the log has moved past the close's
+    /// marker).
     AnotherServer,
     /// This server's store, which it did not close cleanly: its registry
-    /// and catalog agree unless another server wrote it since the crash,
-    /// which only their idents can show.
+    /// and catalog agree unless another server wrote it since the crash.
     Unknown,
 }
 
@@ -190,22 +190,6 @@ fn placement_of(row: &CatalogRow) -> Placement {
     }
 }
 
-/// Whether the registry's placements and the catalog's rows name the same
-/// tables: false once another server made, dropped or renamed a collection
-/// or an index. Exact after any crash of this server, which writes both in
-/// one transaction.
-fn idents_agree(rows: &[CatalogRow], placements: &HashMap<(String, String), Placement>) -> bool {
-    let listed = rows
-        .iter()
-        .filter(|r| format!("{}.{}", r.db, r.coll) != OPLOG_NS)
-        .count();
-    listed == placements.len()
-        && rows
-            .iter()
-            .filter(|r| format!("{}.{}", r.db, r.coll) != OPLOG_NS)
-            .all(|r| placements.get(&(r.db.clone(), r.coll.clone())) == Some(&placement_of(r)))
-}
-
 /// Split each row's `ns` where the registry does. The catalog's own rule is
 /// the first `.`, and a PostgreSQL database may have one in its name
 /// (`create database "app.db"`): `app.db.t` read as `db.t` of `app` is a
@@ -227,38 +211,6 @@ fn name_as_registered(rows: &mut [CatalogRow], placements: &HashMap<(String, Str
             (r.db, r.coll) = (db.clone(), coll.clone());
         }
     }
-}
-
-/// The namespaces [`idents_agree`] finds the two to differ over, and how.
-fn disagreements(
-    rows: &[CatalogRow],
-    placements: &HashMap<(String, String), Placement>,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut listed = HashSet::new();
-    for r in rows {
-        let ns = format!("{}.{}", r.db, r.coll);
-        if ns == OPLOG_NS {
-            continue;
-        }
-        let key = (r.db.clone(), r.coll.clone());
-        match placements.get(&key) {
-            None => out.push(format!("{ns} is in the catalog only")),
-            Some(ours) if *ours != placement_of(r) => {
-                out.push(format!("{ns}: {ours:?} and {:?}", placement_of(r)));
-            }
-            Some(_) => {}
-        }
-        if !listed.insert(key) {
-            out.push(format!("{ns} is in the catalog twice"));
-        }
-    }
-    for (db, coll) in placements.keys() {
-        if !listed.contains(&(db.clone(), coll.clone())) {
-            out.push(format!("{db}.{coll} is in the registry only"));
-        }
-    }
-    out
 }
 
 /// This server's index rows of `(db, coll)`: name -> payload.
@@ -293,6 +245,39 @@ fn listed_spec(payload: &Document, name: &str) -> Document {
 /// equality ignores it, and the order is part of what the catalog keeps.
 fn same_spec(a: &Document, b: &Document) -> bool {
     a == b && a.keys().eq(b.keys())
+}
+
+/// What this server's registry lists: each collection's options and indexes,
+/// by namespace.
+#[derive(Default)]
+pub(crate) struct Registry(HashMap<String, (Document, HashMap<String, Document>)>);
+
+impl Registry {
+    fn read(session: &Session) -> Result<Self> {
+        let mut out = HashMap::new();
+        for ((db, coll), options) in registry_rows(session)? {
+            let indexes = index_rows(session, &db, &coll)?
+                .into_iter()
+                .map(|(name, payload)| {
+                    let spec = listed_spec(&payload, &name);
+                    (name, spec)
+                })
+                .collect();
+            let options = secantus_core::viewdefs::listed_options(&options);
+            out.insert(format!("{db}.{coll}"), (options, indexes));
+        }
+        Ok(Registry(out))
+    }
+
+    pub(crate) fn has_options(&self, ns: &str, options: &Document) -> bool {
+        self.0.get(ns).is_some_and(|(own, _)| own == options)
+    }
+
+    pub(crate) fn has_index(&self, ns: &str, name: &str, spec: &Document) -> bool {
+        (self.0.get(ns))
+            .and_then(|(_, indexes)| indexes.get(name))
+            .is_some_and(|own| same_spec(own, spec))
+    }
 }
 
 /// mongod's `multikeyPaths` (per key field, a byte per path component, 1
@@ -430,7 +415,11 @@ fn adopt_row(
         }
     }
     let mut changed = false;
-    if crate::coll_options(session, db, coll)?.as_ref() != Some(&options) {
+    // The registry may hold an option as it was given (a `size` in an int64,
+    // one switched off as null): the same options if they list the same.
+    let same = crate::coll_options(session, db, coll)?
+        .is_some_and(|own| secantus_core::viewdefs::listed_options(&own) == options);
+    if !same {
         put(session, COLL_TABLE, (db, coll, None), &options)?;
         changed = true;
     }
@@ -725,8 +714,7 @@ fn adopt_views(session: &Session, rows: &[CatalogRow]) -> Result<(Vec<String>, V
 /// Bring the registry in line with the catalog, in `session`, before the
 /// store reads anything through it (see the module's documentation).
 /// `last` is who the open finds wrote the store last. Nothing is read or
-/// written for a store this server closed cleanly; for one it did not, the
-/// idents are compared, and the rest follows only if they disagree.
+/// written for a store this server closed cleanly and nobody opened since.
 /// What this server cannot serve is refused by name first (`refuse` builds
 /// the error from the findings), so a refused store is left as it was.
 pub(crate) fn reconcile(
@@ -745,17 +733,8 @@ pub(crate) fn reconcile(
         .map(|(d, c, p)| ((d, c), p))
         .collect();
     name_as_registered(&mut rows, &placements);
-    if last == LastWriter::Unknown && idents_agree(&rows, &placements) {
-        return Ok(Reconciled::default());
-    }
-    if last == LastWriter::Unknown {
-        eprintln!(
-            "secantus-storage: after an unclean stop the registry and the catalog \
-             disagree: {}",
-            disagreements(&rows, &placements).join("; ")
-        );
-    }
-    let findings = crate::store_format::catalog_findings_after(session, &replayed)?;
+    let findings =
+        crate::store_format::catalog_findings_after(session, &replayed, &Registry::read(session)?)?;
     if !findings.is_empty() {
         return Err(refuse(&findings));
     }

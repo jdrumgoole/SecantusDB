@@ -6144,6 +6144,29 @@ impl Drop for CollGuard<'_> {
     }
 }
 
+/// The lock DDL runs under, taken before any [`CollLock`]. Noted as they
+/// are: who holds it must not wait for what its waiters hold.
+#[derive(Default)]
+struct DdlLock(Mutex<()>);
+
+/// A held [`DdlLock`], released on drop.
+struct DdlGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
+
+impl DdlLock {
+    /// Never poisoned: it guards no data of its own.
+    fn lock(&self) -> std::sync::LockResult<DdlGuard<'_>> {
+        let held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        deadline::storage_lock_taken();
+        Ok(DdlGuard(held))
+    }
+}
+
+impl Drop for DdlGuard<'_> {
+    fn drop(&mut self) {
+        deadline::storage_lock_released();
+    }
+}
+
 /// The fewest entries at which `coll_lock` prunes.
 const COLL_LOCKS_PRUNE_FLOOR: usize = 1024;
 
@@ -6323,7 +6346,7 @@ pub struct Storage {
     /// yield-and-refresh collscan semantics). A read method that starts
     /// writing must take the appropriate write lock — `collection_uuid`'s
     /// mint path does.
-    lock: Mutex<()>,
+    lock: DdlLock,
     /// Idle WiredTiger sessions kept for the next user transaction.
     ///
     /// The PG server opens a transaction handle for EVERY autocommit
@@ -8831,8 +8854,11 @@ fn set_table_logging(home: &str, opts: &StorageOptions, nonlogged: bool) -> Resu
         .clone()
         .unwrap_or_else(|| DEFAULT_CONFIG.to_string());
     let config = store_format::mongod_log_config(&config);
+    let left_log = store_format::newest_log(home);
     let conn = Connection::open(home, &config)?;
     let session = conn.open_session()?;
+    // This open is this server's own.
+    sizes::SizeStorer::move_marker(&session, left_log, store_format::newest_log(home))?;
     // Tables mongod keeps in the journal in either mode.
     let mut always_logged: std::collections::HashSet<String> = [
         sizes::SIZE_STORER_TABLE,
@@ -9427,7 +9453,16 @@ impl Storage {
                 // The committed counts, beside the oplog state they go with:
                 // the next open trusts them only if it finds that state --
                 // the position after the oplog's newest entry.
-                let fingerprint = [scan_max_oplog_seq(&session, &self.oplog_uri) + 1, 0, 0];
+                // and that no server has opened the store since.
+                let fingerprint = [
+                    scan_max_oplog_seq(&session, &self.oplog_uri) + 1,
+                    if self.in_memory {
+                        0
+                    } else {
+                        store_format::newest_log(&self.home)
+                    },
+                    0,
+                ];
                 if std::env::var_os("SECANTUS_CHECK_SIZES").is_some() {
                     if let Err(e) = self.check_sizes_against_walk(&session) {
                         fail("checking the collection sizes", e);
@@ -9636,6 +9671,12 @@ impl Storage {
         let config = store_format::mongod_log_config(config);
         let config = config.as_str();
         let wt_started = Instant::now();
+        // As the last server to have the store open left it.
+        let newest_log = if in_memory {
+            0
+        } else {
+            store_format::newest_log(home)
+        };
         let conn = Arc::new(Connection::open(home, config)?);
         if !in_memory {
             roll_back_to_replay_position(&conn)?;
@@ -9717,7 +9758,9 @@ impl Storage {
                 adopt::LastWriter::Mongod
             } else {
                 match sizes::SizeStorer::clean_close_marker(&boot)? {
-                    Some(left) if left == [state.next_seq, 0, 0] => adopt::LastWriter::ThisServer,
+                    Some(left) if left == [state.next_seq, newest_log, 0] => {
+                        adopt::LastWriter::ThisServer
+                    }
                     Some(_) => adopt::LastWriter::AnotherServer,
                     None => adopt::LastWriter::Unknown,
                 }
@@ -9795,7 +9838,7 @@ impl Storage {
         // (The next RecordId is not part of it: the open raises it to the
         // largest RecordId held, so it can differ from what the close saved
         // with nothing written in between.)
-        let size_fingerprint = [state.next_seq, 0, 0];
+        let size_fingerprint = [state.next_seq, newest_log, 0];
         let oplog_created = oplog_table.created;
         // Cluster-time mints are not persisted per call (see
         // `current_cluster_time`), so the recovered (last_ts_secs, last_ts_ord)
@@ -9880,7 +9923,7 @@ impl Storage {
         let mut storage = Storage {
             conn,
             home: home.to_string(),
-            lock: Mutex::new(()),
+            lock: DdlLock::default(),
             txn_session_pool: Mutex::new(Vec::new()),
             op_pool: Mutex::new(Vec::new()),
             nested_pool: Mutex::new(Vec::new()),
@@ -29833,7 +29876,23 @@ fn reconcile_idents(session: &Session) -> Result<()> {
             }
         }
     }
+    if orphans.is_empty() {
+        return Ok(());
+    }
+    // A table mongod's catalog names is somebody's data, whatever this
+    // server's registry says: it is never dropped here.
+    let named: std::collections::HashSet<String> = mdb_catalog::all_entries(session)?
+        .iter()
+        .flat_map(mdb_catalog::idents_named)
+        .collect();
     for uri in orphans {
+        if uri
+            .strip_prefix("table:")
+            .is_some_and(|i| named.contains(i))
+        {
+            eprintln!("secantus-storage: {uri} is in the catalog and not in the registry: kept");
+            continue;
+        }
         // `force`: a drop is several records of WiredTiger's log, and a kill
         // between them left this one without its file.
         session.drop_table(&uri, Some("force=true"))?;

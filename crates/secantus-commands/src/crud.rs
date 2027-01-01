@@ -738,16 +738,6 @@ fn write_command_problem(doc: &Document, command: &str, in_sequence: bool) -> Op
                     return Some(e);
                 }
             }
-            "bypassEmptyTsReplacement" => {
-                if let Some(e) = empty_ts_flag_problem(doc) {
-                    return Some(e);
-                }
-            }
-            "stmtId" | "stmtIds" => {
-                if let Some(e) = statement_id_type_problem(command, key, value) {
-                    return Some(e);
-                }
-            }
             "let" if command == "delete" => {
                 if !matches!(value, Bson::Null | Bson::Document(_)) {
                     return Some(wrong_type("delete.let".to_string(), value, "object"));
@@ -779,31 +769,6 @@ fn write_command_problem(doc: &Document, command: &str, in_sequence: bool) -> Op
         return Some(missing(format!("{command}.{array}")));
     }
     None
-}
-
-/// The IDL types of a write's statement ids: `stmtId` is an int and
-/// `stmtIds` an array of ints, a null being no value (mongod 8.2.11 names
-/// an `Int64` or a double `'long'` / `'double'`, expected `'int'`).
-fn statement_id_type_problem(command: &str, key: &str, value: &Bson) -> Option<CommandError> {
-    let wrong = |path: String, v: &Bson, expected: &str| {
-        Some(CommandError::new(
-            14,
-            "TypeMismatch",
-            format!(
-                "BSON field '{path}' is the wrong type '{}', expected type '{expected}'",
-                secantus_core::query::bson_type_name(v)
-            ),
-        ))
-    };
-    match (key, value) {
-        (_, Bson::Null) | ("stmtId", Bson::Int32(_)) => None,
-        ("stmtId", other) => wrong(format!("{command}.stmtId"), other, "int"),
-        ("stmtIds", Bson::Array(ids)) => ids.iter().enumerate().find_map(|(i, id)| match id {
-            Bson::Null | Bson::Int32(_) => None,
-            other => wrong(format!("{command}.stmtIds.{i}"), other, "int"),
-        }),
-        (_, other) => wrong(format!("{command}.stmtIds"), other, "array"),
-    }
 }
 
 /// mongod's `checkOpCountForCommand` on the statement ids of an `insert`,
@@ -891,21 +856,6 @@ pub(crate) fn write_parse_problem(
             .collect(),
         _ => write_statements(doc, array).into_iter().cloned().collect(),
     })
-}
-
-/// `bypassEmptyTsReplacement` is a bool on every write command that takes it.
-fn empty_ts_flag_problem(doc: &Document) -> Option<CommandError> {
-    match doc.get("bypassEmptyTsReplacement") {
-        None | Some(Bson::Null) | Some(Bson::Boolean(_)) => None,
-        Some(other) => Some(CommandError::new(
-            14,
-            "TypeMismatch",
-            format!(
-                "Field 'bypassEmptyTsReplacement' should be a boolean value, but found: {}",
-                secantus_core::query::bson_type_name(other)
-            ),
-        )),
-    }
 }
 
 /// The documents or statements of a write, without the nulls mongod drops.
@@ -1236,51 +1186,16 @@ pub(crate) fn text_query_problem(
     (!declared).then(|| (27, "text index required for $text query".to_string()))
 }
 
-/// The fields `count` and `distinct` share with every sampled or mirrored
-/// read: a bool `mirrored` and `rawData`, a binData `sampleId`, and an
-/// `encryptionInformation` that has a `schema`. `path` is the name mongod
-/// reports the command's fields under. Measured 8.2.11, 2026-10-12.
-pub(crate) fn read_option_problem(doc: &Document, path: &str) -> Option<CommandError> {
-    for (key, value) in doc {
-        match key.as_str() {
-            "mirrored" | "rawData" if !matches!(value, Bson::Null | Bson::Boolean(_)) => {
-                return Some(CommandError::new(
-                    14,
-                    "TypeMismatch",
-                    format!(
-                        "Field '{key}' should be a boolean value, but found: {}",
-                        secantus_core::query::bson_type_name(value)
-                    ),
-                ))
-            }
-            "sampleId" if !matches!(value, Bson::Null | Bson::Binary(_)) => {
-                return Some(CommandError::new(
-                    14,
-                    "TypeMismatch",
-                    format!(
-                        "BSON field '{path}.sampleId' is the wrong type '{}', expected type \
-                         'binData'",
-                        secantus_core::query::bson_type_name(value)
-                    ),
-                ))
-            }
-            "encryptionInformation" => {
-                if matches!(value, Bson::Document(e) if !e.contains_key("schema")) {
-                    return Some(CommandError::new(
-                        40414,
-                        "IDLFailedToParse",
-                        format!(
-                            "BSON field '{path}.encryptionInformation.schema' is missing but a \
-                             required field"
-                        ),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
+/// The fields `count` takes, beside the ones every command does.
+pub(crate) const COUNT_FIELDS: &[&str] = &[
+    "count",
+    "query",
+    "limit",
+    "skip",
+    "hint",
+    "collation",
+    "fields",
+];
 
 /// `count`'s `limit` as mongod reads it: a whole number that fits 64 bits,
 /// and not the smallest one (its size, which a negative limit means, does
@@ -1804,7 +1719,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let _constant_vars = secantus_core::expr_rewrite::constant_vars(&let_vars);
     // A `let` mongod refuses is reported for each statement it reaches.
     let let_problem = match doc.get("let") {
-        Some(Bson::Document(vars)) => argtypes::let_problem(vars),
+        Some(Bson::Document(vars)) => argtypes::let_problem(vars, true),
         _ => None,
     };
     // Each statement that runs is profiled on its own.
@@ -2209,29 +2124,12 @@ pub(crate) fn count_parse(doc: &Document) -> Result<(), CommandError> {
     argtypes::require_count_limit(doc, "limit")?;
     argtypes::require_number(doc, "skip", "count.skip")?;
     argtypes::require_hint(doc, "hint")?;
-    const FIELDS: &[&str] = &[
-        "count",
-        "query",
-        "limit",
-        "skip",
-        "hint",
-        "collation",
-        "fields",
-        "encryptionInformation",
-        "mirrored",
-        "sampleId",
-        "rawData",
-        "includeQueryStatsMetrics",
-    ];
-    if let Some(key) = argtypes::unknown_field(doc, FIELDS) {
+    if let Some(key) = argtypes::unknown_field(doc, COUNT_FIELDS) {
         return Err(CommandError::new(
             40415,
             "IDLUnknownField",
             format!("BSON field 'count.{key}' is an unknown field."),
         ));
-    }
-    if let Some(problem) = read_option_problem(doc, "count") {
-        return Err(problem);
     }
     if coll.starts_with('.') {
         return Err(CommandError::new(
@@ -2298,28 +2196,16 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let collation = crate::util::effective_collation(storage, &ctx.db_name, &coll, doc)?;
     let _active = secantus_core::collation::activate(collation.as_ref());
 
-    crate::timeseries::check_hint(
-        storage,
-        &ctx.db_name,
-        &coll,
-        &filter,
-        argtypes::given_hint(doc),
-    )?;
-    // View support: a collection created with `viewOn` is a read-only view; its
-    // count runs the view's pipeline (plus the count's query as a trailing
-    // `$match`) through the aggregation engine. estimatedDocumentCount (the
-    // drivers' "estimatedDocumentCount works correctly on views" tests) leans on
-    // this. Mirrors `commands.py::_count`.
     crate::opdebug::note_resolved_views(storage, &ctx.db_name, Some(&coll), &[]);
     let view_on = storage
         .get_collection_options(&ctx.db_name, &coll)
         .ok()
         .and_then(|o| o.get_str("viewOn").ok().map(String::from));
+    if view_on.is_some() || crate::ts_store::layout_of(storage, &ctx.db_name, &coll).is_some() {
+        return view_count(doc, &coll, &filter, skip, limit, collation.as_ref(), ctx);
+    }
     // What the count's plan examined, as it read (RM-023), and whether its
     // read took the skip and limit itself.
-    if view_on.is_none() {
-        crate::operator_counters::count_of_time_series(storage, &ctx.db_name, &coll, &filter);
-    }
     let mut examined: Option<(i64, i64)> = None;
     let mut paged = false;
     let mut planned = false;
@@ -2328,55 +2214,7 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // The plan a stream ran, which a trial may have chosen (RM-939).
     let mut summary: Option<String> = None;
     let mut fast_count = false;
-    // A time-series collection counts the measurements its buckets unpack to.
-    let time_series = crate::ts_store::layout_of(storage, &ctx.db_name, &coll).is_some();
-    let mut n = if time_series && view_on.is_none() {
-        crate::ts_store::measurements(
-            storage,
-            &ctx.db_name,
-            &coll,
-            &filter,
-            &Vars::new(),
-            collation.as_ref(),
-            false,
-        )?
-        .len() as i64
-    } else if view_on.is_some() {
-        // Run on the VIEW: the aggregation resolves it, through any views
-        // beneath it, and a view may hold a stage only a view may hold.
-        let view_on = coll.clone();
-        let mut pipeline: Vec<Bson> = Vec::new();
-        if !filter.is_empty() {
-            pipeline.push(Bson::Document(doc! { "$match": filter.clone() }));
-        }
-        pipeline.push(Bson::Document(doc! { "$count": "n" }));
-        // Under the VIEW's collation, said outright so the base collection's
-        // default does not stand in for it.
-        let view_collation = match &collation {
-            Some(c) => c.spec().clone(),
-            None => doc! { "locale": "simple" },
-        };
-        let mut agg = doc! {
-            "aggregate": view_on,
-            "pipeline": pipeline,
-            "cursor": {},
-            "collation": view_collation,
-        };
-        // A hint names an index of the collection beneath the view (mongod
-        // refuses one that names none, 2).
-        if let Some(hint) = argtypes::given_hint(doc) {
-            agg.insert("hint", hint.clone());
-        }
-        let reply = crate::aggregate::aggregate_inline(&agg, ctx)?;
-        reply
-            .get_document("cursor")
-            .ok()
-            .and_then(|c| c.get_array("firstBatch").ok())
-            .and_then(|b| b.first())
-            .and_then(Bson::as_document)
-            .and_then(|d| d.get("n").and_then(as_i64))
-            .unwrap_or(0)
-    } else if let Some(hint) = argtypes::given_hint(doc) {
+    let mut n = if let Some(hint) = argtypes::given_hint(doc) {
         // `count` prints its collation as given, never its paging.
         let read = crate::notablescan::Read {
             coll: &coll,
@@ -2540,35 +2378,10 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 })? as i64
         }
     };
-    if view_on.is_none() {
-        // mongod plans the count's query once, through its plan cache: a
-        // second time would make the first's entry active.
-        if !planned {
-            crate::explain::order::through_cache(
-                ctx.storage()?,
-                &crate::explain::order::Ask {
-                    db: &ctx.db_name,
-                    coll: &coll,
-                    filter: &filter,
-                    sort: None,
-                    hint: argtypes::given_hint(doc),
-                    collation: collation.as_ref(),
-                    vars: &Vars::new(),
-                    limit: 0,
-                    asked: crate::near::Asked {
-                        skip,
-                        limit: limit.abs(),
-                        cached: true,
-                        no_fields: true,
-                        ..Default::default()
-                    },
-                },
-            )
-            .map_err(|e| {
-                crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
-            })?;
-        }
-        crate::explain::order::count_index_use(
+    // mongod plans the count's query once, through its plan cache: a
+    // second time would make the first's entry active.
+    if !planned {
+        crate::explain::order::through_cache(
             ctx.storage()?,
             &crate::explain::order::Ask {
                 db: &ctx.db_name,
@@ -2579,11 +2392,34 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 collation: collation.as_ref(),
                 vars: &Vars::new(),
                 limit: 0,
-                asked: Default::default(),
+                asked: crate::near::Asked {
+                    skip,
+                    limit: limit.abs(),
+                    cached: true,
+                    no_fields: true,
+                    ..Default::default()
+                },
             },
-            crate::explain::order::Uses::Count,
-        );
+        )
+        .map_err(|e| {
+            crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
+        })?;
     }
+    crate::explain::order::count_index_use(
+        ctx.storage()?,
+        &crate::explain::order::Ask {
+            db: &ctx.db_name,
+            coll: &coll,
+            filter: &filter,
+            sort: None,
+            hint: argtypes::given_hint(doc),
+            collation: collation.as_ref(),
+            vars: &Vars::new(),
+            limit: 0,
+            asked: Default::default(),
+        },
+        crate::explain::order::Uses::Count,
+    );
     if skip > 0 && !paged {
         n = n.saturating_sub(skip).max(0);
     }
@@ -2606,6 +2442,60 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             ..Default::default()
         });
     }
+    Ok(doc! { "n": n as i32, "ok": 1.0 })
+}
+
+/// A `count` of a view or of a time-series collection, run as mongod 8.2.11
+/// runs it: the aggregation over it that `countCommandAsAggregationCommand`
+/// builds (the query's `$match`, the `$skip`, the `$limit`, then a `$count`),
+/// under its collation. The aggregation's refusal is the command's, so a
+/// `limit` of 0, which a collection's count takes as none, is refused
+/// (15958, measured 2027-01-01).
+fn view_count(
+    doc: &Document,
+    coll: &str,
+    filter: &Document,
+    skip: i64,
+    limit: i64,
+    collation: Option<&secantus_core::collation::Collation>,
+    ctx: &mut CommandContext,
+) -> HandlerResult {
+    let mut pipeline: Vec<Bson> = Vec::new();
+    if !filter.is_empty() {
+        pipeline.push(Bson::Document(doc! { "$match": filter.clone() }));
+    }
+    if skip > 0 {
+        pipeline.push(Bson::Document(doc! { "$skip": skip }));
+    }
+    if doc.get("limit").is_some_and(|l| !matches!(l, Bson::Null)) {
+        pipeline.push(Bson::Document(doc! { "$limit": limit.saturating_abs() }));
+    }
+    pipeline.push(Bson::Document(doc! { "$count": "count" }));
+    let mut agg = doc! {
+        "aggregate": coll,
+        "pipeline": pipeline,
+        "cursor": {},
+        // Said outright, so the collection beneath a view does not lend its
+        // default.
+        "collation": match collation {
+            Some(c) => c.spec().clone(),
+            None => doc! { "locale": "simple" },
+        },
+    };
+    if let Some(hint) = argtypes::given_hint(doc) {
+        agg.insert("hint", hint.clone());
+    }
+    let reply = crate::aggregate::aggregate_inline(&agg, ctx)?;
+    if !crate::util::reply_ok(&reply) {
+        return Ok(reply);
+    }
+    let n = reply
+        .get_document("cursor")
+        .and_then(|c| c.get_array("firstBatch"))
+        .ok()
+        .and_then(|batch| batch.first()?.as_document()?.get("count"))
+        .and_then(as_i64)
+        .unwrap_or(0);
     Ok(doc! { "n": n as i32, "ok": 1.0 })
 }
 
@@ -2780,16 +2670,6 @@ fn update_command_problem(doc: &Document) -> Option<CommandError> {
     if let Some(key) = argtypes::unknown_field(doc, FIELDS) {
         return Some(unknown(format!("update.{key}")));
     }
-    if let Some(problem) = doc
-        .iter()
-        .filter(|(k, _)| matches!(k.as_str(), "stmtId" | "stmtIds"))
-        .find_map(|(k, v)| statement_id_type_problem("update", k, v))
-    {
-        return Some(problem);
-    }
-    if let Some(problem) = empty_ts_flag_problem(doc) {
-        return Some(problem);
-    }
     if let Err(e) = argtypes::require_bool_or_number(
         doc,
         "bypassDocumentValidation",
@@ -2851,7 +2731,8 @@ fn update_command_problem(doc: &Document) -> Option<CommandError> {
                 )
             })
             .and_then(|()| argtypes::require_hint(statement, "hint"))
-            .and_then(|()| argtypes::require_object(statement, "c", "update.updates.c"));
+            .and_then(|()| argtypes::require_object(statement, "c", "update.updates.c"))
+            .and_then(|()| argtypes::require_object(statement, "sort", "update.updates.sort"));
         if let Err(problem) = typed {
             return Some(problem);
         }
@@ -2966,7 +2847,7 @@ pub(crate) fn update_in(
     // What is wrong with `let`, if anything. mongod reports it against each
     // statement, not the command.
     let let_problem = match doc.get("let") {
-        Some(Bson::Document(vars)) => argtypes::let_problem(vars),
+        Some(Bson::Document(vars)) => argtypes::let_problem(vars, true),
         _ => None,
     };
 
@@ -3142,15 +3023,8 @@ pub(crate) fn update_in(
         // `src/secantus/commands.py`.
         let sort_spec = match spec.get("sort") {
             Some(Bson::Document(d)) => Some(d.clone()),
-            None => None,
-            Some(_) => {
-                return Ok(CommandError::new(
-                    2,
-                    "BadValue",
-                    "BSON field 'update.updates.sort' is the wrong type",
-                )
-                .into_reply());
-            }
+            // Any other type was refused as the command was parsed.
+            _ => None,
         };
         if sort_spec.is_some() && bool_field(spec, "multi", false) {
             return Ok(CommandError::new(

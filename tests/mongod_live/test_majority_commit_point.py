@@ -242,10 +242,9 @@ def test_a_waiting_read_can_be_killed(both: Any) -> None:
                 )
             )
             read.start()
-            held: list[dict] = []
-            deadline = time.monotonic() + 20
-            while not held and time.monotonic() < deadline:
-                held = [
+
+            def reading() -> list[dict]:
+                return [
                     {k: op.get(k) for k in ("opid", "locks", "waitingForLock")}
                     for op in client.admin.aggregate(
                         [
@@ -254,9 +253,15 @@ def test_a_waiting_read_can_be_killed(both: Any) -> None:
                         ]
                     )
                 ]
-            assert len(held) == 1, held
-            # Into its wait: it holds no lock there.
+
+            deadline = time.monotonic() + 20
+            while not reading() and time.monotonic() < deadline:
+                pass
+            # Into its wait, where it holds no lock: one seen on its way there
+            # may hold the read's own still.
             time.sleep(0.3)
+            held = reading()
+            assert len(held) == 1, held
             opid = held[0].pop("opid")
             client.admin.command("killOp", 1, op=opid)
             read.join(20)

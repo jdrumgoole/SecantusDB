@@ -116,16 +116,17 @@ fn create_indexes_validates_options() {
     with_wt(|c| {
         dispatch(&doc! {"insert": "c", "documents": [{"_id": 1}]}, c);
 
-        // commitQuorum with an unsupported value -> UnknownReplWriteConcern (79).
+        // A standalone server takes no commitQuorum, whatever it says (mongod
+        // 8.2.11); tests/mongod_live/test_command_options.py has a member's.
         let r = dispatch(
             &doc! {"createIndexes": "c", "indexes": [{"key": {"a": 1}, "name": "a_1"}], "commitQuorum": "unsupported-value"},
             c,
         );
-        assert_eq!(r.get_i32("code").unwrap(), 79, "{r:?}");
-        assert!(r
-            .get_str("errmsg")
-            .unwrap()
-            .contains("No write concern mode named 'unsupported-value'"));
+        assert_eq!(r.get_i32("code").unwrap(), 2, "{r:?}");
+        assert_eq!(
+            r.get_str("errmsg"),
+            Ok("Standalones can't specify commitQuorum")
+        );
 
         // wildcardProjection must be a non-empty document (mongod 8.2.11: 14).
         let r = dispatch(

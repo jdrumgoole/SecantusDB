@@ -578,6 +578,8 @@ fn planned(storage: &dyn crate::storage::Storage, db: &str, s: &Shape) -> Option
         batch_size: s.batch_size.is_some(),
         keys_only: false,
         no_fields: false,
+        projected: s.kind == super::Kind::Find
+            && s.projection.as_ref().is_some_and(|p| !p.is_empty()),
         wanted: None,
         sbe: false,
         implies: &implies,

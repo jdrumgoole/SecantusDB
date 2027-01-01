@@ -725,7 +725,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         _ => Ok(None),
     };
     let mut natural_hint = if text { None } else { natural_sort()? };
-    argtypes::require_let_names(doc)?;
+    argtypes::require_let(doc)?;
     // An undefined `$$variable` is a PARSE error (17276), not the storage
     // layer's generic "unsupported construct" BadValue.
     {
@@ -1049,7 +1049,11 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 hint,
                 collation: collation.as_ref(),
                 vars: &let_vars,
-                limit: if limit > 0 { (skip + limit) as i64 } else { 0 },
+                limit: if limit > 0 {
+                    skip.saturating_add(limit) as i64
+                } else {
+                    0
+                },
                 asked: crate::near::Asked {
                     skip: skip as i64,
                     limit: limit as i64,
@@ -1059,6 +1063,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         .ok()
                         .filter(|p| !p.is_empty()),
                     cached: true,
+                    with_stages: false,
                     distinct: None,
                     sbe,
                     no_fields: false,
@@ -1081,7 +1086,11 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             hint,
             collation: collation.as_ref(),
             vars: &let_vars,
-            limit: if limit > 0 { (skip + limit) as i64 } else { 0 },
+            limit: if limit > 0 {
+                skip.saturating_add(limit) as i64
+            } else {
+                0
+            },
             asked: Default::default(),
         };
         if crate::explain::order::sorts_in_memory(storage, &ask)
@@ -1102,7 +1111,7 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 budget: secantus_core::memlimit::budgets().sort,
                 added: None,
             };
-            let top = (limit > 0).then_some(skip + limit);
+            let top = (limit > 0).then_some(skip.saturating_add(limit));
             secantus_core::sorter::sort_documents(
                 decoded,
                 &Bson::Document(spec.clone()),
@@ -1972,7 +1981,11 @@ fn stream_find(
         hint: asked.hint,
         collation: asked.collation,
         vars: asked.let_vars,
-        limit: if limit > 0 { skip + limit } else { 0 },
+        limit: if limit > 0 {
+            skip.saturating_add(limit)
+        } else {
+            0
+        },
         asked: crate::near::Asked {
             skip,
             limit,

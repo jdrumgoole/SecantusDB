@@ -636,6 +636,7 @@ fn stats_have_mongods_shape() {
                 "totalSize",
                 "nindexes",
                 "totalIndexSize",
+                "indexDetails",
                 "indexSizes",
                 "scaleFactor",
                 "ok"

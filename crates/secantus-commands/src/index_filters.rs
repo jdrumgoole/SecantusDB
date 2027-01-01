@@ -169,6 +169,7 @@ pub fn set_filter(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let query = match doc.get("query") {
         Some(Bson::Document(q)) => q.clone(),
         Some(_) => return Err(bad("required field query must be an object")),
+        None if !doc.contains_key("indexes") => return Err(bad("required field indexes missing")),
         None => return Err(bad("required field query missing")),
     };
     let sort = optional_object(doc, "sort")?.cloned().unwrap_or_default();

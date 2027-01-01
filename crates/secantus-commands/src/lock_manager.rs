@@ -584,6 +584,9 @@ impl LockManager {
     }
 
     fn drop_ticket(&self, owner: Owner) {
+        if KEEPS_TICKET.with(std::cell::Cell::get) {
+            return;
+        }
         let ticket = self
             .tickets
             .lock()
@@ -1090,8 +1093,18 @@ pub fn statement_rounds(
         }
         // `listDatabases` takes one more global IS for each database whose
         // size it reads, as it reads it (`global_reads`).
-        "find" | "getMore" | "count" | "distinct" | "listCollections" | "listIndexes"
-        | "listDatabases" | "collStats" | "rolesInfo" | "usersInfo" => read(),
+        "find" | "count" | "distinct" => {
+            // Of a view or a time-series collection: the command's own locks
+            // find out that it is one, then the aggregation that answers it
+            // takes the rounds it takes alone (measured 8.2.11, 2027-01-01).
+            let of_view = coll.is_some_and(|c| facts.is_view(c) || facts.is_time_series(c));
+            Some(vec![
+                vec![(Resource::Global, Is)];
+                if of_view { 3 } else { 1 }
+            ])
+        }
+        "getMore" | "listCollections" | "listIndexes" | "listDatabases" | "collStats"
+        | "rolesInfo" | "usersInfo" => read(),
         // The older read path: the replication state transition lock first.
         "dataSize"
         | "planCacheClear"
@@ -1099,6 +1112,14 @@ pub fn statement_rounds(
         | "planCacheListFilters"
         | "planCacheSetFilter" => {
             let ns = if name == "dataSize" {
+                // A name that is no collection's is refused before any lock.
+                let names_one = |ns: &&str| {
+                    ns.split_once('.')
+                        .is_some_and(|(d, c)| !d.is_empty() && !c.is_empty())
+                };
+                if coll.filter(names_one).is_none() {
+                    return Some(Vec::new());
+                }
                 coll.map(str::to_string)
             } else {
                 coll.map(|c| format!("{db}.{c}"))
@@ -1182,12 +1203,13 @@ pub fn statement_rounds(
                 if collectionless_without_reads(doc) {
                     return Some(Vec::new());
                 }
-                // A time-series collection is a view over its buckets:
+                // A view, and a time-series collection is one over its buckets:
                 // `runAggregate` takes the view's locks, finds the view,
                 // lets them go and runs the resolved pipeline over the
-                // buckets under locks of its own (`runAggregateOnView`;
-                // measured 8.2.11, 2026-12-13: the global IS twice).
-                if coll.is_some_and(|c| facts.is_time_series(c)) {
+                // collection beneath under locks of its own
+                // (`runAggregateOnView`; measured 8.2.11, 2026-12-13 and
+                // 2027-01-01: the global IS twice, however deep the views).
+                if coll.is_some_and(|c| facts.is_view(c) || facts.is_time_series(c)) {
                     return Some(vec![vec![(Resource::Global, Is)]; 2]);
                 }
                 return read();
@@ -1505,6 +1527,9 @@ thread_local! {
     /// `ExecutionAdmissionContext`), which its tickets are counted in.
     static EXEC_ADMISSION: std::cell::RefCell<Option<std::sync::Arc<crate::admission::AdmissionContext>>> =
         const { std::cell::RefCell::new(None) };
+    /// Whether a ticket of this thread's operation is kept where it would be
+    /// returned (see `LockManager::count_yield`).
+    static KEEPS_TICKET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The owners whose execution tickets this thread's operation took,
     /// by lock manager (see `LockManager::rides`).
     static TICKETED: std::cell::RefCell<Vec<(usize, Owner)>> =
@@ -2396,6 +2421,24 @@ pub fn global_reads(n: usize) {
     }
 }
 
+thread_local! {
+    /// The reads made take no lock and let none go ([`untaken`]).
+    static UNTAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `read`, a read mongod does not make, for what it examines: it takes
+/// no global lock and keeps the statement's ticket.
+pub(crate) fn untaken<R>(read: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNTAKEN.with(|u| u.set(self.0));
+        }
+    }
+    let _restore = Restore(UNTAKEN.with(|u| u.replace(true)));
+    read()
+}
+
 /// One global IS from the running statement's lock manager, taken and let
 /// go: what mongod's aggregation cursor stage takes for each buffer it
 /// fills (`DocumentSourceCursor::loadBatch`, RM-360). Refused -- killed,
@@ -2404,7 +2447,7 @@ pub fn global_read() -> Result<(), crate::CommandError> {
     // A transaction's statement holds its global lock to the end: the
     // acquisition is recursive, no grant and no check (`Locker::_lockBegin`,
     // measured 8.2.11, 2026-12-11).
-    if in_transaction_command() {
+    if in_transaction_command() || UNTAKEN.with(std::cell::Cell::get) {
         return Ok(());
     }
     let Some(lm) = CURRENT.with(|c| c.borrow().clone()) else {
@@ -2425,7 +2468,7 @@ pub fn global_read() -> Result<(), crate::CommandError> {
 pub fn let_statement_ticket_go() {
     // A transaction's ticket is the transaction's, kept between its
     // statements, not the statement's to return.
-    if in_transaction_command() {
+    if in_transaction_command() || UNTAKEN.with(std::cell::Cell::get) {
         return;
     }
     let held = CURRENT
@@ -2804,7 +2847,7 @@ impl Guard {
                 if release && !secantus_core::deadline::storage_lock_held() {
                     lm.yield_locks(owner, &chain, &yielded)
                 } else {
-                    lm.count_retake(Some(owner), &yielded)
+                    lm.count_yield(Some(owner), &yielded)
                 }
             },
         )))
@@ -2821,11 +2864,33 @@ pub fn read_yields(
     let lm = lm?.clone();
     let chain = vec![(Resource::Global, Mode::Is)];
     Some(secantus_core::deadline::yield_with(std::rc::Rc::new(
-        move || lm.count_retake(None, &chain),
+        move || lm.count_yield(None, &chain),
     )))
 }
 
 impl LockManager {
+    /// [`count_retake`](Self::count_retake), the statement keeping its
+    /// execution ticket when it holds a storage lock: the requests that
+    /// would get the ticket may wait for that lock, and with every ticket
+    /// theirs the statement would wait for one for ever. A `create` of a
+    /// time-series collection did, in the writes that record its index, and
+    /// no client could write again.
+    fn count_yield(
+        &self,
+        owner: Option<Owner>,
+        chain: &[(Resource, Mode)],
+    ) -> Result<(), MaxTimeMsExpired> {
+        struct Before(bool);
+        impl Drop for Before {
+            fn drop(&mut self) {
+                KEEPS_TICKET.with(|k| k.set(self.0));
+            }
+        }
+        let keeps = secantus_core::deadline::storage_lock_held();
+        let _before = Before(KEEPS_TICKET.with(|k| k.replace(keeps)));
+        self.count_retake(owner, chain)
+    }
+
     /// A write's yield (`PlanYieldPolicy::performYield`): the statement lets
     /// its locks go, and its execution ticket with the global lock, so a
     /// request waiting on them is admitted, then takes them again, each
@@ -3747,6 +3812,63 @@ mod tests {
         assert_eq!(held.write_round("config", "transactions"), Ok(()));
         drop(held);
         other.join().unwrap();
+    }
+
+    /// The request that gets the ticket of a yielding statement waits for a
+    /// storage lock the statement holds, and the statement for the ticket.
+    #[test]
+    fn a_yield_under_a_storage_lock_keeps_the_ticket() {
+        for of_a_read in [false, true] {
+            let lm = ticketed(1, 1);
+            let (held, is_held) = std::sync::mpsc::channel();
+            let (go, went) = std::sync::mpsc::channel::<()>();
+            let (done, is_done) = std::sync::mpsc::channel();
+            let mode = if of_a_read { Mode::Is } else { Mode::Ix };
+            let statement = {
+                let lm = lm.clone();
+                std::thread::spawn(move || {
+                    super::begin_operation();
+                    let owner = lm.statement_owner();
+                    lm.acquire(owner, &Resource::Global, mode).unwrap();
+                    held.send(()).unwrap();
+                    went.recv().unwrap();
+                    let chain = [(Resource::Global, mode)];
+                    secantus_core::deadline::storage_lock_taken();
+                    // Most yields take the ticket back before the request
+                    // waiting for it has woken.
+                    let yielded = (0..20_000).try_for_each(|_| {
+                        std::thread::yield_now();
+                        lm.count_yield(Some(owner), &chain)
+                    });
+                    secantus_core::deadline::storage_lock_released();
+                    done.send((yielded, lm.has_ticket(owner))).unwrap();
+                    lm.release(owner);
+                })
+            };
+            is_held.recv().unwrap();
+            let (finish, finished) = std::sync::mpsc::channel::<()>();
+            let other = {
+                let lm = lm.clone();
+                std::thread::spawn(move || {
+                    super::begin_operation();
+                    let owner = lm.statement_owner();
+                    lm.acquire(owner, &Resource::Global, mode).unwrap();
+                    finished.recv().unwrap();
+                    lm.release(owner);
+                })
+            };
+            while lm.execution().unwrap().holder(of_a_read).queued() == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            go.send(()).unwrap();
+            assert_eq!(
+                is_done.recv_timeout(Duration::from_secs(10)),
+                Ok((Ok(()), true))
+            );
+            finish.send(()).unwrap();
+            statement.join().unwrap();
+            other.join().unwrap();
+        }
     }
 
     #[test]

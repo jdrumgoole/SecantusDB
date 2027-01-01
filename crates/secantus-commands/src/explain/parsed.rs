@@ -167,6 +167,10 @@ fn operator(mut d: Document, style: Style) -> Document {
             }
             // The value form of `$elemMatch` sorts its operators.
             ("$elemMatch", Bson::Document(inner)) if inner.keys().all(|x| x.starts_with('$')) => {
+                let plain = Style {
+                    keep_one_in: false,
+                    ..style
+                };
                 let mut pairs: Vec<(String, Bson)> = operator(inner, style).into_iter().collect();
                 // `$exists: false`, `$ne` and `$nin` beside other operators
                 // are each a `$not` too (`{$ne: 3}` prints `{$not: {$eq:
@@ -174,6 +178,18 @@ fn operator(mut d: Document, style: Style) -> Document {
                 // measured 8.2.11, 2026-12-05), where no other `$not` holds
                 // the one key a document has for it.
                 let mut has_not = pairs.iter().any(|(op, _)| op == "$not");
+                // An `$in` of one value is its equality here too, or its
+                // pattern (measured 8.2.11, 2027-01-01).
+                let held = |wanted: &str| pairs.iter().any(|(op, _)| op == wanted);
+                let free = !held("$eq") && !held("$regex");
+                let at = pairs.iter().position(|(op, arg)| {
+                    op == "$in" && matches!(arg, Bson::Array(items) if items.len() == 1)
+                });
+                if let Some(at) = at.filter(|_| free) {
+                    let (op, arg) = pairs.remove(at);
+                    let one = operator(Document::from_iter([(op, arg)]), plain);
+                    pairs.splice(at..at, one);
+                }
                 for (op, arg) in &mut pairs {
                     if has_not {
                         break;
@@ -273,8 +289,13 @@ fn drop_always_true(filter: Document, lone: bool) -> Document {
 /// a collation by the collator, which keeps the first of the members it
 /// calls equal (`InListData::sortAndDedupElementsImpl`, r8.2.11: `["x",
 /// "X"]` at strength 2 is `["x"]`; RM-10070). The sort is stable, as
-/// `std::sort` is on the short lists a query holds.
+/// `std::sort` is on the short lists a query holds. The regexes follow, as
+/// they were written and each as often (measured 8.2.11, 2027-01-01).
 fn sort_in_list(items: &mut Vec<Bson>) {
+    let (patterns, values): (Vec<Bson>, Vec<Bson>) = std::mem::take(items)
+        .into_iter()
+        .partition(|v| matches!(v, Bson::RegularExpression(_)));
+    *items = values;
     if secantus_core::collation::is_active() {
         items.sort_by(secantus_core::order::cmp);
         items.dedup_by(|a, b| secantus_core::order::cmp(a, b).is_eq());
@@ -282,6 +303,69 @@ fn sort_in_list(items: &mut Vec<Bson>) {
         items.sort_by(cmp);
         items.dedup_by(|a, b| sort_key(a) == sort_key(b));
     }
+    items.extend(patterns);
+}
+
+/// `filter` with each `$in` and `$nin` whose values are all equal holding
+/// one of them: mongod's parser reads the list once each, so it is that
+/// value's equality to all that follows (measured 8.2.11, 2027-01-01).
+fn with_equal_values_once(filter: &Document) -> Document {
+    let predicate = |pred: &Document| -> Document {
+        let one = |(op, arg): (&String, &Bson)| {
+            let arg = match (op.as_str(), arg) {
+                ("$in" | "$nin", Bson::Array(items)) if all_equal(items) => {
+                    Bson::Array(vec![items[0].clone()])
+                }
+                ("$not" | "$elemMatch", Bson::Document(inner)) => {
+                    with_equal_values_once(inner).into()
+                }
+                _ => arg.clone(),
+            };
+            (op.clone(), arg)
+        };
+        pred.iter().map(one).collect()
+    };
+    if filter.keys().next().is_some_and(|k| {
+        k.starts_with('$') && !matches!(k.as_str(), "$and" | "$or" | "$nor" | "$expr" | "$comment")
+    }) {
+        return predicate(filter);
+    }
+    let clause = |(key, value): (&String, &Bson)| {
+        let value = match value {
+            Bson::Array(parts) if matches!(key.as_str(), "$and" | "$or" | "$nor") => parts
+                .iter()
+                .map(|part| match part {
+                    Bson::Document(part) => with_equal_values_once(part).into(),
+                    part => part.clone(),
+                })
+                .collect::<Vec<Bson>>()
+                .into(),
+            Bson::Document(pred)
+                if !key.starts_with('$') && pred.keys().all(|k| k.starts_with('$')) =>
+            {
+                predicate(pred).into()
+            }
+            value => value.clone(),
+        };
+        (key.clone(), value)
+    };
+    filter.iter().map(clause).collect()
+}
+
+/// Whether `items` are several values, no regex among them, that mongod
+/// compares as one.
+fn all_equal(items: &[Bson]) -> bool {
+    let Some((first, rest)) = items.split_first().filter(|(_, rest)| !rest.is_empty()) else {
+        return false;
+    };
+    !matches!(first, Bson::RegularExpression(_))
+        && rest.iter().all(|other| {
+            if secantus_core::collation::is_active() {
+                secantus_core::order::cmp(first, other).is_eq()
+            } else {
+                sort_key(first) == sort_key(other)
+            }
+        })
 }
 
 /// [`parsed_query`] under the query's collation, which orders and
@@ -370,6 +454,8 @@ fn simplified(filter: &Document, sorted_in: bool) -> Option<Document> {
 }
 
 fn parsed(filter: &Document, sorted_in: bool) -> Document {
+    let once = sorted_in.then(|| with_equal_values_once(filter));
+    let filter = once.as_ref().unwrap_or(filter);
     if let Some(simpler) = simplified(filter, sorted_in) {
         return simpler;
     }

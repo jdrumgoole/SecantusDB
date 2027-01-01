@@ -217,9 +217,9 @@ pub(crate) fn server_status_section(ctx: &CommandContext) -> Document {
 
 /// The settings a command sends, parsed as mongod's IDL parses them: types
 /// checked, unknown fields dropped, the fields in mongod's order.
-fn parse_settings(v: Option<&Bson>) -> Result<Document, CommandError> {
+pub(crate) fn parse_settings(v: Option<&Bson>) -> Result<Document, CommandError> {
     let settings = match v {
-        None => {
+        None | Some(Bson::Null) => {
             return Err(error(
                 40414,
                 "BSON field 'setQuerySettings.settings' is missing but a required field",
@@ -307,6 +307,13 @@ fn parse_index_hint(spec: &Bson) -> Result<Option<Document>, CommandError> {
     let Bson::Document(spec) = spec else {
         return Err(error(9, "'indexHints' must be an object or an array"));
     };
+    // What is missing is told in this order, once what was sent is fine.
+    if !spec.contains_key("ns") && !spec.contains_key("allowedIndexes") {
+        return Err(error(
+            40414,
+            "BSON field 'IndexHintSpec.allowedIndexes' is missing but a required field",
+        ));
+    }
     let ns = match spec.get("ns") {
         None => {
             return Err(error(
@@ -593,20 +600,8 @@ fn merged(existing: Option<&Document>, new: &Document) -> Document {
     out
 }
 
-fn unknown_field(doc: &Document, cmd: &str, allowed: &[&str]) -> Result<(), CommandError> {
-    for key in doc.keys() {
-        if !allowed.contains(&key.as_str()) && !crate::params::is_generic_arg(key) {
-            return Err(error(
-                40415,
-                format!("BSON field '{cmd}.{key}' is an unknown field."),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// The command's argument: a hash, or a query instance.
-enum Target {
+pub(crate) enum Target {
     Hash(String),
     Query(Document),
 }
@@ -638,12 +633,22 @@ fn require_replica_set(ctx: &CommandContext, cmd: &str) -> Result<(), CommandErr
 
 // ------------------------------------------------------------- commands --
 
+/// What a `setQuerySettings` sets, and for which query: its first argument
+/// is looked at once its other fields are fine.
+pub(crate) fn parse_set(doc: &Document) -> Result<(Target, Document), CommandError> {
+    let settings = parse_settings(doc.get("settings"))?;
+    Ok((target(doc, "setQuerySettings")?, settings))
+}
+
+/// The query a `removeQuerySettings` names.
+pub(crate) fn parse_remove(doc: &Document) -> Result<Target, CommandError> {
+    target(doc, "removeQuerySettings")
+}
+
 /// `setQuerySettings`.
 pub fn set_query_settings(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     const CMD: &str = "setQuerySettings";
-    unknown_field(doc, CMD, &[CMD, "settings"])?;
-    let target = target(doc, CMD)?;
-    let settings = parse_settings(doc.get("settings"))?;
+    let (target, settings) = parse_set(doc)?;
     if settings.is_empty() {
         return Err(error(
             8727502,
@@ -715,8 +720,7 @@ pub fn set_query_settings(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
 /// `removeQuerySettings`: no error for a shape that has none.
 pub fn remove_query_settings(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     const CMD: &str = "removeQuerySettings";
-    unknown_field(doc, CMD, &[CMD])?;
-    let hash = match target(doc, CMD)? {
+    let hash = match parse_remove(doc)? {
         Target::Hash(hash) => hash,
         Target::Query(query) => {
             let (db, coll) = parse_query(&query)?;

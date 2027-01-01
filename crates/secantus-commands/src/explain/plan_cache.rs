@@ -556,11 +556,15 @@ thread_local! {
 }
 
 /// The key of a query's shape as a read outside a `$lookup` has it.
-pub(crate) fn joined_shape(filter: &Document, sort: Option<&Document>) -> Option<u128> {
+pub(crate) fn joined_shape(
+    filter: &Document,
+    sort: Option<&Document>,
+    projection: Option<&Document>,
+) -> Option<u128> {
     let query = super::PipelineQuery {
         filter: filter.clone(),
         sort: sort.filter(|s| !s.is_empty()).cloned(),
-        projection: None,
+        projection: projection.filter(|p| !p.is_empty()).cloned(),
         skip: 0,
         limit: 0,
         rest: Vec::new(),
@@ -582,10 +586,10 @@ pub(crate) fn forced_active(
             .and_then(|m| m.get(&(store, ask.db.to_string(), ask.coll.to_string())))
             .is_some_and(|c| c.forced.values().any(|e| e.active))
     };
-    if !any || ask.asked.projection.is_some_and(|p| !p.is_empty()) || ask.collation.is_some() {
+    if !any || ask.collation.is_some() {
         return false;
     }
-    let Some(shape) = joined_shape(ask.filter, ask.sort) else {
+    let Some(shape) = joined_shape(ask.filter, ask.sort, ask.asked.projection) else {
         return false;
     };
     holds_active(storage, ask.db, ask.coll, shape)
@@ -614,7 +618,12 @@ pub(crate) fn note_forced(
     let contested = super::order::take_joined();
     let everything = query.filter.is_empty() && query.sort.as_ref().is_none_or(|s| s.is_empty());
     let there = storage.collection_exists(db, coll).unwrap_or(true);
-    let shape = joined_shape(&query.filter, query.sort.as_ref()).unwrap_or(0);
+    let shape = joined_shape(
+        &query.filter,
+        query.sort.as_ref(),
+        query.projection.as_ref(),
+    )
+    .unwrap_or(0);
     let expr = query
         .filter
         .contains_key("$expr")
@@ -1000,15 +1009,25 @@ pub(crate) fn absorb_matches(mut rest: Vec<Bson>) -> Absorbed {
     }
 }
 
+thread_local! {
+    /// The port of the server running this thread's pipeline.
+    static PORT: std::cell::Cell<u16> = const { std::cell::Cell::new(27017) };
+}
+
+/// Say which port the server running this thread's pipeline listens on.
+pub(crate) fn serving_on(port: u16) {
+    PORT.with(|p| p.set(port));
+}
+
 /// `$planCacheStats`: the collection's cache entries, the latest used first,
 /// those `matched` keeps (a `$match` right after the stage is absorbed into
 /// it and sees the entry before `host` is added), each with this server's
-/// `host`.
+/// `host`. `command_ns` is the namespace of the command it runs in.
 pub(crate) fn stats_stage(
     storage: &dyn crate::storage::Storage,
     db: &str,
     coll: &str,
-    host: &str,
+    command_ns: &str,
     matched: &dyn Fn(&Document) -> Result<bool, crate::CommandError>,
 ) -> Result<Vec<Document>, crate::CommandError> {
     let ns = format!("{db}.{coll}");
@@ -1019,18 +1038,19 @@ pub(crate) fn stats_stage(
                 50933,
                 "Location50933",
                 format!(
-                    "Executor error during aggregate command on namespace: {ns} :: caused by :: \
-                     collection '{ns}' does not exist"
+                    "Executor error during aggregate command on namespace: {command_ns} :: \
+                     caused by :: collection '{ns}' does not exist"
                 ),
             )
         })?;
+    let host = format!("{}:{}", crate::dbhash::host_name(), PORT.with(|p| p.get()));
     let mut out = Vec::new();
     for e in entries(&place) {
         let mut d = to_doc(&e);
         if !matched(&d)? {
             continue;
         }
-        d.insert("host", host);
+        d.insert("host", &host);
         out.push(d);
     }
     Ok(out)

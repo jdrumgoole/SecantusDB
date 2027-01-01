@@ -3530,7 +3530,7 @@ impl Stream {
         self.read_ahead = true;
         (self.keys, self.docs) = std::mem::take(&mut self.carried);
         let skip = self.skip.max(0) as usize;
-        let want = numbered as usize + skip;
+        let want = (numbered as usize).saturating_add(skip);
         let found = self.read(storage, want, None)?;
         let reached = found.len() >= want;
         self.stashed.extend(found);
@@ -3782,8 +3782,8 @@ impl Stream {
         let skip = self.skip.max(0) as usize;
         let want = match (ended, self.limit) {
             (true, None) => None,
-            (true, Some(limit)) => Some(limit.max(0) as usize + skip),
-            (false, _) => Some(results + skip),
+            (true, Some(limit)) => Some((limit.max(0) as usize).saturating_add(skip)),
+            (false, _) => Some(results.saturating_add(skip)),
         };
         let mut past = 0;
         if want != Some(0) {
@@ -4192,16 +4192,16 @@ impl Stream {
                 // With no count to fill, a chunk at a time until the bytes
                 // are spent; skipped results are read too.
                 let ask = match left(&out, self.limit) {
-                    _ if weighing.is_some() => 1 + self.skip.max(0) as usize,
+                    _ if weighing.is_some() => (self.skip.max(0) as usize).saturating_add(1),
                     0 => CHUNK,
-                    n => n + self.skip.max(0) as usize,
+                    n => n.saturating_add(self.skip.max(0) as usize),
                 };
                 // A read in a trial executor stops at each result whose works
                 // are wanted, so that they are those that reached it.
                 let ask = match self.next_trial_mark() {
                     Some(at) => {
-                        let to_mark =
-                            (at - self.produced).max(1) as usize + self.skip.max(0) as usize;
+                        let to_mark = ((at - self.produced).max(1) as usize)
+                            .saturating_add(self.skip.max(0) as usize);
                         if ask == 0 || ask > to_mark {
                             to_mark
                         } else {

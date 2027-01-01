@@ -402,6 +402,10 @@ pub struct CursorCounts {
     /// A read run whole whose plan's examining each batch reports as far
     /// as that batch went (RM-708).
     pub examined: Option<BatchExamined>,
+    /// What its `$unionWith`s examined, counted as the cursor comes to the
+    /// end of each, and how many documents it has returned.
+    pub unions: Vec<crate::union_reads::Later>,
+    pub returned: usize,
     /// A `$sort` read through mongod's cursor stage after the stages its
     /// slot-based engine took (RM-360): the pipeline interrupt checker's
     /// ticks to its next check, which each `getMore` goes on counting.
@@ -480,8 +484,8 @@ impl GroupLoads {
             }
             let taken = self.total.saturating_sub(self.loaded).min(self.asked);
             let found_end = taken < self.asked;
-            self.loaded += self.asked;
-            self.asked *= 2;
+            self.loaded = self.loaded.saturating_add(self.asked);
+            self.asked = self.asked.saturating_mul(2);
             self.ended = self.loaded > self.total;
             loads += 1;
             if self.pings {
@@ -1764,6 +1768,9 @@ pub(crate) fn get_more_parse(doc: &Document) -> Result<i64, CommandError> {
     }
     argtypes::require_number(doc, "batchSize", "getMore.batchSize")?;
     argtypes::require_number(doc, "maxTimeMS", "getMore.maxTimeMS")?;
+    if let Some(time) = doc.get("lastKnownCommittedOpTime") {
+        op_time("lastKnownCommittedOpTime", time)?;
+    }
     const FIELDS: &[&str] = &[
         "getMore",
         "collection",
@@ -1780,6 +1787,21 @@ pub(crate) fn get_more_parse(doc: &Document) -> Result<i64, CommandError> {
         ));
     }
     argtypes::require_required_string(doc, "collection", "getMore.collection")?;
+    if let Some(n) = doc.get("batchSize").and_then(as_i64).filter(|n| *n < 0) {
+        return Err(CommandError::new(
+            2,
+            "BadValue",
+            format!("BSON field 'batchSize' value must be >= 0, actual value '{n}'"),
+        ));
+    }
+    let coll = doc.get("collection").and_then(Bson::as_str).unwrap_or("");
+    if coll.is_empty() {
+        return Err(CommandError::new(
+            73,
+            "InvalidNamespace",
+            "Collection names cannot be empty",
+        ));
+    }
     let cursor_id = match doc.get("getMore") {
         Some(Bson::Int64(id)) => *id,
         None | Some(Bson::Null) => {
@@ -1800,22 +1822,40 @@ pub(crate) fn get_more_parse(doc: &Document) -> Result<i64, CommandError> {
             ))
         }
     };
-    if let Some(n) = doc.get("batchSize").and_then(as_i64).filter(|n| *n < 0) {
-        return Err(CommandError::new(
-            2,
-            "BadValue",
-            format!("BSON field 'batchSize' value must be >= 0, actual value '{n}'"),
-        ));
-    }
-    let coll = doc.get("collection").and_then(Bson::as_str).unwrap_or("");
-    if coll.is_empty() {
-        return Err(CommandError::new(
-            73,
-            "InvalidNamespace",
-            "Collection names cannot be empty",
-        ));
-    }
     Ok(cursor_id)
+}
+
+/// An operation time, `{ts, t}`, as mongod reads one sent to it.
+fn op_time(field: &str, value: &Bson) -> Result<(), CommandError> {
+    let Bson::Document(time) = value else {
+        return Err(CommandError::new(
+            10065,
+            "Location10065",
+            format!("invalid parameter: expected an object ({field})"),
+        ));
+    };
+    match time.get("ts") {
+        Some(Bson::Timestamp(_)) => {}
+        None | Some(Bson::Null) => {
+            return Err(CommandError::new(
+                40414,
+                "IDLFailedToParse",
+                "BSON field 'OpTimeBase.ts' is missing but a required field",
+            ))
+        }
+        Some(other) => {
+            return Err(CommandError::new(
+                14,
+                "TypeMismatch",
+                format!(
+                    "BSON field 'OpTimeBase.ts' is the wrong type '{}', expected type \
+                     'timestamp'",
+                    secantus_core::query::bson_type_name(other)
+                ),
+            ))
+        }
+    }
+    argtypes::require_number(time, "t", "OpTimeBase.t")
 }
 
 /// `getMore` — pull the next batch from a cursor. Non-tailable path; the
@@ -2117,12 +2157,23 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 write_run: None,
             });
         } else if let Some(origin) = counts.origin {
+            let mut unions = counts.unions;
+            let (keys_examined, docs_examined) = crate::union_reads::take_due(
+                &mut unions,
+                counts.returned,
+                batch.len(),
+                batch_size.unwrap_or(0).max(0) as usize,
+            );
+            cursors.update_counts(cursor_id, |c| {
+                c.unions = unions;
+                c.returned += batch.len();
+            });
             // A cursor whose documents were all read for its first batch: its
             // `getMore` names the command that opened it, and examines nothing
             // (measured 8.2.11).
             ctx.exec_stats = Some(crate::ExecStats {
-                keys_examined: 0,
-                docs_examined: 0,
+                keys_examined,
+                docs_examined,
                 cursor_id,
                 exhausted,
                 plan_summary: counts.plan_summary,

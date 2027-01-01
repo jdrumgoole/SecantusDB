@@ -359,14 +359,29 @@ pub fn constant_expr_error_in_filter_with(filter: &Document, vars: &Vars) -> Opt
             ("$and" | "$or" | "$nor", Bson::Array(subs)) => subs
                 .iter()
                 .filter_map(Bson::as_document)
-                .find_map(|d| constant_expr_error_in_filter_with(d, vars)),
+                .find_map(|d| constant_expr_error_in_filter_with(d, vars))
+                .map(optimizing),
             _ => None,
         };
-        if found.is_some() {
-            return found;
+        if let Some(found) = found {
+            // Several clauses are an `$and` of their own.
+            return Some(if filter.len() > 1 {
+                optimizing(found)
+            } else {
+                found
+            });
         }
     }
     None
+}
+
+/// An error in a clause, as the `$and`, `$or` or `$nor` around it reports it:
+/// mongod's optimizer adds its prefix at each (measured 8.2.11, 2027-01-01).
+fn optimizing((code, msg): (i32, String)) -> (i32, String) {
+    (
+        code,
+        format!("Failed to optimize expression :: caused by :: {msg}"),
+    )
 }
 
 /// A field path as mongod prints it: `$$CURRENT.a` is `$a`.
