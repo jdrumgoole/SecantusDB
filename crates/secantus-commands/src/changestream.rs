@@ -315,7 +315,7 @@ impl ChangeStreamProducer {
 impl CursorProducer for ChangeStreamProducer {
     fn produce(&mut self, want: usize) -> Vec<Vec<u8>> {
         // The end as it is now: writes that keep coming do not hold the batch.
-        let end = self.storage.oplog_tail_seq();
+        let end = self.storage.majority_tail_seq();
         let mut events = self.poll();
         let mut bytes: usize = events.iter().map(Vec::len).sum();
         let mut from = None;

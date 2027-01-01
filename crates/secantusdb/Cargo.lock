@@ -2250,6 +2250,7 @@ dependencies = [
  "secantus-storage",
  "secantus-storage-adapter",
  "secantus-wire",
+ "tempfile",
  "tokio",
 ]
 
