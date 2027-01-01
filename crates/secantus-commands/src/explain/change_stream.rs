@@ -2187,12 +2187,12 @@ fn run_read(
             .unwrap_or("off")
             .to_string(),
         show_expanded_events: raw.get_bool("showExpandedEvents").unwrap_or(false),
-        split_large_events: pipeline
-            .iter()
-            .any(|s| s.contains_key("$changeStreamSplitLargeEvent")),
         start_ts: raw.get_timestamp("startAtOperationTime").ok(),
         resume_skip: None,
     };
+    let split = pipeline
+        .iter()
+        .any(|s| s.contains_key("$changeStreamSplitLargeEvent"));
     let tail = storage.oplog_tail_seq();
     let mut position = after;
     let mut events = Vec::new();
@@ -2207,7 +2207,11 @@ fn run_read(
             if d.get_str("operationType") == Ok("invalidate") {
                 invalidates += 1;
             }
-            events.push(d);
+            if split {
+                events.extend(storage.split_change_event(d).map_err(fault)?);
+            } else {
+                events.push(d);
+            }
         }
         if batch.invalidated || batch.fatal.is_some() || batch.new_position <= position {
             break;

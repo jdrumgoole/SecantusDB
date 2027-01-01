@@ -330,9 +330,6 @@ pub struct ChangeStreamOptions {
     pub full_document_before_change: String,
     /// `showExpandedEvents: true` surfaces DDL events (create / modify / …).
     pub show_expanded_events: bool,
-    /// A `$changeStreamSplitLargeEvent` stage was present. An event over the
-    /// BSON limit is split; a smaller one is left as it is.
-    pub split_large_events: bool,
     /// `startAtOperationTime`: an entry before it is not an event.
     pub start_ts: Option<bson::Timestamp>,
     /// Resuming from the token of an event inside an `applyOps` entry:
@@ -556,6 +553,12 @@ pub trait Storage: Send + Sync {
     // for `updateLookup` find / pre-image reads. So the tailable getMore loop
     // drives these trait methods; the adapter implements them by tailing the
     // oplog and projecting. Defaults make test fakes (which don't tail) compile.
+
+    /// An event over the document limit as the fragments
+    /// `$changeStreamSplitLargeEvent` sends, or as it is when it is under it.
+    fn split_change_event(&self, event: Document) -> Result<Vec<Document>, StorageError> {
+        Ok(vec![event])
+    }
 
     /// Poll the oplog from `after_seq` (exclusive) for up to `limit` change
     /// events matching `scope`, projecting each. Returns the event bytes, the
