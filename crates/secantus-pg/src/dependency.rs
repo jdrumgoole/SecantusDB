@@ -505,6 +505,16 @@ impl PgHandler {
         let Some(at) = def.columns.iter().position(|c| c.name == name) else {
             return Ok(());
         };
+        // Only these can be found, and a database often has none: the whole
+        // of `pg_depend` is not read to learn that.
+        if self.type_catalog_docs(Self::VIEW_COLLECTION)?.is_empty()
+            && self.type_catalog_docs(Self::MATVIEW_COLLECTION)?.is_empty()
+            && self.rule_docs().is_empty()
+            && self.trigger_docs()?.is_empty()
+            && self.policy_docs().is_empty()
+        {
+            return Ok(());
+        }
         let depend = self.depend_rows();
         for column in self.column_addresses(table, i64::from(def.attnum(at))) {
             for d in depend
