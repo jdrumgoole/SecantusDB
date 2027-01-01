@@ -143,3 +143,9 @@ fn partition_indexes() {
 fn data_modifying_with() {
     answers_as_recorded("data_modifying_with");
 }
+
+/// What `ALTER COLUMN TYPE` refuses of a column something else reads.
+#[test]
+fn alter_type() {
+    answers_as_recorded("alter_type");
+}

@@ -264,11 +264,12 @@ fn a_with_item_reads_the_items_before_it_in_its_subqueries() {
                  select (select x from l)",
                 "me",
             ),
+            // The table itself is read as it was before the statement.
             (
                 "with i as (insert into st values ('a', 2) returning o),
                  l as (select x from wf where 2 in (select o from i))
                  select x, (select count(*) from st where o = 2) from l",
-                "me|1",
+                "me|0",
             ),
             (
                 "with i as (select 1 a), l as (select x, (select a from i) from wf)
