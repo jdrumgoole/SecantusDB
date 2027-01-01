@@ -152,6 +152,7 @@ pub mod copy_opts;
 pub mod correlated;
 pub mod cursor_scroll;
 pub mod datetime;
+mod datetime_sublinks;
 pub mod datum_size;
 pub mod domains;
 pub mod dtparse;
@@ -2978,6 +2979,9 @@ pub struct WindowFrame {
 pub enum RangeOffset {
     Number(u64),
     Interval(Interval),
+    /// An interval over a `timestamptz` column, whose days and months are
+    /// those of the session's zone (`in_range_timestamptz_interval`).
+    ZonedInterval(Interval),
 }
 
 /// `EXCLUDE` removes rows from the frame AFTER its bounds are found.
@@ -3584,7 +3588,7 @@ pub struct GroupKey {
     pub explain: Option<(String, String)>,
     /// The key's declared PostgreSQL type, for the row description.
     pub pg_type: String,
-    /// A bare column key's modifier (`char(n)` pads on output); -1 otherwise.
+    /// The key's modifier (`exprTypmod`; a `char(n)` pads on output), or -1.
     pub typmod: i32,
     /// A column functionally dependent on a grouped primary key, which the
     /// query names but its GROUP BY does not (RP-280, `functional_grouping`):
@@ -18106,6 +18110,19 @@ pub fn resolve_fk_target(fk: &mut ForeignKey, target: &TableDef) -> Result<()> {
             .any(|u| !u.deferrable && same_set(&u.columns))
     {
         Ok(())
+    } else if target
+        .unique_constraints
+        .iter()
+        .any(|u| !u.exclusion && same_set(&u.columns))
+    {
+        // `transformFkeyCheckAttrs`: one that matches but is not immediate.
+        Err(Error::Sqlstate(
+            "55000",
+            format!(
+                "cannot use a deferrable unique constraint for referenced table \"{}\"",
+                target.name
+            ),
+        ))
     } else {
         Err(no_match())
     }
@@ -20220,7 +20237,20 @@ fn plan_window_def(
     for item in order_src {
         order_by.push(window_sort_key(item, def, params, true, keys)?);
     }
-    let frame = plan_window_frame(frame_src, frame_offsets, params)?;
+    let mut frame = plan_window_frame(frame_src, frame_offsets, params)?;
+    let zoned = order_by.first().is_some_and(|k| {
+        is_timestamptz_type(match &k.expr {
+            Some(e) => column_expr_type(e),
+            None => field_type(def, &k.field).unwrap_or_default(),
+        })
+    });
+    if zoned {
+        for v in [&mut frame.start_value, &mut frame.end_value] {
+            if let Some(RangeOffset::Interval(iv)) = *v {
+                *v = Some(RangeOffset::ZonedInterval(iv));
+            }
+        }
+    }
     Ok((partition_by, order_by, frame))
 }
 
@@ -23157,7 +23187,13 @@ fn series_rows(
             cancel::check()?;
         }
         rows.push(vec![timestamptz_value_from_micros(cur)]);
-        match add_interval_to_micros(cur, &step, 1) {
+        // `timestamptz_pl_interval` steps in the session zone's local days.
+        let next = if is_timestamptz_type(kind) {
+            datetime::timestamptz_plus_micros(cur, &step, 1, &session_timezone())
+        } else {
+            add_interval_to_micros(cur, &step, 1)
+        };
+        match next {
             Some(next) => cur = next,
             None => break,
         }
@@ -23320,6 +23356,23 @@ fn plan_series_select(
     params: &[Bson],
 ) -> Result<Statement> {
     let (filter, residual) = series_where(s, &series, params)?;
+    // The one column there is, by its name or by the function's alias, whose
+    // whole row it is (a function returning a scalar).
+    let relation = s.from_clause.first().and_then(|f| match f.node.as_ref() {
+        Some(N::RangeFunction(rf)) => rf.alias.as_ref().map(|a| a.aliasname.clone()),
+        _ => None,
+    });
+    let known = |c: &pg_query::protobuf::ColumnRef| -> Result<()> {
+        match column_ref_name(c) {
+            Some(name)
+                if name != series.column
+                    && (c.fields.len() > 1 || Some(&name) != relation.as_ref()) =>
+            {
+                Err(Error::UndefinedColumn(name))
+            }
+            _ => Ok(()),
+        }
+    };
     let mut columns: Vec<(String, String)> = Vec::new();
     let mut casts: Vec<Option<ColumnExpr>> = Vec::new();
     for t in &s.target_list {
@@ -23329,7 +23382,26 @@ fn plan_series_select(
         match rt.val.as_ref().and_then(|v| v.node.as_ref()) {
             // `*`, or the series column by name -- both mean the one column
             // there is.
-            Some(N::ColumnRef(_)) | None => {
+            Some(N::ColumnRef(c))
+                if !matches!(
+                    c.fields.last().and_then(|f| f.node.as_ref()),
+                    Some(N::AStar(_))
+                ) =>
+            {
+                known(c)?;
+                let out = if rt.name.is_empty() {
+                    column_ref_name(c).unwrap_or_else(|| series.column.clone())
+                } else {
+                    rt.name.clone()
+                };
+                columns.push((out, series.column.clone()));
+                casts.push(None);
+            }
+            Some(N::ColumnRef(_)) => {
+                columns.push((series.column.clone(), series.column.clone()));
+                casts.push(None);
+            }
+            None => {
                 let out = if rt.name.is_empty() {
                     series.column.clone()
                 } else {
@@ -23398,6 +23470,26 @@ fn plan_series_select(
         let Some(N::SortBy(sb)) = item.node.as_ref() else {
             return Err(Error::Unsupported("this ORDER BY item".into()));
         };
+        match sb.node.as_deref().and_then(|n| n.node.as_ref()) {
+            Some(N::ColumnRef(c))
+                if c.fields.len() > 1
+                    || column_ref_name(c)
+                        .is_none_or(|n| !columns.iter().any(|(out, _)| *out == n)) =>
+            {
+                known(c)?;
+            }
+            Some(N::AConst(c)) => {
+                if let Some(pg_query::protobuf::a_const::Val::Ival(v)) = c.val.as_ref() {
+                    if usize::try_from(v.ival).is_ok_and(|n| n == 0 || n > columns.len()) {
+                        return Err(Error::InvalidColumnReference(format!(
+                            "ORDER BY position {} is not in select list",
+                            v.ival
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
         let ascending = match SortByDir::try_from(sb.sortby_dir) {
             Ok(SortByDir::SortbyDesc) => false,
             Ok(SortByDir::SortbyDefault | SortByDir::SortbyAsc) => true,
@@ -27081,6 +27173,9 @@ fn resolve_group_key(
                 ColumnExpr::Row { result_type, .. } => result_type.clone(),
                 _ => "text".to_string(),
             };
+            // `exprTypmod` of the key: a pulled-up subquery's CASE or
+            // SubLink keeps the modifier its column had.
+            let typmod = column_expr_typmod(&expr, def);
             Ok((
                 GroupKey {
                     name: expression_column_name(node),
@@ -27094,7 +27189,7 @@ fn resolve_group_key(
                         ruleutils::explain_joined_expr(node, def, merged)
                     },
                     pg_type,
-                    typmod: -1,
+                    typmod,
                     dependent: false,
                 },
                 print,
@@ -27907,6 +28002,149 @@ fn check_distinct_order(s: &pg_query::protobuf::SelectStmt) -> Result<()> {
     Ok(())
 }
 
+/// `select distinct a, b ... order by b` as the same rows made distinct in a
+/// subquery and sorted outside it, for a column whose sort key is computed
+/// from it (an enum's position, a collation's key): the key orders the
+/// distinct rows and takes no part in telling them apart. The entries the
+/// ORDER BY leaves out follow it, as `transformDistinctClause` has them.
+/// `None` for a `*`, whose columns this cannot name, and for a key that is
+/// no select-list entry.
+fn distinct_then_sorted(
+    s: &pg_query::protobuf::SelectStmt,
+) -> Option<pg_query::protobuf::SelectStmt> {
+    let targets: Vec<&pg_query::protobuf::ResTarget> = s
+        .target_list
+        .iter()
+        .map(|t| match t.node.as_ref() {
+            Some(N::ResTarget(rt)) if !rt.val.as_deref().is_some_and(optype::is_star) => {
+                Some(&**rt)
+            }
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let col = |i: usize| pg_query::protobuf::Node {
+        node: Some(N::ColumnRef(pg_query::protobuf::ColumnRef {
+            fields: vec![pg_query::protobuf::Node {
+                node: Some(N::String(pg_query::protobuf::String {
+                    sval: format!("__dt{i}"),
+                })),
+            }],
+            location: -1,
+        })),
+    };
+    let target = |name: String, val: pg_query::protobuf::Node| pg_query::protobuf::Node {
+        node: Some(N::ResTarget(Box::new(pg_query::protobuf::ResTarget {
+            name,
+            val: Some(Box::new(val)),
+            location: -1,
+            ..Default::default()
+        }))),
+    };
+    let listed = |key: &pg_query::protobuf::Node| -> Option<usize> {
+        let name = match key.node.as_ref() {
+            Some(N::AConst(c)) => match c.val.as_ref() {
+                Some(a_const::Val::Ival(i)) => {
+                    return usize::try_from(i.ival)
+                        .ok()?
+                        .checked_sub(1)
+                        .filter(|k| *k < targets.len())
+                }
+                _ => return None,
+            },
+            Some(N::ColumnRef(c)) => column_ref_name(c),
+            _ => None,
+        };
+        let named = |rt: &&pg_query::protobuf::ResTarget| {
+            name.is_some() && name.as_deref() == Some(rt.name.as_str())
+        };
+        let column = |rt: &&pg_query::protobuf::ResTarget| match rt
+            .val
+            .as_deref()
+            .and_then(|v| v.node.as_ref())
+        {
+            Some(N::ColumnRef(c)) => name.is_some() && column_ref_name(c) == name,
+            _ => false,
+        };
+        targets
+            .iter()
+            .position(|rt| named(rt))
+            .or_else(|| targets.iter().position(|rt| column(rt)))
+            .or_else(|| {
+                targets
+                    .iter()
+                    .position(|rt| rt.val.as_deref().is_some_and(|v| same_expression(v, key)))
+            })
+    };
+    let mut keys = Vec::new();
+    let mut sorted = vec![false; targets.len()];
+    for item in &s.sort_clause {
+        let Some(N::SortBy(sb)) = item.node.as_ref() else {
+            return None;
+        };
+        let i = listed(sb.node.as_deref()?)?;
+        sorted[i] = true;
+        let mut sb = (**sb).clone();
+        sb.node = Some(Box::new(col(i)));
+        keys.push(pg_query::protobuf::Node {
+            node: Some(N::SortBy(Box::new(sb))),
+        });
+    }
+    keys.extend(
+        (0..targets.len())
+            .filter(|i| !sorted[*i])
+            .map(|i| pg_query::protobuf::Node {
+                node: Some(N::SortBy(Box::new(pg_query::protobuf::SortBy {
+                    node: Some(Box::new(col(i))),
+                    sortby_dir: pg_query::protobuf::SortByDir::SortbyDefault as i32,
+                    sortby_nulls: pg_query::protobuf::SortByNulls::SortbyNullsDefault as i32,
+                    location: -1,
+                    ..Default::default()
+                }))),
+            }),
+    );
+    let mut inner = s.clone();
+    inner.sort_clause = Vec::new();
+    inner.limit_count = None;
+    inner.limit_offset = None;
+    inner.target_list = targets
+        .iter()
+        .enumerate()
+        .map(|(i, rt)| {
+            target(
+                format!("__dt{i}"),
+                rt.val.as_deref().cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    Some(pg_query::protobuf::SelectStmt {
+        target_list: targets
+            .iter()
+            .enumerate()
+            .map(|(i, rt)| target(rt.name.clone(), col(i)))
+            .collect(),
+        from_clause: vec![pg_query::protobuf::Node {
+            node: Some(N::RangeSubselect(Box::new(
+                pg_query::protobuf::RangeSubselect {
+                    lateral: false,
+                    subquery: Some(Box::new(pg_query::protobuf::Node {
+                        node: Some(N::SelectStmt(Box::new(inner))),
+                    })),
+                    alias: Some(pg_query::protobuf::Alias {
+                        aliasname: "__dx".into(),
+                        colnames: Vec::new(),
+                    }),
+                },
+            ))),
+        }],
+        sort_clause: keys,
+        limit_count: s.limit_count.clone(),
+        limit_offset: s.limit_offset.clone(),
+        limit_option: s.limit_option,
+        op: pg_query::protobuf::SetOperation::SetopNone as i32,
+        ..Default::default()
+    })
+}
+
 /// PostgreSQL's `transformDistinctOnClause`: the leading ORDER BY items
 /// must be DISTINCT ON expressions until every one of those is matched, else
 /// 42P10 at the first DISTINCT ON expression. A position or an output name
@@ -28236,8 +28474,8 @@ fn reads_relation(s: &pg_query::protobuf::SelectStmt, name: &str) -> bool {
 /// SELECT first, where the CTEs are read.
 ///
 /// PostgreSQL runs the main query on the snapshot from BEFORE the item's
-/// write; here the write has happened by the time it runs, so a main query
-/// that reads the item's own TABLE sees the change.
+/// write; here the write has happened by the time it runs, and the executor
+/// hides it from the rest of the statement (`statement_views::WithItem`).
 fn materialize_dml_ctes(
     node: &mut pg_query::protobuf::Node,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
@@ -28312,6 +28550,10 @@ fn materialize_dml_ctes(
             earlier = before.ctes;
             with.ctes[..idx].clone_from_slice(&earlier);
         }
+        if PLANNING_TO_EXECUTE.with(|p| p.get()) {
+            run_volatile_items(with, idx, lookup, params, run)?;
+            earlier = with.ctes[..idx].to_vec();
+        }
         let Some(N::CommonTableExpr(c)) = with.ctes[idx].node.as_mut() else {
             continue;
         };
@@ -28359,6 +28601,98 @@ fn materialize_dml_ctes(
             node: Some(N::SelectStmt(Box::new(table))),
         }));
         c.aliascolnames = names;
+    }
+    Ok(())
+}
+
+/// Run each volatile item of `with` written before its item `at`, a
+/// data-modifying one, and put its rows in its place. The data-modifying
+/// item is planned apart from the query it is beside, and a volatile item
+/// both read is one CTE scan on PostgreSQL, run once (`contain_volatile_
+/// functions` keeps `inline_cte` from inlining it): read by each for itself
+/// it drew from its sequence, or `random()`, twice.
+fn run_volatile_items(
+    with: &mut pg_query::protobuf::WithClause,
+    at: usize,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &mut Vec<Bson>,
+    run: SubqueryRunner<'_>,
+) -> Result<()> {
+    let volatile = |n: &pg_query::protobuf::Node| {
+        let Some(N::CommonTableExpr(c)) = n.node.as_ref() else {
+            return false;
+        };
+        matches!(c.ctequery.as_deref().and_then(|q| q.node.as_ref()), Some(q @ N::SelectStmt(_))
+        if q.nodes().into_iter().any(|(n, _, _, _)| {
+            matches!(n, pg_query::NodeRef::FuncCall(f) if join_removal::volatile_call(f))
+        }))
+    };
+    if !with.ctes[..at].iter().any(volatile) {
+        return Ok(());
+    }
+    if with.recursive {
+        // An item may read one written after it; such a WITH is left as it
+        // is.
+        let names: Vec<String> = with.ctes[at..]
+            .iter()
+            .filter_map(|n| match n.node.as_ref() {
+                Some(N::CommonTableExpr(c)) => Some(c.ctename.clone()),
+                _ => None,
+            })
+            .collect();
+        let forward = with.ctes[..at].iter().any(|n| {
+            n.node.as_ref().is_some_and(|n| {
+                n.nodes().into_iter().any(|(n, _, _, _)| {
+                    matches!(n, pg_query::NodeRef::RangeVar(rv) if names.contains(&rv.relname))
+                })
+            })
+        });
+        if forward {
+            return Ok(());
+        }
+        let mut before = pg_query::protobuf::WithClause {
+            ctes: with.ctes[..at].to_vec(),
+            recursive: true,
+            ..Default::default()
+        };
+        materialize_recursive_with(&mut before, &[], lookup, params, run)?;
+        with.ctes.splice(..at, before.ctes);
+        return Ok(());
+    }
+    let mut done = Vec::new();
+    for cte in &mut with.ctes[..at] {
+        let is_volatile = volatile(cte);
+        let Some(N::CommonTableExpr(c)) = cte.node.as_mut() else {
+            continue;
+        };
+        let Some(N::SelectStmt(body)) = c.ctequery.as_deref().and_then(|q| q.node.as_ref()) else {
+            continue;
+        };
+        if is_volatile {
+            let (rows, cols) = run_select(
+                &substitute_ctes(&inline_ctes(body)?, &done),
+                lookup,
+                params,
+                run,
+            )?;
+            let types: Vec<String> = cols.iter().map(|(_, t)| t.clone()).collect();
+            let table = values_select(&rows, &types, params);
+            c.aliascolnames = cols
+                .iter()
+                .enumerate()
+                .map(|(i, (n, _))| match c.aliascolnames.get(i) {
+                    Some(alias) => alias.clone(),
+                    None => string_node(n),
+                })
+                .collect();
+            done.push((c.ctename.clone(), table.clone(), c.aliascolnames.clone()));
+            c.ctequery = Some(Box::new(pg_query::protobuf::Node {
+                node: Some(N::SelectStmt(Box::new(table))),
+            }));
+        } else {
+            let body = substitute_ctes(body, &done);
+            done.push((c.ctename.clone(), body, c.aliascolnames.clone()));
+        }
     }
     Ok(())
 }
@@ -28811,6 +29145,7 @@ fn resolve_sublinks_scoped(
     params: &mut Vec<Bson>,
     run: SubqueryRunner<'_>,
 ) -> Result<()> {
+    datetime_sublinks::rewrite_dml(node, lookup);
     match node.node.as_mut() {
         Some(N::SelectStmt(s)) => resolve_sublinks_in_select(s, lookup, params, run),
         Some(N::UpdateStmt(u)) => {
@@ -29615,6 +29950,7 @@ fn rewrite_dml_from_inner(
     // An enum compares by its labels' positions in an UPDATE / DELETE's
     // WHERE too.
     enum_order::rewrite_dml(node, lookup)?;
+    datetime_sublinks::rewrite_dml(node, lookup);
     // A generated column may only be SET to DEFAULT (which recomputes it).
     if let Some(N::UpdateStmt(u)) = node.node.as_ref() {
         if let Some(def) = u.relation.as_ref().and_then(|r| lookup(&relation_name(r))) {
@@ -30015,6 +30351,14 @@ fn refuse_ambiguous(
                 })
                 .collect::<Option<_>>()
                 .unwrap_or_default();
+            // The system columns are in none of these lists: what names one
+            // is the planner's to resolve.
+            if parts
+                .last()
+                .is_some_and(|c| TableDef::is_system_column_name(c))
+            {
+                return Ok(());
+            }
             match parts.as_slice() {
                 [one] => {
                     let n = counts.get(*one).copied().unwrap_or(0);
@@ -30090,6 +30434,13 @@ fn resolve_sublinks_in_select(
     // one first would make it a per-row call over the outer value.
     if let Some(split) = agg_hoist::split_for_outer_aggregates(s, lookup)? {
         *s = split;
+    }
+    cancel::check()?;
+    // Dates and timestamps compared across their types, while the
+    // subquery is still there to be cast: resolved, it is bare values.
+    if let Some(mut aligned) = datetime_sublinks::rewrite(s, lookup) {
+        keep_target_names(s, &mut aligned);
+        *s = aligned;
     }
     cancel::check()?;
     // The scoped body pushes this statement's CTEs once their own bodies are
@@ -30218,14 +30569,34 @@ fn resolve_sublinks_in_select_scoped(
     {
         resolve_sublinks_in_expr(clause, lookup, params, run, outer)?;
     }
-    for item in &mut s.sort_clause {
-        if let Some(N::SortBy(sb)) = item.node.as_mut() {
-            if let Some(n) = sb.node.as_deref_mut() {
+    for n in s.sort_clause.iter_mut().filter_map(sort_operand) {
+        resolve_sublinks_in_expr(n, lookup, params, run, outer)?;
+    }
+    for w in &mut s.window_clause {
+        if let Some(N::WindowDef(w)) = w.node.as_mut() {
+            for n in window_keys(w) {
                 resolve_sublinks_in_expr(n, lookup, params, run, outer)?;
             }
         }
     }
     Ok(())
+}
+
+/// The expression an ORDER BY item sorts on.
+fn sort_operand(item: &mut pg_query::protobuf::Node) -> Option<&mut pg_query::protobuf::Node> {
+    match item.node.as_mut() {
+        Some(N::SortBy(sb)) => sb.node.as_deref_mut(),
+        _ => None,
+    }
+}
+
+/// A window's PARTITION BY and ORDER BY expressions.
+fn window_keys(
+    w: &mut pg_query::protobuf::WindowDef,
+) -> impl Iterator<Item = &mut pg_query::protobuf::Node> {
+    w.partition_clause
+        .iter_mut()
+        .chain(w.order_clause.iter_mut().filter_map(sort_operand))
 }
 
 /// The columns one query level's FROM items expose (`collect_from_columns`)
@@ -30658,6 +31029,11 @@ fn resolve_sublinks_in_expr(
             children.extend(f.args.iter_mut());
             // An aggregate's FILTER reads the row as its arguments do.
             children.extend(f.agg_filter.as_deref_mut());
+            // So do its ORDER BY and its window's keys.
+            children.extend(f.agg_order.iter_mut().filter_map(sort_operand));
+            if let Some(w) = f.over.as_deref_mut() {
+                children.extend(window_keys(w));
+            }
         }
         N::BoolExpr(b) => children.extend(b.args.iter_mut()),
         N::AArrayExpr(a) => children.extend(a.elements.iter_mut()),
@@ -31228,13 +31604,20 @@ fn composite_or_array_of_one(ty: &str) -> bool {
     user_composite(ty.strip_suffix("[]").unwrap_or(ty)).is_some()
 }
 
+fn is_timestamptz_type(t: &str) -> bool {
+    matches!(t, "timestamptz" | "timestamp with time zone")
+}
+
 /// Whether a subquery's value of type `t` is CAST to it where the planner
 /// folds the subquery into a parameter: a value that reads back as another
 /// type (an `oid` carried as a bigint, a `name` as text, a timestamp as a
-/// datetime) and a row type's document. Any other built-in type is
+/// datetime), an enum's label and a row type's document. Any other built-in type is
 /// declared for the parameter instead (`declare_sublink_param`), since a
 /// value carried in another form (a `pg_lsn` as its position) would not
 /// survive a cast of itself.
+///
+/// Not a `timestamptz`, which is declared: its value is the instant, and a
+/// cast to its type reads a wall clock of the session's zone.
 fn sublink_value_cast(t: &str) -> bool {
     matches!(
         t,
@@ -31250,13 +31633,13 @@ fn sublink_value_cast(t: &str) -> bool {
             | "xid"
             | "cid"
             | "timestamp"
-            | "timestamptz"
             | "date"
             | "time"
             | "timetz"
             | "interval"
             | "uuid"
     ) || composite_or_array_of_one(t)
+        || user_enum(t).is_some()
 }
 
 /// Declares built-in type `t` for plan parameter `at` (0-based), the value
@@ -31314,6 +31697,9 @@ fn length_typmods(base: &str, typmod: i32) -> Vec<pg_query::protobuf::Node> {
             vec![packed >> 16, scale]
         }
         "time" | "timetz" | "timestamp" | "timestamptz" if typmod >= 0 => vec![typmod],
+        "bit" | "varbit" if typmod >= 1 => vec![typmod],
+        // The field mask and the precision (`intervaltypmodin`).
+        "interval" if typmod >= 0 => vec![typmod >> 16, typmod & 0xFFFF],
         t if typmod >= 1 && vector::is_vector_type(t) => vec![typmod],
         _ => Vec::new(),
     };
@@ -31348,6 +31734,13 @@ pub(crate) fn cast_untyped_literal(n: &mut pg_query::protobuf::Node, ty: &str) {
             location: -1,
         }))),
     };
+}
+
+/// The `TypeName` of the internal type `ty` at the modifier `typmod`.
+pub(crate) fn type_name_with_typmod(ty: &str, typmod: i32) -> pg_query::protobuf::TypeName {
+    let mut name = type_name_node(ty);
+    name.typmods = length_typmods(ty.strip_suffix("[]").unwrap_or(ty), typmod);
+    name
 }
 
 /// A `TypeName` for an internal type name (`int4`, `text[]`).
@@ -31572,6 +31965,21 @@ fn resolve_one_sublink(
             .try_for_each(|item| expand_views_in_from(item, 0));
         SYSTEM_VIEWS_ONLY.with(|f| f.set(previous));
         expanded?;
+    }
+    // So does a view whose body holds one.
+    if inner.with_clause.is_none() {
+        if let Some(expanded) = expand_views(&inner)? {
+            let holds = |s: &pg_query::protobuf::SelectStmt| {
+                let from = pg_query::protobuf::SelectStmt {
+                    from_clause: s.from_clause.clone(),
+                    ..Default::default()
+                };
+                select_any_node(&from, &|n| matches!(n, pg_query::NodeRef::SubLink(_)))
+            };
+            if holds(&expanded) && !holds(&inner) {
+                inner = expanded;
+            }
+        }
     }
     let enclosing = ENCLOSING_COLUMNS.with(|e| {
         let mut e = e.borrow_mut();
@@ -35232,9 +35640,22 @@ fn plan_select(
         return plan_select(&rewritten, lookup, params);
     }
     cancel::check()?;
+    if let Some(mut rewritten) = datetime_sublinks::rewrite(s, lookup) {
+        keep_target_names(s, &mut rewritten);
+        return plan_select(&rewritten, lookup, params);
+    }
+    cancel::check()?;
     // An enum orders by its labels' declared positions, not their text.
     if let Some(mut rewritten) = enum_order::rewrite(s, lookup)? {
         keep_target_names(s, &mut rewritten);
+        // The key a DISTINCT's ORDER BY became is no select-list entry.
+        if check_distinct_order(&rewritten).is_err() {
+            take_error_location();
+            if let Some(mut sorted) = distinct_then_sorted(s) {
+                keep_target_names(s, &mut sorted);
+                return plan_select(&sorted, lookup, params);
+            }
+        }
         return plan_select(&rewritten, lookup, params);
     }
     // A bare `VALUES` with ORDER BY / LIMIT / OFFSET: the clauses belong to
@@ -35976,8 +36397,18 @@ fn plan_select_rest(
                 })
                 .collect();
             let def = TableDef::new("", vec![Column::new(&series.column, ty, false)]);
+            // The FROM item's own name stays what qualifies its column.
+            let relation = match s.from_clause[0].node.as_ref() {
+                Some(N::RangeFunction(rf)) => rf
+                    .alias
+                    .as_ref()
+                    .map(|a| a.aliasname.clone())
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or_else(|| "generate_series".into()),
+                _ => series.column.clone(),
+            };
             let name = joins::register_source(SubSource {
-                alias: series.column.clone(),
+                alias: relation.clone(),
                 plan: Box::new(Statement::ValuesConstant(ValuesConstant {
                     names: vec![series.column.clone()],
                     types: vec![ty.to_string()],
@@ -35988,7 +36419,7 @@ fn plan_select_rest(
                 unread: Vec::new(),
             });
             let mut rewritten = s.clone();
-            rewritten.from_clause = vec![joins::placeholder_from(name)];
+            rewritten.from_clause = vec![joins::placeholder_from(name, relation)];
             return plan_select_rest(&rewritten, lookup, params);
         }
     }
@@ -36111,7 +36542,26 @@ fn plan_select_rest(
     // volatile (`now()`, `1 + 1`).
     let constant_target =
         |i: usize| matches!(casts.get(i), Some(Some(e)) if correlated::is_pseudoconstant(e));
+    // An output column that is computed -- `max(v) over () + 1` -- is sorted
+    // by the value computed, not by the field it is computed from.
+    let values: Vec<&pg_query::protobuf::Node> = s
+        .target_list
+        .iter()
+        .filter_map(|t| match t.node.as_ref() {
+            Some(N::ResTarget(rt)) => rt.val.as_deref(),
+            _ => None,
+        })
+        .collect();
+    let computed = |i: usize| {
+        let bare = values.len() == columns.len()
+            && matches!(
+                values.get(i).and_then(|v| v.node.as_ref()),
+                Some(N::ColumnRef(_))
+            );
+        casts.get(i).and_then(|c| c.clone()).filter(|_| !bare)
+    };
     for item in &s.sort_clause {
+        let mut output = None;
         let mut constant = false;
         let Some(N::SortBy(sb)) = item.node.as_ref() else {
             return Err(Error::Unsupported("this ORDER BY item".into()));
@@ -36134,6 +36584,7 @@ fn plan_select_rest(
                         ))
                     })?;
                 constant = constant_target(idx - 1);
+                output = Some(idx - 1);
                 columns[idx - 1].1.clone()
             }
             Some(N::ColumnRef(c)) => {
@@ -36148,6 +36599,7 @@ fn plan_select_rest(
                 match columns.iter().position(|(out, _)| *out == col) {
                     Some(i) => {
                         constant = constant_target(i);
+                        output = Some(i);
                         columns[i].1.clone()
                     }
                     None => def
@@ -36181,6 +36633,7 @@ fn plan_select_rest(
                     .then(|| plain.iter().position(|v| same_expression(v, node)))
                     .flatten();
                 if let Some(i) = matched {
+                    output = Some(i);
                     columns[i].1.clone()
                 } else {
                     let mut key = node.clone();
@@ -36254,6 +36707,51 @@ fn plan_select_rest(
                 field
             }
             None => return Err(Error::Unsupported("an empty ORDER BY key".into())),
+        };
+        let field = match output.and_then(|i| computed(i).map(|e| (i, e))) {
+            Some((i, e)) => {
+                // A cast chain or a constant is not evaluated over a row:
+                // the key is the target's expression planned as one.
+                let e = match e {
+                    e @ ColumnExpr::Row { .. } => e,
+                    e => match values.get(i).filter(|_| values.len() == columns.len()) {
+                        Some(v) => {
+                            let mut key = (*v).clone();
+                            let mut added = Vec::new();
+                            replace_window_calls(
+                                &mut key,
+                                &named_windows(s),
+                                &def,
+                                params,
+                                &mut window_keys,
+                                &mut windows,
+                                &mut added,
+                            )?;
+                            def.columns.extend(added);
+                            let fields: Vec<RowField> = def
+                                .columns
+                                .iter()
+                                .chain(def.system_columns.iter())
+                                .map(|c| {
+                                    note_bpchar_width(c);
+                                    (c.name.clone(), c.field(), c.pg_type.clone())
+                                })
+                                .collect();
+                            let mut sample = Document::new();
+                            for c in &def.columns {
+                                sample.insert(c.field(), sample_value_for_type(&c.pg_type));
+                            }
+                            row_column_expr(&key, &fields, params, &sample)?
+                        }
+                        None => e,
+                    },
+                };
+                order_exprs.push(e);
+                let field = format!("__order{}", order_exprs.len() - 1);
+                key_targets.push((field.clone(), i));
+                field
+            }
+            None => field,
         };
         let ascending = match SortByDir::try_from(sb.sortby_dir) {
             Ok(SortByDir::SortbyDesc) => false,
@@ -36366,12 +36864,8 @@ fn plan_from_subquery(
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
 ) -> Result<SubSource> {
-    if rs.lateral {
-        // A LATERAL subquery sees the row to its left, so it cannot be
-        // materialised once up front the way this path does. Refused by name
-        // rather than answered wrongly.
-        return Err(Error::Unsupported("a LATERAL subquery in FROM".into()));
-    }
+    // LATERAL with nothing to its left is an ordinary subquery; one that
+    // reads a FROM item is the join planner's (`joins::lateral_leaf`).
     let Some(N::SelectStmt(inner)) = rs.subquery.as_ref().and_then(|q| q.node.as_ref()) else {
         return Err(Error::Unsupported("this subquery in FROM".into()));
     };
@@ -36714,12 +37208,14 @@ fn plan_aggregate_direct(
                 let def = join_output_def(&join, lookup)?;
                 return finish_aggregate(s, String::new(), Some(Box::new(join)), None, def, params);
             }
-            Err(Error::Unsupported(_)) => {
+            // Whatever the join planner does not take, a view or a system
+            // column among them, is the general path's to plan, or to refuse
+            // in PostgreSQL's words.
+            Err(_) => {
                 let src = plan_from_subquery(rs, lookup, params)?;
                 let def = src.def.clone();
                 return finish_aggregate(s, String::new(), None, Some(Box::new(src)), def, params);
             }
-            Err(e) => return Err(e),
         }
     }
     // An aggregate over a generated source: the series as a FROM subquery,
@@ -37611,6 +38107,12 @@ fn cast_chain_over_column_qualified(
     }
 }
 
+/// The modifier of output expression `i` over a query's aggregates: a
+/// cast's own, as an Aggref in it has none (`exprTypmod`).
+pub fn aggregate_expr_typmod(agg: &Aggregate, i: usize) -> i32 {
+    column_expr_typmod(&agg.exprs[i], &TableDef::new("", Vec::new()))
+}
+
 /// A TableDef standing in for a join's OUTPUT: each projected column with the
 /// type its source column (or its last cast) gives it, so the aggregate tail
 /// resolves GROUP BY names and types against it unchanged.
@@ -37635,7 +38137,9 @@ pub fn aggregate_output_def(agg: &Aggregate) -> Result<TableDef> {
             // pads it again where a FROM-subquery's or a scalar subquery's
             // reader uses it (RP-671), as the column's own does.
             OutputCol::Agg(i) => c.typmod = bpchar_min_max_typmod(&agg.items[*i]),
-            _ => {}
+            // A cast over an aggregate has its own modifier.
+            OutputCol::Expr(i) => c.typmod = aggregate_expr_typmod(agg, *i),
+            OutputCol::Grouping(_) => {}
         }
         columns.push(c);
     }
@@ -37837,6 +38341,7 @@ pub fn select_output_def(
         let src = source
             .columns
             .iter()
+            .chain(source.system_columns.iter())
             .find(|c| c.field() == *field || c.name == *field);
         let ty = match expr {
             Some(e) if !matches!(e, ColumnExpr::Coalesce { .. }) => column_expr_type(e).to_string(),
@@ -39592,16 +40097,25 @@ fn static_type_uncached(node: &pg_query::protobuf::Node, value: &Bson) -> String
             let op = operator_name(e).unwrap_or("");
             // Each operand is typed ONCE per node. The arms below all ask, and
             // re-typing a child in each made a left-deep `a || b || c || ...`
-            // cost ~5^depth: ten terms never finished.
+            // cost ~5^depth: ten terms never finished. An operator over a
+            // domain is its base type's (`getBaseType` in `oper_select`).
             let (lt_cell, rt_cell) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
             let lt = || -> Option<&String> {
                 lt_cell
-                    .get_or_init(|| e.lexpr.as_deref().map(|l| static_type(l, &Bson::Null)))
+                    .get_or_init(|| {
+                        e.lexpr
+                            .as_deref()
+                            .map(|l| domain_base(static_type(l, &Bson::Null)))
+                    })
                     .as_ref()
             };
             let rt = || -> Option<&String> {
                 rt_cell
-                    .get_or_init(|| e.rexpr.as_deref().map(|r| static_type(r, &Bson::Null)))
+                    .get_or_init(|| {
+                        e.rexpr
+                            .as_deref()
+                            .map(|r| domain_base(static_type(r, &Bson::Null)))
+                    })
                     .as_ref()
             };
             // A prefix operator over a geometric operand (`@@ circle`).
@@ -41500,7 +42014,7 @@ fn plan_const_target(
                 },
                 ConstCol::Value(const_value(node, params)?),
                 correlated::correlated_type(f).expect("checked"),
-                -1,
+                correlated::correlated_typmod(f).unwrap_or(-1),
             ));
             return Ok(());
         }
@@ -47228,6 +47742,44 @@ pub fn interval_aggregate(values: &[&Bson], avg: bool) -> Option<Result<Bson>> {
     ))
 }
 
+/// `interval_mul` / `interval_div`, whose arithmetic is in float8 and whose
+/// last step rounds half to even (`rint`).
+fn scale_interval(iv: &Interval, factor: f64, divide: bool) -> Result<Interval> {
+    const SECS_PER_DAY: f64 = 86_400.0;
+    let scale = |v: f64| if divide { v / factor } else { v * factor };
+    // `TSROUND`: to the microsecond.
+    let tsround = |v: f64| (v * 1e6).round_ties_even() / 1e6;
+    let out_of_range = || Error::DatetimeFieldOverflow("interval out of range".to_string());
+    let int32 = |v: f64| {
+        (v >= f64::from(i32::MIN) && v < 2_147_483_648.0)
+            .then_some(v as i32)
+            .ok_or_else(out_of_range)
+    };
+    let (orig_months, orig_days) = (scale(f64::from(iv.months)), scale(f64::from(iv.days)));
+    let months = int32(orig_months)?;
+    let mut days = int32(orig_days)?;
+    let month_days = tsround((orig_months - f64::from(months)) * 30.0);
+    let mut seconds =
+        tsround((orig_days - f64::from(days) + month_days - month_days.trunc()) * SECS_PER_DAY);
+    if seconds.abs() >= SECS_PER_DAY {
+        let carried = (seconds / SECS_PER_DAY).trunc();
+        days = days.checked_add(carried as i32).ok_or_else(out_of_range)?;
+        seconds -= carried * SECS_PER_DAY;
+    }
+    days = days
+        .checked_add(month_days as i32)
+        .ok_or_else(out_of_range)?;
+    let micros = (scale(iv.micros as f64) + seconds * 1e6).round_ties_even();
+    if !(micros >= i64::MIN as f64 && micros < -(i64::MIN as f64)) {
+        return Err(out_of_range());
+    }
+    Ok(Interval {
+        months,
+        days,
+        micros: micros as i64,
+    })
+}
+
 /// The mean of `count` intervals that add up to `total` (`interval_div`).
 pub fn interval_mean(total: Bson, count: i64) -> Result<Bson> {
     eval_binary("/", total, Bson::Int64(count))
@@ -47635,6 +48187,12 @@ fn bad_interval(text: &str) -> Error {
         "invalid input syntax for type interval: \"{}\"",
         text.trim()
     ))
+}
+
+/// A `timestamptz` plus or minus an interval, in microseconds: its days and
+/// months are the session zone's.
+pub fn add_interval_to_instant(micros: i64, iv: &Interval, sign: i64) -> Option<i64> {
+    datetime::timestamptz_plus_micros(micros, iv, sign, &session_timezone())
 }
 
 /// Add an interval to an instant, in PostgreSQL's order: months first (with
@@ -52453,7 +53011,8 @@ pub(crate) fn eval_binary(op: &str, lhs: Bson, rhs: Bson) -> Result<Bson> {
                             Bson::Document(doc! { COMPOSITE_DATE: date, COMPOSITE_US: rem })
                         });
                     }
-                    return Ok(Bson::String(render_timestamp(out)));
+                    // A date's sum is a timestamp, which compares as one.
+                    return datetime::timestamp_bson(out);
                 }
             }
             _ => {}
@@ -52563,18 +53122,7 @@ pub(crate) fn eval_binary(op: &str, lhs: Bson, rhs: Bson) -> Result<Bson> {
             if op == "/" && factor == 0.0 {
                 return Err(Error::DivisionByZero);
             }
-            let f = if op == "/" { 1.0 / factor } else { factor };
-            let months = f64::from(iv.months) * f;
-            let whole_months = months.trunc();
-            let days = f64::from(iv.days) * f + (months - whole_months) * 30.0;
-            let whole_days = days.trunc();
-            let micros = iv.micros as f64 * f + (days - whole_days) * 86_400_000_000.0;
-            return Ok(Interval {
-                months: whole_months as i32,
-                days: whole_days as i32,
-                micros: micros.round() as i64,
-            }
-            .to_bson());
+            return scale_interval(&iv, factor, op == "/").map(|iv| iv.to_bson());
         }
     }
 
@@ -58759,6 +59307,23 @@ fn const_value_node(node: &pg_query::protobuf::Node, params: &[Bson]) -> Result<
                 if lt == "interval" && unknown_operand(Some(r)) && rhs != Bson::Null {
                     let rhs = cast_value(rhs, "interval")?;
                     return eval_binary(&op, lhs, rhs);
+                }
+            }
+            // `timestamptz_pl_interval` counts local days, which the value
+            // alone, an instant like a timestamp's, does not ask for.
+            if matches!(op.as_str(), "+" | "-") {
+                let sign = if op == "-" { -1 } else { 1 };
+                let moved = if is_timestamptz_type(&lt) {
+                    Interval::from_bson(&rhs)
+                        .and_then(|iv| datetime::timestamptz_plus(&lhs, &iv, sign))
+                } else if op == "+" && is_timestamptz_type(&rt) {
+                    Interval::from_bson(&lhs)
+                        .and_then(|iv| datetime::timestamptz_plus(&rhs, &iv, 1))
+                } else {
+                    None
+                };
+                if let Some(moved) = moved {
+                    return moved;
                 }
             }
             // `interval + <datetime>` is `<datetime> + interval`.

@@ -335,7 +335,15 @@ fn legs(
         };
         let column = match val.node.as_ref() {
             Some(N::ColumnRef(c)) => scope_column(&from, c).map(|col| passed(col, &name)),
-            _ => None,
+            _ if values_of(val).is_empty() => None,
+            _ => {
+                let over = Rewriter::over(&from);
+                over.enum_of(val)
+                    .map(|(ty, _)| ty)
+                    .or_else(|| over.net_of(val))
+                    .or_else(|| over.range_of(val))
+                    .map(|ty| Column::new(&name, &ty, false))
+            }
         };
         leg.push(LegColumn {
             expr: Some(val.clone()),
@@ -719,6 +727,59 @@ fn column_enum(c: &Column) -> Option<(String, Vec<String>)> {
     enum_labels(ty).map(|labels| (ty.to_string(), labels))
 }
 
+/// The type of a correlated scalar subquery (`exprType` of its SubLink) or
+/// of a user function's call.
+fn call_type(node: &pg_query::protobuf::Node) -> Option<String> {
+    let Some(N::FuncCall(f)) = node.node.as_ref() else {
+        return None;
+    };
+    crate::correlated::correlated_type(f).or_else(|| {
+        let name = func_name(f)?;
+        let called = crate::correlated::user_function_for(&name, &f.args)?;
+        called.columns.is_empty().then_some(called.return_type)
+    })
+}
+
+/// The parts of `node` one of which is its value, and whose type it has
+/// (`select_common_type`, `exprType`): the arms of a COALESCE, a CASE or a
+/// GREATEST, NULLIF's first operand, and the argument of an aggregate or a
+/// window function that answers one of its inputs.
+fn values_of(node: &pg_query::protobuf::Node) -> Vec<&pg_query::protobuf::Node> {
+    match node.node.as_ref() {
+        Some(N::CoalesceExpr(c)) => c.args.iter().collect(),
+        Some(N::MinMaxExpr(m)) => m.args.iter().collect(),
+        Some(N::CaseExpr(c)) => c
+            .args
+            .iter()
+            .filter_map(|w| match w.node.as_ref() {
+                Some(N::CaseWhen(w)) => w.result.as_deref(),
+                _ => None,
+            })
+            .chain(c.defresult.as_deref())
+            .collect(),
+        Some(N::AExpr(e)) if e.kind == AExprKind::AexprNullif as i32 => {
+            e.lexpr.as_deref().into_iter().collect()
+        }
+        // `(array[a, b])[i]`.
+        Some(N::AIndirection(i)) => match (
+            i.arg.as_deref().and_then(|a| a.node.as_ref()),
+            i.indirection.as_slice(),
+        ) {
+            (Some(N::AArrayExpr(a)), [index]) if matches!(index.node.as_ref(), Some(N::AIndices(x)) if !x.is_slice) => {
+                a.elements.iter().collect()
+            }
+            _ => Vec::new(),
+        },
+        Some(N::FuncCall(f)) => match func_name(f).as_deref() {
+            Some("min" | "max" | "lag" | "lead" | "first_value" | "last_value" | "nth_value") => {
+                f.args.first().into_iter().collect()
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
 struct Rewriter<'a> {
     scope: &'a [(String, TableDef)],
     changed: bool,
@@ -736,6 +797,19 @@ struct Rewriter<'a> {
     /// comparison runs (`check_collation_set`), not here: a CHECK over them
     /// is created, and a row with a NULL operand passes it (RP-1439).
     stored_expression: bool,
+}
+
+impl<'a> Rewriter<'a> {
+    fn over(scope: &'a [(String, TableDef)]) -> Self {
+        Rewriter {
+            scope,
+            changed: false,
+            collate_locations: std::cell::RefCell::new(Vec::new()),
+            derived: std::cell::RefCell::new(Vec::new()),
+            in_qual: std::cell::Cell::new(false),
+            stored_expression: false,
+        }
+    }
 }
 
 impl Rewriter<'_> {
@@ -777,7 +851,10 @@ impl Rewriter<'_> {
                 let ty = tc.type_name.as_ref().map(type_name_of)?;
                 enum_labels(&ty).map(|labels| (ty, labels))
             }
-            _ => None,
+            _ => match call_type(node) {
+                Some(ty) => enum_labels(&ty).map(|labels| (ty, labels)),
+                None => values_of(node).into_iter().find_map(|v| self.enum_of(v)),
+            },
         }
     }
 
@@ -818,7 +895,10 @@ impl Rewriter<'_> {
                 column.and_then(|c| net(&c.pg_type))
             }
             Some(N::TypeCast(tc)) => net(&tc.type_name.as_ref().map(type_name_of)?),
-            _ => None,
+            _ => match call_type(node) {
+                Some(ty) => net(&ty),
+                None => values_of(node).into_iter().find_map(|v| self.net_of(v)),
+            },
         }
     }
 
@@ -832,7 +912,10 @@ impl Rewriter<'_> {
         match node.node.as_ref() {
             Some(N::ColumnRef(c)) => self.column_of(c).and_then(|c| ranged(&c.pg_type)),
             Some(N::TypeCast(tc)) => ranged(&tc.type_name.as_ref().map(type_name_of)?),
-            _ => None,
+            _ => match call_type(node) {
+                Some(ty) => ranged(&ty),
+                None => values_of(node).into_iter().find_map(|v| self.range_of(v)),
+            },
         }
     }
 
@@ -1869,6 +1952,17 @@ impl Rewriter<'_> {
     /// compares by `network_cmp`, not the text, RP-762).
     fn sort_by(&mut self, item: &mut pg_query::protobuf::Node) -> Result<()> {
         if let Some(N::SortBy(sb)) = item.node.as_mut() {
+            // What a computed key is computed from is rewritten first: a
+            // key over `max(mood)` is over the greatest mood.
+            if let Some(key) = sb.node.as_deref_mut() {
+                if !values_of(key).is_empty()
+                    && (self.enum_of(key).is_some()
+                        || self.net_of(key).is_some()
+                        || self.range_of(key).is_some())
+                {
+                    self.expr(key)?;
+                }
+            }
             if let Some(key) = sb.node.as_deref() {
                 if let Some((_, labels)) = self.enum_of(key) {
                     sb.node = Some(Box::new(Self::ord(key.clone(), &labels)));
@@ -3323,6 +3417,13 @@ pub(crate) fn rewrite(
                     &|n| matches!(n.node.as_ref(), Some(N::FuncCall(f)) if f.over.is_some()),
                 )
             };
+            // A computed value holding a window call is the sort's too only
+            // by position.
+            if !values_of(&t).is_empty() && windowed()
+                || matches!(t.node.as_ref(), Some(N::AConst(_)))
+            {
+                continue;
+            }
             if r.enum_of(&t).is_some()
                 || r.net_of(&t).is_some()
                 || r.oidvec_of(&t)

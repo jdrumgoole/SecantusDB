@@ -7364,6 +7364,10 @@ struct ViewLevel {
     /// Each row the calls wrote, as it was before their first write of it:
     /// by `(db, collection)`, then `_id` key, `None` for a row inserted.
     rows: HashMap<(String, String), TableOverlay>,
+    /// Whether the call running is a data-modifying WITH item, and the
+    /// `_id` of each row its items wrote, by table and `_id` key.
+    in_item: bool,
+    items_wrote: HashMap<(String, String), BTreeMap<Vec<u8>, Bson>>,
 }
 
 impl StatementViews {
@@ -7395,12 +7399,43 @@ impl StatementViews {
         at
     }
 
+    /// The running statement runs a data-modifying WITH item, whose writes
+    /// it does not see, as a call's; the item reads at a level of its own,
+    /// where the rows the calls and items before it wrote are as they were.
+    /// [`Self::leave_call`] ends it.
+    pub fn enter_with_item(&mut self) -> usize {
+        let at = self.enter_call();
+        let level = &mut self.levels[at];
+        level.in_item = true;
+        let item = ViewLevel {
+            viewing: true,
+            rows: level.rows.clone(),
+            items_wrote: level.items_wrote.clone(),
+            ..ViewLevel::default()
+        };
+        self.levels.push(item);
+        at
+    }
+
     /// The call [`Self::enter_call`] started has returned.
     pub fn leave_call(&mut self, token: usize) {
         self.levels.truncate(token + 1);
         if let Some(level) = self.levels.get_mut(token) {
             level.calling = level.calling.saturating_sub(1);
+            level.in_item &= level.calling > 0;
         }
+    }
+
+    /// The `_id`s of the rows of `(db, coll)` the data-modifying WITH items
+    /// run so far wrote. An UPDATE or DELETE of the same statement leaves
+    /// them alone: it finds each as it was, and already modified by its own
+    /// command (`TM_SelfModified`), or, inserted, not at all.
+    pub fn items_wrote(&self, db: &str, coll: &str) -> Vec<Bson> {
+        self.levels
+            .last()
+            .and_then(|l| l.items_wrote.get(&(db.to_string(), coll.to_string())))
+            .map(|ids| ids.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     fn base(&mut self) {
@@ -7411,8 +7446,23 @@ impl StatementViews {
 
     /// Record a row's first write by a running call, in every level
     /// calling: `prior` is the row before it, with its RecordId.
-    fn note(&mut self, db: &str, coll: &str, idk: &[u8], prior: Option<(&RecordId, &[u8])>) {
+    /// `row` is a version of it, for its `_id`.
+    fn note(
+        &mut self,
+        db: &str,
+        coll: &str,
+        idk: &[u8],
+        prior: Option<(&RecordId, &[u8])>,
+        row: &[u8],
+    ) -> Result<()> {
         for level in self.levels.iter_mut().filter(|l| l.calling > 0) {
+            if level.in_item {
+                level
+                    .items_wrote
+                    .entry((db.to_string(), coll.to_string()))
+                    .or_default()
+                    .insert(idk.to_vec(), raw_id(row)?);
+            }
             level
                 .rows
                 .entry((db.to_string(), coll.to_string()))
@@ -7421,6 +7471,7 @@ impl StatementViews {
                 .entry(idk.to_vec())
                 .or_insert_with(|| prior.map(|(r, b)| (r.clone(), b.to_vec())));
         }
+        Ok(())
     }
 
     fn recording(&self) -> bool {
@@ -7645,6 +7696,18 @@ impl UndoJournal {
     }
 }
 
+/// The `_id` of a stored row.
+fn raw_id(row: &[u8]) -> Result<Bson> {
+    bson::RawDocument::from_bytes(row)
+        .map_err(|e| StorageError::Bson(e.to_string()))?
+        .get("_id")
+        .map_err(|e| StorageError::Bson(e.to_string()))?
+        .ok_or_else(|| StorageError::Internal("a row without _id".into()))?
+        .to_raw_bson()
+        .try_into()
+        .map_err(|e: bson::raw::Error| StorageError::Bson(e.to_string()))
+}
+
 /// Record, for the user transaction running on this thread, the first write
 /// of a document row since its innermost open savepoint (see
 /// [`UndoJournal`]): `prior` is the row as the transaction saw it before the
@@ -7672,7 +7735,7 @@ fn undo_note_row(
         if h.undo.paused == 0 && h.views.recording() {
             let src = prior.map_or(id_src, |(_, b)| b);
             let idk = raw_id_key(src)?;
-            h.views.note(db, coll, &idk, prior);
+            h.views.note(db, coll, &idk, prior, src)?;
         }
         let prior = prior.map(|(_, b)| b);
         if !h.undo.recording() {
@@ -7684,14 +7747,7 @@ fn undo_note_row(
             return Ok(());
         }
         let src = prior.unwrap_or(id_src);
-        let id: Bson = bson::RawDocument::from_bytes(src)
-            .map_err(|e| StorageError::Bson(e.to_string()))?
-            .get("_id")
-            .map_err(|e| StorageError::Bson(e.to_string()))?
-            .ok_or_else(|| StorageError::Internal("a row without _id".into()))?
-            .to_raw_bson()
-            .try_into()
-            .map_err(|e: bson::raw::Error| StorageError::Bson(e.to_string()))?;
+        let id = raw_id(src)?;
         // The frame knows rows by the key `undo_id_key` gives their `_id`,
         // which a merge recomputes: keep the two the same.
         let key = (key.0, key.1, undo_id_key(&id));

@@ -12972,7 +12972,12 @@ impl PgHandler {
             stmt,
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
         ) {
-            let run = || self.with_item_following_rows(|| self.dml_returning_values(stmt.clone()));
+            // Its writes are hidden from the statement it is part of
+            // (`statement_views`).
+            let run = || {
+                let _item = statement_views::WithItem::enter(self);
+                self.with_item_following_rows(|| self.dml_returning_values(stmt.clone()))
+            };
             let out = match self.txn.try_lock() {
                 Ok(mut guard) => match guard.as_mut() {
                     Some(handle) => {
@@ -13306,11 +13311,33 @@ impl PgHandler {
             limit_offset.and_then(|(rows, _, spans)| (!spans && order.is_none()).then_some(rows));
         let limit_offset = limit_offset.map(|(rows, offset, _)| (rows, offset));
         match node {
-            // A LATERAL item only ever sits on a join's right; alone, with
-            // nothing to its left, it was planned as an ordinary leaf.
-            JoinNode::Lateral { .. } => Err(Self::err(&PlanError::Internal(
-                "a LATERAL item with no left side".into(),
-            ))),
+            // A LATERAL item sits on a join's right, or begins a join that
+            // is one (`a, lateral (select a.x) l join b on true`), where it
+            // reads the row the nested loop above binds. Alone, with nothing
+            // to its left, it was planned as an ordinary leaf.
+            JoinNode::Lateral {
+                sql,
+                params,
+                keys,
+                columns,
+                scan,
+            } => {
+                let own: Vec<String> = columns.iter().map(|(k, _)| k.clone()).collect();
+                self.lateral_rows(
+                    &mut HashMap::new(),
+                    &[Document::new()],
+                    sql,
+                    params,
+                    keys,
+                    columns,
+                    scan.as_deref(),
+                    secantus_pgplan::joins::JoinKind::Inner,
+                    None,
+                    &[],
+                    &[],
+                    &own,
+                )
+            }
             JoinNode::Leaf { plan, def, columns } => {
                 // Only the rows the tables joined to it have a key for.
                 let narrowed: Statement;
@@ -13408,6 +13435,14 @@ impl PgHandler {
                 right_keys,
                 ..
             } => {
+                // A right side with a LATERAL item reading this join's left:
+                // run again for each left row, whose values it is bound to.
+                if !matches!(right.as_ref(), JoinNode::Lateral { .. }) {
+                    let outer = secantus_pgplan::joins::outer_keys(right);
+                    if !outer.is_empty() {
+                        return self.parameterised_join(node, &outer);
+                    }
+                }
                 // Three to eight tables: PostgreSQL's join order search.
                 if let Some(rows) =
                     self.three_table_join(node, limit_offset.map(|(rows, _)| rows))?
@@ -13449,13 +13484,19 @@ impl PgHandler {
                     }
                     None => self.catalog_probed_sides(*kind, left, right, equi)?,
                 };
-                if let JoinNode::Lateral {
-                    sql,
-                    params,
-                    keys,
-                    columns,
-                    scan,
-                } = right.as_ref()
+                // (A RIGHT or FULL join's LATERAL item reads nothing of its
+                // left side, only an item further out.)
+                if let (
+                    JoinNode::Lateral {
+                        sql,
+                        params,
+                        keys,
+                        columns,
+                        scan,
+                    },
+                    secantus_pgplan::joins::JoinKind::Inner
+                    | secantus_pgplan::joins::JoinKind::Left,
+                ) = (right.as_ref(), *kind)
                 {
                     return self.lateral_rows(
                         &mut HashMap::new(),
@@ -13611,6 +13652,70 @@ impl PgHandler {
                 Ok(out)
             }
         }
+    }
+
+    /// The nested loop of a join whose right side is a join with a LATERAL
+    /// item that reads the left (`outer` names the keys): the right side's
+    /// rows are found again for each left row, memoised by its values.
+    fn parameterised_join(
+        &self,
+        node: &secantus_pgplan::joins::JoinNode,
+        outer: &[String],
+    ) -> PgWireResult<Vec<Document>> {
+        let secantus_pgplan::joins::JoinNode::Join {
+            kind,
+            left,
+            right,
+            on,
+            merged,
+            left_keys,
+            right_keys,
+            ..
+        } = node
+        else {
+            return Err(Self::err(&PlanError::Internal("a join".into())));
+        };
+        let mut cache: HashMap<String, Vec<Document>> = HashMap::new();
+        let mut out = Vec::new();
+        for l in self.join_rows(left)? {
+            let memo = format!(
+                "{:?}",
+                outer
+                    .iter()
+                    .map(|k| lateral_value(&l, k))
+                    .collect::<Vec<_>>()
+            );
+            let rights = match cache.get(&memo) {
+                Some(rows) => rows.clone(),
+                None => {
+                    LATERAL_OUTER.with(|o| o.borrow_mut().push(l.clone()));
+                    let rows = self.join_rows(right);
+                    LATERAL_OUTER.with(|o| o.borrow_mut().pop());
+                    let rows = rows?;
+                    cache.insert(memo, rows.clone());
+                    rows
+                }
+            };
+            let mut once = Some(vec![l]);
+            self.join_rows_core(
+                *kind,
+                on.as_ref(),
+                &[],
+                merged,
+                left_keys,
+                right_keys,
+                &mut |sink| match once.take() {
+                    Some(rows) => sink(rows).map(|_| ()),
+                    None => Ok(()),
+                },
+                rights,
+                &mut |docs| {
+                    out.extend(docs);
+                    Ok(true)
+                },
+            )?;
+        }
+        Ok(out)
     }
 
     /// A general join's rows (`join_rows`), the left side fed a batch at a
@@ -13847,10 +13952,7 @@ impl PgHandler {
         // the memo is keyed by the left row's values alone (RP-131).
         let base = lateral_base_params(sql, params);
         for l in lrows {
-            let vals: Vec<Bson> = keys
-                .iter()
-                .map(|k| secantus_pgplan::field_value(l, k))
-                .collect();
+            let vals: Vec<Bson> = keys.iter().map(|k| lateral_value(l, k)).collect();
             let memo = format!("{vals:?}");
             if !cache.contains_key(&memo) {
                 let mut bound = base.clone();
@@ -16298,9 +16400,7 @@ impl PgHandler {
                 d.get_str("composite").unwrap_or_default(),
             )
         }
-        fn type_oid(d: &Document) -> Option<i64> {
-            d.get("oid").and_then(bson_i64)
-        }
+        let type_oid = Self::composite_type_oid;
         let by_name = {
             let docs = Arc::clone(docs);
             move |name: &str| {
@@ -18860,7 +18960,14 @@ impl PgHandler {
     fn index_table_text(t: &TableDef, schema: &str) -> String {
         let (keyed, name) = secantus_pgplan::schemas::split_key(&t.name);
         let schema = if keyed == "public" { schema } else { &keyed };
-        secantus_pgplan::schemas::dotted(schema, &name)
+        // `pg_get_indexdef_worker`: a partitioned table's index is printed
+        // `ON ONLY`, since each partition's is printed for itself.
+        let only = if partition::is_partitioned(t) {
+            "ONLY "
+        } else {
+            ""
+        };
+        format!("{only}{}", secantus_pgplan::schemas::dotted(schema, &name))
     }
 
     /// `pg_indexes.indexdef` for an index `CREATE INDEX` built, or `None` for
@@ -22481,6 +22588,68 @@ impl PgHandler {
         Some(rows)
     }
 
+    /// The `pg_indexes` rows of the partitions' copies of their ancestors'
+    /// indexes among `relations`, but for those `listed` already has: each
+    /// defined as the ancestor's index is, under its own name on its own
+    /// table (`DefineIndex` recursing to each partition).
+    fn partition_index_rows(
+        &self,
+        relations: &[IndexRelation],
+        listed: &[Document],
+        def: &TableDef,
+    ) -> Option<Vec<Document>> {
+        if relations.iter().all(|ix| ix.origin.is_none()) {
+            return Some(Vec::new());
+        }
+        let f = |name: &str| def.field_of(name).expect("column");
+        let (schema_f, name_f, def_f) = (f("schemaname"), f("indexname"), f("indexdef"));
+        let listed: HashSet<(&str, &str)> = listed
+            .iter()
+            .filter_map(|d| Some((d.get_str(&schema_f).ok()?, d.get_str(&name_f).ok()?)))
+            .collect();
+        // Each ancestor's own rows, read once.
+        let mut ancestors: HashMap<&str, Vec<Document>> = HashMap::new();
+        let quote = secantus_pgplan::scalar::quote_identifier;
+        let mut out = Vec::new();
+        for ix in relations {
+            let Some((table, name)) = &ix.origin else {
+                continue;
+            };
+            let schema = Self::schema_of(&ix.table);
+            if listed.contains(&(schema.as_str(), ix.name.as_str())) {
+                continue;
+            }
+            if !ancestors.contains_key(table.as_str()) {
+                let t = self.lookup(table)?;
+                ancestors.insert(table, self.pg_indexes_rows_of(&t, def)?);
+            }
+            let Some(keyed) = ancestors[table.as_str()]
+                .iter()
+                .find(|d| d.get_str(&name_f) == Ok(name.as_str()))
+                .and_then(|d| d.get_str(&def_f).ok())
+                .and_then(|d| d.find(" USING ").map(|at| &d[at..]))
+            else {
+                continue;
+            };
+            let mut d = Document::new();
+            d.insert(schema_f.clone(), schema.as_str());
+            d.insert(f("tablename"), ix.table.name.as_str());
+            d.insert(name_f.clone(), ix.name.as_str());
+            d.insert(f("tablespace"), Bson::Null);
+            d.insert(
+                def_f.clone(),
+                format!(
+                    "CREATE {}INDEX {} ON {}{keyed}",
+                    if ix.unique { "UNIQUE " } else { "" },
+                    quote(&ix.name),
+                    Self::index_table_text(&ix.table, &schema),
+                ),
+            );
+            out.push(d);
+        }
+        Some(out)
+    }
+
     /// Every index's `(oid, pg_get_indexdef text, its pretty text)`:
     /// `pg_indexes.indexdef`, keyed by the index oid `pg_index` /
     /// `pg_class` carry.
@@ -22515,9 +22684,11 @@ impl PgHandler {
         if relations.is_empty() {
             return Vec::new();
         }
-        let Some(rows) =
-            Self::virtual_table("pg_indexes").and_then(|def| self.pg_indexes_rows_of(t, &def))
-        else {
+        let Some(rows) = Self::virtual_table("pg_indexes").and_then(|def| {
+            let mut rows = self.pg_indexes_rows_of(t, &def)?;
+            rows.extend(self.partition_index_rows(&relations, &rows, &def)?);
+            Some(rows)
+        }) else {
             return Vec::new();
         };
         self.index_def_texts(relations, &rows)
@@ -23186,6 +23357,7 @@ impl PgHandler {
     /// the deferred foreign keys) when it is deferred. It used to be judged
     /// nowhere at all, so `unique (n) deferrable` accepted duplicates.
     fn check_deferrable_uniques(&self, table: &str) -> PgWireResult<()> {
+        let _level = statement_views::StatementLevel::checking(self);
         let Some(def) = self.lookup_ref(table) else {
             return Ok(());
         };
@@ -23209,6 +23381,7 @@ impl PgHandler {
         def: &TableDef,
         u: &secantus_pgcatalog::UniqueConstraint,
     ) -> PgWireResult<()> {
+        let _level = statement_views::StatementLevel::checking(self);
         let fields: Vec<String> = u.columns.iter().filter_map(|c| def.field_of(c)).collect();
         if fields.len() != u.columns.len() {
             return Ok(());
@@ -23289,6 +23462,7 @@ impl PgHandler {
         rows: &[Document],
         replacing: &[Bson],
     ) -> PgWireResult<()> {
+        let _level = statement_views::StatementLevel::checking(self);
         let nondeterministic = |col: &str| -> Option<String> {
             secantus_pgplan::collation::column_collation(def.column(col)?).filter(|c| {
                 secantus_pgplan::collation::resolve(c).is_ok_and(|r| !r.deterministic())
@@ -23594,6 +23768,7 @@ impl PgHandler {
         rows: &[Document],
         replacing: &[Bson],
     ) -> PgWireResult<()> {
+        let _level = statement_views::StatementLevel::checking(self);
         let indexes: Vec<Document> = self
             .storage
             .list_indexes_shared(self.db(), &def.name)
@@ -23824,6 +23999,7 @@ impl PgHandler {
         rows: &[Document],
         replacing: &[Bson],
     ) -> PgWireResult<()> {
+        let _level = statement_views::StatementLevel::checking(self);
         self.check_collated_unique(def, rows, replacing)?;
         self.check_wide_numeric_unique(def, rows, replacing)
     }
@@ -23843,6 +24019,7 @@ impl PgHandler {
         rows: &[Document],
         replacing: &[Bson],
     ) -> PgWireResult<()> {
+        let _level = statement_views::StatementLevel::checking(self);
         let wide_col = |col: &str| def.column(col).is_some_and(may_hold_wide_numeric);
         for u in &def.unique_constraints {
             if !u.exclusion_ops.is_empty() || u.deferrable || !u.columns.iter().any(|c| wide_col(c))
@@ -32475,6 +32652,8 @@ impl PgHandler {
                 for t in self.shared_table_defs().ok()?.iter() {
                     rows.extend(self.pg_indexes_rows_of(t, &def)?);
                 }
+                let relations = self.try_index_relations().ok()?;
+                rows.extend(self.partition_index_rows(&relations, &rows, &def)?);
                 rows
             }
             "pg_attrdef" => {
@@ -35644,7 +35823,10 @@ impl PgHandler {
         index_filter: &Option<Option<Document>>,
         expr_arbiter: &Option<(String, Vec<crate::expr_index::ExprIndex>)>,
     ) -> PgWireResult<Option<Document>> {
-        let mut probes: Vec<Document> = Vec::new();
+        // Each arbiter's probe, in the indexes' order; `None` for a
+        // deferrable constraint's, which `ExecCheckIndexConstraints`
+        // refuses when it reaches it.
+        let mut probes: Vec<Option<Document>> = Vec::new();
         if let Some((name, indexes)) = expr_arbiter {
             let mut filled = row.clone();
             Self::fill_expr_fields(indexes, &mut filled)?;
@@ -35653,26 +35835,57 @@ impl PgHandler {
                 .find(|ix| ix.name == *name)
                 .and_then(|ix| ix.probe(&filled))
             {
-                probes.push(p);
+                probes.push(Some(p));
             }
         } else if let Some(target) = oc.target.as_ref() {
+            let same = |u: &secantus_pgcatalog::UniqueConstraint| match target {
+                secantus_pgplan::ConflictTarget::Constraint(n) => *n == u.name,
+                secantus_pgplan::ConflictTarget::Columns(cols) => {
+                    !u.exclusion
+                        && u.columns.iter().all(|c| cols.contains(c))
+                        && cols.iter().all(|c| u.columns.contains(c))
+                }
+            };
+            if def
+                .unique_constraints
+                .iter()
+                .any(|u| u.deferrable && same(u))
+            {
+                probes.push(None);
+            }
             if let Some(k) = Self::arbiter_key(def, Some(target), row, &Document::new()) {
-                probes.push(k);
+                probes.push(Some(k));
             }
         } else {
-            let mut names: Vec<String> = Vec::new();
+            let mut names: Vec<(String, bool)> = Vec::new();
             if def.columns.iter().any(|c| c.pk) {
-                names.push(pk_constraint_name(def));
+                names.push((pk_constraint_name(def), false));
             }
-            names.extend(def.unique_constraints.iter().map(|u| u.name.clone()));
-            for name in names {
+            names.extend(
+                def.unique_constraints
+                    .iter()
+                    .map(|u| (u.name.clone(), u.deferrable)),
+            );
+            for (name, deferrable) in names {
+                if deferrable {
+                    probes.push(None);
+                    continue;
+                }
                 let target = secantus_pgplan::ConflictTarget::Constraint(name);
                 if let Some(k) = Self::arbiter_key(def, Some(&target), row, &Document::new()) {
-                    probes.push(k);
+                    probes.push(Some(k));
                 }
             }
         }
         for probe in probes {
+            let Some(probe) = probe else {
+                return Err(Self::user_error(
+                    "55000", // object_not_in_prerequisite_state
+                    "ON CONFLICT does not support deferrable unique \
+                     constraints/exclusion constraints as arbiters"
+                        .into(),
+                ));
+            };
             if probe.is_empty() || probe.values().any(|v| matches!(v, Bson::Null)) {
                 continue;
             }
@@ -39306,13 +39519,18 @@ fn pretty_index_def(plain: &str, table: &TableDef) -> String {
         return plain.to_string();
     };
     // The table's schema is left out where the search path finds the table.
+    let only = if partition::is_partitioned(table) {
+        "ONLY "
+    } else {
+        ""
+    };
     let head = plain[..at].replacen(
         &format!(
-            " ON {}",
+            " ON {only}{}",
             secantus_pgplan::schemas::qualified_relation(&table.name)
         ),
         &format!(
-            " ON {}",
+            " ON {only}{}",
             secantus_pgplan::schemas::shown_relation(&table.name)
         ),
         1,
@@ -41699,6 +41917,10 @@ impl PgHandler {
                     .storage
                     .list_indexes(self.db(), table)
                     .map_err(|e| Self::storage_err("could not read the indexes", e))?;
+                // A sequence the column owns depends on it alone
+                // (`DEPENDENCY_AUTO`, `DEPENDENCY_INTERNAL` for an
+                // identity's) and goes with it.
+                self.drop_owned_sequences(before, Some(name))?;
                 for ix in &indexes {
                     if stored.iter().any(|d| d.get_str("name") == Ok(ix.as_str())) {
                         self.storage
@@ -44018,6 +44240,48 @@ impl PgHandler {
     fn lock_owned_sequences(&self, def: &TableDef) -> PgWireResult<()> {
         for seq in def.columns.iter().filter_map(|c| c.sequence.as_deref()) {
             self.lock_reached_relation(seq, table_locks::ACCESS_EXCLUSIVE)?;
+        }
+        Ok(())
+    }
+
+    /// Drop the sequences the columns of `def` own -- `column` alone, or
+    /// every one of them -- as `performMultipleDeletions` drops what depends
+    /// on a dropped column: the sequence a `serial` or an identity column
+    /// made, and any `OWNED BY` it. What else reads one was judged, or
+    /// dropped, before the drop began.
+    fn drop_owned_sequences(&self, def: &TableDef, column: Option<&str>) -> PgWireResult<()> {
+        if !self
+            .storage
+            .collection_exists(self.db(), SEQUENCE_COLLECTION)
+            .map_err(|e| Self::storage_err("could not read the sequences", e))?
+        {
+            return Ok(());
+        }
+        let owners: Vec<Bson> = def
+            .columns
+            .iter()
+            .filter(|c| column.is_none_or(|n| n == c.name))
+            .map(|c| Bson::String(format!("{}.{}", def.name, c.name)))
+            .collect();
+        let owned = self
+            .storage
+            .find_matching(
+                self.db(),
+                SEQUENCE_COLLECTION,
+                &bson::doc! { "owned_by": { "$in": owners } },
+            )
+            .map_err(|e| Self::storage_err("could not read the sequences", e))?;
+        for bytes in &owned {
+            let doc = decode_doc(bytes)
+                .map_err(|e| Self::storage_err("could not decode the sequence", e))?;
+            let Ok(seq) = doc.get_str("_id") else {
+                continue;
+            };
+            self.lock_reached_relation(seq, table_locks::ACCESS_EXCLUSIVE)?;
+            self.drop_sequence_storage(seq, "could not drop a sequence")?;
+            self.note_uncommitted_type(SEQUENCE_COLLECTION, seq, None);
+            self.note_txn_sequence(seq);
+            self.drop_object_acl("sequence", seq)?;
         }
         Ok(())
     }
@@ -62120,14 +62384,8 @@ impl PgHandler {
                     // publication memberships.
                     self.drop_table_triggers(table)?;
                     self.drop_table_catalog_objects(table)?;
-                    // The sequences its serial columns own go with it.
-                    if def.columns.iter().any(|c| c.sequence.is_some()) {
-                        self.ensure_collection(SEQUENCE_COLLECTION)?;
-                    }
-                    for seq in def.columns.iter().filter_map(|c| c.sequence.as_deref()) {
-                        self.note_txn_sequence(seq);
-                        self.drop_sequence_storage(seq, "could not drop a sequence")?;
-                    }
+                    // The sequences its columns own go with it.
+                    self.drop_owned_sequences(&def, None)?;
                     // Both halves, and the CATALOG entry last: if the drop
                     // fails midway, a table whose catalog row survived is
                     // recoverable, whereas a catalog row pointing at a
@@ -64280,8 +64538,9 @@ impl PgHandler {
                                 }
                                 // An Aggref carries no modifier (`exprTypmod`), even
                                 // `min` over `char(n)` (RP-659).
-                                OutputCol::Agg(_) | OutputCol::Expr(_) | OutputCol::Grouping(_) => {
-                                    -1
+                                OutputCol::Agg(_) | OutputCol::Grouping(_) => -1,
+                                OutputCol::Expr(i) => {
+                                    secantus_pgplan::aggregate_expr_typmod(&agg, *i)
                                 }
                             };
                             self.field_mod(name.clone(), ty, typmod)
@@ -64340,6 +64599,7 @@ impl PgHandler {
                 let own_writes = statement_views::hide_own_writes(self, upd.returning.as_ref());
                 upd.filter =
                     self.resolve_current_of(&upd.table, std::mem::take(&mut upd.filter))?;
+                self.leave_rows_items_wrote(&upd.table, &mut upd.filter);
                 if let Some(matched) = self.system_catalog_update(&upd)? {
                     return Ok(vec![Response::Execution(
                         Tag::new("UPDATE").with_rows(matched),
@@ -64745,6 +65005,7 @@ impl PgHandler {
                 let own_writes = statement_views::hide_own_writes(self, del.returning.as_ref());
                 del.filter =
                     self.resolve_current_of(&del.table, std::mem::take(&mut del.filter))?;
+                self.leave_rows_items_wrote(&del.table, &mut del.filter);
                 if self.is_system_catalog(&del.table)? {
                     // Nothing matched is PostgreSQL's answer too; removing a
                     // catalog row is not something this server can do.
@@ -65994,6 +66255,7 @@ impl PgHandler {
         fk: &secantus_pgcatalog::ForeignKey,
         rows: &[Document],
     ) -> PgWireResult<()> {
+        let _level = statement_views::StatementLevel::checking(self);
         let parent = if fk.ref_table == def.name {
             def.clone()
         } else {
@@ -66680,6 +66942,7 @@ impl PgHandler {
     /// dependants (CASCADE), or leaves them keyless (SET NULL). Applied
     /// BEFORE the delete, so a refusal leaves the table untouched.
     fn check_referencing_rows(&self, def: &TableDef, filter: &Document) -> PgWireResult<()> {
+        let _level = statement_views::StatementLevel::checking(self);
         let referencing = self.referencing_keys(&def.name)?;
         if referencing.is_empty() {
             return Ok(());
@@ -67044,6 +67307,7 @@ impl PgHandler {
         def: &TableDef,
         pairs: &[(Document, Document)],
     ) -> PgWireResult<()> {
+        let _level = statement_views::StatementLevel::checking(self);
         let referencing = self.referencing_keys(&def.name)?;
         if !referencing.is_empty() {
             let changed = pairs.iter().map(|(before, _)| before);
@@ -67244,6 +67508,28 @@ fn apply_column_defaults(def: &TableDef, rows: &mut [Document]) -> PgWireResult<
         }
     }
     Ok(())
+}
+
+thread_local! {
+    /// The left rows of the nested loops a join's right side is being run
+    /// for (`parameterised_join`), the nearest last.
+    static LATERAL_OUTER: std::cell::RefCell<Vec<Document>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The value a LATERAL item reads under `key`: its own join's left row's, or
+/// that of the nearest enclosing nested loop whose left side makes it.
+fn lateral_value(left: &Document, key: &str) -> Bson {
+    if left.contains_key(key) {
+        return secantus_pgplan::field_value(left, key);
+    }
+    LATERAL_OUTER.with(|o| {
+        o.borrow()
+            .iter()
+            .rev()
+            .find(|row| row.contains_key(key))
+            .map_or(Bson::Null, |row| secantus_pgplan::field_value(row, key))
+    })
 }
 
 /// A stored timestamp, with its hidden companion added back.
@@ -70774,7 +71060,10 @@ fn range_bound(
     use secantus_pgplan::RangeOffset;
     // An interval offset measures a date / time column in microseconds; a
     // number measures a number.
-    let by_time = matches!(value, Some((RangeOffset::Interval(_), _)));
+    let by_time = matches!(
+        value,
+        Some((RangeOffset::Interval(_) | RangeOffset::ZonedInterval(_), _))
+    );
     let key = |v: &Bson| -> Option<f64> {
         let x = if by_time {
             secantus_pgplan::instant_micros_pub(v).map(|m| m as f64)
@@ -70812,7 +71101,7 @@ fn range_bound(
                 }
             })
         }
-        Some((RangeOffset::Interval(_), _)) => None,
+        Some((RangeOffset::Interval(_) | RangeOffset::ZonedInterval(_), _)) => None,
     };
     let all_int = (0..n).all(|i| {
         order_values
@@ -70861,7 +71150,7 @@ fn range_bound(
                 format!("{f}")
             })
         }
-        Some((RangeOffset::Interval(_), _)) => None,
+        Some((RangeOffset::Interval(_) | RangeOffset::ZonedInterval(_), _)) => None,
     };
     if let (Some(cur), Some(off), true) = (decimal(&current), offset_text, all_decimal) {
         // In VALUE space the offset moves against a descending order.
@@ -70910,7 +71199,7 @@ fn range_bound(
                 base + off
             }
         }
-        Some((RangeOffset::Interval(iv), preceding)) => {
+        Some((off @ (RangeOffset::Interval(iv) | RangeOffset::ZonedInterval(iv)), preceding)) => {
             // In VALUE space: PRECEDING on an ascending window subtracts.
             let dir = if preceding { -1 } else { 1 } * if ascending { 1 } else { -1 };
             let micros = secantus_pgplan::instant_micros_pub(&current).ok_or_else(|| {
@@ -70918,7 +71207,13 @@ fn range_bound(
                     "RANGE with an interval offset over a non-date ORDER BY column".into(),
                 )
             })?;
-            let moved = secantus_pgplan::add_interval_to_micros(micros, &iv, dir)
+            let moved = match off {
+                RangeOffset::ZonedInterval(_) => {
+                    secantus_pgplan::add_interval_to_instant(micros, &iv, dir)
+                }
+                _ => secantus_pgplan::add_interval_to_micros(micros, &iv, dir),
+            };
+            let moved = moved
                 .ok_or_else(|| PlanError::Sqlstate("22008", "timestamp out of range".into()))?
                 as f64;
             if ascending {
@@ -73502,29 +73797,18 @@ impl PgHandler {
                     None => Vec::new(),
                 }
             }
-            // A generated source describes its one column -- an int4 unless a
-            // `generate_series(...)::type` cast retyped it, in which case the
-            // described type is the cast's, matching the executor's schema.
-            Statement::Select(sel) if sel.series.is_some() => sel
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, (out, _))| {
-                    let ty = match sel.casts.get(i).and_then(|c| c.as_ref()) {
-                        Some(expr) => wire_type(secantus_pgplan::column_expr_type(expr)),
-                        None => wire_type("int4"),
-                    };
-                    self.field(out.clone(), ty)
-                })
-                .collect::<Vec<_>>(),
-            // The output columns of a set operation are the LEFT side's, as
-            // PostgreSQL has it -- names and types both -- and each modifier
-            // the two sides' common one (`select_common_typmod`, RP-493).
+            // The output columns of a set operation have the LEFT side's names,
+            // the two sides' common type (`select_common_type`) and their
+            // common modifier (`select_common_typmod`, RP-493).
             Statement::SetOp(set) => {
-                // Parse analysis refuses sides that do not match (RP-1089).
-                self.set_op_analysed(&set)?;
+                // Parse analysis refuses sides that do not match (RP-1089),
+                // and gives each column the two sides' common type.
+                let fields = match self.set_op_analysed(&set)? {
+                    Some(types) => types.schema,
+                    None => self.set_op_fields(&set.left)?,
+                };
                 let def = secantus_pgplan::set_op_output_def(&set, &|n| self.lookup(n)).ok();
-                self.set_op_fields(&set.left)?
+                fields
                     .into_iter()
                     .enumerate()
                     .map(|(i, f)| {
@@ -73568,21 +73852,6 @@ impl PgHandler {
             }
             // An aggregate over a generated source has no table to look up, and
             // no GROUP BY columns -- only the aggregates themselves.
-            Statement::Aggregate(agg) if agg.series.is_some() => agg
-                .select
-                .iter()
-                .map(|(name, col)| {
-                    let ty = match col {
-                        OutputCol::Agg(i) => self.agg_wire_type(&agg.items[*i]),
-                        OutputCol::Group(_) | OutputCol::Grouping(_) => Type::INT4,
-                        OutputCol::Expr(i) => {
-                            let t = secantus_pgplan::column_expr_type(&agg.exprs[*i]);
-                            self.user_wire_type(t).unwrap_or_else(|| wire_type(t))
-                        }
-                    };
-                    self.field(name.clone(), ty)
-                })
-                .collect(),
             Statement::Aggregate(agg) => agg
                 .select
                 .iter()
@@ -73606,7 +73875,8 @@ impl PgHandler {
                         }
                         // An Aggref carries no modifier (`exprTypmod`), even
                         // `min` over `char(n)` (RP-659).
-                        OutputCol::Agg(_) | OutputCol::Expr(_) | OutputCol::Grouping(_) => -1,
+                        OutputCol::Agg(_) | OutputCol::Grouping(_) => -1,
+                        OutputCol::Expr(i) => secantus_pgplan::aggregate_expr_typmod(&agg, *i),
                     };
                     self.field_mod(name.clone(), ty, typmod)
                 })

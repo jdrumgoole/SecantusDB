@@ -824,12 +824,12 @@ fn substitute(
                         _ => r.clone(),
                     })
                     .collect();
-                substitute_level(arm, &refs, first_param)
+                substitute_level(arm, &refs, first_param, lookup, params)
             };
         }
         return out;
     }
-    substitute_level(s, outer_refs, first_param)
+    substitute_level(s, outer_refs, first_param, lookup, params)
 }
 
 /// The column names one query level's FROM exposes, or `None` when one of
@@ -867,8 +867,35 @@ fn substitute_level(
     s: &pg_query::protobuf::SelectStmt,
     outer_refs: &[Vec<String>],
     first_param: usize,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
 ) -> pg_query::protobuf::SelectStmt {
     let mut out = s.clone();
+    let parameter = |i: usize, location: i32| {
+        N::ParamRef(pg_query::protobuf::ParamRef {
+            number: i32::try_from(first_param + i).unwrap_or(i32::MAX),
+            location,
+        })
+    };
+    // A bare name is the outer row's only where no level nearer to it has a
+    // column of the name.
+    let levels = has_levels_inside(s);
+    if levels {
+        for (i, r) in outer_refs.iter().enumerate() {
+            if let [name] = r.as_slice() {
+                crate::joins::BareName {
+                    name,
+                    unread_has_it: false,
+                    bound: &|location| pg_query::protobuf::Node {
+                        node: Some(parameter(i, location)),
+                    },
+                    lookup,
+                    params,
+                }
+                .bind(&mut out);
+            }
+        }
+    }
     let _ = walk_select_scoped(&mut out, &[], &mut |n, bound| {
         let Some(N::ColumnRef(c)) = n.node.as_ref() else {
             return Ok(());
@@ -878,18 +905,28 @@ fn substitute_level(
         };
         // A qualified reference a level inside binds is that level's own,
         // whatever an outer one of the same text means (RP-668).
-        if parts.len() >= 2 && bound.contains(&parts[parts.len() - 2]) {
+        if parts.len() >= 2 && bound.contains(&parts[parts.len() - 2]) || parts.len() == 1 && levels
+        {
             return Ok(());
         }
         if let Some(i) = outer_refs.iter().position(|r| *r == parts) {
-            n.node = Some(N::ParamRef(pg_query::protobuf::ParamRef {
-                number: i32::try_from(first_param + i).unwrap_or(i32::MAX),
-                location: c.location,
-            }));
+            n.node = Some(parameter(i, c.location));
         }
         Ok(())
     });
     out
+}
+
+/// Whether `s` holds a query level of its own: a derived table, a CTE or a
+/// subquery in an expression.
+fn has_levels_inside(s: &pg_query::protobuf::SelectStmt) -> bool {
+    s.with_clause.is_some()
+        || crate::select_any_node(s, &|n| {
+            matches!(
+                n,
+                pg_query::NodeRef::SubLink(_) | pg_query::NodeRef::RangeSubselect(_)
+            )
+        })
 }
 
 /// A correlated subquery, as the per-row call that stands in for it.
@@ -1341,6 +1378,36 @@ pub(crate) fn range_function_visible_name(
         .or_else(|| crate::joins::range_function_name(rf))
 }
 
+/// `ty` as SQL writes it at the modifier `typmod`: `bpchar(3)`,
+/// `numeric(6,2)`, `"interval"(1032,3)`.
+fn spelled_with_modifier(ty: &str, typmod: i32) -> String {
+    let (base, array) = match ty.strip_suffix("[]") {
+        Some(b) => (b, "[]"),
+        None => (ty, ""),
+    };
+    let mods: Vec<String> = length_typmods(base, typmod)
+        .iter()
+        .filter_map(|n| match n.node.as_ref() {
+            Some(N::AConst(c)) => match c.val.as_ref() {
+                Some(Val::Ival(i)) => Some(i.ival.to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    if mods.is_empty() {
+        return ty.to_string();
+    }
+    // `interval(...)` takes a precision alone: quoted, it is a plain type
+    // name whose modifiers are the type's own.
+    let base = if base == "interval" {
+        "\"interval\""
+    } else {
+        base
+    };
+    format!("{base}({}){array}", mods.join(","))
+}
+
 /// The type of an outer reference, innermost enclosing query first.
 pub(crate) fn outer_ref_type(
     parts: &[String],
@@ -1391,12 +1458,7 @@ pub(crate) fn outer_ref_type(
                     // column's modifier: `(select s.f)` over a `char(3)` is
                     // a `character(3)` (`exprTypmod` of the outer Var), and
                     // the sublink is typed by it (RP-679).
-                    return Some(match c.pg_type.as_str() {
-                        "bpchar" | "varchar" if c.typmod > 4 => {
-                            format!("{}({})", c.pg_type, c.typmod - 4)
-                        }
-                        _ => c.pg_type.clone(),
-                    });
+                    return Some(spelled_with_modifier(&c.pg_type, c.typmod));
                 }
             }
             if qualifier.is_some() {

@@ -638,9 +638,54 @@ fn instant_of(v: &Bson, ty: &str) -> Result<i64> {
 
 /// Local wall-clock microseconds in the session zone to UTC.
 fn local_to_utc(local: i64) -> i64 {
-    let tz = crate::session_timezone();
-    let guess = local - i64::from(tz.offset_at(local).local_minus_utc()) * USECS_PER_SEC;
-    local - i64::from(tz.offset_at(guess).local_minus_utc()) * USECS_PER_SEC
+    // `DetermineTimeZoneOffset`, as a literal's wall clock is read.
+    let offset = crate::session_timezone().offset_for_local(local);
+    local - i64::from(offset.local_minus_utc()) * USECS_PER_SEC
+}
+
+/// `timestamptz + interval` (`timestamptz_pl_interval`): the months and then
+/// the days are added to the wall clock of the session's zone, so a day is
+/// one of its local days, 23 or 25 hours long where the clock changes; the
+/// time part is added to the instant.
+pub(crate) fn timestamptz_plus_micros(
+    micros: i64,
+    iv: &Interval,
+    sign: i64,
+    zone: &crate::TimeZoneSetting,
+) -> Option<i64> {
+    let offset_us = |o: chrono::FixedOffset| i64::from(o.local_minus_utc()) * USECS_PER_SEC;
+    let mut at = micros;
+    for part in [
+        Interval {
+            months: iv.months,
+            days: 0,
+            micros: 0,
+        },
+        Interval {
+            months: 0,
+            days: iv.days,
+            micros: 0,
+        },
+    ] {
+        if part.months == 0 && part.days == 0 {
+            continue;
+        }
+        let local = at.checked_add(offset_us(zone.offset_at(at)))?;
+        let moved = crate::add_interval_to_micros(local, &part, sign)?;
+        at = moved.checked_sub(offset_us(zone.offset_for_local(moved)))?;
+    }
+    at.checked_add(iv.micros.checked_mul(sign)?)
+}
+
+/// [`timestamptz_plus_micros`] over a stored `timestamptz`, in the session's
+/// zone; `None` for one that is not (an infinity).
+pub(crate) fn timestamptz_plus(v: &Bson, iv: &Interval, sign: i64) -> Option<Result<Bson>> {
+    let micros = crate::instant_micros(v)?;
+    Some(
+        timestamptz_plus_micros(micros, iv, sign, &crate::session_timezone())
+            .ok_or_else(|| Error::DatetimeFieldOverflow("timestamp out of range".to_string()))
+            .and_then(timestamptz_bson),
+    )
 }
 
 /// A BC instant as PostgreSQL's text (`0044-03-15 12:00:00 BC`), which is
@@ -655,7 +700,7 @@ fn bc_text(micros: i64, suffix: &str) -> Option<String> {
     Some(format!("{text}{suffix} BC"))
 }
 
-fn timestamp_bson(micros: i64) -> Result<Bson> {
+pub(crate) fn timestamp_bson(micros: i64) -> Result<Bson> {
     if let Some(t) = bc_text(micros, "") {
         return Ok(Bson::String(t));
     }

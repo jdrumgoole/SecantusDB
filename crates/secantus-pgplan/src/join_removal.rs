@@ -722,7 +722,7 @@ pub(crate) fn inlined_cte(
 
 /// A call `contain_volatile_functions` finds: a volatile built-in, or a
 /// user function (whose volatility is not known here).
-fn volatile_call(f: &pg_query::protobuf::FuncCall) -> bool {
+pub(crate) fn volatile_call(f: &pg_query::protobuf::FuncCall) -> bool {
     crate::func_name(f).is_none_or(|name| {
         crate::correlated::volatile_builtin(&name, f.args.len())
             || crate::correlated::user_function_named(&name)

@@ -465,18 +465,98 @@ impl Slots<'_> {
     }
 
     fn rewrite_select(&mut self, s: &mut pg_query::protobuf::SelectStmt, stack: &[Level]) {
-        for t in &mut s.target_list {
-            self.rewrite(t, stack);
+        // What a query in this level's WITH, FROM or set operation sees
+        // around it: the levels above, never this one's FROM -- but for a
+        // LATERAL item, which sees the items to its left.
+        let above = &stack[..stack.len().saturating_sub(1)];
+        if let Some(with) = s.with_clause.as_mut() {
+            for cte in &mut with.ctes {
+                if let Some(N::CommonTableExpr(c)) = cte.node.as_mut() {
+                    self.rewrite_body(c.ctequery.as_deref_mut(), above);
+                }
+            }
         }
-        if let Some(w) = s.where_clause.as_deref_mut() {
-            self.rewrite(w, stack);
+        for arm in [s.larg.as_deref_mut(), s.rarg.as_deref_mut()]
+            .into_iter()
+            .flatten()
+        {
+            let mut deeper = above.to_vec();
+            deeper.push(Level::of(arm, self.lookup));
+            self.rewrite_select(arm, &deeper);
         }
-        if let Some(h) = s.having_clause.as_deref_mut() {
-            self.rewrite(h, stack);
+        let mut left: Vec<pg_query::protobuf::Node> = Vec::new();
+        for item in &mut s.from_clause {
+            self.rewrite_from(item, &mut left, above, stack);
         }
-        for o in &mut s.sort_clause {
-            self.rewrite(o, stack);
+        for n in s
+            .target_list
+            .iter_mut()
+            .chain(s.where_clause.as_deref_mut())
+            .chain(s.group_clause.iter_mut())
+            .chain(s.having_clause.as_deref_mut())
+            .chain(s.distinct_clause.iter_mut())
+            .chain(s.sort_clause.iter_mut())
+            .chain(s.values_lists.iter_mut())
+        {
+            self.rewrite(n, stack);
         }
+    }
+
+    /// A query one level below the levels `above`.
+    fn rewrite_body(&mut self, query: Option<&mut pg_query::protobuf::Node>, above: &[Level]) {
+        if let Some(N::SelectStmt(body)) = query.and_then(|q| q.node.as_mut()) {
+            let mut deeper = above.to_vec();
+            deeper.push(Level::of(body, self.lookup));
+            self.rewrite_select(body, &deeper);
+        }
+    }
+
+    /// One FROM item of a level: `left` is what stands to its left, `above`
+    /// the levels around the level, and `stack` those with the level itself.
+    fn rewrite_from(
+        &mut self,
+        item: &mut pg_query::protobuf::Node,
+        left: &mut Vec<pg_query::protobuf::Node>,
+        above: &[Level],
+        stack: &[Level],
+    ) {
+        let before = item.clone();
+        match item.node.as_mut() {
+            Some(N::JoinExpr(j)) => {
+                for side in [j.larg.as_deref_mut(), j.rarg.as_deref_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.rewrite_from(side, left, above, stack);
+                }
+                if let Some(q) = j.quals.as_deref_mut() {
+                    self.rewrite(q, stack);
+                }
+                return;
+            }
+            Some(N::RangeSubselect(rs)) => {
+                let mut around = above.to_vec();
+                if rs.lateral {
+                    let seen = pg_query::protobuf::SelectStmt {
+                        from_clause: left.clone(),
+                        ..Default::default()
+                    };
+                    around.push(Level::of(&seen, self.lookup));
+                }
+                self.rewrite_body(rs.subquery.as_deref_mut(), &around);
+            }
+            Some(N::RangeFunction(rf)) => {
+                for f in &mut rf.functions {
+                    if let Some(N::List(l)) = f.node.as_mut() {
+                        for a in &mut l.items {
+                            self.rewrite(a, stack);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        left.push(before);
     }
 }
 
@@ -620,6 +700,37 @@ fn check_misplaced_outer_aggregates(
             "aggregate functions are not allowed in {what}"
         )))
     };
+    // So is one in the argument of an aggregate of this level, which is a
+    // nested call (`check_agg_arguments`).
+    let mut args: Vec<pg_query::protobuf::Node> = Vec::new();
+    for n in s
+        .target_list
+        .iter()
+        .chain(s.having_clause.as_deref())
+        .chain(s.sort_clause.iter())
+        .filter(|n| contains_sublink(n))
+    {
+        let mut n = n.clone();
+        let _ = walk_expr(&mut n, &mut |x| {
+            if let Some(N::FuncCall(f)) = x.node.as_ref() {
+                if is_aggregate_call(f) && f.over.is_none() {
+                    args.extend(f.args.iter().cloned());
+                    args.extend(f.agg_filter.as_deref().cloned());
+                }
+            }
+            Ok(())
+        });
+    }
+    for a in &args {
+        if let Some(at) = outer_level_aggregates(s, lookup, a) {
+            if at >= 0 {
+                set_error_location(at);
+            }
+            return Err(Error::Grouping(
+                "aggregate function calls cannot be nested".into(),
+            ));
+        }
+    }
     if let Some(w) = s.where_clause.as_deref() {
         if let Some(at) = outer_level_aggregates(s, lookup, w) {
             return fail(at, "WHERE");

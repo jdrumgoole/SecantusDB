@@ -447,7 +447,13 @@ impl PgHandler {
             let descs: Vec<String> = found.iter().map(|(d, _)| d.clone()).collect();
             self.cascade_notice(&descs);
         }
-        for (_, (class, oid, _)) in found {
+        for (desc, (class, oid, sub)) in found {
+            // A default reading a sequence the column owns (`pg_attrdef`).
+            if class == 2604 {
+                let sql = self.drop_statement_of(&desc, (class, oid, sub))?;
+                self.internal_sql(&sql)?;
+                continue;
+            }
             if class != 1259 {
                 continue;
             }

@@ -193,6 +193,7 @@ pub(crate) fn plan(
         node: Some(N::FuncCall(Box::new(pg_query::protobuf::FuncCall {
             funcname: vec![string_node(NAME)],
             args,
+            funcformat: pg_query::protobuf::CoercionForm::CoerceExplicitCall as i32,
             location: -1,
             ..Default::default()
         }))),

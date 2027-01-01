@@ -106,7 +106,20 @@ fn typed(node: &pg_query::protobuf::Node, cx: &Ctx) -> Option<(String, i32)> {
         N::ColumnRef(_) | N::ParamRef(_) => (cx.leaf)(node),
         N::CollateClause(c) => typed(c.arg.as_deref()?, cx),
         N::AExpr(e) if AExprKind::try_from(e.kind) == Ok(AExprKind::AexprNullif) => {
-            typed(e.lexpr.as_deref()?, cx)
+            // A `varchar` is compared as `text` (there is no `varchar = `),
+            // which relabels it with no modifier.
+            typed(e.lexpr.as_deref()?, cx).filter(|(ty, _)| ty != "varchar")
+        }
+        // An element, or a slice, of an array has the array's modifier
+        // (`reftypmod`); a field is read from a row, which has none here.
+        N::AIndirection(i) => {
+            let (ty, m) = typed(i.arg.as_deref()?, cx)?;
+            let sliced = i.indirection.iter().try_fold(false, |s, n| match &n.node {
+                Some(N::AIndices(x)) => Some(s || x.is_slice),
+                _ => None,
+            })?;
+            let element = ty.strip_suffix("[]")?.to_string();
+            Some((if sliced { ty } else { element }, m))
         }
         N::CaseExpr(c) => case_typed(c, cx),
         N::CoalesceExpr(c) => coalesce_typed(&c.args, cx),

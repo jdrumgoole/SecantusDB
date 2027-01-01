@@ -281,6 +281,26 @@ pub fn expr_reads(e: &ColumnExpr, keys: &mut std::collections::HashSet<String>) 
     true
 }
 
+/// The keys the LATERAL items inside `node` read that nothing inside it
+/// makes: `a, (b join lateral (select a.x) l on true)`'s join reads `a.x`.
+/// PostgreSQL's `lateral_relids` of the join: a relation so parameterised is
+/// the inner side of a nested loop over the one it reads.
+pub fn outer_keys(node: &JoinNode) -> Vec<String> {
+    match node {
+        JoinNode::Leaf { .. } => Vec::new(),
+        JoinNode::Lateral { keys, .. } => keys.clone(),
+        JoinNode::Join { left, right, .. } => {
+            let mut out = outer_keys(left);
+            let needed = outer_keys(right);
+            if !needed.is_empty() {
+                let made = keys_of(left);
+                out.extend(needed.into_iter().filter(|k| !made.contains(k)));
+            }
+            out
+        }
+    }
+}
+
 /// The keys the join tree itself reads: its ON clauses, equalities, USING
 /// columns and LATERAL items' bound keys.
 fn tree_reads(node: &JoinNode, keys: &mut std::collections::HashSet<String>) -> bool {
@@ -619,6 +639,10 @@ thread_local! {
     /// The equivalence classes of the two-table join being built (see
     /// `equivalence_classes`).
     static EC_PLAN: std::cell::RefCell<Option<EcPlan>> = const { std::cell::RefCell::new(None) };
+    /// The system columns the join being built names (`t.ctid`), which a
+    /// table's leaf then reads beside its own.
+    static SYSTEM_REFS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The names the join being built refers to as a whole row (`t`, or
     /// `t.*` inside an expression; see `whole_row_names`): a table or
     /// subquery leaf of one of these names carries its row as a column.
@@ -736,6 +760,7 @@ pub(crate) fn plan_join_source(
     let outer_nonnullable = NONNULLABLE.with(|p| p.replace(nonnullable));
     let outer_ec = EC_PLAN.with(|p| p.replace(ec));
     let outer_whole = WHOLE_ROW_REFS.with(|p| p.replace(whole_row_names(s)));
+    let outer_system = SYSTEM_REFS.with(|p| p.replace(system_column_names(s)));
     let built = build_tree(s, lookup, params);
     SHARED_NAMES.with(|p| *p.borrow_mut() = outer_shared);
     HIDDEN_REUSED.with(|p| *p.borrow_mut() = outer_hidden);
@@ -743,6 +768,7 @@ pub(crate) fn plan_join_source(
     NONNULLABLE.with(|p| *p.borrow_mut() = outer_nonnullable);
     EC_PLAN.with(|p| *p.borrow_mut() = outer_ec);
     WHOLE_ROW_REFS.with(|p| *p.borrow_mut() = outer_whole);
+    SYSTEM_REFS.with(|p| *p.borrow_mut() = outer_system);
     let (tree, scope) = built?;
     if moved.is_empty() {
         return finish_join_source(s, tree, scope, lookup, params, &placed, nullable_strict);
@@ -1108,6 +1134,26 @@ fn whole_row_names(s: &pg_query::protobuf::SelectStmt) -> Vec<String> {
     out
 }
 
+/// The system columns (`ctid`, `xmin`, ...) `s` names anywhere.
+/// `tableoid` is an expression by now (`partitions::rewrite_tableoid`).
+fn system_column_names(s: &pg_query::protobuf::SelectStmt) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (n, _, _, _) in N::SelectStmt(Box::new(s.clone())).nodes() {
+        let pg_query::NodeRef::ColumnRef(c) = n else {
+            continue;
+        };
+        if let Some(N::String(name)) = c.fields.last().and_then(|f| f.node.as_ref()) {
+            if TableDef::is_system_column_name(&name.sval)
+                && name.sval != "tableoid"
+                && !out.contains(&name.sval)
+            {
+                out.push(name.sval.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Is `alias` named as a whole row by the join being built?
 fn whole_row_named(alias: &str) -> bool {
     // A leaf keyed apart (`hidden_reused_names`) is named by its name.
@@ -1160,9 +1206,7 @@ fn build_tree(
     // `FROM a, b, c`: cross joins, combined in the order that lets each
     // join hash on a WHERE equality to what is already joined (see
     // `join_order`); left to right when nothing connects them.
-    let lateral = items
-        .iter()
-        .any(|(n, _)| matches!(n, JoinNode::Lateral { .. }));
+    let lateral = items.iter().any(|(n, _)| !outer_keys(n).is_empty());
     let equalities = if lateral {
         Vec::new()
     } else {
@@ -1338,11 +1382,15 @@ fn finish_join_source(
                 && e.lexpr.as_deref().is_some_and(reads_column)
                 && e.rexpr.as_deref().is_some_and(reads_column))
     });
+    // A USING column merged as one side's own (`buildMergedJoinVar`) has that
+    // side's key: one field, whichever name reads it.
+    let mut listed = std::collections::HashSet::new();
     let def = TableDef::new(
         "",
         scope
             .cols
             .iter()
+            .filter(|c| listed.insert(&c.key))
             .map(|c| {
                 let mut col = Column::new(&c.key, &c.pg_type, false);
                 col.source = c.source;
@@ -1533,11 +1581,15 @@ pub(crate) fn register_source(src: SubSource) -> String {
     })
 }
 
-/// A FROM item naming a registered source.
-pub(crate) fn placeholder_from(name: String) -> pg_query::protobuf::Node {
+/// A FROM item naming a registered source, known in its level as `alias`.
+pub(crate) fn placeholder_from(name: String, alias: String) -> pg_query::protobuf::Node {
     pg_query::protobuf::Node {
         node: Some(N::RangeVar(pg_query::protobuf::RangeVar {
             relname: name,
+            alias: Some(pg_query::protobuf::Alias {
+                aliasname: alias,
+                colnames: Vec::new(),
+            }),
             inh: true,
             relpersistence: "p".into(),
             ..Default::default()
@@ -1664,6 +1716,34 @@ fn keys_of(node: &JoinNode) -> Vec<String> {
 
 /// Plan one FROM item: a leaf, or a JOIN of two.
 fn build(
+    item: &pg_query::protobuf::Node,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+    aliases: &mut Vec<String>,
+    left: Option<&Scope>,
+) -> Result<(JoinNode, Scope)> {
+    let (node, mut scope) = build_item(item, lookup, params, aliases, left)?;
+    // `f(...) AS g (i)` of a scalar function: `g` is no row but that one
+    // value (`transformWholeRowRef`, a function returning a base type).
+    if let Some(N::RangeFunction(rf)) = item.node.as_ref() {
+        let scalar = rf.functions.len() == 1
+            && !rf.ordinality
+            && range_function_call(rf).is_some_and(|c| crate::function_column_name(c).is_none());
+        let alias = rf.alias.as_ref().map(|a| a.aliasname.as_str());
+        if let (true, Some(alias), [col], []) =
+            (scalar, alias, scope.cols.as_slice(), scope.rows.as_slice())
+        {
+            if col.name != alias && crate::user_composite(&col.pg_type).is_none() {
+                let row = (alias.to_string(), WholeRow::Column(col.key.clone()));
+                scope.rows.push(row);
+            }
+        }
+    }
+    Ok((node, scope))
+}
+
+/// [`build`], before a scalar function's alias is given its value.
+fn build_item(
     item: &pg_query::protobuf::Node,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
@@ -2014,7 +2094,7 @@ fn lateral_leaf(
     }
     // The references to the left side, each bound to a parameter.
     let mut keys: Vec<String> = Vec::new();
-    let mut types: Vec<String> = Vec::new();
+    let mut types: Vec<LeftType> = Vec::new();
     let base = params.len() + 1;
     let mut failure: Option<Error> = None;
     // A bare FROM-function argument the left side does not have either.
@@ -2024,7 +2104,7 @@ fn lateral_leaf(
     } else {
         crate::correlated::left_function_args(&inner, lookup)
     };
-    crate::correlated::walk_select(&mut inner, &mut |n| {
+    crate::correlated::walk_select_scoped(&mut inner, &[], &mut |n, bound| {
         let Some(N::ColumnRef(c)) = n.node.as_ref() else {
             return Ok(());
         };
@@ -2032,7 +2112,10 @@ fn lateral_leaf(
             return Ok(());
         };
         let points_left = match parts.as_slice() {
-            [_, qualifier, _] | [qualifier, _] => left.aliases.contains(qualifier),
+            // A name a level of the subquery binds is that level's own.
+            [_, qualifier, _] | [qualifier, _] => {
+                left.aliases.contains(qualifier) && (function || !bound.contains(qualifier))
+            }
             // A function has no columns of its own, so a bare name in its
             // arguments can only be the left side's.
             [name] => function || from_args.contains(name),
@@ -2080,7 +2163,7 @@ fn lateral_leaf(
         let mut bound: Vec<String> = Vec::new();
         loop {
             let mut probe_params = params.to_vec();
-            probe_params.extend(types.iter().map(|t| sample_value_for_type(t)));
+            probe_params.extend(types.iter().map(|(t, _)| sample_value_for_type(t)));
             // Planned only to find the names, never to run anything: a
             // FROM-less body's targets are evaluated as it is planned.
             let planned = crate::correlated::probing(|| {
@@ -2097,14 +2180,14 @@ fn lateral_leaf(
             };
             bound.push(name.clone());
             let i = left_slot(left, &mut keys, &mut types, key);
-            bind_bare_name(
-                &mut inner,
-                &name,
-                base + i,
-                &types[i],
+            BareName {
+                name: &name,
+                unread_has_it: true,
+                bound: &|location| bound_left_ref(base + i, location, &types[i]),
                 lookup,
-                &probe_params,
-            );
+                params: &probe_params,
+            }
+            .bind(&mut inner);
         }
     }
     if keys.is_empty() {
@@ -2165,7 +2248,7 @@ fn lateral_leaf(
     // a prepared statement's Describe has no executor to run it, so
     // `lateral (select (select v.a) k)` failed to prepare (RP-856).
     let mut sample_params = params.to_vec();
-    sample_params.extend(types.iter().map(|t| sample_value_for_type(t)));
+    sample_params.extend(types.iter().map(|(t, _)| sample_value_for_type(t)));
     let planned = crate::correlated::probing(|| {
         crate::correlated::without_calls(|| plan_select(&inner, lookup, &sample_params))
     });
@@ -2268,9 +2351,17 @@ fn lateral_leaf(
     )))
 }
 
+/// The type and modifier of a left side's column a LATERAL item reads.
+type LeftType = (String, i32);
+
 /// The parameter slot a LATERAL item binds the left side's column `key` to,
 /// added (typed by the column) the first time it is read.
-fn left_slot(left: &Scope, keys: &mut Vec<String>, types: &mut Vec<String>, key: String) -> usize {
+fn left_slot(
+    left: &Scope,
+    keys: &mut Vec<String>,
+    types: &mut Vec<LeftType>,
+    key: String,
+) -> usize {
     if let Some(i) = keys.iter().position(|k| *k == key) {
         return i;
     }
@@ -2278,8 +2369,8 @@ fn left_slot(left: &Scope, keys: &mut Vec<String>, types: &mut Vec<String>, key:
         .cols
         .iter()
         .find(|c| c.key == key)
-        .map(|c| c.pg_type.clone())
-        .unwrap_or_else(|| "text".into());
+        .map(|c| (c.pg_type.clone(), c.typmod))
+        .unwrap_or_else(|| ("text".into(), -1));
     keys.push(key);
     types.push(ty);
     keys.len() - 1
@@ -2287,8 +2378,14 @@ fn left_slot(left: &Scope, keys: &mut Vec<String>, types: &mut Vec<String>, key:
 
 /// A reference to the left side's column, bound as `$N::<the column's
 /// type>`, so an operator that depends on the type (`j -> 'a'` on a jsonb)
-/// resolves the same with a value as it would over the column.
-fn bound_left_ref(number: usize, location: i32, ty: &str) -> pg_query::protobuf::Node {
+/// resolves the same with a value as it would over the column, and at the
+/// column's modifier, which is the Var's own (`exprTypmod`) and pads a
+/// `char(n)`.
+fn bound_left_ref(
+    number: usize,
+    location: i32,
+    (ty, typmod): &LeftType,
+) -> pg_query::protobuf::Node {
     let param = pg_query::protobuf::Node {
         node: Some(N::ParamRef(pg_query::protobuf::ParamRef {
             number: i32::try_from(number).unwrap_or(i32::MAX),
@@ -2298,7 +2395,7 @@ fn bound_left_ref(number: usize, location: i32, ty: &str) -> pg_query::protobuf:
     pg_query::protobuf::Node {
         node: Some(N::TypeCast(Box::new(pg_query::protobuf::TypeCast {
             arg: Some(Box::new(param)),
-            type_name: Some(type_name_node(ty)),
+            type_name: Some(crate::type_name_with_typmod(ty, *typmod)),
             location: -1,
         }))),
     }
@@ -2320,86 +2417,127 @@ fn names_a_left_column(inner: &pg_query::protobuf::SelectStmt, left: &Scope) -> 
     found
 }
 
-/// Bind the bare name `name` to the left side's `$number` at every query
-/// level of a LATERAL subquery that does not resolve it itself: a level
-/// whose FROM has a column `name` keeps the reference, in that level and in
-/// every level nested inside it, as `colNameToVar` finds the nearest one.
-fn bind_bare_name(
-    s: &mut pg_query::protobuf::SelectStmt,
-    name: &str,
-    number: usize,
-    ty: &str,
-    lookup: &dyn Fn(&str) -> Option<TableDef>,
-    params: &[Bson],
-) {
-    if s.from_clause
-        .iter()
-        .any(|item| from_item_has_column(item, name, s.with_clause.as_ref(), lookup, params))
-    {
-        return;
-    }
-    let mut visit = |n: &mut pg_query::protobuf::Node| -> Result<()> {
-        match n.node.as_mut() {
-            Some(N::ColumnRef(c)) if names_of(c).is_some_and(|p| p == [name]) => {
-                *n = bound_left_ref(number, c.location, ty);
+/// A bare name that is a column outside a subquery, bound in it wherever no
+/// nearer level has one of the name (`colNameToVar`).
+pub(crate) struct BareName<'a> {
+    pub name: &'a str,
+    /// Whether an item whose columns cannot be read is taken to have it.
+    pub unread_has_it: bool,
+    /// What a reference written at a location becomes.
+    pub bound: &'a dyn Fn(i32) -> pg_query::protobuf::Node,
+    pub lookup: &'a dyn Fn(&str) -> Option<TableDef>,
+    pub params: &'a [Bson],
+}
+
+impl BareName<'_> {
+    /// Binds the name at every query level of `s` that does not resolve it
+    /// itself: one whose FROM has the column keeps the reference, in its
+    /// expressions and in the subqueries those hold. A derived table without
+    /// LATERAL, a CTE and a set operation's arm do not see that FROM.
+    pub(crate) fn bind(&self, s: &mut pg_query::protobuf::SelectStmt) {
+        let own = s
+            .from_clause
+            .iter()
+            .any(|item| self.exposed_by(item, s.with_clause.as_ref()));
+        if !own {
+            // An output column of the name is what a bare ORDER BY, GROUP BY
+            // or DISTINCT ON item names (`findTargetlistEntrySQL92`).
+            let output = s
+                .target_list
+                .iter()
+                .any(|t| matches!(t.node.as_ref(), Some(N::ResTarget(rt)) if rt.name == self.name));
+            let names_output = |n: &pg_query::protobuf::Node| {
+                let n = match n.node.as_ref() {
+                    Some(N::SortBy(sb)) => sb.node.as_deref(),
+                    _ => Some(n),
+                };
+                output && n.is_some_and(|n| self.is_written(n))
+            };
+            for n in s
+                .group_clause
+                .iter_mut()
+                .chain(s.sort_clause.iter_mut())
+                .chain(s.distinct_clause.iter_mut())
+                .filter(|n| !names_output(n))
+                .chain(s.target_list.iter_mut())
+                .chain(s.window_clause.iter_mut())
+                .chain(s.where_clause.as_deref_mut())
+                .chain(s.having_clause.as_deref_mut())
+                .chain(s.limit_count.as_deref_mut())
+                .chain(s.limit_offset.as_deref_mut())
+                .chain(s.values_lists.iter_mut())
+            {
+                self.bind_expr(n);
             }
-            Some(N::SubLink(sl)) => {
+        }
+        for item in &mut s.from_clause {
+            self.bind_from(item, own);
+        }
+        for side in [s.larg.as_deref_mut(), s.rarg.as_deref_mut()]
+            .into_iter()
+            .flatten()
+        {
+            self.bind(side);
+        }
+        for cte in s.with_clause.iter_mut().flat_map(|w| &mut w.ctes) {
+            if let Some(N::CommonTableExpr(c)) = cte.node.as_mut() {
+                if let Some(N::SelectStmt(body)) =
+                    c.ctequery.as_deref_mut().and_then(|q| q.node.as_mut())
+                {
+                    self.bind(body);
+                }
+            }
+        }
+    }
+
+    fn is_written(&self, n: &pg_query::protobuf::Node) -> bool {
+        matches!(n.node.as_ref(), Some(N::ColumnRef(c))
+            if names_of(c).is_some_and(|p| p == [self.name]))
+    }
+
+    fn bind_expr(&self, n: &mut pg_query::protobuf::Node) {
+        let _ = walk_expr(n, &mut |n| {
+            if self.is_written(n) {
+                if let Some(N::ColumnRef(c)) = n.node.as_ref() {
+                    *n = (self.bound)(c.location);
+                }
+            } else if let Some(N::SubLink(sl)) = n.node.as_mut() {
                 if let Some(N::SelectStmt(body)) =
                     sl.subselect.as_deref_mut().and_then(|q| q.node.as_mut())
                 {
-                    bind_bare_name(body, name, number, ty, lookup, params);
+                    self.bind(body);
                 }
             }
-            _ => {}
-        }
-        Ok(())
-    };
-    for n in s
-        .target_list
-        .iter_mut()
-        .chain(s.group_clause.iter_mut())
-        .chain(s.sort_clause.iter_mut())
-        .chain(s.distinct_clause.iter_mut())
-        .chain(s.window_clause.iter_mut())
-        .chain(s.where_clause.as_deref_mut())
-        .chain(s.having_clause.as_deref_mut())
-        .chain(s.values_lists.iter_mut())
-    {
-        let _ = walk_expr(n, &mut visit);
+            Ok(())
+        });
     }
-    fn from_item(
-        item: &mut pg_query::protobuf::Node,
-        name: &str,
-        number: usize,
-        ty: &str,
-        lookup: &dyn Fn(&str) -> Option<TableDef>,
-        params: &[Bson],
-        visit: &mut dyn FnMut(&mut pg_query::protobuf::Node) -> Result<()>,
-    ) {
+
+    /// `own`: the level the item stands at has a column of the name.
+    fn bind_from(&self, item: &mut pg_query::protobuf::Node, own: bool) {
         match item.node.as_mut() {
             Some(N::JoinExpr(j)) => {
                 for side in [j.larg.as_deref_mut(), j.rarg.as_deref_mut()]
                     .into_iter()
                     .flatten()
                 {
-                    from_item(side, name, number, ty, lookup, params, visit);
+                    self.bind_from(side, own);
                 }
-                if let Some(q) = j.quals.as_deref_mut() {
-                    let _ = walk_expr(q, visit);
+                if let Some(q) = j.quals.as_deref_mut().filter(|_| !own) {
+                    self.bind_expr(q);
                 }
             }
-            Some(N::RangeSubselect(rs)) => {
+            Some(N::RangeSubselect(rs)) if !(own && rs.lateral) => {
                 if let Some(N::SelectStmt(body)) =
                     rs.subquery.as_deref_mut().and_then(|q| q.node.as_mut())
                 {
-                    bind_bare_name(body, name, number, ty, lookup, params);
+                    self.bind(body);
                 }
             }
-            Some(N::RangeFunction(rf)) => {
+            Some(N::RangeFunction(rf)) if !own => {
                 for f in &mut rf.functions {
                     if let Some(N::List(l)) = f.node.as_mut() {
                         for arg in &mut l.items {
-                            let _ = walk_expr(arg, visit);
+                            self.bind_expr(arg);
                         }
                     }
                 }
@@ -2407,39 +2545,53 @@ fn bind_bare_name(
             _ => {}
         }
     }
-    for item in &mut s.from_clause {
-        from_item(item, name, number, ty, lookup, params, &mut visit);
-    }
-    for side in [s.larg.as_deref_mut(), s.rarg.as_deref_mut()]
-        .into_iter()
-        .flatten()
-    {
-        bind_bare_name(side, name, number, ty, lookup, params);
-    }
-    if let Some(with) = s.with_clause.as_mut() {
-        for cte in &mut with.ctes {
-            if let Some(N::CommonTableExpr(c)) = cte.node.as_mut() {
-                if let Some(N::SelectStmt(body)) =
-                    c.ctequery.as_deref_mut().and_then(|q| q.node.as_mut())
-                {
-                    bind_bare_name(body, name, number, ty, lookup, params);
-                }
-            }
-        }
+
+    /// Whether a FROM item exposes the column to a bare reference at its
+    /// level; `with` is that level's WITH.
+    fn exposed_by(
+        &self,
+        item: &pg_query::protobuf::Node,
+        with: Option<&pg_query::protobuf::WithClause>,
+    ) -> bool {
+        from_item_has_column(item, self.name, with, self.lookup, self.params)
+            .unwrap_or(self.unread_has_it)
     }
 }
 
+/// The column names of the query `body`, read off it or, where it lists a
+/// `*`, by planning it with nothing run; `with` is the WITH of the level it
+/// stands in, whose items it may read.
+fn output_names(
+    body: &pg_query::protobuf::SelectStmt,
+    with: Option<&pg_query::protobuf::WithClause>,
+    lookup: &dyn Fn(&str) -> Option<TableDef>,
+    params: &[Bson],
+) -> Option<Vec<String>> {
+    if let Some(names) = select_output_names(body) {
+        return Some(names);
+    }
+    let mut body = body.clone();
+    if body.with_clause.is_none() {
+        body.with_clause = with.cloned();
+    }
+    let def = crate::correlated::probing(|| {
+        crate::correlated::without_calls(|| plan_select(&body, lookup, params))
+            .and_then(|plan| sub_plan_def(&plan, lookup))
+    })
+    .ok()?;
+    Some(def.columns.into_iter().map(|c| c.name).collect())
+}
+
 /// Whether a FROM item exposes a column `name` to a bare reference at its
-/// level. Where the item's columns cannot be read (a `*` target, a function
-/// that does not plan on its own), it is taken to have it, which keeps the
-/// reference the level's own: an unbound name stays the 42703 it was.
+/// level. `None` where the item's columns cannot be read (a function that
+/// does not plan on its own).
 fn from_item_has_column(
     item: &pg_query::protobuf::Node,
     name: &str,
     with: Option<&pg_query::protobuf::WithClause>,
     lookup: &dyn Fn(&str) -> Option<TableDef>,
     params: &[Bson],
-) -> bool {
+) -> Option<bool> {
     let renamed = |alias: Option<&pg_query::protobuf::Alias>, base: Vec<String>| -> Vec<String> {
         let given: Vec<String> = alias
             .map(|a| a.colnames.iter().filter_map(alias_colname).collect())
@@ -2468,12 +2620,10 @@ fn from_item_has_column(
             let base = match cte {
                 Some(c) => {
                     let body = match c.ctequery.as_deref().and_then(|q| q.node.as_ref()) {
-                        Some(N::SelectStmt(body)) => select_output_names(body),
+                        Some(N::SelectStmt(body)) => output_names(body, with, lookup, params),
                         _ => None,
                     };
-                    let Some(body) = body else {
-                        return true;
-                    };
+                    let body = body?;
                     let given: Vec<String> =
                         c.aliascolnames.iter().filter_map(alias_colname).collect();
                     let mut out = body;
@@ -2486,29 +2636,45 @@ fn from_item_has_column(
                 }
                 None => match lookup(&relation_name(r)) {
                     Some(d) => d.columns.iter().map(|c| c.name.clone()).collect(),
-                    None => return true,
+                    // A view: its query's own names.
+                    None => {
+                        let mut bare = r.clone();
+                        bare.alias = None;
+                        let body = pg_query::protobuf::SelectStmt {
+                            target_list: vec![star_target()],
+                            from_clause: vec![pg_query::protobuf::Node {
+                                node: Some(N::RangeVar(bare)),
+                            }],
+                            limit_option: pg_query::protobuf::LimitOption::Default as i32,
+                            op: pg_query::protobuf::SetOperation::SetopNone as i32,
+                            ..Default::default()
+                        };
+                        output_names(&body, None, lookup, params)?
+                    }
                 },
             };
-            renamed(r.alias.as_ref(), base).iter().any(|c| c == name)
+            Some(renamed(r.alias.as_ref(), base).iter().any(|c| c == name))
         }
         Some(N::RangeSubselect(rs)) => {
             let body = match rs.subquery.as_deref().and_then(|q| q.node.as_ref()) {
-                Some(N::SelectStmt(body)) => select_output_names(body),
+                Some(N::SelectStmt(body)) => output_names(body, with, lookup, params),
                 _ => None,
             };
-            match body {
-                Some(body) => renamed(rs.alias.as_ref(), body).iter().any(|c| c == name),
-                None => true,
+            Some(renamed(rs.alias.as_ref(), body?).iter().any(|c| c == name))
+        }
+        Some(N::JoinExpr(j)) => {
+            let sides = [j.larg.as_deref(), j.rarg.as_deref()]
+                .map(|side| from_item_has_column(side?, name, with, lookup, params));
+            match sides {
+                [Some(true), _] | [_, Some(true)] => Some(true),
+                [Some(false), Some(false)] => Some(false),
+                _ => None,
             }
         }
-        Some(N::JoinExpr(j)) => [j.larg.as_deref(), j.rarg.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|side| from_item_has_column(side, name, with, lookup, params)),
         Some(N::RangeFunction(rf)) => {
-            function_columns(rf, lookup, params).is_none_or(|cols| cols.iter().any(|c| c == name))
+            function_columns(rf, lookup, params).map(|cols| cols.iter().any(|c| c == name))
         }
-        _ => true,
+        _ => None,
     }
 }
 
@@ -2982,8 +3148,40 @@ fn leaf_filtered(
     if let Some(name) = &row_name {
         with_whole_row_target(&mut select, name);
     }
+    // The system columns the join reads, which `*` does not list.
+    let system: Vec<String> = match select.from_clause[0].node.as_ref() {
+        Some(N::RangeVar(r)) => lookup(&relation_name(r))
+            .map(|d| {
+                SYSTEM_REFS.with(|w| {
+                    w.borrow()
+                        .iter()
+                        .filter(|n| {
+                            d.user_column(n).is_none()
+                                && d.system_columns.iter().any(|c| c.name == **n)
+                        })
+                        .cloned()
+                        .collect()
+                })
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    for name in &system {
+        select.target_list.push(pg_query::protobuf::Node {
+            node: Some(N::ResTarget(Box::new(pg_query::protobuf::ResTarget {
+                val: Some(Box::new(pg_query::protobuf::Node {
+                    node: Some(key_ref(name.clone(), -1)),
+                })),
+                location: -1,
+                ..Default::default()
+            }))),
+        });
+    }
     let plan = plan_select(&select, lookup, params)?;
     let mut def = sub_plan_def(&plan, lookup)?;
+    let system = def
+        .columns
+        .split_off(def.columns.len().saturating_sub(system.len()));
     let row_column = if row_name.is_some() {
         def.columns.pop()
     } else {
@@ -3014,14 +3212,37 @@ fn leaf_filtered(
     for (c, n) in node_def.columns.iter_mut().zip(&renamed) {
         c.name = n.clone();
     }
-    let Some(row_column) = row_column else {
-        return leaf_with_names(plan, def, alias, &renamed, &fields, &node_def, aliases);
-    };
-    def.columns.push(row_column.clone());
+    def.columns.extend(row_column.clone());
+    def.columns.extend(system.iter().cloned());
     let (mut node, mut scope) =
         leaf_with_names(plan, def, alias, &renamed, &fields, &node_def, aliases)?;
-    add_whole_row(&mut node, &mut scope, alias, &row_column);
+    if let Some(row_column) = &row_column {
+        add_whole_row(&mut node, &mut scope, alias, row_column);
+    }
+    for column in &system {
+        add_system_column(&mut node, &mut scope, alias, column);
+    }
     Ok((node, scope))
+}
+
+/// A leaf's system column, named by a reference but by no `*`.
+fn add_system_column(node: &mut JoinNode, scope: &mut Scope, alias: &str, column: &Column) {
+    let JoinNode::Leaf { columns, .. } = node else {
+        return;
+    };
+    let key = join_key(alias, &column.name);
+    columns.push((key.clone(), column.field()));
+    scope.cols.push(ScopeCol {
+        alias: alias.to_string(),
+        name: column.name.clone(),
+        key,
+        pg_type: column.pg_type.clone(),
+        bare: true,
+        star: false,
+        source: None,
+        typmod: -1,
+        qual: alias.to_string(),
+    });
 }
 
 /// Give a leaf the whole-row column its plan's last output holds (see
@@ -3257,15 +3478,22 @@ fn build_join(
         },
         kind => kind,
     };
-    if matches!(right, JoinNode::Lateral { .. }) && matches!(kind, JoinKind::Right | JoinKind::Full)
-    {
-        return Err(Error::Sqlstate(
-            "42P10",
-            "The combining JOIN type must be INNER or LEFT for a LATERAL reference.".into(),
-        ));
-    }
     let left_keys = keys_of(&left);
     let right_keys = keys_of(&right);
+    // A reference past this join, to an item left of it, is no matter of its
+    // type (`transformFromClauseItem` sets `p_lateral_ok` for its own sides).
+    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+        let read = outer_keys(&right);
+        if let Some(c) = lscope.cols.iter().find(|c| read.contains(&c.key)) {
+            let name = if c.qual.is_empty() { &c.alias } else { &c.qual };
+            return Err(Error::Sqlstate(
+                "42P10",
+                format!(
+                    "invalid reference to FROM-clause entry for table \"{name}\"\nDetail: The combining JOIN type must be INNER or LEFT for a LATERAL reference."
+                ),
+            ));
+        }
+    }
 
     // USING (a, b) / NATURAL: each named column once, merged from both sides.
     let using: Vec<String> = if j.is_natural {
@@ -8328,7 +8556,14 @@ mod tests {
             Some(TableDef::new(name, cols))
         };
         let mut s = (**s).clone();
-        bind_bare_name(&mut s, "b", 1, "text", &lookup, &[]);
+        BareName {
+            name: "b",
+            unread_has_it: true,
+            bound: &|location| bound_left_ref(1, location, &("text".into(), -1)),
+            lookup: &lookup,
+            params: &[],
+        }
+        .bind(&mut s);
         pg_query::protobuf::Node {
             node: Some(N::SelectStmt(Box::new(s))),
         }

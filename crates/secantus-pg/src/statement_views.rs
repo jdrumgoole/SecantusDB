@@ -43,6 +43,14 @@ impl StatementLevel {
             (held, token)
         }))
     }
+
+    /// A constraint's check, which is no read of the statement whose rows it
+    /// checks: a foreign key's is a query of its trigger's, and a unique
+    /// key's looks past the snapshot (`SnapshotDirty`). Both find what the
+    /// statement's calls and WITH items wrote.
+    pub(crate) fn checking(h: &PgHandler) -> Self {
+        Self::enter(h)
+    }
 }
 
 impl Drop for StatementLevel {
@@ -74,6 +82,58 @@ impl ViewedCall {
 }
 
 impl Drop for ViewedCall {
+    fn drop(&mut self) {
+        if let Some((held, token)) = self.0.take() {
+            held.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .views
+                .leave_call(token);
+        }
+    }
+}
+
+/// A data-modifying WITH item, for its duration. Every item and the query
+/// itself read in one snapshot, at one command id, so none sees another's
+/// writes ("the sub-statements in WITH are executed concurrently with each
+/// other and with the main query"): the item's are recorded as a call's are,
+/// for the items after it and the query, and it reads its tables as they
+/// were before the items written ahead of it.
+pub(crate) struct WithItem(Option<(secantus_storage::HeldRows, usize)>);
+
+impl WithItem {
+    pub(crate) fn enter(h: &PgHandler) -> Self {
+        Self(h.undo_held().map(|held| {
+            let token = held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .views
+                .enter_with_item();
+            (held, token)
+        }))
+    }
+}
+
+impl PgHandler {
+    /// Leave out of an UPDATE's or a DELETE's `filter` over `table` the rows
+    /// the statement's data-modifying WITH items wrote
+    /// (`StatementViews::items_wrote`).
+    pub(crate) fn leave_rows_items_wrote(&self, table: &str, filter: &mut Document) {
+        let Some(held) = self.undo_held() else {
+            return;
+        };
+        let wrote = held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .views
+            .items_wrote(self.db(), table);
+        if !wrote.is_empty() {
+            let own = std::mem::take(filter);
+            *filter = bson::doc! { "$and": [own, { "_id": { "$nin": wrote } }] };
+        }
+    }
+}
+
+impl Drop for WithItem {
     fn drop(&mut self) {
         if let Some((held, token)) = self.0.take() {
             held.lock()

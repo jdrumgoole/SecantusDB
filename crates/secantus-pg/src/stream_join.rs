@@ -565,6 +565,18 @@ impl PgHandler {
                 equi,
                 ..
             } => {
+                // A right side read again for each left row is the
+                // materialised path's (`parameterised_join`).
+                if match right.as_ref() {
+                    JoinNode::Lateral { .. } => !matches!(
+                        kind,
+                        secantus_pgplan::joins::JoinKind::Inner
+                            | secantus_pgplan::joins::JoinKind::Left
+                    ),
+                    _ => !secantus_pgplan::joins::outer_keys(right).is_empty(),
+                } {
+                    return Ok(None);
+                }
                 let left = match planned {
                     Some(join) if self.plan_orders(join, left) != PlanOrder::AsWritten => {
                         Prepared::Planned { join, node: left }

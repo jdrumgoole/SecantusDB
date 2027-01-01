@@ -794,6 +794,16 @@ fn merge_using(
     Some((merged, out))
 }
 
+/// Whether a target's value is a `*`, `x.*` or `(expr).*`.
+pub(crate) fn is_star(val: &pg_query::protobuf::Node) -> bool {
+    let last = match val.node.as_ref() {
+        Some(N::ColumnRef(c)) => c.fields.last(),
+        Some(N::AIndirection(i)) => i.indirection.last(),
+        _ => None,
+    };
+    last.is_some_and(|f| matches!(f.node, Some(N::AStar(_))))
+}
+
 /// The FROM subqueries `items` holds, through unaliased joins, each with
 /// its alias and output names, where every name can be told from the text
 /// alone: an alias list, an `AS` name or a plain column reference
@@ -838,9 +848,13 @@ fn derived_names(items: &[&pg_query::protobuf::Node], out: &mut Vec<(String, Vec
                         }
                         _ => None,
                     };
+                    // A `*` is as many outputs as its relation has, which
+                    // the alias list names one each: none is told here.
+                    let star = matches!(t.node.as_ref(), Some(N::ResTarget(rt))
+                        if rt.val.as_deref().is_some_and(is_star));
                     match aliased.get(k).cloned().or(name) {
-                        Some(n) => names.push(n),
-                        None => known = false,
+                        Some(n) if !star => names.push(n),
+                        _ => known = false,
                     }
                 }
                 if known {
