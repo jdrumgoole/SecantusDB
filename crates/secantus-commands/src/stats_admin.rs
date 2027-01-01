@@ -564,16 +564,6 @@ pub(crate) fn parse_data_size(doc: &Document) -> Result<DataSize<'_>, CommandErr
             ))
         }
     };
-    let Some((db, coll)) = ns
-        .split_once('.')
-        .filter(|(d, c)| !d.is_empty() && !c.is_empty())
-    else {
-        return Err(err(
-            73,
-            "InvalidNamespace",
-            format!("Namespace {ns}is not a valid collection name"),
-        ));
-    };
     let bounds = match (min, max) {
         (Some(min), Some(max)) => Some((min, max)),
         (None, None) => None,
@@ -591,6 +581,16 @@ pub(crate) fn parse_data_size(doc: &Document) -> Result<DataSize<'_>, CommandErr
                 "Max must not be set if min is not set.".to_string(),
             ))
         }
+    };
+    let Some((db, coll)) = ns
+        .split_once('.')
+        .filter(|(d, c)| !d.is_empty() && !c.is_empty())
+    else {
+        return Err(err(
+            73,
+            "InvalidNamespace",
+            format!("Namespace {ns}is not a valid collection name"),
+        ));
     };
     Ok(DataSize {
         db: db.to_string(),

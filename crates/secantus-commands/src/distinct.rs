@@ -27,6 +27,29 @@ pub(crate) const DISTINCT_FIELDS: &[&str] = &[
     "querySettings",
 ];
 
+/// The `key` of a `distinct`, which mongod requires.
+pub(crate) fn key_of(doc: &Document) -> Result<String, CommandError> {
+    match doc.get("key") {
+        Some(Bson::String(s)) => Ok(s.clone()),
+        // An explicit null is MISSING to mongod, not wrong-typed: a required
+        // field that is absent answers 40414, not a TypeMismatch. Probed.
+        None | Some(Bson::Null) => Err(CommandError::new(
+            40414,
+            "IDLFailedToParse",
+            "BSON field 'distinctCommandRequest.key' is missing but a required field",
+        )),
+        Some(v) => Err(CommandError::new(
+            14,
+            "TypeMismatch",
+            format!(
+                "BSON field 'distinctCommandRequest.key' is the wrong type '{}', expected type \
+                 'string'",
+                secantus_core::query::bson_type_name(v)
+            ),
+        )),
+    }
+}
+
 /// `distinct` — return the distinct values of `key` over docs matching `query`.
 pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let coll = coll_arg(doc, "distinct")?;
@@ -77,30 +100,7 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
     }
 
-    let key = match doc.get("key") {
-        Some(Bson::String(s)) => s.clone(),
-        // An explicit null is MISSING to mongod, not wrong-typed: a required
-        // field that is absent answers 40414, not a TypeMismatch. Probed.
-        None | Some(Bson::Null) => {
-            return Ok(CommandError::new(
-                40414,
-                "IDLFailedToParse",
-                "BSON field 'distinctCommandRequest.key' is missing but a required field",
-            )
-            .into_reply())
-        }
-        Some(v) => {
-            return Ok(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "BSON field 'distinctCommandRequest.key' is the wrong type '{}', expected type 'string'",
-                    secantus_core::query::bson_type_name(v)
-                ),
-            )
-            .into_reply())
-        }
-    };
+    let key = key_of(doc)?;
     if key.contains('\0') {
         return Err(CommandError::new(
             31032,

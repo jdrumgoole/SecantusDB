@@ -551,7 +551,11 @@ pub(crate) fn check_late(doc: &Document, command: &str) -> Result<(), CommandErr
         return Ok(());
     }
     check_fields(doc, command, |key| !GENERIC.contains(&key))
-        .map_err(|(_, e)| from_raw_data(doc, command, e))
+        .map_err(|(_, e)| from_raw_data(doc, command, e))?;
+    if command == "distinct" {
+        crate::distinct::key_of(doc)?;
+    }
+    Ok(())
 }
 
 fn check_fields(

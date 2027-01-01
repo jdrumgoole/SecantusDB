@@ -2469,6 +2469,15 @@ fn dispatch_inner(
                 }
             }
             if let Err(e) = generic::check_late(doc, name) {
+                // mongod has taken a `distinct`'s first lock by now, and
+                // profiles it (RM-607; measured 8.2.11, 2027-01-01).
+                if name == "distinct" {
+                    let _running = lock_manager::enter(ctx.locks.as_ref());
+                    if let Err(e) = lock_manager::global_read() {
+                        return e.into_reply();
+                    }
+                    profiler::mark_reached(ctx);
+                }
                 return e.into_reply();
             }
             // A node inside its `replSetStepDown` window is a SECONDARY, and
