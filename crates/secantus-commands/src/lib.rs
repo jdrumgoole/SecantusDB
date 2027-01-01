@@ -140,6 +140,7 @@ pub use ts_insert::OpenBuckets;
 pub mod topstats;
 pub mod transactions;
 mod umc;
+mod union_reads;
 mod util;
 mod validation_errors;
 mod views;

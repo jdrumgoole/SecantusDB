@@ -1684,6 +1684,41 @@ pub(crate) fn open(ctx: &CommandContext, ask: &Ask) -> Result<Option<Opened>, Co
     }))
 }
 
+/// What the stages of `ask` examine, run as a cursor runs them, and what the
+/// unions among them that a stage behind would close did. `None` where they
+/// do not stream.
+pub(crate) fn examined_by(
+    storage: &dyn Storage,
+    ask: &Ask,
+) -> Option<((i64, i64), crate::union_reads::Ahead)> {
+    let quiet = crate::topstats::uncounted();
+    let own = secantus_core::deadline::own_checks_only();
+    let (made, _) = crate::foreign_reads::apart(|| {
+        secantus_core::memlimit::captured(|| {
+            secantus_core::deadline::without_counting(|| {
+                crate::explain::order::uncounted(|| {
+                    let (mut cursor, _) = build(storage, ask, false).ok()??;
+                    let read = cursor
+                        .next_batch(storage, 0, usize::MAX / 2)
+                        .ok()
+                        .filter(|b| b.exhausted)?;
+                    Some((
+                        (read.keys_examined, read.docs_examined),
+                        crate::union_reads::Ahead {
+                            open: cursor.unions_read,
+                            last: cursor.union_ended,
+                        },
+                    ))
+                })
+            })
+        })
+        .0
+    });
+    drop(own);
+    drop(quiet);
+    made
+}
+
 /// `ask`'s cursor, unread, and the indexes its plan reads, when its
 /// pipeline streams. `buffered`: read through a cursor stage whatever the
 /// planner takes (a `$unionWith`'s collection).
@@ -4863,6 +4898,14 @@ struct AggStream {
     /// What the unions that ran out examined, which a stage behind them that
     /// closes them, as a met `$limit` does, counts once more.
     unions_read: (i64, i64),
+    /// The last of them, until it is closed.
+    union_ended: Option<(i64, i64)>,
+    /// How the blocking stages close them.
+    closing: crate::union_reads::Closing,
+    /// What the unions of stages run whole examined, still to be counted as
+    /// the cursor, which returned `returned` documents, comes to their ends.
+    unions_later: Vec<crate::union_reads::Later>,
+    returned: usize,
     /// The stages whose end the cursor found when it reached a
     /// `$unionWith` (the call that opens the union asks each stage ahead of
     /// it, down to the cursor stage, and they answer with their ends): the
@@ -5155,6 +5198,10 @@ impl AggStream {
                 .collect(),
             union_open: None,
             unions_read: (0, 0),
+            union_ended: None,
+            closing: crate::union_reads::Closing::Never,
+            unions_later: Vec::new(),
+            returned: 0,
             start: 0,
             counts,
             stages,
@@ -6380,13 +6427,12 @@ impl AggStream {
         Ok(Feed::Read(crate::util::encode_docs(docs)?))
     }
 
-    /// The feed's next documents: a cursor-stage buffer, or what the batch
-    /// still wants (`left`, 0: as many as fit) when the read is the batch's.
     /// Close the unions read so far, as the stage behind them does once it
     /// needs no more of them: what they examined, counted again for the ones
     /// that ran out and for the first time for the one that did not.
     fn close_unions(&mut self) -> (i64, i64) {
         let (mut keys, mut docs) = std::mem::take(&mut self.unions_read);
+        self.union_ended = None;
         if let Some((k, d)) = self.union_open.take() {
             keys += k;
             docs += d;
@@ -6399,6 +6445,8 @@ impl AggStream {
         (keys, docs)
     }
 
+    /// The feed's next documents: a cursor-stage buffer, or what the batch
+    /// still wants (`left`, 0: as many as fit) when the read is the batch's.
     fn read_feed(
         &mut self,
         storage: &dyn Storage,
@@ -6995,6 +7043,7 @@ impl AggStream {
         // in it: the rest is drained by the first.
         let answered: u64 = answers.iter().sum();
         self.tail_end = answers.last().copied().unwrap_or(0);
+        self.closing = crate::union_reads::closing(&tail);
         self.tick(calls.saturating_sub(answered) as usize + drained as usize)?;
         let pulls: Vec<Pull> = answers
             .iter()
@@ -7159,6 +7208,7 @@ impl StreamCursor for AggStream {
                     if let Some((k, d)) = self.union_open.take() {
                         keys += k;
                         examined += d;
+                        self.union_ended = Some((k, d));
                         self.unions_read.0 += k;
                         self.unions_read.1 += d;
                     }
@@ -7238,9 +7288,16 @@ impl StreamCursor for AggStream {
                 }
                 if let (true, Some(at)) = (self.ticking(), self.blocking) {
                     self.drain_blocking(storage, all, at)?;
+                    if self.closing == crate::union_reads::Closing::AtOnce {
+                        let (k, d) = self.close_unions();
+                        keys += k;
+                        examined += d;
+                    }
                     continue;
                 }
+                crate::union_reads::batched(None);
                 let ran = self.run_stages(storage, all, &mut self.stages.clone(), 0)?;
+                self.unions_later = crate::union_reads::later();
                 self.out_calls
                     .extend(std::iter::repeat_n(Pull::default(), ran.len()));
                 crate::util::check_results(&ran, &self.ns)?;
@@ -7276,6 +7333,11 @@ impl StreamCursor for AggStream {
                 self.out.extend(crate::util::encode_docs(ran)?);
             }
         }
+        let (k, d) =
+            crate::union_reads::take_due(&mut self.unions_later, self.returned, out.len(), want);
+        keys += k;
+        examined += d;
+        self.returned += out.len();
         // A `$limit` closes what is ahead of it as it returns its last document.
         if self.out.is_empty() && self.limited(self.start) {
             let (k, d) = self.close_unions();
@@ -7287,6 +7349,11 @@ impl StreamCursor for AggStream {
         }
         if self.agg_rows {
             self.agg_tick(out.len() + usize::from(eof))?;
+        }
+        if eof && self.closing == crate::union_reads::Closing::AtEnd {
+            let (k, d) = self.close_unions();
+            keys += k;
+            examined += d;
         }
         if eof {
             self.tick(self.calls_at_eof() as usize)?;

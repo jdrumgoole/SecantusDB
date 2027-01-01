@@ -65,11 +65,6 @@ pub(crate) fn nested() -> Flag {
     Flag(&NESTED, NESTED.with(|n| n.replace(true)))
 }
 
-/// Whether the running stages are [`nested`].
-pub(crate) fn is_nested() -> bool {
-    NESTED.with(Cell::get)
-}
-
 /// What a read made by its plan came to.
 #[derive(Default)]
 pub(crate) struct Read {
@@ -176,7 +171,45 @@ pub(crate) fn read(
         return Ok(Read::nothing_to_count());
     }
     let whole = crate::explain::hoist::hoist_runnable(&whole);
-    let q = crate::explain::pipeline_canonical(&base, &whole);
+    // A `$group` an index answers reads only the keys it needs.
+    if crate::explain::tries_distinct_group(storage, db, &base, &whole) {
+        let grouped = whole
+            .iter()
+            .position(|s| crate::agg_stream::stage_name(s) == "$group")
+            .map_or(&whole[..], |at| &whole[..=at]);
+        let ask = crate::agg_stream::Ask {
+            db,
+            coll: &base,
+            ns: &format!("{db}.{base}"),
+            pipeline: grouped,
+            hint: None,
+            vars,
+            batch_size: 0,
+            command: &Document::new(),
+            collation,
+            direct: false,
+            kept: 0,
+            in_union: false,
+        };
+        if let Some(((keys, docs), _)) = crate::agg_stream::examined_by(storage, &ask) {
+            note(keys, docs);
+            return Ok(Read {
+                counted: true,
+                rows: None,
+            });
+        }
+    }
+    let mut q = crate::explain::pipeline_canonical(&base, &whole);
+    // A `$setWindowFields` behind nothing but `$match`es sorts in the plan.
+    if q.sort.is_none() && q.limit == 0 && q.skip == 0 {
+        let behind = whole
+            .iter()
+            .position(|s| crate::agg_stream::stage_name(s) != "$match")
+            .unwrap_or(whole.len());
+        q.sort = crate::aggregate::window_sort(&whole[behind..])
+            .flatten()
+            .filter(crate::explain::order::plain_sort);
+    }
     let ask = Ask {
         db,
         coll: &base,
@@ -475,7 +508,7 @@ pub(crate) fn so_far() -> (i64, i64) {
 }
 
 /// Whether a `$limit` ends `pipeline` within its first `input` documents.
-fn ends_early(pipeline: &[Bson], input: usize) -> bool {
+pub(crate) fn ends_early(pipeline: &[Bson], input: usize) -> bool {
     use crate::agg_stream::stage_name;
     let mut skipped = 0i64;
     for stage in pipeline {
