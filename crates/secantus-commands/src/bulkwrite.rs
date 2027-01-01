@@ -164,10 +164,6 @@ const KNOWN_FIELDS: &[&str] = &[
 /// mongod's batch bounds, quoted in its own InvalidLength message.
 const MAX_OPS: usize = 100_000;
 
-fn bad_value(msg: String) -> Document {
-    CommandError::new(2, "BadValue", msg).into_reply()
-}
-
 /// Whether an op failed because the operation was interrupted (a kill or a
 /// spent `maxTimeMS`): that ends the batch, ordered or not, and `dispatch`
 /// fails the command, as mongod 8.2.11 does (RM-313).
@@ -206,39 +202,6 @@ fn op_error(
         out.insert("nModified", 0i32);
     }
     out
-}
-
-/// `None` when `expected` is the UUID of `db.coll`; otherwise the collection
-/// of `db` that does carry it, if any (mongod's `actualCollection`). A view
-/// or a missing collection has no UUID, so it never matches.
-fn uuid_mismatch(
-    storage: &dyn crate::Storage,
-    db: &str,
-    coll: &str,
-    expected: &[u8],
-) -> Option<Option<String>> {
-    // Asking for the UUID of a collection that is not there would register it,
-    // so existence (and not being a view) is checked first.
-    let uuid_of = |name: &str| -> Option<Vec<u8>> {
-        if !storage.collection_exists(db, name).unwrap_or(false)
-            || crate::views::is_view(storage, db, name)
-        {
-            return None;
-        }
-        storage
-            .collection_uuid(db, name)
-            .ok()
-            .filter(|u| u.len() == 16)
-    };
-    if uuid_of(coll).as_deref() == Some(expected) {
-        return None;
-    }
-    let actual = storage
-        .list_collections(db)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|name| uuid_of(name).as_deref() == Some(expected));
-    Some(actual)
 }
 
 /// Render an op for an error message, mongod-style.
@@ -446,13 +409,19 @@ fn op_problem(op: &Document) -> Result<&'static str, CommandError> {
 }
 
 /// The first thing wrong with the command's own fields, in the order sent.
-fn body_problem(doc: &Document) -> Result<(), CommandError> {
+fn body_problem(doc: &Document, kinds: &mut Vec<&'static str>) -> Result<(), CommandError> {
     for (name, value) in doc {
         if name.starts_with('$') {
             continue;
         }
+        if crate::generic::is_settled(name) {
+            continue;
+        }
         if !KNOWN_FIELDS.contains(&name.as_str()) {
             return Err(unknown_field(&format!("bulkWrite.{name}")));
+        }
+        if matches!(value, Bson::Null) {
+            continue;
         }
         let path = format!("bulkWrite.{name}");
         match name.as_str() {
@@ -470,6 +439,21 @@ fn body_problem(doc: &Document) -> Result<(), CommandError> {
             }
             "let" if !matches!(value, Bson::Document(_)) => {
                 return Err(wrong_type(&path, value, "type 'object'"))
+            }
+            "nsInfo" | "ops" => {
+                let Bson::Array(items) = value else {
+                    return Err(wrong_type(&path, value, "type 'array'"));
+                };
+                for (i, item) in items.iter().enumerate() {
+                    let Bson::Document(item) = item else {
+                        return Err(wrong_type(&format!("{path}.{i}"), item, "type 'object'"));
+                    };
+                    if name == "ops" {
+                        kinds.push(op_problem(item)?);
+                    } else {
+                        ns_info_problem(item)?;
+                    }
+                }
             }
             "cursor" => {
                 let Bson::Document(cursor) = value else {
@@ -562,63 +546,37 @@ fn ns_info_problem(entry: &Document) -> Result<(), CommandError> {
     Ok(())
 }
 
-pub fn bulk_write(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
-    if ctx.db_name != "admin" {
-        return Ok(CommandError::new(
-            13,
-            "Unauthorized",
-            "bulkWrite may only be run against the admin database.",
-        )
-        .into_reply());
-    }
-    // Everything below up to the first write is CHECKED BEFORE ANYTHING IS
-    // WRITTEN, in mongod's order (measured 8.2.11, 2026-10-10): the command's
-    // own fields, each `nsInfo` entry, each op, the namespaces, each op's
-    // namespace index, and last the namespaces the ops actually write. A
-    // malformed third op used to leave the first two applied.
-    if let Err(e) = body_problem(doc) {
-        return Ok(e.into_reply());
-    }
-    let Some(ns_value) = doc.get("nsInfo") else {
-        return Ok(missing_field("bulkWrite.nsInfo").into_reply());
+/// A `bulkWrite` that parsed.
+pub(crate) struct Parsed<'a> {
+    ns_info: &'a [Bson],
+    ops: &'a [Bson],
+    kinds: Vec<&'static str>,
+    namespaces: Vec<(String, String)>,
+    targets: Vec<usize>,
+}
+
+/// Parse the command in mongod's order (measured 8.2.11): its fields as they
+/// were sent, each `nsInfo` entry and each op among them, then how many ops
+/// there are, the namespaces, and each op's namespace index. Nothing is
+/// written, and who may run it is not asked, before all of it is checked.
+pub(crate) fn parse(doc: &Document) -> Result<Parsed<'_>, CommandError> {
+    let mut kinds: Vec<&'static str> = Vec::new();
+    body_problem(doc, &mut kinds)?;
+    let array = |field: &str| match doc.get(field) {
+        Some(Bson::Array(items)) => Ok(items.as_slice()),
+        _ => Err(missing_field(&format!("bulkWrite.{field}"))),
     };
-    let Some(ops_value) = doc.get("ops") else {
-        return Ok(missing_field("bulkWrite.ops").into_reply());
-    };
-    let Bson::Array(ns_info) = ns_value else {
-        return Ok(wrong_type("bulkWrite.nsInfo", ns_value, "type 'array'").into_reply());
-    };
-    let Bson::Array(ops) = ops_value else {
-        return Ok(wrong_type("bulkWrite.ops", ops_value, "type 'array'").into_reply());
-    };
-    for entry in ns_info {
-        let Bson::Document(entry) = entry else {
-            return Ok(wrong_type("bulkWrite.nsInfo", entry, "type 'object'").into_reply());
-        };
-        if let Err(e) = ns_info_problem(entry) {
-            return Ok(e.into_reply());
-        }
-    }
-    let mut kinds: Vec<&'static str> = Vec::with_capacity(ops.len());
-    for raw in ops {
-        let Bson::Document(op) = raw else {
-            return Ok(wrong_type("bulkWrite.ops", raw, "type 'object'").into_reply());
-        };
-        match op_problem(op) {
-            Ok(kind) => kinds.push(kind),
-            Err(e) => return Ok(e.into_reply()),
-        }
-    }
+    let ns_info = array("nsInfo")?;
+    let ops = array("ops")?;
     if ops.is_empty() || ops.len() > MAX_OPS {
-        return Ok(CommandError::new(
+        return Err(CommandError::new(
             16,
             "InvalidLength",
             format!(
                 "Write batch sizes must be between 1 and {MAX_OPS}. Got {} operations.",
                 ops.len()
             ),
-        )
-        .into_reply());
+        ));
     }
     // Every `nsInfo` entry must name a database and a collection, whether or
     // not an op uses it.
@@ -638,12 +596,11 @@ pub fn bulk_write(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                     Some((db, "")) => db,
                     _ => ns,
                 };
-                return Ok(CommandError::new(
+                return Err(CommandError::new(
                     73,
                     "InvalidNamespace",
                     format!("Invalid namespace specified for bulkWrite: '{shown}'"),
-                )
-                .into_reply());
+                ));
             }
         }
     }
@@ -652,12 +609,41 @@ pub fn bulk_write(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let op = raw.as_document().expect("checked above");
         let index = op.get(*kind).and_then(whole_number).unwrap_or(-1);
         if index < 0 || index as usize >= namespaces.len() {
-            return Ok(bad_value(format!(
-                "BulkWrite ops entry {} has an invalid nsInfo index.",
-                render_op(op)
-            )));
+            return Err(CommandError::new(
+                2,
+                "BadValue",
+                format!(
+                    "BulkWrite ops entry {} has an invalid nsInfo index.",
+                    render_op(op)
+                ),
+            ));
         }
         targets.push(index as usize);
+    }
+    Ok(Parsed {
+        ns_info,
+        ops,
+        kinds,
+        namespaces,
+        targets,
+    })
+}
+
+pub fn bulk_write(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    let Parsed {
+        ns_info,
+        ops,
+        kinds,
+        namespaces,
+        targets,
+    } = parse(doc)?;
+    if ctx.db_name != "admin" {
+        return Ok(CommandError::new(
+            13,
+            "Unauthorized",
+            "bulkWrite may only be run against the admin database.",
+        )
+        .into_reply());
     }
     // A namespace no write command may touch fails the COMMAND, but only when
     // an op writes to it.
@@ -735,15 +721,13 @@ pub fn bulk_write(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             .and_then(|d| d.get("collectionUUID"))
         {
             let storage = ctx.storage()?;
-            if let Some(actual) = uuid_mismatch(storage, &db_name, &coll, &expected.bytes) {
+            if let Some(actual) =
+                crate::collection_uuid::mismatch(storage, &db_name, &coll, &expected.bytes)
+            {
                 // mongod's order: ok, idx, code, errmsg, the error's own
                 // fields, then the op's counters (measured 8.2.11).
-                let info = doc! {
-                    "db": &db_name,
-                    "collectionUUID": Bson::Binary(expected.clone()),
-                    "expectedCollection": &coll,
-                    "actualCollection": actual.map(Bson::String).unwrap_or(Bson::Null),
-                };
+                let info =
+                    crate::collection_uuid::mismatch_info(&db_name, &expected.bytes, &coll, actual);
                 results.push(op_error(
                     idx,
                     361,

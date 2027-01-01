@@ -41,9 +41,6 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // mongod 8.2 reports every field under the IDL struct name
     // (`distinctCommandRequest`), `key` included -- an older probe had `key` as
     // `distinct.key`; re-measured 8.2.11, 2026-10-01.
-    if let Some(problem) = crate::crud::read_option_problem(doc, "distinctCommandRequest") {
-        return Err(problem);
-    }
     // mongod will not read a collection of a name it could not create
     // (measured 8.2.11, 2026-10-12); these answered an empty list.
     if coll.starts_with('.') {
@@ -122,6 +119,7 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         ));
     }
     let collation = crate::util::effective_collation(ctx.storage()?, &ctx.db_name, &coll, doc)?;
+    crate::collection_uuid::sample_id_problem(doc)?;
     let _active = secantus_core::collation::activate(collation.as_ref());
     // `distinct` takes a hint like every other read, and mongod REFUSES the
     // command when it names no index rather than scanning (probed 8.2.11,

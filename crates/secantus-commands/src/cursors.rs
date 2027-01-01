@@ -1768,6 +1768,21 @@ pub(crate) fn get_more_parse(doc: &Document) -> Result<i64, CommandError> {
         ));
     }
     argtypes::require_required_string(doc, "collection", "getMore.collection")?;
+    if let Some(n) = doc.get("batchSize").and_then(as_i64).filter(|n| *n < 0) {
+        return Err(CommandError::new(
+            2,
+            "BadValue",
+            format!("BSON field 'batchSize' value must be >= 0, actual value '{n}'"),
+        ));
+    }
+    let coll = doc.get("collection").and_then(Bson::as_str).unwrap_or("");
+    if coll.is_empty() {
+        return Err(CommandError::new(
+            73,
+            "InvalidNamespace",
+            "Collection names cannot be empty",
+        ));
+    }
     let cursor_id = match doc.get("getMore") {
         Some(Bson::Int64(id)) => *id,
         None | Some(Bson::Null) => {
@@ -1788,21 +1803,6 @@ pub(crate) fn get_more_parse(doc: &Document) -> Result<i64, CommandError> {
             ))
         }
     };
-    if let Some(n) = doc.get("batchSize").and_then(as_i64).filter(|n| *n < 0) {
-        return Err(CommandError::new(
-            2,
-            "BadValue",
-            format!("BSON field 'batchSize' value must be >= 0, actual value '{n}'"),
-        ));
-    }
-    let coll = doc.get("collection").and_then(Bson::as_str).unwrap_or("");
-    if coll.is_empty() {
-        return Err(CommandError::new(
-            73,
-            "InvalidNamespace",
-            "Collection names cannot be empty",
-        ));
-    }
     Ok(cursor_id)
 }
 

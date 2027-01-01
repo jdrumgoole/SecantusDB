@@ -250,6 +250,13 @@ pub(crate) fn parse(
         {
             None
         }
+        Some(uuid) if crate::is_uuid(uuid) => {
+            return Err(CommandError::new(
+                73,
+                "InvalidNamespace",
+                crate::NOT_BY_UUID,
+            ))
+        }
         Some(other)
             if !matches!(
                 other,
@@ -806,6 +813,16 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // collection it reads (RM-1101).
     let mut unioned: Option<String> = None;
     drop(accesses);
+    // A view and a time-series collection read on without the option.
+    if let Some(c) = &coll {
+        if !crate::views::is_view(storage, &ctx.db_name, c)
+            && crate::ts_store::layout_of(storage, &ctx.db_name, c).is_none()
+        {
+            crate::collection_uuid::sample_id_problem(doc)?;
+        }
+    } else {
+        crate::collection_uuid::sample_id_problem(doc)?;
+    }
     // Fetch the input documents + decide the remaining pipeline.
     let (ns, input, working_pipeline): (String, Vec<Document>, Vec<Bson>) = match &coll {
         Some(c) => {

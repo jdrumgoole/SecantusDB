@@ -376,7 +376,7 @@ fn check_read(rc: &Document) -> Result<(), CommandError> {
 
 /// A parsed default write concern: what is stored, plus what the
 /// post-parse checks need to know.
-struct WriteConcern {
+pub(crate) struct WriteConcern {
     stored: Document,
     w_zero: bool,
     unknown_mode: Option<String>,
@@ -549,16 +549,16 @@ fn check_write(wc: &WriteConcern) -> Result<(), CommandError> {
 }
 
 /// A field of the command, as given: absent or null, empty, or a value.
-enum Given<T> {
+pub(crate) enum Given<T> {
     Absent,
     Unset,
     Value(T),
 }
 
-/// `setDefaultRWConcern`: store the defaults and answer with what is now in
-/// force. The fields are read in the order they were sent, as mongod's IDL
-/// reads them, so the first problem in the document is the one reported.
-pub fn set_default_rw_concern(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+/// The two defaults a `setDefaultRWConcern` gives.
+pub(crate) fn parse_defaults(
+    doc: &Document,
+) -> Result<(Given<Document>, Given<WriteConcern>), CommandError> {
     let mut read: Given<Document> = Given::Absent;
     let mut write: Given<WriteConcern> = Given::Absent;
     for (key, value) in doc {
@@ -600,6 +600,14 @@ pub fn set_default_rw_concern(doc: &Document, ctx: &mut CommandContext) -> Handl
             k => return Err(unknown_field("setDefaultRWConcern", k)),
         }
     }
+    Ok((read, write))
+}
+
+/// `setDefaultRWConcern`: store the defaults and answer with what is now in
+/// force. The fields are read in the order they were sent, as mongod's IDL
+/// reads them, so the first problem in the document is the one reported.
+pub fn set_default_rw_concern(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    let (read, write) = parse_defaults(doc)?;
     refuse_on_standalone("setDefaultRWConcern", ctx)?;
     if matches!(read, Given::Absent) && matches!(write, Given::Absent) {
         return Err(bad_value(

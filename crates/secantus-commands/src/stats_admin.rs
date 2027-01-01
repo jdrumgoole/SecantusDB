@@ -422,6 +422,7 @@ pub(crate) fn storage_stats(
         out.insert("totalSize", 0_i32);
         out.insert("nindexes", 0_i32);
         out.insert("totalIndexSize", 0_i32);
+        out.insert("indexDetails", Document::new());
         out.insert("indexSizes", Document::new());
         out.insert("scaleFactor", int(scale));
         return Ok(out);
@@ -523,6 +524,25 @@ pub(crate) struct DataSize<'a> {
 /// before it takes a lock (RM-185, measured 8.2.11: a malformed namespace,
 /// a wrongly typed field or `min` without `max` takes none).
 pub(crate) fn parse_data_size(doc: &Document) -> Result<DataSize<'_>, CommandError> {
+    let object = |field: &str| -> Result<Option<&Document>, CommandError> {
+        match doc.get(field) {
+            None | Some(Bson::Null) => Ok(None),
+            Some(Bson::Document(d)) => Ok(Some(d)),
+            Some(other) => Err(err(
+                14,
+                "TypeMismatch",
+                format!(
+                    "BSON field 'dataSize.{field}' is the wrong type '{}', expected type \
+                     'object'",
+                    bson_type_name(other)
+                ),
+            )),
+        }
+    };
+    let pattern = object("keyPattern")?;
+    let min = object("min")?;
+    let max = object("max")?;
+    let estimate = crate::serverinfo::flag(doc, "dataSize", "estimate")?;
     let ns = match doc.values().next() {
         Some(Bson::String(ns)) => ns.clone(),
         None | Some(Bson::Null) => {
@@ -544,25 +564,6 @@ pub(crate) fn parse_data_size(doc: &Document) -> Result<DataSize<'_>, CommandErr
             ))
         }
     };
-    let object = |field: &str| -> Result<Option<&Document>, CommandError> {
-        match doc.get(field) {
-            None | Some(Bson::Null) => Ok(None),
-            Some(Bson::Document(d)) => Ok(Some(d)),
-            Some(other) => Err(err(
-                14,
-                "TypeMismatch",
-                format!(
-                    "BSON field 'dataSize.{field}' is the wrong type '{}', expected type \
-                     'object'",
-                    bson_type_name(other)
-                ),
-            )),
-        }
-    };
-    let pattern = object("keyPattern")?;
-    let min = object("min")?;
-    let max = object("max")?;
-    let estimate = crate::serverinfo::flag(doc, "dataSize", "estimate")?;
     let Some((db, coll)) = ns
         .split_once('.')
         .filter(|(d, c)| !d.is_empty() && !c.is_empty())
