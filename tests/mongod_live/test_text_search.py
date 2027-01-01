@@ -15,6 +15,7 @@ import pytest
 from tools.probes import text_search
 
 from tests.backlog.conftest import mongo_answer, rust_mongo_server
+from tests.backlog.opdebug import no_timed_yields_on
 from tests.backlog.test_rm_storage_model import (
     _assert_no_findings,
     _mongod_answers,
@@ -293,7 +294,10 @@ def test_a_command(rust_mongo: Any, mongod: Any, command: Any) -> None:
         checked = db.command("validate", "c", full=True)
         return [_stable(list(said)), left, checked["valid"], checked["keysPerIndex"]]
 
-    same(answer(rust_mongo), answer(mongod))
+    # An `explain` that runs the plan reports what a yield on time adds.
+    with no_timed_yields_on(rust_mongo, mongod):
+        ours, theirs = answer(rust_mongo), answer(mongod)
+    same(ours, theirs)
 
 
 def _write_searchable(client: pymongo.MongoClient) -> None:
