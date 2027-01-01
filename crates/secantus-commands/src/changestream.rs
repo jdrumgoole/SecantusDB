@@ -24,8 +24,8 @@ use secantus_core::resume_token::{self, Refused, Token};
 
 use crate::argtypes::render_stage_value;
 use crate::cursors::{CursorProducer, TailableOptions};
-use crate::storage::{ChangeStreamOptions, ChangeStreamScope, Storage};
-use crate::util::{as_i64, decode_docs, encode_docs};
+use crate::storage::{ChangeStreamOptions, ChangeStreamScope, Storage, StorageError};
+use crate::util::as_i64;
 use crate::{CommandContext, CommandError, HandlerResult, DEFAULT_BATCH_SIZE};
 
 /// Aggregation stages a change-stream pipeline may contain after `$changeStream`
@@ -83,9 +83,13 @@ struct ChangeStreamProducer {
     /// User aggregation stages after `$changeStream` (e.g. `$project` / `$match`
     /// / `$addFields`), applied to each event before it reaches the client.
     pipeline: Vec<Bson>,
-    /// Set when the user pipeline strips the resume-token `_id` from an event —
-    /// mongod surfaces this as a getMore-time `ChangeStreamFatalError` (280),
-    /// NOT at stream open, so it's detected here during projection.
+    /// `$changeStreamSplitLargeEvent` ends the pipeline: an event still too
+    /// large after the other stages is sent in fragments.
+    split: bool,
+    /// Counts the events split.
+    stats: Option<Arc<crate::topstats::TopStats>>,
+    /// What ends the stream after the events before it: a stage that fails or
+    /// changes the resume token (280), an event too large to send (10334).
     fatal_error: Option<CommandError>,
     /// The `_data` of the token the stream resumes from. mongod re-reads the
     /// token's own event and requires it to be the first the pipeline lets
@@ -139,6 +143,87 @@ impl ChangeStreamProducer {
     fn matched_token(&self) -> bool {
         self.matched_token
     }
+
+    /// `events` as the pipeline passes them on, up to the first one it fails
+    /// on, and that failure.
+    fn passed(&self, events: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, Option<CommandError>) {
+        if self.pipeline.is_empty() && !self.split {
+            return (events, None);
+        }
+        if let Ok(passed) = self.pass(&events) {
+            return (passed, None);
+        }
+        // One event at a time, to send what comes before the failure.
+        let mut passed = Vec::new();
+        for event in events {
+            match self.pass(std::slice::from_ref(&event)) {
+                Ok(out) => passed.extend(out),
+                Err(e) => return (passed, Some(e)),
+            }
+        }
+        (passed, None)
+    }
+
+    fn pass(&self, events: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, CommandError> {
+        let internal = |e: String| during_get_more(1, &e);
+        let mut docs = Vec::with_capacity(events.len());
+        for event in events {
+            docs.push(
+                secantus_core::bsondoc::from_bytes(event).map_err(|e| internal(e.to_string()))?,
+            );
+        }
+        if !self.pipeline.is_empty() {
+            docs = apply_event_pipeline(docs, &self.pipeline)?;
+        }
+        let mut out = Vec::with_capacity(docs.len());
+        let mut push = |doc: &Document| {
+            let mut bytes = Vec::new();
+            crate::bsondoc::write(doc, &mut bytes).map_err(|e| internal(e.to_string()))?;
+            out.push(bytes);
+            Ok::<(), CommandError>(())
+        };
+        let mut splits = 0;
+        for doc in docs {
+            if !self.split {
+                push(&doc)?;
+                continue;
+            }
+            let fragments = self
+                .storage
+                .split_change_event(doc)
+                .map_err(storage_failure)?;
+            splits += usize::from(fragments.len() > 1);
+            for fragment in &fragments {
+                push(fragment)?;
+            }
+        }
+        if let Some(stats) = &self.stats {
+            for _ in 0..splits {
+                stats.status.runs.split_event();
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// An error a `getMore` meets as it runs the stream's pipeline.
+fn during_get_more(code: i32, message: &str) -> CommandError {
+    CommandError::new(
+        code,
+        crate::util::error_code_name(code),
+        format!("Executor error during getMore :: caused by :: {message}"),
+    )
+}
+
+/// The storage failed to read or to split the stream's events.
+fn storage_failure(error: StorageError) -> CommandError {
+    match error {
+        StorageError::WriteError { code, errmsg, .. } | StorageError::Planner { code, errmsg } => {
+            during_get_more(code, &errmsg)
+        }
+        StorageError::Internal(message) => during_get_more(1, &message),
+        other => during_get_more(1, &format!("{other:?}")),
+    }
 }
 
 impl CursorProducer for ChangeStreamProducer {
@@ -163,58 +248,10 @@ impl CursorProducer for ChangeStreamProducer {
                     // pipeline strips the resume token.
                     self.fatal_error = Some(CommandError::new(code, "NoMatchingDocument", msg));
                 }
-                let mut events = if self.pipeline.is_empty() {
-                    batch.events
-                } else {
-                    let (events, bad_token) = apply_event_pipeline(batch.events, &self.pipeline);
-                    if let Some((expected, found)) = bad_token {
-                        // mongod tags this fatal change-stream error
-                        // NonResumableChangeStreamError so drivers don't retry it.
-                        // mongod's exact wording, measured against 6.0.16:
-                        // the getMore wrapper prefix, the full explanation
-                        // (libmongoc's `_test_resume_token_error` asserts on the
-                        // final sentence), then the token it expected and what
-                        // the pipeline left behind.
-                        let found = match found {
-                            None => "{}".to_string(),
-                            Some(tok) => render_stage_value(&Bson::Document(doc! { "_id": tok })),
-                        };
-                        // mongod prints the first 128 characters of the token.
-                        let expected = match expected {
-                            Some(Bson::Document(mut tok)) => {
-                                if let Ok(data) = tok.get_str("_data") {
-                                    if data.len() > 128 {
-                                        let cut = format!("{}...", &data[..128]);
-                                        tok.insert("_data", cut);
-                                    }
-                                }
-                                render_stage_value(&Bson::Document(doc! { "_id": tok }))
-                            }
-                            other => render_stage_value(&Bson::Document(
-                                doc! { "_id": other.unwrap_or(Bson::Null) },
-                            )),
-                        };
-                        self.fatal_error = Some(
-                            CommandError::new(
-                                280,
-                                "ChangeStreamFatalError",
-                                format!(
-                                    "Executor error during getMore :: caused by :: \
-                                     Encountered an event whose _id field, which contains \
-                                     the resume token, was modified by the pipeline. \
-                                     Modifying the _id field of an event makes it \
-                                     impossible to resume the stream from that point. Only \
-                                     transformations that retain the unmodified _id field \
-                                     are allowed. Expected: {expected} but found: {found}"
-                                ),
-                            )
-                            .with_extra(doc! {
-                                "errorLabels": ["NonResumableChangeStreamError"],
-                            }),
-                        );
-                    }
-                    events
-                };
+                let (mut events, failed) = self.passed(batch.events);
+                if failed.is_some() {
+                    self.fatal_error = failed;
+                }
                 if let Some(expected) = self.expect_token.clone() {
                     if let Some(first) = events.first() {
                         let found = token_data(first);
@@ -238,11 +275,34 @@ impl CursorProducer for ChangeStreamProducer {
                         self.expect_token = None;
                     }
                 }
+                let limit = crate::find::BSON_OBJ_MAX_INTERNAL_SIZE;
+                if let Some(at) = events.iter().position(|e| e.len() > limit) {
+                    self.fatal_error = Some(during_get_more(
+                        10334,
+                        &format!(
+                            "Serializing Document failed :: caused by :: Size {} exceeds maximum \
+                             {limit}",
+                            events[at].len()
+                        ),
+                    ));
+                    events.truncate(at);
+                }
+                if self.fatal_error.is_some() {
+                    // The stream fails before it reaches the event that
+                    // would have ended it.
+                    self.invalidated = false;
+                }
                 events
             }
-            // A poll failure (decode / projection error) yields nothing this
-            // round rather than tearing down the cursor; the next getMore retries.
-            Err(_) => Vec::new(),
+            // A write conflict passes, and an interrupted read is the
+            // `getMore`'s to report: the next poll reads the same events.
+            Err(StorageError::WriteConflict | StorageError::WriteError { code: 50, .. }) => {
+                Vec::new()
+            }
+            Err(e) => {
+                self.fatal_error = Some(storage_failure(e));
+                Vec::new()
+            }
         }
     }
 
@@ -388,7 +448,6 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
             .unwrap_or("off")
             .to_string(),
         show_expanded_events: cs_spec.get_bool("showExpandedEvents").unwrap_or(false),
-        split_large_events: pipeline_has_split_stage(doc),
         start_ts: match cs_spec.get("startAtOperationTime") {
             Some(Bson::Timestamp(ts)) => Some(*ts),
             _ => None,
@@ -434,7 +493,7 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
             tok,
             matches!(scope, ChangeStreamScope::Coll { .. }),
             cs_spec.contains_key("resumeAfter"),
-            opts.split_large_events,
+            pipeline_has_split_stage(doc),
         )?;
         let at = crate::storage::ts_position(token.time);
         resumed_at = Some(at);
@@ -512,6 +571,8 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
         invalidated: false,
         limit: 1000,
         pipeline: user_pipeline,
+        split: pipeline_has_split_stage(doc),
+        stats: ctx.top_stats.clone(),
         fatal_error: None,
         expect_token,
         matched_token: false,
@@ -538,8 +599,8 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
         initial = producer.produce();
         polls += 1;
     }
-    let split = batch_size.min(initial.len());
-    let remainder = initial.split_off(split);
+    let fits = crate::cursors::fitting(initial.iter().take(batch_size));
+    let remainder = initial.split_off(fits);
     let first_batch_bytes = initial;
     let open_position = producer.position();
     // A resume whose token was not found fails the aggregate itself, under
@@ -549,6 +610,9 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
     if let Some(err) = producer.fatal_error() {
         let reached = remainder.is_empty() && first_batch_bytes.len() < batch_size;
         if err.code == 280 || reached {
+            if let Some(stats) = &ctx.top_stats {
+                stats.status.runs.stream_failed(&err);
+            }
             let labelled = err.code == 280;
             let mut reply = CommandError::new(
                 err.code,
@@ -566,7 +630,11 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
             return Ok(reply);
         }
     }
-    let invalidated_at_open = producer.invalidated();
+    // Ended, unless the batch is full: a `getMore` sends what was held back
+    // and finds the end.
+    let invalidated = producer.invalidated();
+    let invalidated_at_open =
+        invalidated && remainder.is_empty() && first_batch_bytes.len() < batch_size;
 
     let hwm_token = |position| {
         let bytes = storage.high_water_mark_token(position);
@@ -581,7 +649,11 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
     let matched_token = producer.matched_token();
     // Events held back for getMore (`batchSize` trimmed the poll) are NOT yet
     // delivered, so the token must not move past them.
-    let held_back = !remainder.is_empty();
+    // Nor past the event the stream fails at, which the next getMore reports.
+    // And a full batch stops at its last event, whatever was read after it.
+    let held_back = !remainder.is_empty()
+        || producer.fatal_error().is_some()
+        || first_batch_bytes.len() == batch_size;
     let cursors = ctx.cursors()?;
     let cursor_id = if invalidated_at_open {
         0
@@ -597,6 +669,7 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
                     position_seq: open_position,
                     collection_uuid: None,
                     initial_remaining: remainder,
+                    invalidated,
                 },
             )
             .map_err(|e| {
@@ -874,52 +947,71 @@ fn usable_token(
     usable().map_err(|r: Refused| CommandError::new(r.code, r.name, r.message))
 }
 
-/// Apply the user change-stream pipeline to a batch of projected event bytes:
-/// decode → run the storage-free core pipeline → re-encode. On any error (an
-/// event a stage can't handle) the raw events pass through, so a one-off
-/// unsupported construct never tears the stream down.
-type BadToken = Option<(Option<Bson>, Option<Bson>)>;
-
-fn apply_event_pipeline(events: Vec<Vec<u8>>, pipeline: &[Bson]) -> (Vec<Vec<u8>>, BadToken) {
-    let raw = events.clone();
-    let Ok(decoded) = decode_docs(events) else {
-        return (raw, None);
-    };
-    // The resume tokens going in, to compare against what comes out.
-    let tokens_in: Vec<Option<Bson>> = decoded.iter().map(|d| d.get("_id").cloned()).collect();
-    match secantus_core::aggregate::apply_pipeline(
-        decoded,
-        pipeline,
-        &secantus_core::vars::Vars::new(),
-        None,
-    ) {
-        Ok(out) => {
-            // mongod allows "only transformations that retain the unmodified
-            // `_id`" — so a pipeline that *changes* the resume token is as
-            // fatal as one that drops it (libmongoc drives both:
-            // `{$project: {_id: 0}}` removes, `{_id: {$literal: 1}}` rewrites).
-            // An event filtered out entirely (e.g. by `$match`) is fine; only a
-            // surviving event with a missing or altered `_id` trips it. The
-            // pipeline may reorder or drop events, so match each output against
-            // the input carrying the same token rather than by position.
-            // Report the offending pair, not just a flag: mongod's message
-            // names the token it expected and the one it found.
-            let invalid_id = out.iter().enumerate().find_map(|(i, d)| {
-                let found = d.get("_id").cloned();
-                let bad = match &found {
-                    None => true,
-                    Some(tok) => !tokens_in.iter().any(|t| t.as_ref() == Some(tok)),
-                };
-                if bad {
-                    Some((tokens_in.get(i).cloned().flatten(), found))
-                } else {
-                    None
-                }
-            });
-            (encode_docs(out).unwrap_or(raw), invalid_id)
+/// Run the user's stages over `events`. mongod allows "only transformations
+/// that retain the unmodified `_id`", so an event whose resume token a stage
+/// changed or dropped ends the stream (libmongoc drives both: `{$project:
+/// {_id: 0}}` and `{_id: {$literal: 1}}`); one a stage filtered out is fine.
+fn apply_event_pipeline(
+    events: Vec<Document>,
+    pipeline: &[Bson],
+) -> Result<Vec<Document>, CommandError> {
+    let tokens: Vec<Option<Bson>> = events.iter().map(|d| d.get("_id").cloned()).collect();
+    let out = secantus_core::aggregate::with_whole_input_documents(|| {
+        secantus_core::aggregate::apply_pipeline(
+            events,
+            pipeline,
+            &secantus_core::vars::Vars::new(),
+            None,
+        )
+    })
+    .map_err(|f| match f.as_mongo() {
+        Some((code, message)) => during_get_more(code, message),
+        None => during_get_more(2, "the pipeline failed on a change event"),
+    })?;
+    for (at, doc) in out.iter().enumerate() {
+        let found = doc.get("_id");
+        if found.is_none() || !tokens.iter().any(|t| t.as_ref() == found) {
+            return Err(token_changed(
+                tokens.get(at).cloned().flatten(),
+                found.cloned(),
+            ));
         }
-        Err(_) => (raw, None),
     }
+    Ok(out)
+}
+
+/// mongod's words for an event that lost its resume token (the explanation
+/// libmongoc's `_test_resume_token_error` asserts on), then the token it
+/// expected and what the pipeline left behind.
+fn token_changed(expected: Option<Bson>, found: Option<Bson>) -> CommandError {
+    let found = match found {
+        None => "{}".to_string(),
+        Some(tok) => render_stage_value(&Bson::Document(doc! { "_id": tok })),
+    };
+    // mongod prints the first 128 characters of the token.
+    let expected = match expected {
+        Some(Bson::Document(mut tok)) => {
+            if let Ok(data) = tok.get_str("_data") {
+                if data.len() > 128 {
+                    let cut = format!("{}...", &data[..128]);
+                    tok.insert("_data", cut);
+                }
+            }
+            render_stage_value(&Bson::Document(doc! { "_id": tok }))
+        }
+        other => render_stage_value(&Bson::Document(doc! { "_id": other.unwrap_or(Bson::Null) })),
+    };
+    // Tagged so that drivers don't resume.
+    during_get_more(
+        280,
+        &format!(
+            "Encountered an event whose _id field, which contains the resume token, was modified \
+             by the pipeline. Modifying the _id field of an event makes it impossible to resume \
+             the stream from that point. Only transformations that retain the unmodified _id \
+             field are allowed. Expected: {expected} but found: {found}"
+        ),
+    )
+    .with_extra(doc! { "errorLabels": ["NonResumableChangeStreamError"] })
 }
 
 /// Extract + validate the user pipeline stages after `$changeStream`. Each must
