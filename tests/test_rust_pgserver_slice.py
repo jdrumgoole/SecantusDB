@@ -23559,6 +23559,319 @@ def test_add_column_without_a_default_takes_rows_committed_since_the_snapshot(ho
         assert b.execute("select id from z where c = 5").fetchall() == [(2,)]
 
 
+_RC_HOLDS = [
+    # Row 1 still qualifies, row 3 is new, row 9 newly qualifies.
+    [
+        "update rc_w set n = n + 5 where id = 1",
+        "insert into rc_w values (3, 3)",
+        "update rc_w set n = 4 where id = 9",
+    ],
+    # Row 1 is gone.
+    ["delete from rc_w where id = 1", "insert into rc_w values (3, 3)"],
+    # Row 1 no longer qualifies.
+    ["update rc_w set n = 500 where id = 1", "insert into rc_w values (3, 3)"],
+]
+
+
+def _answer(conn: psycopg.Connection, sql: str) -> object:
+    try:
+        cur = conn.execute(sql)
+    except psycopg.Error as e:
+        return e.sqlstate
+    return cur.fetchall() if cur.description else cur.rowcount
+
+
+def _while_held(
+    a: psycopg.Connection, b: psycopg.Connection, holds: list[str], sql: str, then: str = "commit"
+) -> object:
+    """What `a` answers for `sql`, which waits for `b`'s block `holds`."""
+    b.execute("begin")
+    for h in holds:
+        b.execute(h)
+    out: list[object] = []
+    t = threading.Thread(target=lambda: out.append(_answer(a, sql)))
+    t.start()
+    t.join(0.4)
+    assert t.is_alive(), f"did not wait: {out}"
+    b.execute(then)
+    t.join(20)
+    assert not t.is_alive()
+    return out[0]
+
+
+@pytest.mark.parametrize("held", [0, 1, 2], ids=["changed", "deleted", "moved-out"])
+@pytest.mark.parametrize(
+    ("sql", "answers"),
+    [
+        (
+            "update rc_w set n = n + 10 where n < 100",
+            [
+                (2, [(1, 16), (2, 12), (3, 3), (9, 4)]),
+                (1, [(2, 12), (3, 3), (9, 900)]),
+                (1, [(1, 500), (2, 12), (3, 3), (9, 900)]),
+            ],
+        ),
+        (
+            "update rc_w set n = n + 10",
+            [
+                (3, [(1, 16), (2, 12), (3, 3), (9, 14)]),
+                (2, [(2, 12), (3, 3), (9, 910)]),
+                (3, [(1, 510), (2, 12), (3, 3), (9, 910)]),
+            ],
+        ),
+        (
+            "delete from rc_w where n < 100",
+            [(2, [(3, 3), (9, 4)]), (1, [(3, 3), (9, 900)]), (1, [(1, 500), (3, 3), (9, 900)])],
+        ),
+        (
+            "select id, n from rc_w where n < 100 order by id for update",
+            [
+                ([(1, 6), (2, 2)], [(1, 6), (2, 2), (3, 3), (9, 4)]),
+                ([(2, 2)], [(2, 2), (3, 3), (9, 900)]),
+                ([(2, 2)], [(1, 500), (2, 2), (3, 3), (9, 900)]),
+            ],
+        ),
+        (
+            "update rc_w set n = (select count(*) from rc_w) where n < 100",
+            [
+                (2, [(1, 3), (2, 3), (3, 3), (9, 4)]),
+                (1, [(2, 3), (3, 3), (9, 900)]),
+                (1, [(1, 500), (2, 3), (3, 3), (9, 900)]),
+            ],
+        ),
+        (
+            "update rc_w set n = s.n + 10 from (select * from rc_w) s where s.id = "
+            "rc_w.id and rc_w.n < 100",
+            [
+                (2, [(1, 11), (2, 12), (3, 3), (9, 4)]),
+                (1, [(2, 12), (3, 3), (9, 900)]),
+                (1, [(1, 500), (2, 12), (3, 3), (9, 900)]),
+            ],
+        ),
+        (
+            "merge into rc_w using (values (1), (2), (3)) v (k) on id = k when "
+            "matched then update set n = n + 10",
+            [
+                (2, [(1, 16), (2, 12), (3, 3), (9, 4)]),
+                (1, [(2, 12), (3, 3), (9, 900)]),
+                (2, [(1, 510), (2, 12), (3, 3), (9, 900)]),
+            ],
+        ),
+        (
+            "with s as (update rc_w set n = n + 10 where n < 100 returning id) "
+            "select id from s order by id",
+            [
+                ([(1,), (2,)], [(1, 16), (2, 12), (3, 3), (9, 4)]),
+                ([(2,)], [(2, 12), (3, 3), (9, 900)]),
+                ([(2,)], [(1, 500), (2, 12), (3, 3), (9, 900)]),
+            ],
+        ),
+        (
+            "select rc_f()",
+            [
+                ([(2,)], [(1, 16), (2, 12), (3, 3), (9, 4)]),
+                ([(1,)], [(2, 12), (3, 3), (9, 900)]),
+                ([(1,)], [(1, 500), (2, 12), (3, 3), (9, 900)]),
+            ],
+        ),
+        (
+            "do $$ begin update rc_w set n = n + 10 where n < 100; end $$",
+            [
+                (-1, [(1, 16), (2, 12), (3, 3), (9, 4)]),
+                (-1, [(2, 12), (3, 3), (9, 900)]),
+                (-1, [(1, 500), (2, 12), (3, 3), (9, 900)]),
+            ],
+        ),
+    ],
+)
+def test_a_read_committed_statement_that_waited_keeps_to_the_rows_it_chose(
+    home: Path, sql: str, answers: list[tuple[object, list[tuple[int, int]]]], held: int
+) -> None:
+    """After a wait PostgreSQL rechecks the row it waited for in its newest
+    version (`EvalPlanQual`) and reads everything else in the snapshot the
+    statement began with: a row inserted meanwhile, or changed so that it now
+    qualifies, is not touched. The answers are PostgreSQL 16's."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table rc_w (id int primary key, n int)")
+        a.execute("create index rc_w_n on rc_w (n)")
+        a.execute("insert into rc_w values (1, 1), (2, 2), (9, 900)")
+        a.execute(
+            "create function rc_f() returns int language plpgsql as $$ declare c int; begin "
+            "update rc_w set n = n + 10 where n < 100; get diagnostics c = row_count; "
+            "return c; end $$"
+        )
+        got = _while_held(a, b, _RC_HOLDS[held], sql)
+        rows = b.execute("select id, n from rc_w order by id").fetchall()
+        assert (got, rows) == answers[held]
+        for k, n in rows:
+            assert b.execute("select id from rc_w where n = %s", (n,)).fetchall().count((k,)) == 1
+
+
+def test_a_read_committed_block_keeps_its_writes_when_a_statement_waits(home: Path) -> None:
+    """The block's earlier writes stay, are seen, and can be rolled back to."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table rc_w (id int primary key, n int)")
+        a.execute("insert into rc_w values (1, 1), (2, 2)")
+        a.execute("begin")
+        a.execute("insert into rc_w values (7, 7)")
+        a.execute("savepoint s")
+        holds = ["update rc_w set n = 5 where id = 1", "insert into rc_w values (3, 3)"]
+        assert _while_held(a, b, holds, "update rc_w set n = n + 10") == 3
+        # The next statement has a snapshot of its own.
+        assert a.execute("select id, n from rc_w order by id").fetchall() == [
+            (1, 15),
+            (2, 12),
+            (3, 3),
+            (7, 17),
+        ]
+        a.execute("rollback to s")
+        a.execute("commit")
+        rows = b.execute("select id, n from rc_w order by id").fetchall()
+        assert rows == [(1, 5), (2, 2), (3, 3), (7, 7)]
+
+
+def test_a_row_whose_key_changed_during_the_wait_is_followed(home: Path) -> None:
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table rc_w (id int primary key, n int)")
+        a.execute("insert into rc_w values (1, 1), (2, 2)")
+        holds = ["update rc_w set id = 5 where id = 1", "insert into rc_w values (1, 50)"]
+        assert _while_held(a, b, holds, "update rc_w set n = n + 10 where n < 100") == 2
+        rows = b.execute("select id, n from rc_w order by id").fetchall()
+        assert rows == [(1, 50), (2, 12), (5, 11)]
+
+
+def test_an_insert_keeps_its_row_when_its_trigger_catches_an_error(home: Path) -> None:
+    """DATA LOSS: the trigger's caught error moved the transaction onto a new
+    snapshot and left the row being inserted behind. INSERT 0 1 was answered
+    and the row was not there."""
+    with _Server(home) as server, server.connect() as a:
+        a.autocommit = True
+        a.execute("create table tx (id int primary key, v int)")
+        a.execute("create table ty (id int primary key)")
+        a.execute(
+            "create function tf() returns trigger language plpgsql as $$ begin "
+            "begin insert into ty values (new.id); raise exception 'no'; "
+            "exception when others then insert into ty values (-new.id); end; "
+            "return new; end $$"
+        )
+        a.execute("create trigger t after insert on tx for each row execute function tf()")
+        a.execute("insert into tx values (1, 1)")
+        a.execute("insert into tx values (2, 1), (3, 1)")
+        a.execute("begin")
+        a.execute("insert into tx values (4, 1)")
+        a.execute("commit")
+        assert a.execute("select id from tx order by id").fetchall() == [(1,), (2,), (3,), (4,)]
+        assert a.execute("select id from ty order by id").fetchall() == [
+            (-4,),
+            (-3,),
+            (-2,),
+            (-1,),
+        ]
+
+
+def test_a_delete_waits_for_the_referenced_row_before_its_cascade(home: Path) -> None:
+    """Else it holds the referencing row while it waits, and the session it
+    waits for, writing that row, is told of a deadlock."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table p (id int primary key, n int)")
+        a.execute("create table c (id int primary key, pid int references p on delete cascade)")
+        a.execute("insert into p values (1, 1)")
+        a.execute("insert into c values (10, 1)")
+        b.execute("begin")
+        b.execute("update p set n = 2 where id = 1")
+        out: list[object] = []
+        t = threading.Thread(target=lambda: out.append(_answer(a, "delete from p where id = 1")))
+        t.start()
+        t.join(0.4)
+        assert t.is_alive()
+        assert _answer(b, "update c set pid = null where id = 10") == 1
+        b.execute("commit")
+        t.join(20)
+        assert out == [1]
+        assert b.execute("select id, pid from c").fetchall() == [(10, None)]
+
+
+_CONFLICT_TEXT = "could not serialize access due to concurrent update"
+
+
+@pytest.mark.parametrize("message", ["mine", _CONFLICT_TEXT])
+@pytest.mark.parametrize("begin", ["", "begin", "begin isolation level repeatable read"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "delete from w where ra() = 1",
+        "select * from w where ra() = 1 for update",
+        "update w set n = (select rb() from w x where x.id = w.id)",
+        "do $$ begin update w set n = rb(); end $$",
+    ],
+)
+def test_a_40001_a_function_raises_is_answered_once(
+    home: Path, sql: str, begin: str, message: str
+) -> None:
+    """It was taken for a write conflict and the statement run again for ever."""
+    with _Server(home) as server, server.connect() as a:
+        a.autocommit = True
+        a.execute("create table w (id int primary key, n int)")
+        a.execute("insert into w values (1, 1), (2, 2)")
+        a.execute(
+            "create function ra() returns int language plpgsql as $$ begin "
+            f"raise exception '{message}' using errcode = '40001'; end $$"
+        )
+        a.execute(
+            "create function rb() returns int language plpgsql as $$ begin perform ra(); "
+            "return 1; exception when others then raise; end $$"
+        )
+        a.execute("set statement_timeout = '10s'")
+        if begin:
+            a.execute(begin)
+        with pytest.raises(psycopg.errors.SerializationFailure) as e:
+            a.execute(sql)
+        assert e.value.diag.message_primary == message
+        context = e.value.diag.context
+        assert context is not None
+        assert context.splitlines()[0] == "PL/pgSQL function ra() line 1 at RAISE"
+
+
+def test_an_update_joined_to_locked_rows_waits_for_a_rollback(home: Path) -> None:
+    """The lost lock's error was dropped by the subquery cache, and the
+    statement then failed at its commit with 40001 (most often under load)."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table w (id int primary key, n int)")
+        for _ in range(8):
+            a.execute("delete from w")
+            a.execute("insert into w values (1, 1), (2, 2), (9, 900)")
+            sql = (
+                "with s as (select * from w where n < 100 for update) "
+                "update w set n = s.n + 1 from s where s.id = w.id"
+            )
+            holds = ["update w set n = 50 where id = 1"]
+            assert _while_held(a, b, holds, sql, "rollback") == 2
+            rows = a.execute("select id, n from w order by id").fetchall()
+            assert rows == [(1, 2), (2, 3), (9, 900)]
+
+
+def test_a_statement_that_waited_while_very_many_rows_changed(home: Path) -> None:
+    """More rows than the server lists per table between two snapshots
+    (`MAX_LISTED`): the two are then compared whole."""
+    with _Server(home) as server, server.connect() as a, server.connect() as b:
+        a.autocommit = b.autocommit = True
+        a.execute("create table rc_w (id int primary key, n int)")
+        a.execute("insert into rc_w values (1, 1), (2, 2), (3, 300), (4, 4)")
+        holds = [
+            "update rc_w set n = 5 where id in (1, 3)",
+            "insert into rc_w select g, 3 from generate_series(11, 50020) g",
+            "delete from rc_w where id = 4",
+        ]
+        assert _while_held(a, b, holds, "update rc_w set n = n + 10 where n < 100") == 2
+        rows = b.execute("select id, n from rc_w where id < 11 or n > 10 order by id").fetchall()
+        assert rows == [(1, 15), (2, 12), (3, 5)]
+
+
 def test_pg_tables_and_pg_matviews_are_views_over_pg_class(home: Path) -> None:
     """`pg_tables` named the session's user as every table's owner, listed
     materialized views, said no table had a rule, trigger or row security, and

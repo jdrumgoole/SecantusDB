@@ -148,7 +148,7 @@ pub(crate) fn count_read(
 /// standalone has none.
 pub(crate) fn server_status(ctx: &CommandContext) -> Option<Document> {
     ctx.replica_set_name.as_ref()?;
-    let mut out = reply(in_force(ctx).as_ref(), None);
+    let mut out = reply(in_force(ctx).as_ref(), None, loaded(ctx));
     out.remove("ok");
     Some(out)
 }
@@ -183,9 +183,24 @@ pub(crate) fn forget_cached(ctx: &CommandContext) {
     }
 }
 
+fn loaded(ctx: &CommandContext) -> bson::DateTime {
+    ctx.server_params
+        .as_ref()
+        .and_then(|p| p.rw_defaults_loaded())
+        .unwrap_or_else(crate::handshake::process_started)
+}
+
 /// The reply both commands give: what is in force, where it came from, and
 /// when it was last set.
-fn reply(settings: Option<&Document>, in_memory: Option<bool>) -> Document {
+///
+/// `loaded` is when this server last took them in: at its start, or at the
+/// last `getDefaultRWConcern` that found none stored (measured 8.2.11,
+/// 2026-12-31; one with `inMemory: true` reads nothing).
+fn reply(
+    settings: Option<&Document>,
+    in_memory: Option<bool>,
+    mut loaded: bson::DateTime,
+) -> Document {
     let read = settings
         .and_then(|d| d.get_document("defaultReadConcern").ok())
         .cloned();
@@ -196,7 +211,6 @@ fn reply(settings: Option<&Document>, in_memory: Option<bool>) -> Document {
         "defaultReadConcern": read.clone().unwrap_or_else(|| doc! {"level": "local"}),
         "defaultWriteConcern": write.clone().unwrap_or_else(|| doc! {"w": "majority", "wtimeout": 0_i32}),
     };
-    let mut loaded = crate::handshake::process_started();
     if let Some(d) = settings {
         if let Some(t) = d.get("updateOpTime") {
             out.insert("updateOpTime", t.clone());
@@ -258,7 +272,12 @@ pub fn get_default_rw_concern(doc: &Document, ctx: &mut CommandContext) -> Handl
     }
     refuse_on_standalone("getDefaultRWConcern", ctx)?;
     let settings = stored(ctx)?;
-    Ok(reply(settings.as_ref(), in_memory))
+    if settings.is_none() && in_memory != Some(true) {
+        if let Some(p) = &ctx.server_params {
+            p.reloaded_rw_defaults();
+        }
+    }
+    Ok(reply(settings.as_ref(), in_memory, loaded(ctx)))
 }
 
 /// The read concern as `setDefaultRWConcern` parses it: the IDL's checks
@@ -668,5 +687,5 @@ pub fn set_default_rw_concern(doc: &Document, ctx: &mut CommandContext) -> Handl
     if let Some(p) = &ctx.server_params {
         p.cache_rw_defaults(Some(settings.clone()));
     }
-    Ok(reply(Some(&settings), None))
+    Ok(reply(Some(&settings), None, loaded(ctx)))
 }

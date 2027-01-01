@@ -2195,6 +2195,20 @@ pub trait Storage: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// A number that moves whenever the catalog (its collections, their
+    /// options and indexes) changes, or `None` while a change is being made
+    /// or where none is kept.
+    fn catalog_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// How many times plans have read an index of each kind
+    /// (`serverStatus`'s `indexStats`) since this process began, those of
+    /// indexes since dropped included.
+    fn index_feature_uses(&self) -> [i64; crate::catalog_stats::INDEX_FEATURES] {
+        Default::default()
+    }
+
     /// Count one use of each of `names`, the indexes a plan just read
     /// (`$indexStats`' `accesses.ops`).
     fn record_index_use(&self, _db: &str, _coll: &str, _names: &[String]) {}

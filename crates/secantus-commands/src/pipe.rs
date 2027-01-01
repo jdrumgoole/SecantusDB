@@ -202,6 +202,8 @@ pub(crate) struct Pipe {
     ready: VecDeque<Vec<u8>>,
     /// What the next batch has already.
     pub(crate) begun: Vec<Vec<u8>>,
+    /// What its `$lookup`s' queries found in the plan cache is counted.
+    pub(crate) joins: crate::agg_stream::JoinNotes,
     ended: bool,
 }
 
@@ -403,6 +405,7 @@ impl Pipe {
             ops,
             ready: VecDeque::new(),
             begun: Vec::new(),
+            joins: Default::default(),
             ended: false,
         }
     }
@@ -458,8 +461,9 @@ impl Pipe {
             .iter()
             .any(|s| name_of(s) == "$lookup")
             .then(crate::aggregate::keep_pools);
-        // The run's calls and works are not modelled, only its answers and
-        // its spills.
+        let _joins = crate::agg_stream::note_joins(&mut self.joins);
+        // The run's calls and works are not modelled, only its answers, its
+        // spills and what its joins find in the plan cache.
         secantus_core::deadline::yields_unmodelled();
         let mut out = std::mem::take(&mut self.begun);
         let mut bytes: usize = out.iter().map(Vec::len).sum();
@@ -571,11 +575,13 @@ impl<'e> Cx<'e, '_> {
                 let ran = docs.len();
                 let again = docs.clone();
                 crate::aggregate::take_joined();
+                let joins = crate::agg_stream::joins_run();
                 let limit = secantus_core::memlimit::limit_made(4 * MADE_AT_ONCE);
                 let result = self.run(docs, stores, at.clone(), *keep);
                 let hit = limit.hit();
                 drop(limit);
                 if result.is_err() && hit {
+                    crate::agg_stream::joins_run_again(&joins);
                     if ran == 1 {
                         parts.push((Parts::Docs(again.into()), at.start));
                     } else {
@@ -1140,11 +1146,13 @@ impl<'e> Cx<'e, '_> {
             return run(vec![doc], from..end).map(some);
         };
         {
+            let joins = crate::agg_stream::joins_run();
             let limit = secantus_core::memlimit::limit_made(4 * MADE_AT_ONCE);
             let ran = run(vec![doc.clone()], from..end);
             if ran.is_ok() || !limit.hit() {
                 return ran.map(some);
             }
+            crate::agg_stream::joins_run_again(&joins);
         }
         if split > from {
             let docs = run(vec![doc], from..split)?;
@@ -1960,6 +1968,7 @@ pub(crate) struct Large<'a> {
     pub stream: Box<Stream>,
     pub counted: crate::explain::order::Counted,
     pub sbe: bool,
+    pub uses: crate::explain::order::Uses<'a>,
     pub stages: &'a [Bson],
     pub leading: Option<(bool, bool)>,
     pub batch_size: i64,
@@ -1973,12 +1982,8 @@ pub(crate) fn open(ctx: &mut crate::CommandContext, large: Large) -> R<Document>
         .ok_or_else(|| CommandError::new(1, "InternalError", "no storage configured"))?;
     let (read, counted) = (large.read, large.counted);
     // The plan's first read uses its indexes once (RM-966).
-    let indexes = crate::explain::order::count_index_use(
-        storage.as_ref(),
-        read,
-        crate::explain::order::Uses::Find,
-    )
-    .unwrap_or_else(|| crate::explain::order::plan_indexes(storage.as_ref(), read));
+    let indexes = crate::explain::order::count_index_use(storage.as_ref(), read, large.uses)
+        .unwrap_or_else(|| crate::explain::order::plan_indexes(storage.as_ref(), read));
     let env = Env {
         db: read.db.to_string(),
         coll: read.coll.to_string(),

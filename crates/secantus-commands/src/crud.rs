@@ -1945,6 +1945,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // nothing else and refuses the whole command before any statement
         // runs (`write_command_problem`).
         let limit = delete_limit(spec.get("limit"))?;
+        crate::operator_counters::write(&filter, None, is_plain(spec));
         statements.delete(&ctx.db_name, &coll, spec, n, write_errors.len());
         if let Err(e) = crate::notablescan::check(
             ctx,
@@ -2092,7 +2093,6 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         ..Default::default()
                     },
                 },
-                false,
             );
             if let Err(e) = unless_read_fails!(planned, index, "delete", write_errors, ordered) {
                 log::warn!("planning a delete of many documents: {e:?}");
@@ -2355,6 +2355,9 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .and_then(|o| o.get_str("viewOn").ok().map(String::from));
     // What the count's plan examined, as it read (RM-023), and whether its
     // read took the skip and limit itself.
+    if view_on.is_none() {
+        crate::operator_counters::count_of_time_series(storage, &ctx.db_name, &coll, &filter);
+    }
     let mut examined: Option<(i64, i64)> = None;
     let mut paged = false;
     let mut planned = false;
@@ -2428,22 +2431,48 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         crate::notablescan::check(ctx, &read)?;
         // A `hint` forces a specific index; for an empty filter this still walks
         // that index, so hinting a sparse index counts only the docs present in
-        // it (php-lib Count `testHintOption`). Count via the hinted find, which
-        // honours the hint + sparse semantics. Mirrors `commands.py::_count`.
-        storage
-            .find_collated(
-                &ctx.db_name,
-                &coll,
-                &filter,
-                None,
-                Some(hint),
-                collation.as_ref(),
-                &Vars::new(),
-            )
-            .map_err(|e| {
-                crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
-            })?
-            .len() as i64
+        // it (php-lib Count `testHintOption`).
+        let no_vars = Vars::new();
+        let ask = crate::explain::order::Ask {
+            db: &ctx.db_name,
+            coll: &coll,
+            filter: &filter,
+            sort: None,
+            hint: Some(hint),
+            collation: collation.as_ref(),
+            vars: &no_vars,
+            limit: 0,
+            asked: Default::default(),
+        };
+        let counted = count_read(storage, &ask, skip, limit.abs(), &mut planned).map_err(|e| {
+            crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
+        })?;
+        if let Some((counted, keys, docs, run, plan)) = counted {
+            examined = Some((keys, docs));
+            stages = run;
+            summary = plan;
+            paged = true;
+            counted
+        } else {
+            storage
+                .find_collated(
+                    &ctx.db_name,
+                    &coll,
+                    &filter,
+                    None,
+                    Some(hint),
+                    collation.as_ref(),
+                    &no_vars,
+                )
+                .map_err(|e| {
+                    crate::util::read_error_on_namespace(
+                        e,
+                        "count",
+                        &format!("{}.{coll}", ctx.db_name),
+                    )
+                })?
+                .len() as i64
+        }
     } else {
         // A `$near` needs its index whether or not the order matters.
         if let Some(near) = crate::near::find_near(&filter).map_err(command_error)? {
@@ -2592,10 +2621,10 @@ pub fn count(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                         skip,
                         limit: limit.abs(),
                         cached: true,
+                        no_fields: true,
                         ..Default::default()
                     },
                 },
-                true,
             )
             .map_err(|e| {
                 crate::util::read_error_on_namespace(e, "count", &format!("{}.{coll}", ctx.db_name))
@@ -2914,6 +2943,11 @@ pub fn update(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
 /// server's, when the statements are an `update` command's own.
 /// `cluster_time`: what `$$CLUSTER_TIME` reads, on a replica-set member;
 /// else whether the server is a standalone, where reading it is refused.
+/// A write statement with neither a hint nor a collation.
+fn is_plain(statement: &Document) -> bool {
+    !statement.contains_key("hint") && !statement.contains_key("collation")
+}
+
 pub(crate) fn update_in(
     doc: &Document,
     db_name: &str,
@@ -2931,6 +2965,7 @@ pub(crate) fn update_in(
         return Ok(e.into_reply());
     }
     let updates = array_field(doc, "updates");
+    crate::operator_counters::update_stages(updates);
     // NOTE: an unresolvable `hint` is a PER-STATEMENT writeError, not a
     // command-level failure. mongod answers `ok: 1` with
     // `writeErrors: [{index, code: 2}]` and applies the other statements in the
@@ -3468,6 +3503,9 @@ pub(crate) fn update_in(
             }
             continue;
         }
+        if index == 0 {
+            crate::operator_counters::write(&q, spec.get("u"), is_plain(spec));
+        }
         if let Some((code, errmsg)) = sort_spec.as_ref().and_then(argtypes::sort_spec_problem) {
             write_errors.push(Bson::Document(doc! {
                 "index": index as i32, "code": code, "errmsg": errmsg,
@@ -3625,7 +3663,6 @@ pub(crate) fn update_in(
                             ..Default::default()
                         },
                     },
-                    false,
                 );
                 if let Err(e) = unless_read_fails!(planned, index, "update", write_errors, ordered)
                 {

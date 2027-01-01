@@ -300,6 +300,7 @@ impl<'a> Searches<'a> {
             if missing || !asked.is_empty() {
                 // mongod counts an access of `from` for each query.
                 drop(crate::topstats::read(self.db, self.spec.from));
+                self.note_search(&asked);
                 self.ask(&asked, &mut walk)?;
             }
             missing = false;
@@ -318,6 +319,33 @@ impl<'a> Searches<'a> {
             }
         }
         Ok(walk.found)
+    }
+
+    /// Count the indexes the query for `asked` reads (one use for each
+    /// search, measured 8.2.11, 2027-01-01) and what it finds in the plan
+    /// cache.
+    fn note_search(&self, asked: &HashMap<GKey, Bson>) {
+        let spec = &self.spec;
+        let mut values: Vec<Bson> = asked.values().cloned().collect();
+        let wanted = match values.len() {
+            0 | 1 => doc! { spec.connect_to: values.pop().unwrap_or(Bson::Null) },
+            _ => doc! { spec.connect_to: { "$in": values } },
+        };
+        let filter = match spec.restrict {
+            Some(restrict) => doc! { "$and": [wanted, restrict.clone()] },
+            None => wanted,
+        };
+        crate::aggregate::count_foreign_query(
+            self.storage,
+            self.db,
+            spec.from,
+            &filter,
+            None,
+            self.vars,
+            self.collation,
+            crate::explain::order::Uses::Joined,
+        );
+        crate::explain::plan_cache::note_search(self.storage, self.db, spec.from, &filter);
     }
 
     /// Query for the documents that have one of the values `asked` for.

@@ -330,6 +330,7 @@ pub(crate) fn read(
                 distinct: None,
                 sbe: false,
                 pipeline: true,
+                no_fields: false,
             },
         },
     )

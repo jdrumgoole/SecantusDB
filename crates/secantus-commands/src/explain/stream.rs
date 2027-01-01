@@ -437,6 +437,10 @@ enum Start {
     Values(Vec<Bson>),
 }
 
+/// Where a seek lands: each leading field's key, and whether a key equal to
+/// it there is at the point or before it.
+type SeekPoint = Vec<(Vec<u8>, bool)>;
+
 /// An index scan's bounds and position.
 struct IndexScan {
     meta: Arc<IndexMeta>,
@@ -458,6 +462,9 @@ struct IndexScan {
     /// keys, and the last such run returned.
     distinct: Option<usize>,
     run: Option<Vec<Vec<u8>>>,
+    /// A seek under way: the entries before this point are passed over, not
+    /// examined.
+    seek: Option<SeekPoint>,
     /// A COUNT_SCAN: mongod's counts the call that finds its end as a key
     /// examined, whether or not the index holds a key past the bounds
     /// (`CountScan::doWork` counts before it looks; measured 8.2.11: a
@@ -491,6 +498,7 @@ struct Snap {
     last: Option<(Vec<u8>, RecordId)>,
     done: bool,
     run: Option<Vec<Vec<u8>>>,
+    seek: Option<SeekPoint>,
     /// The batch's keys examined at that point.
     keys: i64,
     /// The scan's own tally at that point.
@@ -503,6 +511,7 @@ impl IndexScan {
             last: self.last.clone(),
             done: self.done,
             run: self.run.clone(),
+            seek: self.seek.clone(),
             keys,
             t: self.t,
         }
@@ -514,6 +523,7 @@ impl IndexScan {
         self.last = snap.last;
         self.done = snap.done;
         self.run = snap.run;
+        self.seek = snap.seek;
         self.t = snap.t;
         self.buf.clear();
         self.end = false;
@@ -679,6 +689,14 @@ impl IndexScan {
                 self.pop();
                 continue;
             }
+            // A seek passes over the entries before the point it seeks.
+            if let Some(point) = &self.seek {
+                if super::exec::before_point(&self.buf[0].scan, point) {
+                    self.pop();
+                    continue;
+                }
+                self.seek = None;
+            }
             let Some((field, ahead)) = self.outside() else {
                 // A DISTINCT_SCAN seeks past the rest of the run it returned.
                 if let Some(width) = self.distinct {
@@ -743,28 +761,23 @@ impl IndexScan {
                 cx.keys += 1;
                 self.t.keys += 1;
             }
-            if !ahead && field == 0 {
+            let Limits::Ranges { ranges, .. } = &self.limits else {
+                unreachable!("`min` / `max` bound one run of keys");
+            };
+            let key = &self.buf[0].scan;
+            // `IndexBoundsChecker::checkKey`: the scan is over when no
+            // earlier field can move on to another key inside the bounds.
+            if !ahead && super::exec::on_last_points(ranges, key, field) {
                 self.done = true;
                 return Ok(Step::End);
             }
-            // Seek: past every key that fails the same way. The work that
-            // examined the key seeks, and needs more time.
+            // Seek: to the field's next interval, or past every key with the
+            // same prefix. The work that examined the key seeks, and needs
+            // more time.
+            self.seek = Some(super::exec::next_point(ranges, key, field, ahead));
             self.t.own += 1;
             self.t.seeks += 1;
-            let prefix = self.buf[0].scan[..field].to_vec();
             self.pop();
-            while self.fill(cx)? {
-                if self.foreign(cx)? {
-                    self.pop();
-                    continue;
-                }
-                let same = self.buf[0].scan[..field] == prefix[..];
-                let fails_alike = matches!(self.outside(), Some((f, true)) if f == field);
-                if !same || (ahead && !fails_alike) {
-                    break;
-                }
-                self.pop();
-            }
             return Ok(Step::Seek);
         }
     }
@@ -2486,6 +2499,7 @@ fn index_scan(ix: &IxScan, opts: &Options) -> Result<Option<IndexScan>, StorageE
             firsts.push((v.clone(), *dir));
         }
         let done = ranges.iter().any(|list| list.is_empty()) || firsts.len() != dirs.len();
+        let one_run = contiguous(&ix.bounds);
         let start = if done {
             Start::Edge
         } else {
@@ -2497,11 +2511,20 @@ fn index_scan(ix: &IxScan, opts: &Options) -> Result<Option<IndexScan>, StorageE
         (
             Limits::Ranges {
                 ranges,
-                contiguous: contiguous(&ix.bounds),
+                contiguous: one_run,
             },
             start,
             done,
         )
+    };
+    // `IndexBoundsChecker::getStartSeekPoint`. (A single run of keys passes
+    // over what comes before it as it reads.)
+    let seek = match &limits {
+        Limits::Ranges {
+            ranges,
+            contiguous: false,
+        } => Some(super::exec::start_point(ranges)),
+        _ => None,
     };
     Ok(Some(IndexScan {
         meta,
@@ -2515,6 +2538,7 @@ fn index_scan(ix: &IxScan, opts: &Options) -> Result<Option<IndexScan>, StorageE
         seen: HashSet::new(),
         distinct: None,
         run: None,
+        seek,
         count_scan: false,
         sbe: false,
         ended: false,
@@ -3457,11 +3481,36 @@ impl Stream {
     /// (RM-494): it counts the keys within its bounds and not the call that
     /// finds its end, which classic `CountScan::doWork` counts (measured
     /// 8.2.11: `{x: {$lte: 5}}` over keys 0 to 11 examines 6, `{x: 99}` 0).
-    pub(crate) fn count_as_sbe(&mut self) {
+    ///
+    /// `seeks`: the plan seeks each interval on its own. Its other form, an
+    /// `ixscan_generic`, reads key after key and examines the key outside
+    /// the bounds that sends it seeking, as the classic scan does.
+    pub(crate) fn count_as_sbe(&mut self, seeks: bool) {
         if let Stage::Ix(scan) = &mut self.root {
             scan.count_scan = false;
-            scan.sbe = true;
+            scan.sbe = seeks;
         }
+    }
+
+    /// The read's index scan is run as SBE's `ixseek` runs it
+    /// ([`IndexScan::sbe`]).
+    pub(crate) fn seeks_as_sbe(&mut self) {
+        let mut stage = &mut self.root;
+        loop {
+            stage = match stage {
+                Stage::Ix(scan) => {
+                    scan.sbe = true;
+                    return;
+                }
+                Stage::Fetch { input, .. } | Stage::Skip { input, .. } => input,
+                _ => return,
+            };
+        }
+    }
+
+    /// Read no further than `limit` results.
+    pub(crate) fn stop_after(&mut self, limit: i64) {
+        self.limit = Some(limit);
     }
 
     pub(crate) fn read_all(&mut self, storage: &dyn Storage) -> Result<ReadAll, StorageError> {
