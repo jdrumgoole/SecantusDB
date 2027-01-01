@@ -53,3 +53,5 @@ answers the command's help, and `createIndexes` checks its `commitQuorum`.
   synced and took no lock.
 - `collStats` of a missing collection has `indexDetails`, and
   `listCollections` shows no UUID for a time-series collection.
+- A `system.profile` entry for a read counted one global lock too many unless
+  the read was also logged as slow.
