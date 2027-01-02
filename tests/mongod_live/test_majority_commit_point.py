@@ -284,7 +284,12 @@ def test_linearizable_writes_an_entry_and_waits_for_it(both: Any) -> None:
 
         def entries(fn: Callable[[], Any]) -> Any:
             before = oplog.count_documents({"o.msg": "linearizable read"})
+            began = time.monotonic()
             got = answer(fn)
+            took = time.monotonic() - began
+            if took > 1 or (got and got[0] == 50):
+                log = client.admin.command("getLog", "global")["log"][-40:]
+                print("DIAG lin", client.address[1], round(took, 3), got, *log, sep="\n")
             return got, oplog.count_documents({"o.msg": "linearizable read"}) - before
 
         out = [
@@ -404,7 +409,10 @@ def test_a_tailable_majority_cursor(both: Any) -> None:
             out.append(more(400))
         # It answers as soon as the flusher has run, however slow the disk:
         # a wait of 400 ms was once too short for it on a CI runner.
+        began = time.monotonic()
         out.append(more(20_000))
+        took = time.monotonic() - began
+        print("DIAG tail", client.address[1], round(took, 3), len(out[-1]), flush=True)
         return out
 
     both(run)
