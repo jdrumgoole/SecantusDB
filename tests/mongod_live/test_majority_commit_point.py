@@ -287,7 +287,7 @@ def test_linearizable_writes_an_entry_and_waits_for_it(both: Any) -> None:
             began = time.monotonic()
             got = answer(fn)
             took = time.monotonic() - began
-            if took > 1 or (got and got[0] == 50):
+            if took > 1 or (isinstance(got, list) and got[:1] == [50]):
                 log = client.admin.command("getLog", "global")["log"][-40:]
                 print("DIAG lin", client.address[1], round(took, 3), got, *log, sep="\n")
             return got, oplog.count_documents({"o.msg": "linearizable read"}) - before
