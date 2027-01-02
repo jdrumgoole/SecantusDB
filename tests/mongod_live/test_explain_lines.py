@@ -13,6 +13,7 @@ import pytest
 from tests.backlog.opdebug import fresh
 
 from .conftest import same as _same
+from .conftest import unyielding
 from .test_command_options import _raw
 
 TWO = {"a": {"$gt": 2}, "b": 1}
@@ -107,7 +108,7 @@ def _notes(client: Any, commands: dict[str, dict[str, Any]], profiled: bool) -> 
         db.command("profile", 2, slowms=-1)
     out: dict[str, Any] = {}
     try:
-        with _raw(client) as send:
+        with unyielding(client), _raw(client) as send:
             for k, command in commands.items():
                 send({**command, "comment": k}, name)
                 if profiled:

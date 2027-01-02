@@ -243,6 +243,20 @@ fn ends_in_out(doc: &Document) -> bool {
     last_stage(doc, "$out").is_some()
 }
 
+/// Whether a `findAndModify` with `remove` was refused as its query, sort,
+/// hint, collation or `let` was parsed, which mongod does before it has the
+/// collection to profile it under: an update's is read later, and so are the
+/// projection and the plan (measured 8.2.11, 2027-01-02). One stopped as it
+/// ran was not refused.
+fn refused_remove(name: &str, doc: &Document, reply: &Document, ctx: &CommandContext) -> bool {
+    const STOPPED: [i32; 7] = [50, 112, 202, 237, 11600, 11601, 11602];
+    name.eq_ignore_ascii_case("findAndModify")
+        && doc.get("remove").is_some_and(crate::util::truthy)
+        && !crate::util::reply_ok(reply)
+        && !STOPPED.contains(&reply.get_i32("code").unwrap_or(0))
+        && crate::opdebug::failed_planning(name, reply, ctx).is_none()
+}
+
 /// A refusal mongod gives before it has a namespace, so before profiling:
 /// an argument of the wrong type, an unknown or missing field, an unknown
 /// pipeline stage, or a `getMore` of a cursor that does not exist. `find`
@@ -310,7 +324,12 @@ pub(crate) fn finish(
     let Some(mut pending) = ctx.profiling.take() else {
         return;
     };
-    if !pending.reached || pending.existed || ctx.unacquired || refused_unprofiled(name, reply) {
+    if !pending.reached
+        || pending.existed
+        || ctx.unacquired
+        || refused_unprofiled(name, reply)
+        || refused_remove(name, doc, reply, ctx)
+    {
         return;
     }
     if let Some(ns) = noted_ns {

@@ -15,6 +15,7 @@ import pytest
 from tests.backlog.opdebug import fresh
 
 from .conftest import same as _same
+from .conftest import unyielding
 from .test_command_options import _raw
 
 SET = {"$set": {"z": 1}}
@@ -104,6 +105,8 @@ def _commands(coll: str) -> dict[str, dict[str, Any]]:
         out[f"findAndModify {name}"] = fam(s)
     for name, s in QUERIES.items():
         out[f"delete {name}"] = {"delete": coll, "deletes": [{**s, "limit": 1}]}
+        rest = {k: s[k] for k in ("hint", "collation") if k in s}
+        out[f"remove {name}"] = {"findAndModify": coll, "query": s["q"], "remove": True, **rest}
     bad = [{"q": {"$foo": 1}, "u": SET}, {"q": {"a": {"$in": 1}}, "u": SET}, {"q": Q, "u": SET}]
     for ordered in (True, False):
         out[f"three {ordered}"] = {"update": coll, "updates": bad, "ordered": ordered}
@@ -118,6 +121,8 @@ def _commands(coll: str) -> dict[str, dict[str, Any]]:
         {"update": [], "arrayFilters": [{"a": 1}]},
         {"remove": True, "fields": {"a": 1, "b": 0}},
         {"remove": True, "fields": {"a": {"$foo": 1}}},
+        {"remove": True, "sort": {"a": 7}},
+        {"remove": True, "let": {"a": "$$zz"}},
     ]
     for n, extra in enumerate(contradictions):
         out[f"findAndModify options {n}"] = {"findAndModify": coll, "query": Q, **extra}
@@ -145,7 +150,7 @@ def _run(client: Any, commands: dict[str, dict[str, Any]], profiled: bool) -> di
         client.admin.command("profile", 0, slowms=-1)
     out: dict[str, Any] = {}
     try:
-        with _raw(client) as send:
+        with unyielding(client), _raw(client) as send:
             for k, command in commands.items():
                 reply = send({**command, "comment": k}, name)
                 answer = reply  # an error is a list
