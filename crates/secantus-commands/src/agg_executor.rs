@@ -219,7 +219,7 @@ pub(crate) fn holds_executor(
 }
 
 /// The bytes a cursor-stage buffer stops at.
-const LOAD_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const LOAD_BYTES: usize = 4 * 1024 * 1024;
 
 /// What the stages read of their input to give `pulls` documents of
 /// output: some number of documents, or everything to its end.

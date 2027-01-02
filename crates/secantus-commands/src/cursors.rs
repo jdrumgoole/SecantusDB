@@ -402,6 +402,9 @@ pub struct CursorCounts {
     /// A query-layer sort read through the cursor stage, which counts it
     /// again at each buffer it loads (RM-326).
     pub loads: Option<CursorLoads>,
+    /// What the results still to be returned take of the collections the
+    /// pipeline joined.
+    pub foreign: Option<crate::stage_locks::Each>,
     /// A read run whole whose plan's examining each batch reports as far
     /// as that batch went (RM-708).
     pub examined: Option<BatchExamined>,
@@ -647,6 +650,18 @@ pub struct CursorLoads {
     pub pulled: usize,
     /// The buffers loaded for them.
     pub loaded: usize,
+    /// Each buffer takes the global lock, and nothing else counts it.
+    pub locks: bool,
+}
+
+/// Take the global lock for each of `n` buffers mongod's cursor stage loads,
+/// under an execution ticket of its own.
+pub(crate) fn take_loads(n: usize) -> Result<(), CommandError> {
+    for _ in 0..crate::stage_locks::to_take(n) {
+        crate::lock_manager::let_statement_ticket_go();
+        crate::lock_manager::global_read()?;
+    }
+    Ok(())
 }
 
 impl CursorLoads {
@@ -2441,11 +2456,18 @@ fn report_counts(
     if let Some(loads) = group_loads {
         cursors.update_counts(cursor_id, |c| c.group_loads = Some(loads));
     }
+    if let Some(mut foreign) = counts.foreign.clone() {
+        take_loads(foreign.pull(returned + usize::from(found_end)))?;
+        cursors.update_counts(cursor_id, |c| c.foreign = Some(foreign));
+    }
     let Some(mut loads) = counts.loads.clone() else {
         return Ok(());
     };
     if let Some(extra) = loads.pull(returned + usize::from(found_end)) {
         secantus_core::memlimit::add_sort_counts(&loads.sort, extra);
+        if loads.locks {
+            take_loads(usize::try_from(extra).unwrap_or(0))?;
+        }
     }
     cursors.update_counts(cursor_id, |c| c.loads = Some(loads));
     Ok(())
@@ -2491,6 +2513,7 @@ fn deferred_get_more(
     cursor.insert("batchSize", Bson::Int64(size));
     run.insert("cursor", cursor);
     crate::aggregate::express_get_more_check(&command, ctx);
+    let _first = crate::stage_locks::first_get_more(!cursors.locks_internally(cursor_id));
     // The `aggregate` itself counted what the pipeline mentions.
     let ran = crate::operator_counters::quietly(|| crate::aggregate::aggregate(&run, ctx));
     let reply = match ran {

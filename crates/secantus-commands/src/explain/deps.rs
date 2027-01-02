@@ -43,6 +43,19 @@ impl Deps {
         }
     }
 
+    /// A stage computes `path`. One computed inside another field, by a path
+    /// or as an object's (`{k: {p: "$a"}}`), keeps the rest of that field, so
+    /// the top-level one is read (measured 8.2.11).
+    fn writes(&mut self, path: &str, object: bool) {
+        let top = path.split('.').next().unwrap_or(path);
+        if object || top != path {
+            self.read(vec![top.to_string()]);
+        }
+        if !object {
+            self.written.insert(path.to_string());
+        }
+    }
+
     fn expr(&mut self, v: &Bson) -> Option<()> {
         let mut paths = Vec::new();
         expr_paths(v, &mut paths)?;
@@ -166,12 +179,23 @@ pub(crate) fn projection(rest: &[Document]) -> Option<Document> {
     }
 }
 
+/// Whether the stages `rest` read nothing of the documents the query gives
+/// them, which are then handed over empty.
+pub(crate) fn nothing(rest: &[Document]) -> bool {
+    matches!(reads(rest), Reads::Fields(deps) if deps.fields.is_empty() && deps.id.is_empty())
+}
+
 /// Whether mongod takes an exclusion (`$project` or `$unset`) into the query
 /// when `after` follows it. It does when `after` needs the whole document;
 /// when it needs only some fields, the query projects those and the
 /// exclusion stays in the pipeline (measured 8.2.11, 2026-11-30, RM-827).
 /// `None`: `after` has a stage whose reads are not modelled.
 pub(crate) fn takes_exclusion(after: &[Document]) -> Option<bool> {
+    // A `$sample` moves ahead of the exclusion, which the query then never
+    // meets (measured 8.2.11, 2027-01-02).
+    if after.iter().any(|stage| stage.contains_key("$sample")) {
+        return Some(false);
+    }
     match reads(after) {
         Reads::Fields(_) => Some(false),
         Reads::Whole => Some(true),
@@ -216,6 +240,33 @@ fn accumulators(outputs: &Document, deps: &mut Deps) -> Option<()> {
         .try_for_each(|arg| deps.expr(arg))
 }
 
+/// A window stage's reads: its partition, the fields it sorts by and what
+/// its functions compute over. It writes its outputs.
+fn window_reads(spec: &Document, deps: &mut Deps) -> Option<()> {
+    if let Some(by) = spec.get("partitionBy") {
+        deps.expr(by)?;
+    }
+    if let Ok(by) = spec.get_document("sortBy") {
+        deps.read(by.keys().cloned().collect());
+    }
+    let Ok(output) = spec.get_document("output") else {
+        return Some(());
+    };
+    for function in output.values().filter_map(Bson::as_document) {
+        for (_, arg) in function.iter().filter(|(name, _)| *name != "window") {
+            deps.expr(arg)?;
+            // `$top` and its like rank by a sort of their own.
+            if let Some(Ok(by)) = arg.as_document().map(|a| a.get_document("sortBy")) {
+                deps.read(by.keys().cloned().collect());
+            }
+        }
+    }
+    for field in output.keys() {
+        deps.writes(field, false);
+    }
+    Some(())
+}
+
 fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
     let Some((name, arg)) = stage.iter().next() else {
         return Step::Unknown;
@@ -246,14 +297,18 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
             deps.read(spec.keys().cloned().collect());
             Step::On
         }
-        ("$limit" | "$skip" | "$unionWith" | "$out" | "$merge", _) => Step::On,
+        ("$limit" | "$skip" | "$sample" | "$unionWith" | "$out" | "$merge", _) => Step::On,
         ("$addFields" | "$set", Bson::Document(fields)) => {
-            for (_, v) in fields {
+            for v in fields.values() {
                 if deps.expr(v).is_none() {
                     return Step::Whole;
                 }
             }
-            deps.written.extend(fields.keys().cloned());
+            for (field, v) in fields {
+                let object = matches!(v, Bson::Document(d)
+                    if d.keys().next().is_some_and(|k| !k.starts_with('$')));
+                deps.writes(field, object);
+            }
             Step::On
         }
         // A join on fields reads the local one and writes `as`.
@@ -296,6 +351,32 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
             deps.written.insert(joined.to_string());
             Step::On
         }
+        // It reads what its walk starts with, and writes `as` (measured
+        // 8.2.11, 2027-01-02).
+        ("$graphLookup", Bson::Document(spec)) => {
+            let (Some(start), Ok(joined)) = (spec.get("startWith"), spec.get_str("as")) else {
+                return Step::Unknown;
+            };
+            if deps.expr(start).is_none() {
+                return Step::Whole;
+            }
+            deps.written.insert(joined.to_string());
+            Step::On
+        }
+        ("$_internalDensify", Bson::Document(spec)) => {
+            let partition = spec.get_array("partitionByFields");
+            let by = partition.into_iter().flatten().filter_map(Bson::as_str);
+            deps.read(
+                by.chain(spec.get_str("field"))
+                    .map(str::to_string)
+                    .collect(),
+            );
+            Step::On
+        }
+        ("$_internalSetWindowFields", Bson::Document(spec)) => match window_reads(spec, deps) {
+            Some(()) => Step::On,
+            None => Step::Whole,
+        },
         // An exclusion hides no later read: `[{$unset: "d"}, {$group: {_id:
         // "$d"}}]` reads `d` (measured 8.2.11, RM-827).
         ("$unset", _) => Step::On,
@@ -335,7 +416,7 @@ fn stage_reads(stage: &Document, deps: &mut Deps) -> Step {
                 let Some(stages) = sub.as_array() else {
                     return Step::Unknown;
                 };
-                let stages: Vec<Document> = stages
+                let stages: Vec<Document> = super::shape::desugared(stages)
                     .iter()
                     .filter_map(|s| s.as_document().cloned())
                     .collect();
@@ -557,7 +638,9 @@ mod tests {
         ] {
             assert_eq!(after(stage.clone()), Some(false), "{stage}");
         }
-        assert_eq!(after(doc! { "$sample": { "size": 1 } }), None);
+        // Measured 8.2.11, 2027-01-02: `$sample` comes first, over whole
+        // documents.
+        assert_eq!(after(doc! { "$sample": { "size": 1 } }), Some(false));
     }
 
     /// A `$lookup` with a `pipeline` reads only its `let` and `localField`

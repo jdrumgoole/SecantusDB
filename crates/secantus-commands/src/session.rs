@@ -878,26 +878,83 @@ fn cursor_problem(doc: &Document, ctx: &CommandContext, env: &Envelope) -> Optio
     }
 }
 
-/// Aggregation stages a transaction refuses, and how mongod words each.
-fn stage_refusal(pipeline: &[Bson]) -> Option<CommandError> {
-    for stage in pipeline {
-        let Some(name) = stage.as_document().and_then(|d| d.keys().next()) else {
-            continue;
+/// How mongod words the refusal of `stage` in a transaction, when it refuses
+/// it for what it is.
+fn refused_stage(stage: &Bson) -> Option<String> {
+    let name = crate::aggregate::stage_name(stage);
+    Some(match name {
+        "$out" | "$merge" => format!("{name} cannot be used in a transaction"),
+        "$changeStream" | "$listLocalSessions" | "$listSessions" => format!(
+            "Operation not permitted in transaction :: caused by :: Aggregation stage \
+             {name} cannot run within a multi-document transaction."
+        ),
+        "$collStats" | "$indexStats" | "$unionWith" | "$currentOp" | "$planCacheStats" => {
+            format!("Stage not supported inside of a multi-document transaction: {name}")
+        }
+        _ => return None,
+    })
+}
+
+/// The stages of the view `coll` is, empty for a collection.
+fn view_stages(storage: Option<&dyn crate::storage::Storage>, db: &str, coll: &str) -> Vec<Bson> {
+    storage
+        .filter(|s| crate::views::is_view(*s, db, coll))
+        .and_then(|s| crate::aggregate::resolve_view(s, db, coll, Vec::new()).ok())
+        .map_or_else(Vec::new, |(_, stages)| stages)
+}
+
+/// The refusal of a stage of `pipeline`, over `coll`, that a transaction does
+/// not run (measured 8.2.11, 2027-01-02). First those of the pipelines its
+/// stages hold, with the view each reads, as the stages are parsed; then an
+/// `$out` or a `$merge` of its own; then the same of the view `coll` is, whose
+/// stages come ahead of its own. What a `$graphLookup` reads is refused as it runs
+/// ([`view_refusal`]).
+fn stage_refusal(
+    storage: Option<&dyn crate::storage::Storage>,
+    db: &str,
+    coll: &str,
+    pipeline: &[Bson],
+) -> Option<CommandError> {
+    let held = |stage: &Bson| {
+        let spec = stage.as_document().and_then(|d| d.values().next());
+        let from = match (crate::aggregate::stage_name(stage), spec) {
+            ("$unionWith", Some(Bson::String(coll))) => Some(coll.as_str()),
+            ("$unionWith", Some(Bson::Document(spec))) => spec.get_str("coll").ok(),
+            ("$lookup", Some(Bson::Document(spec))) => spec.get_str("from").ok(),
+            _ => None,
         };
-        let message = match name.as_str() {
-            "$out" | "$merge" => format!("{name} cannot be used in a transaction"),
-            "$changeStream" | "$listLocalSessions" | "$listSessions" => format!(
-                "Operation not permitted in transaction :: caused by :: Aggregation stage \
-                 {name} cannot run within a multi-document transaction."
-            ),
-            "$collStats" | "$indexStats" | "$unionWith" | "$currentOp" | "$planCacheStats" => {
-                format!("Stage not supported inside of a multi-document transaction: {name}")
-            }
-            _ => continue,
-        };
+        let pipelines = crate::aggregate::sub_pipelines(stage);
+        if pipelines.is_empty() {
+            return stage_refusal(storage, db, from?, &[]);
+        }
+        pipelines
+            .into_iter()
+            .find_map(|(_, stages, _)| stage_refusal(storage, db, from.unwrap_or(""), stages))
+    };
+    if let Some(refused) = pipeline.iter().find_map(held) {
+        return Some(refused);
+    }
+    let writes = |s: &&Bson| matches!(crate::aggregate::stage_name(s), "$out" | "$merge");
+    let view = view_stages(storage, db, coll);
+    if let Some(message) = pipeline.iter().find(writes).and_then(refused_stage) {
         return Some(not_in_transaction(message));
     }
-    None
+    view.iter().find_map(held).or_else(|| {
+        let refused = view.iter().chain(pipeline).find_map(refused_stage);
+        refused.map(not_in_transaction)
+    })
+}
+
+/// Why the statement this thread runs cannot read the view `coll`: a stage of
+/// the view that no transaction runs.
+pub(crate) fn view_refusal(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    coll: &str,
+) -> Option<CommandError> {
+    crate::lock_manager::in_transaction_command()
+        .then(|| stage_refusal(Some(storage), db, coll, &[]))
+        .flatten()
 }
 
 /// What a transaction knows of a collection it created: whether it has since
@@ -918,7 +975,12 @@ fn running_refusal(
     }
     if name == "aggregate" {
         if let Some(Bson::Array(pipeline)) = doc.get("pipeline") {
-            let refusal = stage_refusal(pipeline);
+            let refusal = stage_refusal(
+                ctx.storage.as_deref(),
+                &ctx.db_name,
+                doc.get_str(name).unwrap_or(""),
+                pipeline,
+            );
             // The refused statement ran no plan, and counts its checks as
             // the statements it would have been: the locks' and dispatch's
             // (measured 8.2.11, 2026-12-11: 27 for `$unionWith`,
@@ -3185,7 +3247,7 @@ mod tests {
     #[test]
     fn a_stage_a_transaction_refuses_is_named_as_mongod_names_it() {
         let refusal = |stage: &str| {
-            stage_refusal(&[Bson::Document(doc! {stage: {}})])
+            stage_refusal(None, "db", "c", &[Bson::Document(doc! {stage: {}})])
                 .map(|e| e.errmsg)
                 .unwrap_or_default()
         };

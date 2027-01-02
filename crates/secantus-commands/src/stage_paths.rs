@@ -157,11 +157,37 @@ fn densify(s: &Document) -> Checked {
     path(field)
 }
 
+fn has_field(how: &Bson, field: &str) -> bool {
+    how.as_document().is_some_and(|d| {
+        !matches!(d.get(field), None | Some(Bson::Null))
+            || field == "value" && d.contains_key(field)
+    })
+}
+
 /// `$fill` parses as the stages it stands for: a `$setWindowFields` for its
 /// methods, over the partition and the sort, then an `$addFields` for its
 /// values, whose envelope the values' refusals have.
 fn fill(s: &Document) -> Result<(), (Option<&'static str>, Fallback)> {
     let bare = |f| (None, f);
+    let methods = s
+        .get_document("output")
+        .is_ok_and(|o| o.values().any(|how| has_field(how, "method")));
+    if !methods {
+        // With no window to hand them to, the sort is read on its own, as
+        // one of any length, and then the partition, which is no constant
+        // string (8.2.11, 2027-01-02).
+        if let Some(Bson::Document(sort)) = s.get("sortBy") {
+            if let Some((code, message)) = crate::argtypes::sort_keys_problem(sort) {
+                return refuse(code, message).map_err(bare);
+            }
+        }
+        if let Some(Bson::String(by)) = s.get("partitionBy") {
+            if !by.starts_with('$') {
+                let why = format!("FieldPath '{by}' doesn't start with $");
+                return refuse(16873, why).map_err(bare);
+            }
+        }
+    }
     for by in strings(s.get("partitionByFields")) {
         path(by).map_err(bare)?;
         if secantus_core::aggregate::at_path_limit(by) {
@@ -177,8 +203,6 @@ fn fill(s: &Document) -> Result<(), (Option<&'static str>, Fallback)> {
             .into_iter()
             .flatten()
     };
-    let has = |how: &Bson, key| how.as_document().is_some_and(|d| d.contains_key(key));
-    let methods = output().any(|(_, how)| has(how, "method"));
     if let Some(Bson::Document(sort)) = s.get("sortBy") {
         for by in sort.keys() {
             let refused = if methods {
@@ -189,14 +213,14 @@ fn fill(s: &Document) -> Result<(), (Option<&'static str>, Fallback)> {
             refused.map_or(Ok(()), Err).map_err(bare)?;
         }
     }
-    for (field, _) in output().filter(|(_, how)| has(how, "method")) {
+    for (field, _) in output().filter(|(_, how)| has_field(how, "method")) {
         expr_parse::operand(&Bson::String(format!("${field}"))).map_err(bare)?;
         if let Some(variable) = field.strip_prefix('$') {
             let variable = variable.split('.').next().unwrap_or(variable);
             return refuse(17276, format!("Use of undefined variable: {variable}")).map_err(bare);
         }
     }
-    for (field, _) in output().filter(|(_, how)| has(how, "value")) {
+    for (field, _) in output().filter(|(_, how)| has_field(how, "value")) {
         path(field)
             // The value stands in for a missing `$field`.
             .and_then(|()| sort_path_error(field).map_or(Ok(()), Err))

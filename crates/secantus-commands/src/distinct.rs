@@ -173,6 +173,9 @@ pub fn distinct(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut summary: Option<String> = None;
     let mut values: Vec<Bson> = if as_view {
         if on_view {
+            if let Some(refused) = crate::session::view_refusal(storage, &ctx.db_name, &coll) {
+                return Err(refused);
+            }
             crate::views::check_hint(storage, &ctx.db_name, &coll, hint, &filter)?;
         }
         match view_values(ctx, &coll, &key, &filter, hint, collation.as_ref())? {

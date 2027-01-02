@@ -84,6 +84,7 @@ mod snapshot;
 mod system_metrics;
 pub use generic::db_field_problem;
 pub mod failpoints;
+mod fills;
 pub mod find;
 pub mod findandmodify;
 mod foreign_reads;
@@ -142,6 +143,7 @@ pub use ts_buckets::{BUCKETS_PREFIX, BUCKETS_STAGE, VIEWS_STAGE};
 pub use ts_store::create_missing_buckets;
 mod ts_insert;
 pub use ts_insert::OpenBuckets;
+mod stage_locks;
 pub mod topstats;
 pub mod transactions;
 mod umc;
@@ -1116,6 +1118,9 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
         lastop::finish_write(name, doc, &reply, ctx, last_op_before)
     } else {
         let logged = lastop::fold(ctx);
+        if !logged && lastop::merge_fixes(name, doc, &reply, ctx) {
+            lastop::set_last_op_to_system(ctx);
+        }
         if name == "createIndexes" && ctx.replica_set_name.is_some() {
             lastop::move_to_system(ctx);
         } else if lastop::entry_point_fixes(name, doc, ctx, last_op_before) {

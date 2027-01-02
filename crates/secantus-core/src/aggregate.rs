@@ -248,6 +248,7 @@ pub fn apply_pipeline(
                     // The executor hands the stage its documents sorted.
                     let sizes = docs.iter().map(memlimit::bson_len).collect();
                     memlimit::note_cursor_read(memlimit::CursorRead {
+                        engine: None,
                         sort,
                         sizes,
                         at: i,
@@ -545,6 +546,7 @@ pub fn apply_pipeline(
                     .iter()
                     .any(|st| stage_name_of(st) == "$limit");
                 cursor_read = Some(memlimit::CursorRead {
+                    engine: None,
                     sort,
                     sizes: Vec::new(),
                     at,
@@ -655,6 +657,9 @@ pub fn apply_pipeline(
                 scanned_sort_keys(&pipeline[..i], &pipeline[i + 1..], &docs, st)?;
             }
         }
+        if name == crate::sbe::ENGINE_STAGE && matches!(spec, Bson::Boolean(false)) {
+            memlimit::note_engine_rows(i, &docs);
+        }
         if let Some(st) = stores.take() {
             let tracks = memlimit::tracks_reads(i) && matches!(name.as_str(), "$match" | "$unwind");
             let (out, kept, each) = stored_stage(name, spec, docs, st, vars, coll)?;
@@ -673,7 +678,15 @@ pub fn apply_pipeline(
         // A `$facet`'s sub-pipelines run behind the stages ahead of it
         // (RM-1080).
         let _facet = (name == "$facet").then(|| FacetAhead::set(&pipeline[..i]));
-        docs = if matches!(name.as_str(), "$match" | "$unwind" | "$redact")
+        let _own = (name == "$facet").then(|| memlimit::reads_base(None));
+        docs = if name == "$_internalDensify" && memlimit::tracks_reads(i) {
+            if let Some(refused) = stage_path_refusal(name, spec, &docs) {
+                return Err(refused);
+            }
+            let (out, reads) = densify::internal_densify_each(spec, docs)?;
+            memlimit::note_stage_reads(i, reads);
+            out
+        } else if matches!(name.as_str(), "$match" | "$unwind" | "$redact")
             && (memlimit::tracks_reads(i) || keeper.wants(i))
         {
             // mongod pulls a document at a time through these: keep which
@@ -813,7 +826,7 @@ pub fn run_path_refusal(name: &str, spec: &Bson) -> Option<Fallback> {
                 || at_limit("path")
                 || at_limit("includeArrayIndex")
         }
-        "$densify" => at_limit("field") || partition_at_path_limit(spec),
+        "$densify" | "$_internalDensify" => at_limit("field") || partition_at_path_limit(spec),
         "$graphLookup" => {
             // Each step of the walk is a filter on the field.
             if named("connectToField").is_some_and(query::is_too_long_a_path) {
@@ -830,6 +843,12 @@ pub fn run_path_refusal(name: &str, spec: &Bson) -> Option<Fallback> {
     refused.then(|| Fallback::mongo(5_984_700, PATH_LIMIT).with_folded(false))
 }
 
+/// [`run_path_refusal`] of a stage given `docs`. A `$densify` makes its
+/// partitions' paths before it reads one.
+fn stage_path_refusal(name: &str, spec: &Bson, docs: &[Document]) -> Option<Fallback> {
+    run_path_refusal(name, spec).filter(|_| !docs.is_empty() || partition_at_path_limit(spec))
+}
+
 /// Run one stage, and refuse documents it nested too deep to walk.
 fn apply_stage(
     name: &str,
@@ -839,11 +858,9 @@ fn apply_stage(
     coll: Option<&Collation>,
 ) -> R<Vec<Document>> {
     // `$densify` makes its partitions' paths before it reads a document.
-    if !docs.is_empty() || name == "$densify" {
-        if let Some(refused) = run_path_refusal(name, spec) {
-            if !docs.is_empty() || partition_at_path_limit(spec) {
-                return Err(refused);
-            }
+    if !docs.is_empty() || matches!(name, "$densify" | "$_internalDensify") {
+        if let Some(refused) = stage_path_refusal(name, spec, &docs) {
+            return Err(refused);
         }
     }
     let out = run_stage(name, spec, docs, vars, coll)?;
@@ -855,6 +872,15 @@ fn apply_stage(
         crate::depth::check_stage(&out)?;
     }
     Ok(out)
+}
+
+/// `$addFields`.
+pub(crate) fn add_fields_stage(
+    docs: Vec<Document>,
+    spec: &Document,
+    vars: &Vars,
+) -> R<Vec<Document>> {
+    map_docs(docs, |d| add_fields_one(d, spec, vars))
 }
 
 fn run_stage(
@@ -932,7 +958,7 @@ fn run_stage(
             }
             map_docs(docs, |d| project_one(&d, sd, vars))
         }
-        "$addFields" | "$set" => map_docs(docs, |d| add_fields_one(d, spec_doc(spec)?, vars)),
+        "$addFields" | "$set" => add_fields_stage(docs, spec_doc(spec)?, vars),
         "$unset" => {
             let paths_list = unset_paths(spec)?;
             map_docs(docs, |mut d| {
@@ -1027,7 +1053,8 @@ fn run_stage(
         // optimizer moves nothing across it (the command layer keeps that).
         INHIBIT_OPTIMIZATION => Ok(docs),
         "$facet" => facet_stage(spec, docs, vars, coll),
-        "$densify" => densify::densify_stage(spec, &docs),
+        "$densify" => densify::densify_stage(spec, docs),
+        "$_internalDensify" => densify::internal_densify_stage(spec, docs),
         "$fill" => fill::fill_stage(spec, docs, vars),
         "$setWindowFields" => windowfields::set_window_fields_stage(spec, docs, vars),
         "$_internalSetWindowFields" => {
@@ -1070,7 +1097,7 @@ fn window_sort_budget(
     };
     let by = spec.get("partitionBy");
     let sort = match spec.get("sortBy") {
-        Some(Bson::Document(d)) => sort_fields(&Bson::Document(d.clone()))?,
+        Some(Bson::Document(d)) if !d.is_empty() => sort_fields(&Bson::Document(d.clone()))?,
         _ => Vec::new(),
     };
     if by.is_none() && sort.is_empty() {
@@ -1157,7 +1184,7 @@ fn hoisted_window_order(
         return Ok(None);
     }
     let sort = match spec.get("sortBy") {
-        Some(Bson::Document(d)) => sort_fields(&Bson::Document(d.clone()))?,
+        Some(Bson::Document(d)) if !d.is_empty() => sort_fields(&Bson::Document(d.clone()))?,
         _ => Vec::new(),
     };
     if by.is_none() && sort.is_empty() {

@@ -121,6 +121,9 @@ pub(crate) fn set_window_fields_each(
     window_fields_each(spec, docs, vars, downstream, sizes, false, reads, sink)
 }
 
+const PARTITION_IS_ARRAY: &str =
+    "An expression used to partition cannot evaluate to value of type array";
+
 /// The refusal `$setWindowFields` (or, with `presorted`,
 /// `$_internalSetWindowFields`) makes from its spec alone, or `None`.
 ///
@@ -143,7 +146,23 @@ pub fn set_window_fields_spec_refusal(spec: &Bson, presorted: bool) -> Option<Fa
         &mut |_| Ok(()),
     ) {
         Err(f) if f.is_bare() => Some(f),
-        _ => None,
+        _ => constant_partition_refusal(spec.as_document()?.get("partitionBy")?),
+    }
+}
+
+/// A constant partition is folded as the stage is parsed: one that fails, or
+/// is an array, is refused then (measured 8.2.11, 2027-01-02).
+fn constant_partition_refusal(by: &Bson) -> Option<Fallback> {
+    if !folds_as_parsed(by) {
+        return None;
+    }
+    match expressions::evaluate(&Document::new(), by, &Vars::new()) {
+        Ok(Bson::Array(_)) => Some(Fallback::mongo(14, PARTITION_IS_ARRAY).bare()),
+        Ok(_) => None,
+        Err(f) => f.as_mongo().map(|(code, why)| {
+            let why = format!("Failed to optimize partitionBy expression :: caused by :: {why}");
+            Fallback::mongo(code, why).bare()
+        }),
     }
 }
 
@@ -186,7 +205,9 @@ fn window_fields_each(
     let spec = spec.as_document().ok_or(Fallback::Defer)?;
     let partition_by = spec.get("partitionBy");
     let sort_by = match spec.get("sortBy") {
-        None => None,
+        // A null one is an absent one; an empty one is a sort all the same,
+        // for what a function asks of it (8.2.11, 2027-01-02).
+        None | Some(Bson::Null) => None,
         Some(Bson::Document(d)) => Some(d),
         // Measured 8.2.11, 2026-11-06: a non-document `sortBy` is refused by
         // the command parser, naming the type it got.
@@ -285,12 +306,13 @@ fn window_fields_each(
         }
         let (op, arg) = acc.ok_or(Fallback::Defer)?;
         let op = op.as_str();
+        if let Some((code, message)) = argument_refusal(op, arg, sort_by) {
+            return Err(Fallback::mongo(code, message).bare());
+        }
         if RANK_FUNCS.contains(&op) {
             // Rank functions take no argument and no window; `$rank`/`$denseRank`
             // additionally require a `sortBy`.
-            let arg_empty =
-                matches!(arg, Bson::Null) || matches!(arg, Bson::Document(d) if d.is_empty());
-            if !arg_empty || window.is_some() {
+            if window.is_some() {
                 return Err(Fallback::Defer);
             }
             // Measured 8.2.1 and 8.2.12, 2026-11-08: all three read the sort
@@ -309,7 +331,6 @@ fn window_fields_each(
         } else if op == "$shift" {
             // Position-based (like the rank funcs): requires a sortBy, no window,
             // and an `{output, by: <int>, default?}` spec.
-            let spec = arg.as_document().ok_or(Fallback::Defer)?;
             // Measured 8.2.11, 2026-11-06: the `window` refusal comes first --
             // a spec with both a window and no sortBy names the window.
             if window.is_some() {
@@ -318,16 +339,15 @@ fn window_fields_each(
             if sort_by.is_none() {
                 return Err(Fallback::mongo(9, "'$shift' requires a sortBy").bare());
             }
-            if !spec.contains_key("output") {
-                return Err(Fallback::Defer);
-            }
-            if !matches!(spec.get("by"), Some(Bson::Int32(_)) | Some(Bson::Int64(_))) {
-                return Err(Fallback::Defer);
-            }
         } else if op == "$expMovingAvg" {
             // Prefix accumulation: requires a sortBy, no window, `{input, N|alpha}`.
             let spec = arg.as_document().ok_or(Fallback::Defer)?;
-            if window.is_some() || sort_by.is_none() || !spec.contains_key("input") {
+            if sort_by.is_none() {
+                return Err(
+                    Fallback::mongo(9, "$expMovingAvg requires an explicit 'sortBy'").bare(),
+                );
+            }
+            if window.is_some() {
                 return Err(Fallback::Defer);
             }
             ema_alpha(spec)?; // validates exactly-one-of N/alpha and their ranges
@@ -354,10 +374,6 @@ fn window_fields_each(
             // Window operators over the sortBy value (x) and input (y). Requires a
             // sortBy; a time `unit` scales the x-axis against a date sortBy
             // (validated in `ts_window_value` where the partition values are known).
-            let spec = arg.as_document().ok_or(Fallback::Defer)?;
-            if sort_by.is_none() || !spec.contains_key("input") {
-                return Err(Fallback::Defer);
-            }
             // Measured 8.2.11, 2026-10-20: this answered over the whole
             // partition.
             if op == "$derivative" && window.is_none() {
@@ -402,7 +418,13 @@ fn window_fields_each(
         .any(|c| c.window.is_some_and(|w| w.contains_key("range")))
     {
         match sort_by {
-            None => return Err(Fallback::Defer),
+            None => {
+                return Err(Fallback::mongo(
+                    5339902,
+                    "Range-based bounds require sortBy a single field",
+                )
+                .bare())
+            }
             Some(sb) if sb.len() != 1 => {
                 return Err(Fallback::mongo(
                     5339902,
@@ -412,6 +434,13 @@ fn window_fields_each(
             }
             Some(sb) => {
                 let (_, dir) = sb.iter().next().unwrap();
+                if matches!(dir, Bson::Document(_)) {
+                    return Err(Fallback::mongo(
+                        8947400,
+                        "Range-based bounds require a non-expression sortBy",
+                    )
+                    .bare());
+                }
                 if !matches!(dir, Bson::Int32(1) | Bson::Int64(1)) {
                     return Err(Fallback::mongo(
                         8947401,
@@ -468,6 +497,17 @@ fn window_fields_each(
 
     // Partition; each partition holds the *original* indices of its members
     // (in input order), and the key it was found under.
+    // A sort of `$top` and the rest is made as the stage runs.
+    let too_long = compiled.iter().any(|c| {
+        matches!(c.op, "$top" | "$topN" | "$bottom" | "$bottomN")
+            && c.arg
+                .as_document()
+                .and_then(|a| a.get_document("sortBy").ok())
+                .is_some_and(|by| by.len() > 32)
+    });
+    if too_long {
+        return Err(Fallback::mongo(13103, "too many compound keys").exec());
+    }
     let mut partitions: Vec<Vec<usize>> = Vec::new();
     let mut keys: Vec<Bson> = Vec::new();
     let mut key_index: HashMap<Vec<u8>, usize> = HashMap::new();
@@ -478,11 +518,7 @@ fn window_fields_each(
             None => Bson::Null,
         };
         if matches!(key_val, Bson::Array(_)) {
-            return Err(Fallback::mongo(
-                14,
-                "An expression used to partition cannot evaluate to value of type array",
-            )
-            .exec());
+            return Err(Fallback::mongo(14, PARTITION_IS_ARRAY).exec());
         }
         let mut wrap = Document::new();
         wrap.insert("k", crate::collation::fold_active(key_val.clone()));
@@ -826,7 +862,10 @@ fn window_fields_each(
                         }
                     }
                 };
-                paths::set_path(&mut out_doc, c.field, value).map_err(|_| Fallback::Defer)?;
+                // As `$addFields` writes: into each element of an array on
+                // the way, and over a scalar (8.2.11, 2027-01-02).
+                let parts: Vec<&str> = c.field.split('.').collect();
+                crate::aggregate::add_field_at(&mut out_doc, &parts, Some(&value));
             }
             if keyless && docs[orig_i].contains_key(NO_SORT_KEY_FIELD) {
                 return Err(Fallback::mongo(
@@ -945,11 +984,7 @@ fn reach(
             .arg
             .as_document()
             .and_then(|d| d.get("by"))
-            .and_then(|b| match b {
-                Bson::Int32(i) => Some(i64::from(*i)),
-                Bson::Int64(i) => Some(*i),
-                _ => None,
-            })
+            .and_then(whole_number)
             .unwrap_or(0);
         // `$shift` reads its endpoint (`[by, by]`); back, it holds the
         // document leaving it too, as `$first` does (`kEndpoints` expires
@@ -2998,11 +3033,10 @@ fn shift_value(
     docs: &[Document],
     vars: &Vars,
 ) -> R<Bson> {
-    let by = match spec.get("by") {
-        Some(Bson::Int32(n)) => *n as i64,
-        Some(Bson::Int64(n)) => *n,
-        _ => return Err(Fallback::Defer),
-    };
+    let by = spec
+        .get("by")
+        .and_then(whole_number)
+        .ok_or(Fallback::Defer)?;
     let output = spec.get("output").ok_or(Fallback::Defer)?;
     let idx = pos as i64 + by;
     if idx >= 0 && (idx as usize) < slots.len() {
@@ -3021,23 +3055,195 @@ fn shift_value(
 /// `$expMovingAvg` smoothing factor: `2/(N+1)` from a positive-int `N`, or a
 /// given `alpha` in (0, 1). Exactly one must be present, else `Err(Fallback::Defer)` (defer).
 fn ema_alpha(spec: &Document) -> R<f64> {
-    let has_n = spec.contains_key("N");
-    let has_alpha = spec.contains_key("alpha");
-    if has_n == has_alpha {
-        return Err(Fallback::Defer);
-    }
-    if has_n {
-        let n = match spec.get("N") {
-            Some(Bson::Int32(n)) if *n >= 1 => *n as f64,
-            Some(Bson::Int64(n)) if *n >= 1 => *n as f64,
-            _ => return Err(Fallback::Defer),
+    let refuse = |why: String| Err(Fallback::mongo(9, why).bare());
+    if let Some(n) = spec.get("N") {
+        let Some(whole) = whole_number(n) else {
+            return if numeric(n) {
+                refuse(format!(
+                    "'N' field must be an integer, but found  {}. To use a non-integer, use the \
+                     'alpha' argument instead",
+                    named("N", n)
+                ))
+            } else {
+                refuse(format!(
+                    "'N' field must be an integer, but found type {}",
+                    crate::query::bson_type_name(n)
+                ))
+            };
         };
-        Ok(2.0 / (n + 1.0))
-    } else {
-        match spec.get("alpha") {
-            Some(Bson::Double(a)) if *a > 0.0 && *a < 1.0 => Ok(*a),
-            _ => Err(Fallback::Defer), // int alpha can't be in (0,1); non-number defers
+        if whole < 1 {
+            return refuse(format!("'N' must be greater than zero. Got {whole}"));
         }
+        return Ok(2.0 / (whole as f64 + 1.0));
+    }
+    let Some(alpha) = spec.get("alpha") else {
+        return refuse(format!(
+            "Got unrecognized field in $expMovingAvg{EMA_SHAPE}"
+        ));
+    };
+    if !numeric(alpha) {
+        return refuse("'alpha' must be a number".into());
+    }
+    let value = match alpha {
+        Bson::Double(a) => *a,
+        Bson::Decimal128(d) => d.to_string().parse().map_err(|_| Fallback::Defer)?,
+        // No whole number is between 0 and 1.
+        _ => 0.0,
+    };
+    if value > 0.0 && value < 1.0 {
+        return Ok(value);
+    }
+    refuse(format!(
+        "'alpha' must be between 0 and 1 (exclusive), found {}",
+        named("alpha", alpha)
+    ))
+}
+
+const EMA_SHAPE: &str = "$expMovingAvg sub object must have exactly two fields: An 'input' field, \
+                         and either an 'N' field or an 'alpha' field";
+
+fn numeric(v: &Bson) -> bool {
+    matches!(
+        v,
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_)
+    )
+}
+
+/// A number of any type that is a whole one a long holds.
+fn whole_number(v: &Bson) -> Option<i64> {
+    let n: f64 = match v {
+        Bson::Int32(n) => return Some(i64::from(*n)),
+        Bson::Int64(n) => return Some(*n),
+        Bson::Double(d) => *d,
+        Bson::Decimal128(d) => d.to_string().parse().ok()?,
+        _ => return None,
+    };
+    (n.fract() == 0.0 && n.abs() < 9_223_372_036_854_775_808.0).then_some(n as i64)
+}
+
+/// `name: <value>`, as mongod quotes a field of a specification.
+fn named(name: &str, v: &Bson) -> String {
+    let mut d = Document::new();
+    d.insert(name, v.clone());
+    let text = crate::query::bson_object_repr(&d);
+    text.trim_start_matches("{ ")
+        .trim_end_matches(" }")
+        .to_string()
+        + if matches!(v, Bson::Document(_)) {
+            " }"
+        } else {
+            ""
+        }
+}
+
+/// Whether `expr` is a constant as it is parsed: `$$NOW`, which the command
+/// has a value for, is not one yet.
+fn folds_as_parsed(expr: &Bson) -> bool {
+    fn reads_variable(v: &Bson) -> bool {
+        match v {
+            Bson::String(s) => s.starts_with("$$"),
+            Bson::Array(items) => items.iter().any(reads_variable),
+            Bson::Document(d) => d.iter().any(|(k, v)| k != "$literal" && reads_variable(v)),
+            _ => false,
+        }
+    }
+    crate::aggregate::is_constant_expression(expr, &[]) && !reads_variable(expr)
+}
+
+/// What a window function's own parse refuses of its argument, before its
+/// window is looked at (each and their order measured 8.2.11, 2027-01-02).
+fn argument_refusal(op: &str, arg: &Bson, sort_by: Option<&Document>) -> Option<(i32, String)> {
+    let nine = |why: String| Some((9, why));
+    let type_name = crate::query::bson_type_name;
+    if RANK_FUNCS.contains(&op) {
+        return (!matches!(arg, Bson::Document(d) if d.is_empty())).then(|| {
+            (
+                5371603,
+                format!("{op} must be specified with '{{}}' as the value"),
+            )
+        });
+    }
+    match op {
+        "$shift" => {
+            let Bson::Document(spec) = arg else {
+                return nine("Argument to $shift must be an object".into());
+            };
+            for (field, value) in spec {
+                match field.as_str() {
+                    "output" => {}
+                    "by" if whole_number(value).is_some_and(|n| i32::try_from(n).is_ok()) => {}
+                    "by" => {
+                        return nine(format!(
+                            "'$shift:by' field must be an integer, but found  {}",
+                            named("by", value)
+                        ))
+                    }
+                    "default" if folds_as_parsed(value) => {}
+                    "default" => {
+                        return nine(
+                            "'$shift:default' expression must yield a constant value.".into(),
+                        )
+                    }
+                    _ => return nine("Unknown argument in $shift".into()),
+                }
+            }
+            if !spec.contains_key("output") {
+                return nine("$shift requires an 'output' expression.".into());
+            }
+            if !spec.contains_key("by") {
+                return nine("$shift requires 'by' as an integer value.".into());
+            }
+            None
+        }
+        "$expMovingAvg" => match arg {
+            Bson::Document(spec) if spec.len() == 2 && spec.contains_key("input") => None,
+            Bson::Document(_) => nine(EMA_SHAPE.into()),
+            _ => nine("$expMovingAvg must have exactly one argument that is an object".into()),
+        },
+        "$derivative" | "$integral" => {
+            let lacks = match sort_by {
+                None => Some("a sortBy"),
+                Some(by) if by.len() != 1 => Some("a non-compound sortBy"),
+                Some(by) if by.values().any(|v| matches!(v, Bson::Document(_))) => {
+                    Some("a non-expression sortBy")
+                }
+                Some(_) => None,
+            };
+            if let Some(lacks) = lacks {
+                return nine(format!("{op} requires {lacks}"));
+            }
+            let Bson::Document(spec) = arg else {
+                return nine(format!(
+                    "{op} expects an object, but got a {}: {}",
+                    type_name(arg),
+                    named(op, arg)
+                ));
+            };
+            for (field, value) in spec {
+                match (field.as_str(), value) {
+                    ("input", _) => {}
+                    ("unit", Bson::String(unit)) if window_unit_ms(unit).is_some() => {}
+                    ("unit", Bson::String(unit))
+                        if matches!(unit.as_str(), "month" | "quarter" | "year") =>
+                    {
+                        return Some((5490710, "unit must be 'week' or smaller".into()))
+                    }
+                    ("unit", Bson::String(unit)) => {
+                        return nine(format!("unknown time unit value: {unit}"))
+                    }
+                    ("unit", other) => {
+                        return nine(format!(
+                            "unit' must be a string, but got {}",
+                            type_name(other)
+                        ))
+                    }
+                    _ => return nine(format!("{op} got unexpected argument: {field}")),
+                }
+            }
+            (!spec.contains_key("input"))
+                .then(|| (9, format!("{op} requires an 'input' expression")))
+        }
+        _ => None,
     }
 }
 
@@ -3130,17 +3336,15 @@ fn ema_values(slots: &[usize], docs: &[Document], spec: &Document, vars: &Vars) 
 /// double [`ema_alpha`] cannot stand in here (measured 2026-11-06).
 fn ema_alpha_decimal(spec: &Document) -> R<decimal::Dec> {
     if let Some(n) = spec.get("N") {
-        let n = match n {
-            Bson::Int32(n) if *n >= 1 => i64::from(*n),
-            Bson::Int64(n) if *n >= 1 => *n,
-            _ => return Err(Fallback::Defer),
-        };
+        let n = whole_number(n).filter(|n| *n >= 1).ok_or(Fallback::Defer)?;
         let two = decimal::parse("2").ok_or(Fallback::Defer)?;
         let denom = decimal::parse(&(n + 1).to_string()).ok_or(Fallback::Defer)?;
         decimal::div(&two, &denom).ok_or(Fallback::Defer)
     } else {
         match spec.get("alpha") {
-            Some(a @ Bson::Double(_)) => decimal::from_bson(a).ok_or(Fallback::Defer),
+            Some(a @ (Bson::Double(_) | Bson::Decimal128(_))) => {
+                decimal::from_bson(a).ok_or(Fallback::Defer)
+            }
             _ => Err(Fallback::Defer),
         }
     }
@@ -3531,10 +3735,18 @@ fn output_field_refusal(name: &str, spec: &Bson) -> Option<(i32, String)> {
     );
     for (key, value) in fs {
         match (key.as_str(), value) {
-            (key, _) if key == op => {}
+            // `$shift` reads its fields in the order they are written, its
+            // argument among them (measured 8.2.11, 2027-01-02).
+            (key, arg) if key == op && op == "$shift" => {
+                if let Some(refused) = argument_refusal(op, arg, None) {
+                    return Some(refused);
+                }
+            }
             ("window", _) if op == "$shift" => {
                 return refuse("$shift does not accept a 'window' field".into())
             }
+            (key, _) if key == op => {}
+            // Refused once the function's argument has been read.
             ("window", _) if gap_fill => {}
             ("window", Bson::Document(w)) => {
                 if w.keys()

@@ -243,6 +243,11 @@ fn explained(
         Verbosity::ExecutionStats => "executionStats",
         Verbosity::AllPlans => "allPlansExecution",
     };
+    if verbosity != Verbosity::QueryPlanner {
+        crate::operator_counters::counting_joins(|| {
+            crate::operator_counters::joined_again(pipeline);
+        });
+    }
     let cmd = doc! {
         "explain": { "aggregate": coll, "pipeline": pipeline.to_vec(), "cursor": {} },
         "verbosity": name,

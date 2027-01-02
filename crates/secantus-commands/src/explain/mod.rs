@@ -669,6 +669,52 @@ pub(crate) struct PipelineQuery {
     /// The `$project` (or `$unset`) stage it took as the projection, as
     /// written; `None` when the projection is the fields `rest` reads.
     pub projection_stage: Option<Bson>,
+    /// `rest` reads nothing of the documents.
+    pub reads_nothing: bool,
+}
+
+/// What the query layer hands the cursor stage of each document it reads,
+/// when it is less than the whole.
+pub(crate) enum Handed {
+    Nothing,
+    Fields(Document),
+}
+
+impl Handed {
+    /// The BSON size of what is handed over of `doc`.
+    pub(crate) fn size(&self, doc: &[u8]) -> usize {
+        match self {
+            // An empty document.
+            Self::Nothing => 5,
+            Self::Fields(projection) => secantus_core::bsondoc::from_bytes(doc)
+                .ok()
+                .and_then(|d| {
+                    secantus_core::projection::apply_projection(&d, projection, None).ok()
+                })
+                .map_or(doc.len(), |d| secantus_core::memlimit::bson_len(&d)),
+        }
+    }
+}
+
+/// The stages mongod lists behind the query of `pipeline` over `coll`: what it
+/// parses the pipeline into, optimized.
+pub(crate) fn behind_the_query(coll: &str, pipeline: &[Bson]) -> Vec<Bson> {
+    pipeline_canonical(coll, &shape::desugared(pipeline)).rest
+}
+
+/// What the query layer hands over of each document of `coll` that
+/// `pipeline` reads, `None` for the whole of it: what the stages mongod parses
+/// the pipeline into read (a `$setWindowFields` is a `$sort`, which the
+/// query takes in, and the window).
+pub(crate) fn handed(coll: &str, pipeline: &[Bson]) -> Option<Handed> {
+    let query = pipeline_canonical(coll, &shape::desugared(pipeline));
+    if query.reads_nothing {
+        return Some(Handed::Nothing);
+    }
+    query
+        .projection
+        .filter(|p| !p.is_empty())
+        .map(Handed::Fields)
 }
 
 /// How many leading stages of `hoisted` (a pipeline over `db.coll`, its
@@ -964,6 +1010,7 @@ pub(crate) fn pipeline_canonical(coll: &str, pipeline: &[Bson]) -> PipelineQuery
             limit: 0,
             rest: pipeline.to_vec(),
             projection_stage: None,
+            reads_nothing: false,
         };
     };
     shape::absorb(&mut s, &stages);
@@ -977,6 +1024,7 @@ pub(crate) fn pipeline_canonical(coll: &str, pipeline: &[Bson]) -> PipelineQuery
         (s.skip, s.limit)
     };
     PipelineQuery {
+        reads_nothing: s.projection.is_none() && !s.rest.is_empty() && deps::nothing(&s.rest),
         filter: s.filter,
         sort: s.sort,
         projection: s.projection,
@@ -1477,10 +1525,15 @@ fn plan_for(
     held.check()?;
     trial.failure.check().map_err(command_error)?;
     let mut ranked = std::mem::take(&mut *trial.ranked.borrow_mut());
-    // A later stage reading each document's sort key, with no sort of the
-    // query's own to keep one, has the query compute it (RM-428).
+    // A later stage reading each document's sort key, with no blocking sort
+    // of the query's own to keep one, has the query compute it (RM-428).
+    let sorted = s.sort.as_ref().is_some_and(|sort| !sort.is_empty());
+    let generator = if sorted {
+        index_sort_key_generator
+    } else {
+        sort_key_generator
+    };
     if matches!(s.kind, Kind::Find)
-        && s.sort.as_ref().is_none_or(Document::is_empty)
         && deps::reads_sort_key(
             &s.rest
                 .iter()
@@ -1490,12 +1543,12 @@ fn plan_for(
         )
     {
         for r in &mut ranked {
-            r.plan = sort_key_generator(
+            r.plan = generator(
                 std::mem::replace(&mut r.plan, Node::FastCount),
                 Some(&mut r.stats),
             );
         }
-        return Ok((sort_key_generator(node, None), ranked));
+        return Ok((generator(node, None), ranked));
     }
     Ok((node, ranked))
 }
@@ -1532,24 +1585,78 @@ pub(super) fn sort_key_generator(plan: Node, stats: Option<&mut Stats>) -> Node 
                 stats.and_then(|s| s.children.first_mut()),
             )),
         },
-        other => {
-            if let Some(st) = stats {
-                let inner = std::mem::take(st);
-                *st = Stats {
-                    n_returned: inner.n_returned,
-                    work: inner.work.map(|w| node::WorkCounts {
-                        seeks: 0,
-                        dups_tested: 0,
-                        dups_dropped: 0,
-                        ..w
-                    }),
-                    children: vec![inner],
-                    ..Stats::default()
-                };
-            }
-            Node::SortKeyGenerator(Box::new(other))
+        other => generates_sort_key(other, stats),
+    }
+}
+
+/// `plan` with a SORT_KEY_GENERATOR directly over it, and `stats` with its
+/// level.
+fn generates_sort_key(plan: Node, stats: Option<&mut Stats>) -> Node {
+    if let Some(st) = stats {
+        let inner = std::mem::take(st);
+        *st = Stats {
+            n_returned: inner.n_returned,
+            work: inner.work.map(|w| node::WorkCounts {
+                seeks: 0,
+                dups_tested: 0,
+                dups_dropped: 0,
+                ..w
+            }),
+            children: vec![inner],
+            ..Stats::default()
+        };
+    }
+    Node::SortKeyGenerator(Box::new(plan))
+}
+
+/// `plan`, whose order an index gives, with the SORT_KEY_GENERATOR a later
+/// stage's read of the sort key takes: under a FETCH that filters nothing,
+/// from the index's keys, and otherwise over the documents, below the limit
+/// and the projection but above a skip (measured 8.2.11). A plan that sorts
+/// for itself keeps its keys and needs none.
+fn index_sort_key_generator(plan: Node, stats: Option<&mut Stats>) -> Node {
+    fn sorts(node: &Node) -> bool {
+        match node {
+            Node::Sort { .. } => true,
+            Node::Limit(_, input)
+            | Node::Skip(_, input)
+            | Node::Subplan(input)
+            | Node::Fetch { input, .. }
+            | Node::Projection { input, .. } => sorts(input),
+            _ => false,
         }
     }
+    if sorts(&plan) {
+        return plan;
+    }
+    match plan {
+        Node::Limit(n, input) => Node::Limit(
+            n,
+            Box::new(index_sort_key_generator(*input, below_first(stats))),
+        ),
+        Node::Subplan(input) => Node::Subplan(Box::new(index_sort_key_generator(
+            *input,
+            below_first(stats),
+        ))),
+        Node::Projection { name, spec, input } => Node::Projection {
+            name,
+            spec,
+            input: Box::new(generates_sort_key(*input, below_first(stats))),
+        },
+        Node::Fetch {
+            filter: None,
+            input,
+        } => Node::Fetch {
+            filter: None,
+            input: Box::new(generates_sort_key(*input, below_first(stats))),
+        },
+        other => generates_sort_key(other, stats),
+    }
+}
+
+/// The stats of a stage's input.
+fn below_first(stats: Option<&mut Stats>) -> Option<&mut Stats> {
+    stats.and_then(|s| s.children.first_mut())
 }
 
 /// The plan cache as `explain` reports it for the query `s` plans: the
@@ -6983,6 +7090,11 @@ fn aggregate(
         // Nor a plan cache for `$planCacheStats` to read, which `explain`
         // lists without reading it (RM-466).
         Err(e) if e.code == 50933 && plan_cache_stats => {}
+        // A `$unionWith` reads its collection in the dry run too: what fails
+        // there fails as the pipeline runs, which a `queryPlanner` does not.
+        Err(e)
+            if e.errmsg
+                .starts_with("Executor error during aggregate command on namespace: ") => {}
         // Nor a geo index for `$geoNear` to find there: the stage's own
         // arguments were checked before it looked (RM-552).
         Err(e)
@@ -7024,17 +7136,26 @@ fn aggregate(
             Some(_) => {}
         }
     }
-    // mongod runs the pipeline for `executionStats`, and a window
-    // function's run-time error is the executor's, not an explain
-    // document (measured 8.2.11: codes 2, 5423900, 5624903; RM-617), as is
-    // a new root that is not a document (40228, RM-659).
+    // mongod runs the pipeline for `executionStats`, and a stage's run-time
+    // error is the executor's, not an explain document (measured 8.2.11,
+    // RM-617, RM-659).
+    // One of the query's own, or of the stages the slot-based engine takes
+    // in whole, is in the document (`executionSuccess: false`).
+    let behind_the_query = |coll: &str| -> Result<bool, CommandError> {
+        let stages: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
+        let storage = ctx.storage()?;
+        let collation = crate::util::effective_collation(storage, &ctx.db_name, coll, inner)?;
+        Ok(!query_layer_takes_whole(
+            storage,
+            &ctx.db_name,
+            coll,
+            &stages,
+            crate::argtypes::given_hint(inner),
+            collation.as_ref(),
+        ))
+    };
     if verbosity != Verbosity::QueryPlanner
-        && target_coll.is_some()
-        && pipeline.iter().any(|s| {
-            s.contains_key("$setWindowFields")
-                || s.contains_key("$replaceRoot")
-                || s.contains_key("$replaceWith")
-        })
+        && target_coll.as_deref().map_or(Ok(false), behind_the_query)?
     {
         let mut run = checked.clone();
         run.insert(
@@ -7045,18 +7166,36 @@ fn aggregate(
         // The error is the executor's own, without the aggregate's
         // "Executor error during aggregate command" wrapper (measured
         // 8.2.11).
-        let reply = order::uncounted(|| crate::aggregate::aggregate_inline(&run, ctx)).map_err(
-            |mut e| {
-                if let Some((_, cause)) = e
-                    .errmsg
-                    .strip_prefix("Executor error during aggregate command on namespace: ")
-                    .and_then(|rest| rest.split_once(" :: caused by :: "))
+        let ran = order::uncounted(|| {
+            crate::operator_counters::counting_joins(|| {
+                // A `$facet`'s unions are not explained each on its own.
+                for facet in pipeline
+                    .iter()
+                    .filter_map(|s| s.get_document("$facet").ok())
                 {
-                    e.errmsg = cause.to_string();
+                    let stages = facet.values().filter_map(Bson::as_array).flatten();
+                    for union in stages.filter_map(Bson::as_document) {
+                        if let Ok(union) = union.get_document("$unionWith") {
+                            let held = union.get_array("pipeline");
+                            crate::operator_counters::joined_again(
+                                held.map_or(&[][..], Vec::as_slice),
+                            );
+                        }
+                    }
                 }
-                e
-            },
-        )?;
+                crate::aggregate::aggregate_inline(&run, ctx)
+            })
+        });
+        let reply = ran.map_err(|mut e| {
+            if let Some((_, cause)) = e
+                .errmsg
+                .strip_prefix("Executor error during aggregate command on namespace: ")
+                .and_then(|rest| rest.split_once(" :: caused by :: "))
+            {
+                e.errmsg = cause.to_string();
+            }
+            e
+        })?;
         if let Some(id) = reply
             .get_document("cursor")
             .ok()
@@ -7070,12 +7209,15 @@ fn aggregate(
         }
     }
     let written: Vec<Bson> = pipeline.iter().cloned().map(Bson::Document).collect();
-    crate::operator_counters::aggregation(
-        ctx.storage().ok(),
-        &ctx.db_name,
-        target_coll.as_deref(),
-        &written,
-    );
+    // A `$unionWith`'s own pipeline was counted with the one that holds it.
+    if !union::nested() {
+        crate::operator_counters::aggregation(
+            ctx.storage().ok(),
+            &ctx.db_name,
+            target_coll.as_deref(),
+            &written,
+        );
+    }
     let db = ctx.db_name.clone();
     if inline {
         echo = match &ctx.raw_data {

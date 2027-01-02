@@ -49,6 +49,14 @@ def _window(output: dict, **options: Any) -> dict:
     return _agg({"$setWindowFields": {"sortBy": {"x": 1}, "output": {"q": output}, **options}})
 
 
+_UNION = {
+    "$unionWith": {
+        "coll": "a",
+        "pipeline": [{"$match": _gt(1)}, {"$group": {"_id": {"$abs": 1}}}],
+    }
+}
+
+
 def _finds(*filters: dict) -> list[dict]:
     return [{"find": "a", "filter": f} for f in filters]
 
@@ -257,6 +265,15 @@ COMMANDS = {
             + [{"q": _gt(n), "limit": 1} for n in (950, 960)],
         },
     ],
+    "explained unions": [
+        {"explain": _agg(_UNION)},
+        {"explain": _agg(_UNION), "verbosity": "queryPlanner"},
+        {"explain": _agg({"$unionWith": {"coll": "a", "pipeline": [_UNION, {"$limit": 2}]}})},
+        {"explain": _agg({"$unionWith": "v"})},
+        {"explain": _agg({"$facet": {"q": [_UNION]}})},
+        {"explain": _agg({"$lookup": {"from": "a", "pipeline": [_UNION], "as": "q"}})},
+        {**_agg(_UNION), "explain": True},
+    ],
     "explains": [
         {"explain": {"find": "a", "filter": _gt(1)}},
         {"explain": _agg({"$match": _gt(1)}, {"$group": {"_id": {"$abs": 1}}})},
@@ -269,6 +286,39 @@ COMMANDS = {
         {"explain": _fam(_gt(1))},
     ],
 }
+
+
+_HELD = ["$add", "$subtract", "$multiply", "$mod"]
+
+
+def _held(kinds: str, level: int = 0) -> list[dict]:
+    """A `$set` and a stage of the first kind, holding the same of the rest."""
+    own = {"$set": {f"z{level}": {_HELD[level]: ["$x", 1]}}}
+    if not kinds:
+        return [own]
+    inner = _held(kinds[1:], level + 1)
+    stage = {
+        "L": {"$lookup": {"from": "a", "pipeline": inner, "as": "q"}},
+        "U": {"$unionWith": {"coll": "a", "pipeline": inner}},
+        "F": {"$facet": {"q": inner}},
+    }[kinds[0]]
+    return [own, stage]
+
+
+_NESTED = ["L", "U", "F", "LL", "LU", "UL", "UU", "FL", "FU", "LLL", "LUL", "ULL", "UUL"]
+_NESTED += ["LLU", "LUU", "ULU", "UUU", "FLL", "FUL", "FLU", "FUU"]
+
+
+@pytest.mark.parametrize("verbosity", [None, "queryPlanner", "executionStats"])
+def test_joins_in_joins(rust_mongo: Any, mongod: Any, verbosity: str | None) -> None:
+    """A pipeline a join holds is parsed more than once, for each document a
+    `$lookup` joins too, and not all it mentions counts each time (8.2.11,
+    2027-01-02)."""
+    commands = [_agg({"$limit": 2}, *_held(kinds)) for kinds in _NESTED]
+    if verbosity:
+        commands = [{"explain": c, "verbosity": verbosity} for c in commands]
+    ours, theirs = (_each(c, commands) for c in (rust_mongo, mongod))
+    assert [(a, b) for a, b in zip(ours, theirs, strict=True) if a != b] == []
 
 
 def _each(client: Any, commands: list[dict]) -> list:

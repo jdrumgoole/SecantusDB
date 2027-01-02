@@ -569,6 +569,7 @@ pub(crate) fn joined_shape(
         limit: 0,
         rest: Vec::new(),
         projection_stage: None,
+        reads_nothing: false,
     };
     forced_shape(&query).map(|s| forced_key(&s))
 }
@@ -659,6 +660,7 @@ pub(crate) fn note_search(
         limit: 0,
         rest: Vec::new(),
         projection_stage: None,
+        reads_nothing: false,
     };
     super::order::take_joined();
     note_forced(storage, db, coll, &query, Forced::Trial);

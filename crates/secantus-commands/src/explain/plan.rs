@@ -4940,6 +4940,8 @@ fn fetched(node: &Node) -> bool {
         Node::Or(inputs) | Node::SortMerge { inputs, .. } => {
             !inputs.is_empty() && inputs.iter().all(fetched)
         }
+        // A skip ahead of the FETCH hands on what it is given.
+        Node::Skip(_, input) => fetched(input),
         _ => false,
     }
 }

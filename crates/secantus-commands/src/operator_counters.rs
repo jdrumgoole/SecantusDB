@@ -444,19 +444,26 @@ struct Mentions {
     found: Vec<&'static AtomicI64>,
     /// It holds a query operator there is none of: it does not parse.
     unparsed: bool,
+    /// What is read is the pipeline of a `$unionWith`, or one parsed again:
+    /// its operators do not count, but those of the `$lookup`s in it do.
+    held: bool,
+    /// What is read is parsed again, which no stage counts for.
+    again: bool,
 }
 
 impl Mentions {
     fn add(&mut self, names: &[&str], counts: &'static [AtomicI64], name: &str) -> bool {
         let at = names.binary_search(&name);
-        if let Ok(i) = at {
+        if let (Ok(i), false) = (at, self.held) {
             self.found.push(&counts[i]);
         }
         at.is_ok()
     }
 
     fn stage(&mut self, name: &str) {
-        self.add(&STAGES, &STAGE_COUNTS, name);
+        if let (Ok(i), false) = (STAGES.binary_search(&name), self.again) {
+            self.found.push(&STAGE_COUNTS[i]);
+        }
     }
 
     fn operator(&mut self, name: &str) -> bool {
@@ -600,6 +607,23 @@ impl Mentions {
         }
     }
 
+    /// The pipeline of a `$lookup` or a `$unionWith`, parsed with the stage
+    /// and, unless that is itself parsed again, once more with the view it
+    /// reads put in front (measured 8.2.11, 2027-01-02, over each nesting of
+    /// the two and a `$facet` three deep: `$lookup` in `$lookup` counts the
+    /// operators of the inner twice, and a third time for each document the
+    /// outer joins, [`joined_again`]).
+    fn joined(&mut self, pipeline: Option<&Bson>, held: bool) {
+        let outside = (self.held, self.again);
+        self.held = held;
+        self.nested(pipeline);
+        if !outside.1 {
+            (self.held, self.again) = (true, true);
+            self.nested(pipeline);
+        }
+        (self.held, self.again) = outside;
+    }
+
     fn stage_spec(&mut self, name: &str, spec: &Bson) {
         match (name, spec) {
             ("$match", Bson::Document(filter)) => self.filter(filter),
@@ -659,7 +683,7 @@ impl Mentions {
                 if let Some(vars) = d.get("let") {
                     self.expression(vars);
                 }
-                self.nested(d.get("pipeline"));
+                self.joined(d.get("pipeline"), false);
             }
             ("$graphLookup", Bson::Document(d)) => {
                 if let Some(start) = d.get("startWith") {
@@ -669,7 +693,7 @@ impl Mentions {
                     self.filter(filter);
                 }
             }
-            ("$unionWith", Bson::Document(d)) => self.nested(d.get("pipeline")),
+            ("$unionWith", Bson::Document(d)) => self.joined(d.get("pipeline"), true),
             ("$merge", Bson::Document(d)) => {
                 if let Some(vars) = d.get("let") {
                     self.expression(vars);
@@ -761,6 +785,39 @@ fn is_operators(d: &Document) -> bool {
 pub(crate) fn filter(filter: &Document) {
     let mut found = Mentions::default();
     found.filter(filter);
+    found.count();
+}
+
+thread_local! {
+    static JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, an explained pipeline's one real run, counting what its joins
+/// parse again.
+pub(crate) fn counting_joins<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            JOINS.with(|j| j.set(self.0));
+        }
+    }
+    let _restore = Restore(JOINS.with(|j| j.replace(true)));
+    f()
+}
+
+/// A `$lookup`'s pipeline was parsed for one more document, or an explained
+/// `$unionWith`'s to be run.
+pub(crate) fn joined_again(pipeline: &[Bson]) {
+    let modelled = crate::explain::order::is_uncounted() && !JOINS.with(std::cell::Cell::get);
+    if modelled || crate::foreign_reads::is_modelled() {
+        return;
+    }
+    let mut found = Mentions {
+        held: true,
+        again: true,
+        ..Mentions::default()
+    };
+    found.pipeline(pipeline);
     found.count();
 }
 

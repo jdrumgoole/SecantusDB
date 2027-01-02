@@ -85,13 +85,16 @@ class Slow:
     """Slow documents on one server: `outer` is sized so that one document
     with `inner: 1000` takes about two seconds to test."""
 
-    _sized: dict[tuple, int] = {}
+    _sized: dict[bson.ObjectId, int] = {}
 
     def __init__(self, client: Any) -> None:
         self.address = client.address
-        if self.address not in self._sized:
-            self._sized[self.address] = self._size()
-        self.outer = self._sized[self.address]
+        # Sized once for each server process: a later one may listen on the
+        # port of one that has gone, and be faster.
+        process = self.run({"hello": 1}, db="admin")["topologyVersion"]["processId"]
+        if process not in self._sized:
+            self._sized[process] = self._size()
+        self.outer = self._sized[process]
 
     def run(self, command: dict, db: str = DB) -> dict:
         return op_msg(self.address, {**command, "$db": db})

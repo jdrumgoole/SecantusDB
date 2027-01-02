@@ -2249,6 +2249,11 @@ fn arith_nary(arg: &Bson, ctx: &Ctx, mul: bool) -> R {
     fold_arith(&vals, mul)
 }
 
+/// Two numbers added as `$add` adds them.
+pub(crate) fn add_numbers(a: &Bson, b: &Bson) -> R {
+    fold_arith(&[a.clone(), b.clone()], false)
+}
+
 fn fold_arith(vals: &[Bson], mul: bool) -> R {
     // All operands must be numberish (int/int64/double/bool); else defer (Python
     // would do string/list concat or raise on Decimal128/date).

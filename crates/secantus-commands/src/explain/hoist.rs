@@ -1057,8 +1057,9 @@ pub(crate) fn hoist_matches(pipeline: &[Bson]) -> Vec<Bson> {
 /// `$skip` moves ahead of a `$project` (measured 8.2.11, RM-1005), without
 /// a `$replaceRoot` of the document itself, with each `$limit` its `$sort`
 /// takes behind it (RM-538), and with exclusions in a row as one (RM-941).
+/// Its windows, fills and densifies are the stages they parse into.
 pub(crate) fn optimized_sub_pipeline(stages: &[Bson]) -> Vec<Bson> {
-    runnable(hoist(stages))
+    runnable(hoist(&super::shape::desugared(stages)))
 }
 
 /// The fields a stage drops, when it is an exclusion (`$project` or
@@ -1155,7 +1156,11 @@ pub(crate) fn runnable(stages: Vec<Bson>) -> Vec<Bson> {
 /// 1}}]` sorts twice. The ties of the later `$sort` then come in the order
 /// the documents had before the earlier one, not in its order.
 pub(crate) fn drop_overridden_sorts(pipeline: &[Bson]) -> Vec<Bson> {
-    let pipeline = &windows_absorb_sorts(pipeline);
+    // From the front on, as mongod's optimizer goes: a window whose `$sort` a
+    // densify ahead of it made needless has none to take in the next
+    // (`[$densify, W{n}, W{n}]` lists a `$sort` between the windows; measured
+    // 8.2.11, 2027-01-02).
+    let pipeline = &windows_absorb_sorts(&drop_densified_sorts(pipeline.to_vec()));
     pipeline
         .iter()
         .enumerate()
@@ -1168,6 +1173,84 @@ pub(crate) fn drop_overridden_sorts(pipeline: &[Bson]) -> Vec<Bson> {
         })
         .map(|(_, stage)| stage.clone())
         .collect()
+}
+
+/// `pipeline` without each `$sort` a `$_internalDensify` right ahead of it
+/// has made needless: one whose key its output's order starts with. That is
+/// the order of the `$sort` it runs behind, except with a partition and
+/// `bounds: "full"`, whose output is in no order (measured 8.2.11). A
+/// `$sort` on a longer key stays as it is, and so does one with a stage
+/// between; a second densify's `$sort` and a window's go alike.
+fn drop_densified_sorts(pipeline: Vec<Bson>) -> Vec<Bson> {
+    let mut out: Vec<Bson> = Vec::with_capacity(pipeline.len());
+    for (at, stage) in pipeline.iter().enumerate() {
+        let sort = stage.as_document().filter(|d| d.len() == 1).and_then(|d| {
+            d.get_document("$sort")
+                .or_else(|_| d.get_document(super::shape::WINDOW_SORT))
+                .ok()
+        });
+        if let Some(sort) = sort {
+            let skips = out.iter().rev().take_while(|s| skips_none(s)).count();
+            let ordered = (out.len() - skips)
+                .checked_sub(1)
+                .and_then(|i| densified_order(&out[i]));
+            if ordered.is_some_and(|order| starts_with(&order, sort)) {
+                out.truncate(out.len() - skips);
+                continue;
+            }
+        }
+        out.push(pipeline[at].clone());
+    }
+    out
+}
+
+/// The sort key a `$_internalDensify`'s output is in the order of.
+fn densified_order(stage: &Bson) -> Option<Document> {
+    let spec = stage
+        .as_document()
+        .filter(|d| d.len() == 1)?
+        .get_document("$_internalDensify")
+        .ok()?;
+    let parted = spec
+        .get_array("partitionByFields")
+        .is_ok_and(|p| !p.is_empty());
+    if parted && spec.get_document("range").ok()?.get_str("bounds") == Ok("full") {
+        return None;
+    }
+    let [sort, _] = <[Document; 2]>::try_from(super::shape::desugared_densify(spec)).ok()?;
+    sort.get_document("$sort").ok().cloned()
+}
+
+/// Whether `order` starts with the keys of `sort`, each the same way.
+fn starts_with(order: &Document, sort: &Document) -> bool {
+    super::order::plain_sort(sort) && order.len() >= sort.len() && {
+        let (a, b) = (directions(order), directions(sort));
+        a[..b.len()] == b[..]
+    }
+}
+
+/// Each key of a `$sort` with its direction.
+fn directions(sort: &Document) -> Vec<(String, i64)> {
+    let dir = |v: &Bson| match v {
+        Bson::Int32(n) => i64::from(n.signum()),
+        Bson::Int64(n) => n.signum(),
+        Bson::Double(d) => *d as i64,
+        _ => 0,
+    };
+    sort.iter().map(|(k, v)| (k.clone(), dir(v))).collect()
+}
+
+/// Whether `stage` is a `$skip` of 0, which mongod erases.
+fn skips_none(stage: &Bson) -> bool {
+    stage
+        .as_document()
+        .filter(|d| d.len() == 1)
+        .and_then(|d| d.get("$skip"))
+        .is_some_and(|v| match v {
+            Bson::Int32(0) | Bson::Int64(0) => true,
+            Bson::Double(d) => *d == 0.0,
+            _ => false,
+        })
 }
 
 /// `pipeline` with each `$sort` right behind a window taken into the
@@ -1210,17 +1293,7 @@ fn absorbed(before: &[Bson], at: &[Bson]) -> Option<(Bson, usize)> {
     let [first, window, rest @ ..] = at else {
         return None;
     };
-    let zero_skip = |s: &Bson| {
-        s.as_document()
-            .filter(|d| d.len() == 1)
-            .and_then(|d| d.get("$skip"))
-            .is_some_and(|v| match v {
-                Bson::Int32(0) | Bson::Int64(0) => true,
-                Bson::Double(d) => *d == 0.0,
-                _ => false,
-            })
-    };
-    let skipped = rest.iter().take_while(|s| zero_skip(s)).count();
+    let skipped = rest.iter().take_while(|s| skips_none(s)).count();
     let next = rest.get(skipped)?;
     let single = |s: &Bson, name: &str| -> Option<Document> {
         let d = s.as_document().filter(|d| d.len() == 1)?;
@@ -1232,18 +1305,7 @@ fn absorbed(before: &[Bson], at: &[Bson]) -> Option<(Bson, usize)> {
     if !super::order::plain_sort(&own) || !super::order::plain_sort(&after) {
         return None;
     }
-    let dir = |v: &Bson| match v {
-        Bson::Int32(n) => i64::from(n.signum()),
-        Bson::Int64(n) => n.signum(),
-        Bson::Double(d) => *d as i64,
-        _ => 0,
-    };
-    let pairs = |d: &Document| {
-        d.iter()
-            .map(|(k, v)| (k.clone(), dir(v)))
-            .collect::<Vec<_>>()
-    };
-    let (a, b) = (pairs(&own), pairs(&after));
+    let (a, b) = (directions(&own), directions(&after));
     let n = a.len().min(b.len());
     if a[..n] != b[..n] {
         return None;
@@ -1271,10 +1333,102 @@ fn absorbed(before: &[Bson], at: &[Bson]) -> Option<(Bson, usize)> {
     ))
 }
 
+/// Whether two stages are written alike. A NaN in one is no number that
+/// equals itself, so those are compared as they are encoded.
+fn same_stage(a: &Bson, b: &Bson) -> bool {
+    let bytes = |s: &Bson| {
+        s.as_document()
+            .and_then(|d| secantus_core::bsondoc::to_vec(d).ok())
+    };
+    a == b || bytes(a).is_some_and(|a| bytes(b).is_some_and(|b| a == b))
+}
+
+fn same_stages(a: &[Bson], b: &[Bson]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_stage(a, b))
+}
+
+/// `pipeline` with each `$setWindowFields` whose `$sort` mongod's optimizer
+/// changes as the stages it parses into, that `$sort` the one mongod runs:
+/// one that took in a `$sort` behind the window has the longer key, which
+/// orders what ties in the window, and one a densify or a window ahead has
+/// made needless is not run again (measured 8.2.11, 2027-01-02: `[W{x},
+/// $sort{x, v}]` adds up its window in the order of `{x, v}`). Any other
+/// window stays as it is written.
+fn with_settled_windows(pipeline: &[Bson]) -> Option<Vec<Bson>> {
+    use super::shape::{desugared, WINDOW_SORT};
+    let named = |s: &Bson, name: &str| {
+        s.as_document()
+            .is_some_and(|d| d.len() == 1 && d.contains_key(name))
+    };
+    if pipeline.len() < 2 || !pipeline.iter().any(|s| named(s, "$setWindowFields")) {
+        return None;
+    }
+    let parsed = desugared(pipeline);
+    let settled = windows_absorb_sorts(&drop_densified_sorts(parsed.clone()));
+    let unwound = pipeline.iter().any(|s| named(s, "$unwind"));
+    if same_stages(&settled, &parsed) && !unwound {
+        return None;
+    }
+    let runs = |stage: &Bson| match stage
+        .as_document()
+        .and_then(|d| d.get_document(WINDOW_SORT).ok())
+    {
+        Some(by) => Bson::Document(doc! { "$sort": by.clone() }),
+        None => stage.clone(),
+    };
+    // A window's `$sort` that goes ahead of an `$unwind` is the query's, in
+    // the order of the index it plans.
+    let past_unwind = |before: &[Bson], pieces: &[Bson]| {
+        let sort = pieces
+            .first()
+            .and_then(|s| s.as_document()?.get_document(WINDOW_SORT).ok());
+        let unwind = before
+            .iter()
+            .rev()
+            .find(|s| as_match(s).is_none())
+            .and_then(|s| s.as_document()?.get("$unwind"))
+            .and_then(unwind_paths);
+        sort.zip(unwind).is_some_and(|(sort, paths)| {
+            sort.keys()
+                .all(|k| !paths.iter().any(|p| paths_overlap(k, p)))
+        })
+    };
+    let mut rest = settled.as_slice();
+    let mut out = Vec::with_capacity(settled.len());
+    for stage in pipeline {
+        let pieces = desugared(std::slice::from_ref(stage));
+        let as_written = rest
+            .get(..pieces.len())
+            .is_some_and(|ahead| same_stages(ahead, &pieces));
+        if as_written && !past_unwind(&out, &pieces) {
+            rest = &rest[pieces.len()..];
+            out.push(stage.clone());
+            continue;
+        }
+        for piece in &pieces {
+            // What is not there is a `$sort` taken in or not needed, or a
+            // `$skip` of 0.
+            if let Some((first, after)) = rest.split_first() {
+                if same_stage(first, piece)
+                    || (named(first, WINDOW_SORT) && named(piece, WINDOW_SORT))
+                {
+                    out.push(runs(first));
+                    rest = after;
+                }
+            }
+        }
+    }
+    debug_assert!(rest.is_empty(), "every stage has a place");
+    rest.is_empty().then_some(out)
+}
+
 /// [`drop_overridden_sorts`] on `pipeline` and on every `$facet`, `$lookup`
 /// and `$unionWith` sub-pipeline in it, which mongod optimizes alike
 /// (measured 8.2.11, RM-524).
 pub(crate) fn drop_overridden_sorts_everywhere(pipeline: &mut Vec<Bson>) {
+    if let Some(settled) = with_settled_windows(pipeline) {
+        *pipeline = settled;
+    }
     *pipeline = drop_overridden_sorts(pipeline);
     for stage in pipeline.iter_mut() {
         let Bson::Document(stage) = stage else {
@@ -1338,7 +1492,10 @@ fn overridden(after: &[Bson]) -> bool {
             // parses it into, so it overrides as one; one of values only is
             // an `$addFields` and sorts nothing (measured 8.2.11, RM-767).
             "$fill" => {
-                let Some(window) = spec.as_document().and_then(fill_window) else {
+                let Some(window) = spec
+                    .as_document()
+                    .and_then(|s| secantus_core::fill::fill_stages(s).0)
+                else {
                     return false;
                 };
                 let first = super::shape::desugared_window(&window).into_iter().next();
@@ -1943,35 +2100,6 @@ pub(crate) fn unwind_paths(unwind: &Bson) -> Option<Vec<String>> {
     let mut out = vec![path.strip_prefix('$')?.to_string()];
     out.extend(index.map(str::to_string));
     Some(out)
-}
-
-/// The `$setWindowFields` mongod parses a `$fill` with a `method` into: its
-/// `sortBy`, and its partition (`partitionByFields` as the object of those
-/// paths). `None` for a `$fill` of values only, which sorts nothing.
-fn fill_window(spec: &Document) -> Option<Document> {
-    let output = spec.get_document("output").ok()?;
-    let has_method = output
-        .values()
-        .any(|o| o.as_document().is_some_and(|o| o.contains_key("method")));
-    if !has_method {
-        return None;
-    }
-    let mut window = Document::new();
-    if let Some(by) = spec.get("partitionBy") {
-        window.insert("partitionBy", by.clone());
-    } else if let Ok(fields) = spec.get_array("partitionByFields") {
-        let mut by = Document::new();
-        for f in fields {
-            let f = f.as_str()?;
-            by.insert(f, format!("${f}"));
-        }
-        window.insert("partitionBy", by);
-    }
-    if let Ok(sort_by) = spec.get_document("sortBy") {
-        window.insert("sortBy", sort_by.clone());
-    }
-    window.insert("output", Document::new());
-    Some(window)
 }
 
 #[cfg(test)]

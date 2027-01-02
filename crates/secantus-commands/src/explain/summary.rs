@@ -34,6 +34,16 @@ fn shape_of(request: &Document) -> Option<Shape> {
                 .iter()
                 .map_while(|s| s.as_document().cloned())
                 .collect();
+            // The query takes in the `$sort` a window or a `$densify` is
+            // parsed into, and is keyed with it (measured 8.2.11, 2027-01-02).
+            let whole: Vec<Bson> = stages.into_iter().map(Bson::Document).collect();
+            let stages: Vec<Document> = shape::desugared(&whole)
+                .into_iter()
+                .filter_map(|s| match s {
+                    Bson::Document(d) => Some(d),
+                    _ => None,
+                })
+                .collect();
             // A pipeline that starts with its own source reads no collection.
             if stages.first().is_some_and(shape::own_source) {
                 return None;
