@@ -74,3 +74,8 @@ PostgreSQL and then against this server.
   longer fail with a duplicate key in `__sql_relstats__`.
 - `pg_stat_activity` shows what a session waits for when it is idle
   (`Client`, `ClientRead`) or in `pg_sleep` (`Timeout`, `PgSleep`).
+- A session with `statement_timeout` set no longer fails every statement once
+  it has been idle that long. The timer of its last statement ran on, and the
+  next `Parse` was answered 57014, then every one after it. It now starts with
+  a statement's first message and stops when the statement ends; the one a
+  `COPY FROM STDIN` began with goes on while it waits for data.
