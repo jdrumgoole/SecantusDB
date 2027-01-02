@@ -395,14 +395,16 @@ def test_a_tailable_majority_cursor(both: Any) -> None:
             "find", "log", tailable=True, awaitData=True, readConcern={"level": "majority"}
         )["cursor"]
 
-        def more() -> Any:
-            return rows(db.command("getMore", cursor["id"], collection="log", maxTimeMS=400))
+        def more(ms: int) -> Any:
+            return rows(db.command("getMore", cursor["id"], collection="log", maxTimeMS=ms))
 
         out = [cursor["firstBatch"]]
         with flusher_paused(client):
             db.command("insert", "log", documents=[{"_id": 2}], writeConcern=W1)
-            out.append(more())
-        out.append(more())
+            out.append(more(400))
+        # It answers as soon as the flusher has run, however slow the disk:
+        # a wait of 400 ms was once too short for it on a CI runner.
+        out.append(more(20_000))
         return out
 
     both(run)
