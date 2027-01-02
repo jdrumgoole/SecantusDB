@@ -156,6 +156,28 @@ pub(crate) fn parse(doc: &Document) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Why a `findAndModify`, run or explained, is refused its `fields`.
+pub(crate) fn projection_refusal(
+    spec: &Document,
+    return_new: bool,
+    let_field: Option<&Bson>,
+    ctx: &CommandContext,
+) -> Option<CommandError> {
+    if return_new && spec.keys().any(|k| k.ends_with(".$")) {
+        return Some(CommandError::new(
+            2,
+            "BadValue",
+            "cannot use a positional projection and return the new document",
+        ));
+    }
+    if let Err(f) = crate::find::projection_parse(spec) {
+        return Some(crate::aggregate::parse_error(None, &f));
+    }
+    crate::find::projection_name_error(spec)
+        .or_else(|| crate::find::projection_mix_error(spec))
+        .or_else(|| crate::find::projection_expression_error(spec, let_field, ctx))
+}
+
 /// Options of a `findAndModify` that do not go together.
 pub(crate) fn contradiction(doc: &Document) -> Result<(), CommandError> {
     let return_new = truthy(doc.get("new"));
@@ -194,6 +216,23 @@ pub(crate) fn contradiction(doc: &Document) -> Result<(), CommandError> {
             9,
             "FailedToParse",
             "Either an update or remove=true must be specified",
+        ));
+    }
+    // `arrayFilters` belongs to an operator update and to nothing else
+    // (measured 8.2.11, 2026-10-12: both of these ran, ignoring it).
+    let has_array_filters = doc.get("arrayFilters").is_some_and(|f| f != &Bson::Null);
+    if has_array_filters && is_remove {
+        return Err(CommandError::new(
+            9,
+            "FailedToParse",
+            "Cannot specify arrayFilters and remove=true",
+        ));
+    }
+    if has_array_filters && matches!(update, Some(Bson::Array(_))) {
+        return Err(CommandError::new(
+            9,
+            "FailedToParse",
+            "Cannot specify arrayFilters and a pipeline update",
         ));
     }
     Ok(())
@@ -259,25 +298,6 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
         }
     }
     contradiction(doc)?;
-    // `arrayFilters` belongs to an operator update and to nothing else
-    // (measured 8.2.11, 2026-10-12: both of these ran, ignoring it).
-    let has_array_filters = doc.get("arrayFilters").is_some_and(|f| f != &Bson::Null);
-    if has_array_filters && is_remove {
-        return Ok(CommandError::new(
-            9,
-            "FailedToParse",
-            "Cannot specify arrayFilters and remove=true",
-        )
-        .into_reply());
-    }
-    if has_array_filters && matches!(update, Some(Bson::Array(_))) {
-        return Ok(CommandError::new(
-            9,
-            "FailedToParse",
-            "Cannot specify arrayFilters and a pipeline update",
-        )
-        .into_reply());
-    }
     // The rest is read with the collection held, which an upsert makes first:
     // one refused below leaves it behind (measured 8.2.11).
     if upsert {
@@ -347,23 +367,14 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
             );
         }
     }
-    // So is the projection.
-    if let Some(Bson::Document(spec)) = doc.get("fields").filter(|_| !expr_upsert) {
-        if return_new && spec.keys().any(|k| k.ends_with(".$")) {
-            return Ok(CommandError::new(
-                2,
-                "BadValue",
-                "cannot use a positional projection and return the new document",
-            )
-            .into_reply());
-        }
-        if let Err(f) = crate::find::projection_parse(spec) {
-            return Ok(crate::aggregate::parse_error(None, &f).into_reply());
-        }
-        if let Some(problem) = crate::find::projection_name_error(spec)
-            .or_else(|| crate::find::projection_mix_error(spec))
-            .or_else(|| crate::find::projection_expression_error(spec, doc.get("let"), ctx))
-        {
+    // So is the projection, of a collection that is there (measured 8.2.11,
+    // 2027-01-02).
+    let exists = (ctx.storage()?)
+        .collection_exists(&ctx.db_name, &coll)
+        .unwrap_or(true);
+    if let Some(Bson::Document(spec)) = doc.get("fields").filter(|_| !expr_upsert && exists) {
+        if let Some(problem) = projection_refusal(spec, return_new, doc.get("let"), ctx) {
+            ctx.projection_refused = true;
             return Ok(problem.into_reply());
         }
     }
@@ -372,7 +383,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     // `$text` needs a text index, which this server cannot search: mongod's
     // 27 (measured 8.2.11).
     if let Some((code, errmsg)) =
-        crate::crud::text_query_problem(storage, &ctx.db_name, &coll, &query)
+        crate::crud::write_text_problem(storage, &ctx.db_name, &coll, &query)
     {
         return Ok(
             CommandError::new(code, crate::util::error_code_name(code), errmsg).into_reply(),
@@ -412,6 +423,7 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     shown.sort = given_sort;
     shown.limit = given_sort.map(|_| 1);
     if !expr_upsert {
+        argtypes::require_natural_hint(doc.get("hint"))?;
         crate::util::validate_hint(storage, &ctx.db_name, &coll, doc.get("hint"), &shown)?;
     }
     let plain = !doc.contains_key("hint") && !doc.contains_key("collation");
@@ -460,6 +472,15 @@ pub fn find_and_modify(doc: &Document, ctx: &mut CommandContext) -> HandlerResul
     if let Some(Bson::Document(u)) = doc.get("update") {
         if let Some(e) = argtypes::array_filters_refusal(u, &array_filters) {
             return Ok(e.into_reply());
+        }
+        // An operand mongod refuses as it parses the update, before it plans
+        // the query.
+        if let Some((code, errmsg)) = Some(u)
+            .filter(|u| secantus_core::update::operands_need_a_check(u))
+            .and_then(|u| secantus_core::update::update_parse_error(u, &array_filters))
+        {
+            let name = crate::mongod_codes::code_name(code).unwrap_or("BadValue");
+            return Ok(CommandError::new(code, name, errmsg).into_reply());
         }
     }
     if expr_upsert {
@@ -1024,7 +1045,7 @@ fn is_capped(storage: &dyn crate::storage::Storage, db: &str, coll: &str) -> boo
 /// What mongod refuses about a pipeline given as the `update`, as a command
 /// error: a stage that is not a document, has no single name, or is unknown,
 /// one an update may not run, and a stage whose own argument is malformed.
-fn pipeline_update_problem(stages: &[Bson], db: &str) -> Option<CommandError> {
+pub(crate) fn pipeline_update_problem(stages: &[Bson], db: &str) -> Option<CommandError> {
     const ALLOWED: [&str; 6] = [
         "$set",
         "$addFields",

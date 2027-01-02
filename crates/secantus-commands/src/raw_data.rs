@@ -122,6 +122,18 @@ pub(crate) fn shape_hash(ctx: &CommandContext, request: &Document) -> Option<Str
     }
 }
 
+/// The buckets collection the line and profile entry of an `explain` of a
+/// raw `count` name; one of any other raw command names the collection
+/// (measured 8.2.11, 2027-01-02).
+pub(crate) fn explained_count(ctx: &CommandContext, request: &Document) -> Option<String> {
+    let inner = request.get_document("explain").ok()?;
+    if inner.keys().next().map(String::as_str) != Some("count") {
+        return None;
+    }
+    let on_buckets = routed(ctx.storage.as_ref()?.as_ref(), &ctx.db_name, inner)?;
+    on_buckets.get_str("count").ok().map(str::to_string)
+}
+
 /// The buckets collection the line and profile entry of a raw command name:
 /// every command's but an `aggregate`'s, a `distinct`'s and a
 /// `listIndexes`'s, which name the collection, and an `update`'s and a

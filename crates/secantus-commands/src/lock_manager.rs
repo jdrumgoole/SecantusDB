@@ -1179,8 +1179,30 @@ pub fn statement_rounds(
             let verb = inner.keys().next().map(String::as_str)?;
             let target = inner.get_str(verb).ok().filter(|s| !s.is_empty());
             match verb {
+                // One of several statements is refused before it locks.
+                "update" | "delete"
+                    if ["updates", "deletes"]
+                        .iter()
+                        .any(|k| inner.get_array(k).is_ok_and(|s| s.len() != 1)) =>
+                {
+                    Some(Vec::new())
+                }
                 "update" | "delete" | "findAndModify" | "findandmodify" => {
                     Some(vec![write_round(target)])
+                }
+                // The locks the read itself takes: a view's and a
+                // time-series collection's are found out first, and so are
+                // the buckets of one read raw (measured 8.2.11, 2027-01-02).
+                "find" | "count" | "distinct" | "aggregate" => {
+                    if crate::raw_data::asked(inner)
+                        && target.is_some_and(|c| facts.is_time_series(c))
+                    {
+                        return Some(vec![vec![(Resource::Global, Is)]; 2]);
+                    }
+                    if verb == "aggregate" && ends_in_write(inner) {
+                        return read();
+                    }
+                    statement_rounds(inner, db, facts)
                 }
                 _ => read(),
             }
@@ -1203,11 +1225,7 @@ pub fn statement_rounds(
             Some(vec![opening, hashing])
         }
         "aggregate" => {
-            let writes = matches!(doc.get("pipeline"), Some(bson::Bson::Array(stages))
-            if stages.iter().any(|s| s.as_document().is_some_and(|d| {
-                d.contains_key("$out") || d.contains_key("$merge")
-            })));
-            if !writes {
+            if !ends_in_write(doc) {
                 // A collectionless aggregate (`aggregate: 1`: `$documents`,
                 // `$currentOp`, `$listLocalSessions`) takes no lock of its
                 // own (measured 8.2.11, 2026-11-09).
@@ -1426,6 +1444,14 @@ pub fn statement_rounds(
         }
         _ => None,
     }
+}
+
+/// Whether an `aggregate` writes what it reads (`$out`, `$merge`).
+fn ends_in_write(doc: &bson::Document) -> bool {
+    matches!(doc.get("pipeline"), Some(bson::Bson::Array(stages))
+    if stages.iter().any(|s| s.as_document().is_some_and(|d| {
+        d.contains_key("$out") || d.contains_key("$merge")
+    })))
 }
 
 /// Stages that read a collection or the oplog, at any depth of a pipeline.
@@ -2562,6 +2588,25 @@ pub fn read_round(db: &str, coll: &str) -> Result<(), MaxTimeMsExpired> {
     acquire_chain(&lm, owner, &round)?;
     lm.release(owner);
     Ok(())
+}
+
+/// The grants of a [`read_round`] that a statement holding its collection's
+/// write lock makes of the same collection, counted and not waited for: a
+/// second owner would queue behind a `drop` that waits for the first.
+/// A transaction's statement has every one of them already.
+pub(crate) fn note_read_round_within() {
+    if in_transaction_command() {
+        return;
+    }
+    for (kind, mode) in [
+        ("ReplicationStateTransition", Mode::Ix),
+        ("Global", Mode::Is),
+        ("Database", Mode::Is),
+        ("Collection", Mode::Is),
+    ] {
+        note_operation_lock(kind, mode, false);
+    }
+    secantus_core::deadline::count_checks(4);
 }
 
 /// Take a chain in order; a link that fails (the deadline spent mid-chain)

@@ -1143,6 +1143,22 @@ pub(crate) fn count_text_problem(
     Ok(text_query_problem(storage, db, coll, filter))
 }
 
+/// [`text_query_problem`] of a write, for which mongod looks for the index
+/// in the catalog, under a read's locks of its own (measured 8.2.11,
+/// 2027-01-02).
+pub(crate) fn write_text_problem(
+    storage: &dyn crate::Storage,
+    db: &str,
+    coll: &str,
+    filter: &Document,
+) -> Option<(i32, String)> {
+    let problem = text_query_problem(storage, db, coll, filter)?;
+    if problem.0 == 27 {
+        crate::lock_manager::note_read_round_within();
+    }
+    Some(problem)
+}
+
 /// A `$text` query needs a text index, and this server builds none: mongod's
 /// answer where there is none is 27 (measured 8.2.11, 2026-10-12).
 pub(crate) fn text_query_problem(
@@ -1732,6 +1748,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         crate::lastop::starting_op(storage, index);
         let _access = crate::topstats::access(&ctx.db_name, &coll, crate::topstats::REMOVE);
         let Bson::Document(spec) = spec else { continue };
+        statements.reading(&ctx.db_name, &coll, "remove", spec, write_errors.len());
         // The statement runs under a CurOp of its own, as mongod's
         // `performSingleDeleteOp` pushes one: listed as op `remove`, the
         // statement as its command (RM-216).
@@ -1754,7 +1771,7 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
         if refused.is_none() {
             if let Some(Bson::Document(q)) = spec.get("q") {
-                refused = text_query_problem(storage, &ctx.db_name, &coll, q);
+                refused = write_text_problem(storage, &ctx.db_name, &coll, q);
             }
         }
         if let Some((code, errmsg)) = refused {
@@ -1793,12 +1810,21 @@ pub fn delete(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
         // An unresolvable `hint` fails THIS statement, not the batch (see the
         // note above the loop).
+        let q_spec = doc_field(spec, "q");
+        let on_buckets = (spec.get("hint"))
+            .and_then(|_| storage.get_collection_options(&ctx.db_name, &coll).ok())
+            .and_then(|o| crate::timeseries::Fields::of(&o)?.meta_query(&coll, &q_spec));
         if let Err(e) = crate::util::validate_hint(
             storage,
             &ctx.db_name,
             &coll,
             spec.get("hint"),
-            &crate::explain::CanonicalQuery::plain(&ctx.db_name, &coll, &doc_field(spec, "q")),
+            &match &on_buckets {
+                Some((buckets, q)) => {
+                    crate::explain::CanonicalQuery::plain(&ctx.db_name, buckets, q)
+                }
+                None => crate::explain::CanonicalQuery::plain(&ctx.db_name, &coll, &q_spec),
+            },
         ) {
             write_errors.push(Bson::Document(doc! {
                 "index": index as i32,
@@ -2861,6 +2887,7 @@ pub(crate) fn update_in(
         crate::lastop::starting_op(storage, index);
         let _access = crate::topstats::access(db_name, &coll, crate::topstats::UPDATE);
         let Bson::Document(spec) = spec else { continue };
+        statements.reading(db_name, &coll, "update", spec, write_errors.len());
         // The statement runs under a CurOp of its own, as mongod's
         // `performSingleUpdateOp` pushes one: listed as op `update`, the
         // statement as its command (RM-216).
@@ -2889,13 +2916,22 @@ pub(crate) fn update_in(
         if ts_fields.is_some() && spec.get("multi").is_some_and(crate::util::truthy) {
             run_counts::time_series(run_counts::TimeSeries::MetaUpdate);
         }
-        if let Some(problem) = ts_fields
-            .as_ref()
-            .and_then(|f| crate::timeseries::update_problem(spec, f))
-        {
+        // Then it parses the query, and the update.
+        if let Some((code, problem)) = ts_fields.as_ref().and_then(|fields| {
+            if let Some(problem) = crate::timeseries::update_problem(spec, fields) {
+                return Some((72, problem));
+            }
+            let bound: Vec<String> = match doc.get("let") {
+                Some(Bson::Document(d)) => d.keys().cloned().collect(),
+                _ => Vec::new(),
+            };
+            (spec.get("q").and_then(Bson::as_document))
+                .and_then(|q| argtypes::expression_problem_in_filter_with(q, &bound, &let_vars))
+                .or_else(|| crate::ts_store::meta_update_problem(spec, fields.meta.as_deref()?))
+        }) {
             write_errors.push(Bson::Document(doc! {
                 "index": index as i32,
-                "code": 72,
+                "code": code,
                 "errmsg": problem,
             }));
             if ordered {
@@ -2907,7 +2943,13 @@ pub(crate) fn update_in(
         // `limit=1` and the sort).
         let q_spec = doc_field(spec, "q");
         let sort_given = spec.get_document("sort").ok().filter(|s| !s.is_empty());
-        let mut query = crate::explain::CanonicalQuery::plain(db_name, &coll, &q_spec);
+        let on_buckets = ts_fields
+            .as_ref()
+            .and_then(|f| f.meta_query(&coll, &q_spec));
+        let mut query = match &on_buckets {
+            Some((buckets, q)) => crate::explain::CanonicalQuery::plain(db_name, buckets, q),
+            None => crate::explain::CanonicalQuery::plain(db_name, &coll, &q_spec),
+        };
         query.sort = sort_given;
         query.limit = sort_given.map(|_| 1);
         let hint_problem = || {
@@ -3136,18 +3178,9 @@ pub(crate) fn update_in(
         // apply-time engine would never run. Pipeline-form `u` is validated below.
         if !matches!(spec.get("u"), Some(Bson::Array(_))) {
             if let Some((code, errmsg)) = update_spec_error(&doc_field(spec, "u")) {
-                let error = doc! {
+                write_errors.push(Bson::Document(doc! {
                     "index": index as i32, "code": code, "errmsg": errmsg,
-                };
-                // mongod parses the update once it holds the collection, and
-                // writes the refused statement's `Slow query` line (no plan,
-                // no counts, `ok: 0`) before the command's (measured 8.2.11,
-                // RM-608). Its acquisition is already counted on this
-                // command's locks.
-                crate::profiler::refused_statement(
-                    db_name, &coll, "update", spec, &error, doc, false,
-                );
-                write_errors.push(Bson::Document(error));
+                }));
                 if ordered {
                     break;
                 }
@@ -3164,7 +3197,7 @@ pub(crate) fn update_in(
         // mongod's 27, missing collection included (measured 8.2.11). And a
         // standalone has no cluster time for `$$CLUSTER_TIME` to read.
         if let Some((code, errmsg)) =
-            text_query_problem(storage, db_name, &coll, &doc_field(spec, "q")).or_else(|| {
+            write_text_problem(storage, db_name, &coll, &doc_field(spec, "q")).or_else(|| {
                 spec.get("u")
                     .and_then(|u| {
                         crate::util::cluster_time_unavailable(standalone, std::slice::from_ref(u))
@@ -3204,6 +3237,20 @@ pub(crate) fn update_in(
             }
             continue;
         }
+        // What the engine would find wrong with an operand, mongod finds as
+        // it parses the statement: before its query is planned.
+        if let Some((code, errmsg)) = (spec.get("u").and_then(Bson::as_document))
+            .filter(|u| secantus_core::update::operands_need_a_check(u))
+            .and_then(|_| unmatched_parse_error(spec))
+        {
+            write_errors.push(Bson::Document(doc! {
+                "index": index as i32, "code": code, "errmsg": errmsg,
+            }));
+            if ordered {
+                break;
+            }
+            continue;
+        }
         if let Some(Bson::Array(stages)) = spec.get("u") {
             // Validate the shape up-front — real mongod returns a command-level
             // error for a malformed/unknown stage, not a per-op writeError.
@@ -3211,17 +3258,17 @@ pub(crate) fn update_in(
             // the command. A stage it knows but does not run in an update
             // fails the statement (measured 8.2.11, 2026-10-12).
             let mut refused: Option<(i32, String)> = None;
+            let mut malformed: Option<(i32, String)> = None;
             for stage in stages {
                 match stage {
                     Bson::Document(s) if s.len() == 1 => {
                         let name = s.keys().next().map(String::as_str).unwrap_or("");
                         if !crate::aggregate::recognized_stage(name) {
-                            return Ok(CommandError::new(
+                            malformed = Some((
                                 40324,
-                                "Location40324",
                                 format!("Unrecognized pipeline stage name: '{name}'"),
-                            )
-                            .into_reply());
+                            ));
+                            break;
                         }
                         if !PIPELINE_UPDATE_STAGES.contains(&name) && refused.is_none() {
                             refused = Some((
@@ -3231,15 +3278,23 @@ pub(crate) fn update_in(
                         }
                     }
                     _ => {
-                        return Ok(CommandError::new(
+                        malformed = Some((
                             40323,
-                            "Location40323",
                             "A pipeline stage specification object must contain exactly one \
-                             field.",
-                        )
-                        .into_reply())
+                             field."
+                                .to_string(),
+                        ));
+                        break;
                     }
                 }
+            }
+            if let Some((code, errmsg)) = malformed {
+                // The statement's own line says so too.
+                write_errors.push(Bson::Document(doc! {
+                    "index": index as i32, "code": code, "errmsg": errmsg.clone(),
+                }));
+                statements.close(n, n_modified, upserted.len(), &write_errors);
+                return Ok(CommandError::new(code, format!("Location{code}"), errmsg).into_reply());
             }
             // What a stage holds is checked as `aggregate` checks it, and
             // reported against the statement.
