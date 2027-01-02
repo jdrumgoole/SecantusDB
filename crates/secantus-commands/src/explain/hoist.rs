@@ -1333,6 +1333,17 @@ fn absorbed(before: &[Bson], at: &[Bson]) -> Option<(Bson, usize)> {
     ))
 }
 
+/// Whether two stages are written alike. A NaN in one is no number that
+/// equals itself, so those are compared as they are encoded.
+fn same_stage(a: &Bson, b: &Bson) -> bool {
+    let bytes = |s: &Bson| s.as_document().and_then(|d| bson::to_vec(d).ok());
+    a == b || bytes(a).is_some_and(|a| bytes(b).is_some_and(|b| a == b))
+}
+
+fn same_stages(a: &[Bson], b: &[Bson]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_stage(a, b))
+}
+
 /// `pipeline` with each `$setWindowFields` whose `$sort` mongod's optimizer
 /// changes as the stages it parses into, that `$sort` the one mongod runs:
 /// one that took in a `$sort` behind the window has the longer key, which
@@ -1352,7 +1363,7 @@ fn with_settled_windows(pipeline: &[Bson]) -> Option<Vec<Bson>> {
     let parsed = desugared(pipeline);
     let settled = windows_absorb_sorts(&drop_densified_sorts(parsed.clone()));
     let unwound = pipeline.iter().any(|s| named(s, "$unwind"));
-    if settled == parsed && !unwound {
+    if same_stages(&settled, &parsed) && !unwound {
         return None;
     }
     let runs = |stage: &Bson| match stage
@@ -1383,7 +1394,10 @@ fn with_settled_windows(pipeline: &[Bson]) -> Option<Vec<Bson>> {
     let mut out = Vec::with_capacity(settled.len());
     for stage in pipeline {
         let pieces = desugared(std::slice::from_ref(stage));
-        if rest.starts_with(&pieces) && !past_unwind(&out, &pieces) {
+        let as_written = rest
+            .get(..pieces.len())
+            .is_some_and(|ahead| same_stages(ahead, &pieces));
+        if as_written && !past_unwind(&out, &pieces) {
             rest = &rest[pieces.len()..];
             out.push(stage.clone());
             continue;
@@ -1392,7 +1406,9 @@ fn with_settled_windows(pipeline: &[Bson]) -> Option<Vec<Bson>> {
             // What is not there is a `$sort` taken in or not needed, or a
             // `$skip` of 0.
             if let Some((first, after)) = rest.split_first() {
-                if first == piece || (named(first, WINDOW_SORT) && named(piece, WINDOW_SORT)) {
+                if same_stage(first, piece)
+                    || (named(first, WINDOW_SORT) && named(piece, WINDOW_SORT))
+                {
                     out.push(runs(first));
                     rest = after;
                 }

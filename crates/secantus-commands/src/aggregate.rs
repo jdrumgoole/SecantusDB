@@ -1821,6 +1821,18 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     };
     crate::stage_locks::set_order(order.clone());
     TOP_RUN.with(|t| t.set(true));
+    // The rounds of a command that writes count its first buffer's lock,
+    // where there is a collection to load one from.
+    let writes = working_pipeline
+        .last()
+        .is_some_and(|s| matches!(stage_name(s), "$out" | "$merge"));
+    let there = match coll.as_deref().filter(|_| writes) {
+        Some(c) => storage
+            .collection_exists(&ctx.db_name, c)
+            .map_err(command_error)?,
+        None => false,
+    };
+    let _first = there.then(|| crate::stage_locks::first_get_more(true));
     crate::stage_locks::hold_first();
     // A transaction's statement holds its lock to the end: no read under it
     // takes another.
@@ -2489,7 +2501,14 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             loaded: 0,
             locks: true,
         };
-        if stage.pull(asked).is_some() {
+        // A collection that is not there is no plan of the engine's.
+        let there = match coll.as_deref().filter(|_| stage.sizes.is_empty()) {
+            Some(c) => storage
+                .collection_exists(&ctx.db_name, c)
+                .map_err(command_error)?,
+            None => true,
+        };
+        if there && stage.pull(asked).is_some() {
             crate::cursors::take_loads(stage.loaded)?;
             if cursor_id != 0 {
                 ctx.cursors()?.set_locks_internally(cursor_id);
@@ -3732,6 +3751,9 @@ fn window_fields_parse(spec: &Document) -> Result<(), Fallback> {
         if let Some((code, message)) = argtypes::sort_spec_problem(sort) {
             return refuse(code, message);
         }
+        sort.keys()
+            .find_map(|by| secantus_core::expr_parse::sort_path_error(by))
+            .map_or(Ok(()), Err)?;
         // The stage sorts by its partition too.
         let sorted = match partition {
             Some(Bson::String(by)) => sort.contains_key(by.trim_start_matches('$')),
@@ -8471,6 +8493,10 @@ fn enforce_target_validator(
     Ok(())
 }
 
+/// `$out` reads under the global lock once more when it writes more
+/// documents than this, whatever their size (measured 8.2.11, 2027-01-02).
+const OUT_READS_PAST: usize = 50;
+
 /// `$out` — replace the target collection with the pipeline result. Mirrors
 /// `aggregate._stage_out`'s default (same-db) behaviour: drop the target, insert
 /// every result doc, and emit nothing downstream.
@@ -8595,6 +8621,12 @@ fn apply_out(
             crate::ts_store::create_buckets(storage, &out_db, &tmp)?;
         }
         if !docs.is_empty() {
+            // The round its insert takes, which nothing to write takes none of
+            // (measured 8.2.11, 2027-01-02).
+            drop(crate::lock_manager::write_rounds(&out_db, &out_coll, 1));
+            if docs.len() > OUT_READS_PAST {
+                crate::lock_manager::global_read()?;
+            }
             if time_series {
                 crate::ts_store::insert_or_fail(storage, &out_db, &tmp, docs)?;
             } else {

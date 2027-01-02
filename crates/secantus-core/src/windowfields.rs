@@ -3735,9 +3735,19 @@ fn output_field_refusal(name: &str, spec: &Bson) -> Option<(i32, String)> {
     );
     for (key, value) in fs {
         match (key.as_str(), value) {
+            // `$shift` reads its fields in the order they are written, its
+            // argument among them (measured 8.2.11, 2027-01-02).
+            (key, arg) if key == op && op == "$shift" => {
+                if let Some(refused) = argument_refusal(op, arg, None) {
+                    return Some(refused);
+                }
+            }
+            ("window", _) if op == "$shift" => {
+                return refuse("$shift does not accept a 'window' field".into())
+            }
             (key, _) if key == op => {}
             // Refused once the function's argument has been read.
-            ("window", _) if gap_fill || op == "$shift" => {}
+            ("window", _) if gap_fill => {}
             ("window", Bson::Document(w)) => {
                 if w.keys()
                     .any(|k| !matches!(k.as_str(), "documents" | "range" | "unit"))

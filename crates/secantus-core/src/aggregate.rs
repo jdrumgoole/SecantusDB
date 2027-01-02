@@ -680,6 +680,9 @@ pub fn apply_pipeline(
         let _facet = (name == "$facet").then(|| FacetAhead::set(&pipeline[..i]));
         let _own = (name == "$facet").then(|| memlimit::reads_base(None));
         docs = if name == "$_internalDensify" && memlimit::tracks_reads(i) {
+            if let Some(refused) = stage_path_refusal(name, spec, &docs) {
+                return Err(refused);
+            }
             let (out, reads) = densify::internal_densify_each(spec, docs)?;
             memlimit::note_stage_reads(i, reads);
             out
@@ -840,6 +843,12 @@ pub fn run_path_refusal(name: &str, spec: &Bson) -> Option<Fallback> {
     refused.then(|| Fallback::mongo(5_984_700, PATH_LIMIT).with_folded(false))
 }
 
+/// [`run_path_refusal`] of a stage given `docs`. A `$densify` makes its
+/// partitions' paths before it reads one.
+fn stage_path_refusal(name: &str, spec: &Bson, docs: &[Document]) -> Option<Fallback> {
+    run_path_refusal(name, spec).filter(|_| !docs.is_empty() || partition_at_path_limit(spec))
+}
+
 /// Run one stage, and refuse documents it nested too deep to walk.
 fn apply_stage(
     name: &str,
@@ -850,10 +859,8 @@ fn apply_stage(
 ) -> R<Vec<Document>> {
     // `$densify` makes its partitions' paths before it reads a document.
     if !docs.is_empty() || matches!(name, "$densify" | "$_internalDensify") {
-        if let Some(refused) = run_path_refusal(name, spec) {
-            if !docs.is_empty() || partition_at_path_limit(spec) {
-                return Err(refused);
-            }
+        if let Some(refused) = stage_path_refusal(name, spec, &docs) {
+            return Err(refused);
         }
     }
     let out = run_stage(name, spec, docs, vars, coll)?;

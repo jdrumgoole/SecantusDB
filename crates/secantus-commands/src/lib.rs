@@ -1118,6 +1118,9 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
         lastop::finish_write(name, doc, &reply, ctx, last_op_before)
     } else {
         let logged = lastop::fold(ctx);
+        if !logged && lastop::merge_fixes(name, doc, &reply, ctx) {
+            lastop::set_last_op_to_system(ctx);
+        }
         if name == "createIndexes" && ctx.replica_set_name.is_some() {
             lastop::move_to_system(ctx);
         } else if lastop::entry_point_fixes(name, doc, ctx, last_op_before) {

@@ -1247,12 +1247,12 @@ pub fn statement_rounds(
                 if stages.last().and_then(bson::Bson::as_document)
                     .is_some_and(|d| d.contains_key("$merge")));
             if merges {
-                // The global IS twice; the writes take their rounds as they
-                // go (`write_rounds`).
-                return Some(vec![
-                    vec![(Resource::Global, Is)],
-                    vec![(Resource::Global, Is)],
-                ]);
+                // The global IS, and again for the first buffer its cursor
+                // stage loads, which one over a collection that is not
+                // there does not (measured 8.2.11, 2027-01-02); the writes
+                // take their rounds as they go (`write_rounds`).
+                let loads = usize::from(coll.is_none_or(exists));
+                return Some(vec![vec![(Resource::Global, Is)]; 1 + loads]);
             }
             out_rounds(doc, db, coll, facts)
         }
@@ -1530,15 +1530,18 @@ fn out_rounds(
         (Resource::Collection(format!("{db}.{src}")), Is),
     ]];
     let replica_set = facts.replica_set();
+    // No cursor stage reads a source that is not there (measured 8.2.11,
+    // 2027-01-02).
+    let there = usize::from(facts.exists(src));
     if replica_set {
-        rounds.extend((0..4).map(|_| {
+        rounds.extend((0..3 + there).map(|_| {
             vec![
                 (Resource::ReplicationStateTransition, Ix),
                 (Resource::Global, Is),
             ]
         }));
     } else {
-        rounds.extend((0..6).map(|_| vec![(Resource::Global, Is)]));
+        rounds.extend((0..5 + there).map(|_| vec![(Resource::Global, Is)]));
     }
     let replaced = out_db == db && facts.exists(&target);
     for i in 0..if replaced { 3 } else { 2 } {
@@ -1547,7 +1550,8 @@ fn out_rounds(
         }
         rounds.push(write(X));
     }
-    rounds.extend((0..2).map(|_| write(Ix)));
+    // The round its insert takes is taken as it writes (`write_rounds`).
+    rounds.push(write(Ix));
     Some(rounds)
 }
 
@@ -3722,9 +3726,9 @@ mod tests {
                 n((Resource::Global, Mode::Ix)),
             )
         };
-        assert_eq!(count(Set(false, false)), (5, 7, 4));
-        assert_eq!(count(Set(true, false)), (10, 5, 4));
-        assert_eq!(count(Set(true, true)), (12, 5, 5));
+        assert_eq!(count(Set(false, false)), (4, 7, 3));
+        assert_eq!(count(Set(true, false)), (9, 5, 3));
+        assert_eq!(count(Set(true, true)), (11, 5, 4));
     }
 
     /// A collectionless aggregate takes no lock unless a stage reads a

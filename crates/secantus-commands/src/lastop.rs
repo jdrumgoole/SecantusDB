@@ -117,6 +117,30 @@ pub(crate) fn entry_point_fixes(
         && crate::lock_manager::global_write_locked()
 }
 
+/// Whether a `$merge` whose last write logged nothing, or that had nothing
+/// to write, moves the connection's last op to the system's: its updates
+/// run under a `LastOpFixer` of their own, beside the entry point's
+/// (measured 8.2.11, 2027-01-02: a second run of one that changes nothing
+/// counts two global IS more than the first).
+pub(crate) fn merge_fixes(
+    name: &str,
+    doc: &Document,
+    reply: &Document,
+    ctx: &CommandContext,
+) -> bool {
+    let merges = || {
+        let last = doc.get_array("pipeline").ok()?.last()?.as_document()?;
+        Some(last.contains_key("$merge"))
+    };
+    name == "aggregate"
+        && ctx.replica_set_name.is_some()
+        && ctx.db_name != "local"
+        && !doc.contains_key("explain")
+        && merges() == Some(true)
+        && (reply.get("ok").and_then(crate::util::as_i64) == Some(1)
+            || STATEMENT.with(Cell::take).is_some())
+}
+
 /// The connection's last op moved to the oplog's latest, its read's locks
 /// left to the caller: `createIndexes`, whose read of it (after its build)
 /// is among the global IS rounds its line already counts as mongod's

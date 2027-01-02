@@ -38,6 +38,10 @@ reads take are counted per batch as mongod counts them.
 - `locks.Global.acquireCount.r` of pipelines read through a cursor stage, and
   the admissions and interrupt checks that go with it
   (`tests/mongod_live/test_stage_locks.py`).
+- `locks.Global.acquireCount` of an `aggregate` that ends in `$out` or
+  `$merge`: for a source that is not there, for one with nothing to write, past
+  50 documents, and for a `$merge` that changes nothing
+  (`tests/mongod_live/test_write_stage_locks.py`).
 - `serverStatus` `operatorCounters` and `aggStageCounters` of pipelines held by
   a `$lookup` or a `$unionWith`, run or explained
   (`tests/mongod_live/test_operator_counters.py`).

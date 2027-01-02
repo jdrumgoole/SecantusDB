@@ -154,3 +154,34 @@ def test_partitions_sorts_and_paths(seeded: tuple[Any, Any], name: str, coll: st
 )
 def test_a_variable_with_no_name(seeded: tuple[Any, Any], stage: dict[str, Any]) -> None:
     _answers(seeded, "c", [stage])
+
+
+_SHIFT: dict[str, Any] = {"output": "$v", "by": 1}
+
+
+@pytest.mark.parametrize("window", [{}, 1, {"documents": [-1, 1]}], ids=str)
+@pytest.mark.parametrize("arg", [_SHIFT, {}, 1, {"output": "$v"}, {**_SHIFT, "q": 1}], ids=str)
+def test_shift_reads_its_fields_in_order(seeded: tuple[Any, Any], arg: Any, window: Any) -> None:
+    for spec in (
+        {"$shift": arg, "window": window},
+        {"window": window, "$shift": arg},
+        {"$shift": arg, "window": window, "z": 1},
+        {"$shift": arg, "z": 1, "window": window},
+        {"$shift": arg, "window": window, "$sum": 1},
+    ):
+        stage = {"$setWindowFields": {"sortBy": {"_id": 1}, "output": {"r": spec}}}
+        _answers(seeded, "c", [stage])
+
+
+def test_a_window_of_documents_that_hold_a_nan(seeded: tuple[Any, Any]) -> None:
+    """A NaN does not equal itself: stages that hold one are still the same."""
+    docs = [{"_id": i, "x": i % 2, "v": v} for i, v in enumerate((1, float("nan"), 2, 3))]
+    window = {"$setWindowFields": {"sortBy": {"x": 1}, "output": {"r": {"$max": "$v"}}}}
+    for behind in ({"$sort": {"_id": 1}}, {"$sort": {"x": 1, "_id": -1}}):
+        for client in seeded:
+            got = list(client.aggregate([{"$documents": docs}, window, behind]))
+            assert len(got) == 4
+        ours, theirs = (
+            repr(list(c.aggregate([{"$documents": docs}, window, behind]))) for c in seeded
+        )
+        assert ours == theirs
