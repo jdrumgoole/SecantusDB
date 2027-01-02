@@ -211,6 +211,11 @@ fn holds(stage: &Bson, source: Source) -> Result<(), Box<(Bson, CommandError)>> 
         };
         let (held, then) = until_refused(stages, source);
         then.map_err(|e| {
+            let makes = stages.first().is_some_and(|s| is(s, "$documents"));
+            if name == "$unionWith" && given.is_none() && held.is_empty() && makes {
+                // A union of no stages would be another fault.
+                return Box::new((bson::bson!({ "$match": {} }), e));
+            }
             let mut spec = spec.as_document().cloned().unwrap_or_default();
             spec.insert("pipeline", held);
             Box::new((bson::bson!({ name: spec }), e))

@@ -340,6 +340,11 @@ _FAULTS: dict[str, list[dict[str, Any]]] = {
     "in two facets": [{"$facet": {"a": [{"$indexStats": {}}], "b": [_EMPTY]}}],
     "in two facets, turned": [{"$facet": {"a": [_EMPTY], "b": [_MISUSED]}}],
     "two stages in two facets": [{"$facet": {"a": [{"$indexStats": {}}], "b": [_MISUSED]}}],
+    "first in a union of its own": [{"$unionWith": {"pipeline": [{"$documents": {}}]}}],
+    "first in a facet's union": [
+        {"$facet": {"a": [{"$unionWith": {"pipeline": [{"$documents": {}}]}}]}}
+    ],
+    "first in a union of none": [{"$unionWith": {"pipeline": [_MISUSED]}}],
 }
 
 
