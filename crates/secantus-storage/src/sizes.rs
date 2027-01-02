@@ -453,11 +453,33 @@ impl SizeStorer {
         }
     }
 
+    /// Make a marker that names log file `from` name `to`, where this server
+    /// itself opened the store since the close that left it.
+    pub(crate) fn move_marker(session: &Session, from: i64, to: i64) -> crate::Result<()> {
+        let Some(mut left) = Self::clean_close_marker(session)? else {
+            return Ok(());
+        };
+        if left.get(1) != Some(&from) {
+            return Ok(());
+        }
+        left[1] = to;
+        let cur = session.open_cursor(PRIVATE_TABLE, None)?;
+        cur.set_key_u(MARKER_KEY);
+        cur.search()?;
+        let mut marker = crate::decode_doc(&cur.get_value_u()?)?;
+        marker.insert("oplog", logged(&left));
+        cur.reset()?;
+        cur.set_key_u(MARKER_KEY);
+        cur.set_value_u(&crate::encode_doc(&marker)?);
+        cur.insert()?;
+        Ok(())
+    }
+
     /// Load the counts a clean close left, taking its marker away in the
     /// same transaction so that a crash from here on is noticed at the next
-    /// open. `fingerprint` is the oplog state this open recovered: a store
-    /// some other build wrote since (one that kept no counts) has moved it,
-    /// and its counts are not trusted. `placements` maps each collection to
+    /// open. `fingerprint` is the oplog state this open recovered and the
+    /// newest log file it found: a store another server opened since has
+    /// moved one of them, and its counts are not trusted. `placements` maps each collection to
     /// the ident its row is keyed by, and `oplog_uri` names the oplog's.
     /// `false` when there is nothing to trust and the caller must count.
     pub(crate) fn load(
@@ -482,7 +504,9 @@ impl SizeStorer {
                     note = marker.get_str("note").ok().map(str::to_string);
                     same_version = marker.get_str("version") == Ok(VERSION);
                 }
+                // A close before the marker named the log left a 0 there.
                 left == fingerprint
+                    || (left.get(1) == Some(&0) && left.first() == fingerprint.first())
             }
             Err(e) if e.is_not_found() => false,
             Err(e) => return Err(e.into()),
@@ -751,7 +775,7 @@ impl SizeStorer {
                 let mut marker = bson::doc! {
                     "clean": true,
                     "version": VERSION,
-                    "oplog": fingerprint.iter().map(|n| Bson::Int64(*n)).collect::<Vec<_>>(),
+                    "oplog": logged(fingerprint),
                 };
                 if let Some(note) = note {
                     marker.insert("note", note);
@@ -771,6 +795,11 @@ impl SizeStorer {
             }
         }
     }
+}
+
+/// `fingerprint` as the clean-close marker holds it.
+fn logged(fingerprint: &[i64]) -> Vec<Bson> {
+    fingerprint.iter().map(|n| Bson::Int64(*n)).collect()
 }
 
 /// `_mdb_catalog`'s own `(records, bytes)`, for its size-storer row: mongod

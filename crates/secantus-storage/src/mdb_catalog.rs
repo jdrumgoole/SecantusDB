@@ -298,6 +298,15 @@ pub fn all_placements(session: &Session) -> Result<Vec<(String, String, Placemen
     Ok(out)
 }
 
+/// The idents a `_mdb_catalog` row names: its collection's and its indexes'.
+pub(crate) fn idents_named(entry: &Document) -> Vec<String> {
+    let indexes = entry.get_document("idxIdent").ok();
+    (entry.get("ident").into_iter())
+        .chain(indexes.into_iter().flat_map(|ix| ix.values()))
+        .filter_map(|i| i.as_str().map(str::to_string))
+        .collect()
+}
+
 /// The highest `_mdb_catalog` RecordId in use (0 for an empty catalog):
 /// the next row takes one more.
 pub fn max_catalog_id(session: &Session) -> Result<i64> {
