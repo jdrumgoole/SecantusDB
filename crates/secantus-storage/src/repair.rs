@@ -154,6 +154,7 @@ fn verify_and_salvage(
     crate::store_format::prepare(std::path::Path::new(home))?;
     let config = crate::store_format::mongod_log_config(config);
     let config = config.as_str();
+    let left_log = crate::store_format::newest_log(home, &None)?;
     let conn = match Connection::open(home, config) {
         Ok(conn) => conn,
         Err(e) if e.is_try_salvage() => {
@@ -208,6 +209,12 @@ fn verify_and_salvage(
                 report.salvaged.push(table);
             }
         }
+    }
+    // This open is this server's own, and left every table as its last close
+    // did: what that close says of them holds.
+    if report.salvaged.is_empty() && !report.metadata_salvaged {
+        let newest = crate::store_format::newest_log(home, &None)?;
+        crate::sizes::SizeStorer::move_marker(&session, left_log, newest)?;
     }
     session.checkpoint(None)?;
     drop(session);

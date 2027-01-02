@@ -176,7 +176,11 @@ fn staged_union(
     }
     let (base, mut pipeline) = resolve_from(storage, db, from)?;
     pipeline.extend(user.iter().cloned());
-    if metas_or_sort_keys(&pipeline) {
+    // A search is read whole; the last is refused as the stage opens it.
+    if metas_or_sort_keys(&pipeline)
+        || crate::text_pipeline::searches(&pipeline)
+        || crate::aggregate::pushed_meta_sort_projection_problem(&base, &pipeline).is_some()
+    {
         return None;
     }
     let stages = crate::explain::hoist::hoist_runnable(&pipeline);

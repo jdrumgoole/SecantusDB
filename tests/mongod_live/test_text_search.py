@@ -180,6 +180,16 @@ COMMANDS: list[dict[str, Any]] = [
         {"$limit": 1},
         {"$unionWith": {"coll": "c", "pipeline": [{"$match": COFFEE}, {"$sort": BY_SCORE}]}},
     ),
+    *(
+        _pipeline({"$limit": 1}, {"$unionWith": {"coll": coll, "pipeline": stages}})
+        for coll in ("c", "plain")
+        for stages in (
+            [{"$match": COFFEE}],
+            [{"$match": COFFEE}, {"$match": {"n": 1}}],
+            [{"$match": COFFEE}, {"$limit": 2}, {"$match": {"n": 1}}],
+            [{"$match": COFFEE}, {"$count": "n"}],
+        )
+    ),
     _pipeline({"$geoNear": {"near": [0, 0], "distanceField": "d", "query": COFFEE}}),
     # Writes.
     {"update": "c", "updates": [{"q": COFFEE, "u": {"$set": {"z": 1}}, "multi": True}]},

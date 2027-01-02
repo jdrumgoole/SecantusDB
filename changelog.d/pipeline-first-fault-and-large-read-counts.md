@@ -16,5 +16,10 @@ documents fit in memory.
   `$limit` behind a `$unionWith` stops a large read where `mongod` stops it.
 - A `$unionWith` or `$lookup` whose pipeline only counts documents reads the
   index keys alone where an index answers its `$match`.
+- Which of several misplaced stages is refused follows `mongod`: a walk in
+  order, `$text`, first-only and last-only stages alike, after what a change
+  stream may not run. `$changeStreamSplitLargeEvent` is refused inside
+  `$lookup`, `$unionWith` and `$facet`, and the location a view's refusal of
+  `$out` names counts the stages an alias runs as.
 - A refused sort in a joined pipeline, met in a `getMore`, leaves no forced
   plan-cache entry behind.

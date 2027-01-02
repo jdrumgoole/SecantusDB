@@ -215,6 +215,7 @@ fn holds(stage: &Bson, source: Source) -> Result<(), Box<(Bson, CommandError)>> 
             spec.insert("pipeline", held);
             Box::new((bson::bson!({ name: spec }), e))
         })?;
+        streams(stages, source).map_err(whole)?;
         let held = stages
             .iter()
             .find(|held| barred(name, held))
@@ -282,8 +283,10 @@ pub(crate) fn facet_problem(stages: &[Bson], view: bool) -> Result<(), CommandEr
             continue;
         };
         let found = if first_only(name, view)
-            || matches!(name, "$out" | "$merge" | "$geoNear" | "$facet")
-        {
+            || matches!(
+                name,
+                "$out" | "$merge" | "$geoNear" | "$facet" | "$changeStreamSplitLargeEvent"
+            ) {
             runs_as(name).to_string()
         } else if let Some((found, holder)) = source_holder(held, view) {
             format!("{} inside of {holder}", runs_as(found))
@@ -328,9 +331,75 @@ pub(crate) fn not_first(name: &str) -> CommandError {
     )
 }
 
+/// What is refused of a whole pipeline before where any stage of it stands: a
+/// first stage that makes its own documents over a collection (73), and then
+/// [`crate::changestream::not_permitted`] (measured 8.2.11, 2027-01-02).
+pub(crate) fn streams(pipeline: &[Bson], source: Source) -> Result<(), CommandError> {
+    if let Some((name, _)) = pipeline.first().and_then(parts) {
+        over_nothing(name, source)?;
+    }
+    crate::changestream::not_permitted(pipeline).map_or(Ok(()), Err)
+}
+
+/// Whether the stage reads no collection, and may not stand over one.
+fn collectionless(name: &str) -> bool {
+    matches!(name, "$documents" | "$querySettings")
+}
+
+fn over_nothing(name: &str, source: Source) -> Result<(), CommandError> {
+    if collectionless(name) && source.coll.is_some() {
+        return Err(refused(
+            73,
+            format!("'{name}' can only be run with {{aggregate: 1}}"),
+        ));
+    }
+    Ok(())
+}
+
+/// How many stages mongod runs the stage as, which its messages count
+/// (measured 8.2.11, 2027-01-02).
+fn runs_as_many(name: &str, spec: &Bson) -> usize {
+    let spec = spec.as_document();
+    let has = |key: &str| spec.is_some_and(|d| d.contains_key(key));
+    // A `$setWindowFields`: a partition by an expression is computed ahead
+    // of it and taken away behind, and a `$sort` puts the rows in order.
+    let windows = || {
+        let by = spec.and_then(|d| d.get("partitionBy"));
+        match by {
+            Some(Bson::Document(_)) => 4,
+            _ if has("partitionByFields") => 4,
+            _ => 1 + usize::from(by.is_some() || has("sortBy")),
+        }
+    };
+    match name {
+        "$count" | "$sortByCount" | "$bucket" | "$densify" => 2,
+        "$setWindowFields" => windows(),
+        "$fill" => {
+            let output = spec.and_then(|d| d.get_document("output").ok());
+            let sets = |how: &str| {
+                let mut fields = output.into_iter().flat_map(Document::values);
+                fields.any(|f| f.as_document().is_some_and(|f| f.contains_key(how)))
+            };
+            usize::from(sets("value")) + if sets("method") { windows() } else { 0 }
+        }
+        "$documents" => 4,
+        "$changeStream" => {
+            let wants = |key: &str| {
+                let asked = spec.and_then(|d| d.get_str(key).ok());
+                usize::from(asked.is_some_and(|how| !matches!(how, "default" | "off")))
+            };
+            let expanded = spec.is_some_and(|d| d.get_bool("showExpandedEvents") == Ok(true));
+            6 - usize::from(expanded) + wants("fullDocument") + wants("fullDocumentBeforeChange")
+        }
+        _ => 1,
+    }
+}
+
 /// Where each stage stands: `{aggregate: 1}` needs a first stage that makes
-/// its own documents, which must come first (40602), and two of them run
-/// over no collection (73).
+/// its own documents, and two of those run over no collection (73). What must
+/// come first (40602, and 17313 of a `$match` with a `$text`) or last (40601)
+/// is refused at the first stage that stands wrong (measured 8.2.11,
+/// 2027-01-02).
 pub(crate) fn order(pipeline: &[Bson], source: Source) -> Result<(), CommandError> {
     if source.coll.is_none() {
         let first = pipeline.first().and_then(parts).map(|(name, _)| name);
@@ -362,33 +431,59 @@ pub(crate) fn order(pipeline: &[Bson], source: Source) -> Result<(), CommandErro
             }
         }
     }
+    let last = pipeline.len().saturating_sub(1);
+    let split = pipeline
+        .iter()
+        .position(|s| is(s, "$changeStreamSplitLargeEvent"));
+    if split.is_some_and(|at| at != last) {
+        return Err(refused(
+            7182802,
+            "$changeStreamSplitLargeEvent must be the last stage in the pipeline",
+        ));
+    }
+    let behind = pipeline.iter().skip(1).filter_map(parts);
+    let found = behind
+        .map(|(name, _)| name)
+        .find(|name| source.view && collectionless(name));
+    if let Some(name) = found {
+        return Err(refused(
+            73,
+            format!("'{name}' cannot be used in a view definition"),
+        ));
+    }
     for (i, stage) in pipeline.iter().enumerate() {
-        let Some((name, _)) = parts(stage) else {
+        let Some((name, spec)) = parts(stage) else {
             continue;
         };
-        let collectionless = matches!(name, "$documents" | "$querySettings");
-        if collectionless && source.view && i > 0 {
-            return Err(refused(
-                73,
-                format!("'{name}' cannot be used in a view definition"),
-            ));
-        }
         if i > 0 && first_only(name, source.view) {
             return Err(not_first(name));
         }
-        if collectionless && source.coll.is_some() {
+        let filter = spec.as_document().filter(|_| i > 0 && name == "$match");
+        if filter.is_some_and(crate::aggregate::filter_has_text) {
             return Err(refused(
-                73,
-                format!("'{name}' can only be run with {{aggregate: 1}}"),
+                17313,
+                "$match with $text is only allowed as the first pipeline stage",
             ));
         }
+        if i < last && matches!(name, "$out" | "$merge") {
+            return Err(refused(
+                40601,
+                format!("{name} can only be the final stage in the pipeline"),
+            ));
+        }
+        over_nothing(name, source)?;
     }
     Ok(())
 }
 
-/// A view's definition: its stages, and then their order. A view is read as
-/// a collection, whatever it is over.
-pub(crate) fn view(pipeline: &[Bson], db: &str, view_on: &str) -> Result<(), CommandError> {
+/// A view's definition: its stages, those no view may have, and then their
+/// order. A view is read as a collection, whatever it is over. `ns` is its
+/// own.
+pub(crate) fn view(
+    pipeline: &[Bson],
+    (db, ns): (&str, &str),
+    view_on: &str,
+) -> Result<(), CommandError> {
     let source = Source {
         db,
         coll: Some(view_on),
@@ -397,14 +492,25 @@ pub(crate) fn view(pipeline: &[Bson], db: &str, view_on: &str) -> Result<(), Com
     let (parsed, then) = until_refused(pipeline, source);
     crate::aggregate::contents_problem(&parsed, &[])?;
     then?;
+    streams(pipeline, source)?;
+    let mut location = 0;
+    for (i, (name, spec)) in pipeline.iter().filter_map(parts).enumerate() {
+        let here = location;
+        location += runs_as_many(name, spec);
+        let why = match name {
+            "$out" | "$merge" => format!(
+                "The aggregation stage {name} in location {here} of the pipeline cannot be used in \
+                 the view definition of {ns} because it writes to disk"
+            ),
+            "$changeStream" if i == 0 => {
+                "$changeStream cannot be used in a view definition".to_string()
+            }
+            _ => continue,
+        };
+        return Err(CommandError::new(167, "OptionNotSupportedOnView", why));
+    }
     order(pipeline, source)?;
     for (name, spec) in pipeline.iter().filter_map(parts) {
-        if name == "$changeStreamSplitLargeEvent" {
-            return Err(refused(
-                20,
-                "$changeStreamSplitLargeEvent can only be used in a $changeStream pipeline",
-            ));
-        }
         let Some(fields) = spec.as_document().filter(|_| name == "$group") else {
             continue;
         };

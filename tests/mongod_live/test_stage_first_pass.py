@@ -7,6 +7,7 @@ pass the contents are read."""
 
 from __future__ import annotations
 
+import itertools
 from typing import Any
 
 import pytest
@@ -378,6 +379,86 @@ def test_what_a_change_stream_may_not_run(seeded: tuple[Any, Any], target: Any) 
         {k: v for k, v in ours.items() if v != theirs[k]},
         {k: v for k, v in theirs.items() if v != ours[k]},
     )
+
+
+_STANDS: dict[str, dict[str, Any]] = {
+    "match": {"$match": {"a": 1}},
+    "text": {"$match": {"$text": {"$search": "a"}}},
+    "stats": {"$indexStats": {}},
+    "documents": {"$documents": []},
+    "out": {"$out": "stands"},
+    "stream": {"$changeStream": {}},
+    "split": {"$changeStreamSplitLargeEvent": {}},
+    "fault": {"$limit": "x"},
+}
+
+
+@pytest.mark.parametrize("holder", ["pipeline", "view", "$lookup", "$unionWith", "$facet"])
+def test_which_misplaced_stage_is_refused(seeded: tuple[Any, Any], holder: str) -> None:
+    """Every order of two or three stages that must be first, last or in a
+    change stream: the first that stands wrong is refused, once all have
+    parsed and a change stream's have been looked at."""
+    answers: list[dict[str, Any]] = [{}, {}]
+    for client, answer in zip(seeded, answers, strict=True):
+        with _raw(client) as send:
+            for names in itertools.chain(*(itertools.product(_STANDS, repeat=n) for n in (2, 3))):
+                stages = [_STANDS[name] for name in names]
+                held = {
+                    "$lookup": {"from": "c", "pipeline": stages, "as": "y"},
+                    "$unionWith": {"coll": "c", "pipeline": stages},
+                    "$facet": {"f": stages},
+                }
+                if holder in held:
+                    stages = [{holder: held[holder]}]
+                sent: dict[str, Any] = {"aggregate": "c", "pipeline": stages, "cursor": {}}
+                if holder == "view":
+                    client.stage_pass.v.drop()
+                    sent = {"create": "v", "viewOn": "c", "pipeline": stages}
+                answer[" ".join(names)] = _refusal(send(sent, "stage_pass"))
+    ours, theirs = answers
+    assert len(ours) == 8**2 + 8**3
+    same(
+        {k: v for k, v in ours.items() if v != theirs[k]},
+        {k: v for k, v in theirs.items() if v != ours[k]},
+    )
+
+
+_BY_A: dict[str, Any] = {"sortBy": {"a": 1}}
+_RUN_AS_MANY: list[dict[str, Any]] = [
+    {"$match": {}},
+    {"$count": "n"},
+    {"$sortByCount": "$a"},
+    {"$bucket": {"groupBy": "$a", "boundaries": [1, 2]}},
+    {"$bucketAuto": {"groupBy": "$a", "buckets": 2}},
+    {"$densify": {"field": "a", "range": {"step": 1, "bounds": "full"}}},
+    {"$setWindowFields": {"output": {"x": {"$sum": 1}}}},
+    {"$setWindowFields": {**_BY_A, "output": {"x": {"$sum": 1}}}},
+    {"$setWindowFields": {"partitionBy": "$b", "output": {"x": {"$sum": 1}}}},
+    {"$setWindowFields": {**_BY_A, "partitionBy": {"x": "$b"}, "output": {"x": {"$sum": 1}}}},
+    {"$fill": {"output": {"b": {"value": 1}}}},
+    {"$fill": {**_BY_A, "output": {"b": {"method": "linear"}}}},
+    {"$fill": {**_BY_A, "partitionBy": "$a", "output": {"b": {"method": "locf"}}}},
+    {"$fill": {**_BY_A, "partitionByFields": ["a"], "output": {"b": {"method": "locf"}}}},
+    {"$fill": {**_BY_A, "partitionBy": {"x": "$a"}, "output": {"b": {"method": "locf"}}}},
+    {"$fill": {**_BY_A, "output": {"b": {"method": "locf"}, "c": {"value": 1}}}},
+    {"$documents": []},
+    {"$changeStream": {}},
+    {"$changeStream": {"showExpandedEvents": True}},
+    {"$changeStream": {"fullDocument": "updateLookup"}},
+    {"$changeStream": {"fullDocument": "default", "fullDocumentBeforeChange": "required"}},
+]
+
+
+def test_where_a_view_says_a_writer_stands(seeded: tuple[Any, Any]) -> None:
+    """The location counts the stages mongod runs the ones ahead as."""
+    answers: list[dict[str, Any]] = [{}, {}]
+    for client, answer in zip(seeded, answers, strict=True):
+        with _raw(client) as send:
+            for stage in _RUN_AS_MANY:
+                pipeline = [{"$match": {}}, stage, {"$out": "q"}]
+                sent = {"create": "writes", "viewOn": "c", "pipeline": pipeline}
+                answer[str(stage)] = _refusal(send(sent, "stage_pass"))
+    same(*answers)
 
 
 _VIEWS: dict[str, Any] = {

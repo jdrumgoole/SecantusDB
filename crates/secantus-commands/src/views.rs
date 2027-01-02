@@ -374,36 +374,9 @@ pub(crate) fn definition_problem(
     if view_on.is_empty() {
         return Some(CommandError::new(2, "BadValue", "'viewOn' cannot be empty"));
     }
-    let invalid = |why: String| {
-        CommandError::new(
-            167,
-            "OptionNotSupportedOnView",
-            format!("Invalid pipeline for view {ns} :: caused by :: {why}"),
-        )
-    };
     let stages = pipeline.unwrap_or_default();
     if let Err(e) = crate::aggregate::lite_parse_pipeline(stages, db) {
         return Some(e);
-    }
-    for (i, stage) in stages.iter().enumerate() {
-        let name = stage
-            .as_document()
-            .and_then(|s| s.keys().next())
-            .map(String::as_str);
-        match name {
-            Some(stage @ ("$out" | "$merge")) => {
-                return Some(invalid(format!(
-                    "The aggregation stage {stage} in location {i} of the pipeline cannot be \
-                     used in the view definition of {ns} because it writes to disk"
-                )))
-            }
-            Some("$changeStream") if i == 0 => {
-                return Some(invalid(
-                    "$changeStream cannot be used in a view definition".to_string(),
-                ))
-            }
-            _ => {}
-        }
     }
     if let Err(e) = crate::hybrid::place_problem(stages, Some(view_on)) {
         return Some(e);
@@ -424,7 +397,7 @@ pub(crate) fn definition_problem(
     }
     let parsed = crate::pipeline_limits::check(stages)
         .and_then(|()| crate::aggregate::validate_stage_names(stages, db))
-        .and_then(|()| crate::stage_parse::view(stages, db, view_on));
+        .and_then(|()| crate::stage_parse::view(stages, (db, &ns), view_on));
     if let Err(e) = parsed {
         return Some(CommandError::new(
             e.code,

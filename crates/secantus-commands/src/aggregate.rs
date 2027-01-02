@@ -470,9 +470,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         return Err(e);
     }
     // What a change stream may not run is refused before where it stands.
-    if let Some(problem) = crate::changestream::not_permitted(&pipeline) {
-        return Err(problem);
-    }
+    crate::stage_parse::streams(&pipeline, source)?;
     crate::stage_parse::order(&pipeline, source)?;
     let asked_ns = format!(
         "{}.{}",
@@ -625,24 +623,6 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     crate::hybrid::unite(&mut pipeline, &asked_ns)?;
     let pipeline = crate::vector_pipeline::united(pipeline, &asked_ns)?;
 
-    // `$out` / `$merge` may only be the final pipeline stage — mongod rejects a
-    // non-terminal write stage with Location40601 before executing anything
-    // (mongo-cxx-driver "out fails when not last").
-    if !pipeline.is_empty() {
-        let last = pipeline.len() - 1;
-        for (i, s) in pipeline.iter().enumerate() {
-            let name = stage_name(s);
-            if (name == "$out" || name == "$merge") && i != last {
-                return Ok(CommandError::new(
-                    40601,
-                    "Location40601",
-                    format!("{name} can only be the final stage in the pipeline"),
-                )
-                .into_reply());
-            }
-        }
-    }
-
     // `$geoNear` reads the index itself: nothing may come before it.
     if pipeline
         .iter()
@@ -701,64 +681,6 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         return Err(problem);
     }
 
-    // `$changeStream` anywhere but first, and the split stage without it.
-    for (i, stage) in pipeline.iter().enumerate() {
-        let Some(d) = stage.as_document() else {
-            continue;
-        };
-        if let Some(spec) = d.get("$planCacheStats") {
-            if let Err(e) = crate::explain::plan_cache::check_spec(spec) {
-                return Ok(e.into_reply());
-            }
-        }
-        const FIRST_ONLY: [&str; 6] = [
-            "$documents",
-            "$collStats",
-            "$indexStats",
-            "$planCacheStats",
-            crate::vector_pipeline::STAGE,
-            crate::vector_pipeline::LIST_STAGE,
-        ];
-        if let Some(first_only) = FIRST_ONLY
-            .iter()
-            .find(|name| i > 0 && d.contains_key(**name))
-        {
-            return Ok(CommandError::new(
-                40602,
-                "Location40602",
-                format!("{first_only} is only valid as the first stage in a pipeline"),
-            )
-            .into_reply());
-        }
-        // A `$text` anywhere in a later `$match`, under `$and` / `$or`
-        // included (measured 8.2.11, 2026-10-22).
-        if i > 0 && matches!(d.get("$match"), Some(Bson::Document(m)) if filter_has_text(m)) {
-            return Ok(CommandError::new(
-                17313,
-                "Location17313",
-                "$match with $text is only allowed as the first pipeline stage",
-            )
-            .into_reply());
-        }
-        if i > 0 && d.contains_key("$changeStream") {
-            return Ok(CommandError::new(
-                40602,
-                "Location40602",
-                "$_internalChangeStreamOplogMatch is only valid as the first stage in a pipeline",
-            )
-            .into_reply());
-        }
-        if d.contains_key("$changeStreamSplitLargeEvent")
-            && !first_stage_has(&pipeline, "$changeStream")
-        {
-            return Ok(CommandError::new(
-                20,
-                "IllegalOperation",
-                "$changeStreamSplitLargeEvent can only be used in a $changeStream pipeline",
-            )
-            .into_reply());
-        }
-    }
     // A change stream cannot be opened on a time-series collection.
     if first_stage_has(&pipeline, "$changeStream") {
         if let (Some(c), Ok(storage)) = (&coll, ctx.storage()) {

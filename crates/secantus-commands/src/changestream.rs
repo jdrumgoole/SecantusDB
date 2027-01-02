@@ -1122,13 +1122,6 @@ fn extract_change_stream_pipeline(doc: &Document) -> Result<Vec<Bson>, CommandEr
                 format!("Unrecognized pipeline stage name: '{name}'"),
             ));
         }
-        if name == "$changeStreamSplitLargeEvent" && stages.last() != Some(stage) {
-            return Err(CommandError::new(
-                7182802,
-                "Location7182802",
-                "$changeStreamSplitLargeEvent must be the last stage in the pipeline",
-            ));
-        }
         // Validate `$match` filter syntax up-front. A change-stream pipeline
         // doesn't execute until the first getMore, so an unknown query operator
         // (e.g. `{$foo: -1}`) would otherwise only surface there — mongo-cxx-driver's
@@ -1171,15 +1164,27 @@ fn stage_not_permitted(name: &str) -> Option<CommandError> {
     })
 }
 
+/// The stage that splits a large event, in a pipeline of no change stream.
+const SPLIT: &str = "$changeStreamSplitLargeEvent";
+
 /// The first stage behind the `$changeStream` that `pipeline`, whose stages
-/// have all parsed, begins with that may not be there. mongod looks for one
-/// before it looks at where any stage stands (measured 8.2.11, 2026-12-29).
+/// have all parsed, begins with that may not be there; or its [`SPLIT`] if it
+/// begins with none. mongod looks for one before it looks at where any stage
+/// stands (measured 8.2.11, 2026-12-29 and 2027-01-02).
 pub(crate) fn not_permitted(pipeline: &[Bson]) -> Option<CommandError> {
     let mut names = pipeline
         .iter()
         .filter_map(|s| s.as_document()?.keys().next());
-    if names.next().is_none_or(|first| first != "$changeStream") {
-        return None;
+    let first = names.next()?;
+    if first != "$changeStream" {
+        let split = first == SPLIT || names.any(|name| name == SPLIT);
+        return split.then(|| {
+            CommandError::new(
+                20,
+                "IllegalOperation",
+                format!("{SPLIT} can only be used in a $changeStream pipeline"),
+            )
+        });
     }
     names
         .filter(|name| *name != "$changeStream")
