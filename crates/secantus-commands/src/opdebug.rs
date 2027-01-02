@@ -433,6 +433,84 @@ pub(crate) fn planned_request(request: &Document) -> std::borrow::Cow<'_, Docume
     std::borrow::Cow::Owned(find)
 }
 
+/// The command `request` explains: an `explain`'s, or an `aggregate` with
+/// its own `explain: true`.
+pub(crate) fn explained(request: &Document) -> Option<&Document> {
+    match request.keys().next().map(String::as_str) {
+        Some("explain") => request.get_document("explain").ok(),
+        Some("aggregate") if request.get("explain") == Some(&Bson::Boolean(true)) => Some(request),
+        _ => None,
+    }
+}
+
+/// What the line and profile entry of an `explain` that succeeded say of
+/// the plan it explained: what its `reply` says (measured 8.2.11,
+/// 2027-01-02). The plan's summary is there for an `aggregate`, and for a
+/// read of a view or a time-series collection, which runs as one. The
+/// cache key's hashes are those of the command's own line, which an express
+/// plan and a `distinct` by a DISTINCT_SCAN have none on. The engine is
+/// named as on that line too, and never for a write.
+pub(crate) fn explained_plan(
+    inner: &Document,
+    reply: &Document,
+    ctx: &CommandContext,
+) -> crate::explain::summary::PlanInfo {
+    let name = inner.keys().next().map(String::as_str).unwrap_or("");
+    let kind = collection_type(ctx, &ctx.db_name, inner.get_str(name).unwrap_or_default());
+    let read = matches!(name, "find" | "count" | "distinct" | "aggregate");
+    let as_aggregate = name == "aggregate"
+        || (read && (kind == "view" || (kind == "timeseries" && !crate::raw_data::asked(inner))));
+    let mut info = crate::explain::summary::PlanInfo::default();
+    // The plan shown for a time-series collection is not yet the one over
+    // its buckets that mongod names here: nothing rather than another plan.
+    if kind == "timeseries" && !crate::raw_data::asked(inner) {
+        return info;
+    }
+    let planner = reply.get_document("queryPlanner").ok().or_else(|| {
+        let first = reply.get_array("stages").ok()?.first()?.as_document()?;
+        first
+            .values()
+            .next()?
+            .as_document()?
+            .get_document("queryPlanner")
+            .ok()
+    });
+    let summary = planner.and_then(crate::explain::summary::summary_of_reply);
+    let scans_distinct = summary
+        .as_deref()
+        .is_some_and(|s| s.contains("DISTINCT_SCAN"))
+        && name == "distinct"
+        && !as_aggregate;
+    let express = name != "count"
+        && summary
+            .as_deref()
+            .is_some_and(|s| s.starts_with("EXPRESS_"));
+    if let (Some(planner), false) = (planner, scans_distinct || express) {
+        let hash = |key: &str| planner.get_str(key).ok().map(str::to_string);
+        info.hashes = hash("planCacheShapeHash").zip(hash("planCacheKey"));
+    }
+    if summary.as_deref() == Some("RECORD_STORE_FAST_COUNT") {
+        info.hashes = crate::explain::summary::plan_info(inner, ctx).hashes;
+    }
+    if read && !scans_distinct && (as_aggregate || name != "count") {
+        info.framework = match reply.get_str("explainVersion") {
+            Ok("1") => Some("classic"),
+            Ok("2") => Some("sbe"),
+            _ => None,
+        };
+    }
+    info.summary = summary.filter(|_| as_aggregate);
+    info
+}
+
+/// Forget what the reads an `explain` made noted of themselves: its own
+/// line and profile entry have no counts of what it examined.
+pub(crate) fn forget_examined(ctx: &mut CommandContext) {
+    ctx.exec_stats = None;
+    let _ = (take_examined(), take_planned());
+    let _ = crate::foreign_reads::take();
+}
+
 /// The CPU time this thread has spent, in nanoseconds, where mongod
 /// reports an operation's (`cpuNanos`): on Linux, from the thread's CPU
 /// clock. mongod 8.2 reads none elsewhere, and prints none.

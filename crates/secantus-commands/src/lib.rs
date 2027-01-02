@@ -1274,7 +1274,9 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     attach_cluster_time_gossip(doc, &mut reply, ctx);
     order_write_reply(doc, &mut reply);
     // What the operation counted, before its profile entry is written.
-    if ctx.exec_stats.is_none() && explain::summary::reads_no_collection(doc) {
+    if opdebug::explained(doc).is_some() {
+        opdebug::forget_examined(ctx);
+    } else if ctx.exec_stats.is_none() && explain::summary::reads_no_collection(doc) {
         opdebug::note_examined(0, 0, None);
     }
     if let (None, Some(mut examined)) = (&ctx.exec_stats, opdebug::take_examined()) {

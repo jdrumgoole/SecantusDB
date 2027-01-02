@@ -330,7 +330,8 @@ pub(crate) fn finish(
     // A time-series collection's DDL is filed under its buckets (RM-484).
     // And a `rawData` command's.
     if let Some((db, coll)) = pending.ns.split_once('.') {
-        let raw = crate::raw_data::line_collection(ctx, name);
+        let raw = crate::raw_data::line_collection(ctx, name)
+            .or_else(|| crate::raw_data::explained_count(ctx, doc));
         if let Some(buckets) = raw.or_else(|| crate::opdebug::buckets_of(ctx, name, db, coll)) {
             pending.ns = format!("{db}.{buckets}");
         }
@@ -379,6 +380,11 @@ pub(crate) fn finish(
         entry.insert("protocol", if ctx.op_query { "op_query" } else { "op_msg" });
         entry.insert("millis", int32(millis));
         let summary = exec.and_then(|e| e.plan_summary.clone()).or_else(|| {
+            if let Some(inner) = crate::opdebug::explained(doc) {
+                return ok
+                    .then(|| crate::opdebug::explained_plan(inner, reply, ctx).summary)
+                    .flatten();
+            }
             (ok || failed_planned(name, ok, ctx))
                 .then(|| crate::explain::summary::plan_summary(doc, ctx))
                 .flatten()
@@ -386,7 +392,7 @@ pub(crate) fn finish(
         if let Some(summary) = summary {
             entry.insert("planSummary", summary);
         }
-        execution(name, doc, ok, ctx, &mut entry);
+        execution(name, doc, reply, ok, ctx, &mut entry);
         // A `findAndModify`'s stages: its write's, over the read of its
         // document (RM-359).
         if let Some(run) = exec.and_then(|e| e.write_run.as_ref()) {
@@ -725,7 +731,14 @@ fn outcome(
 /// read its storage statistics when it writes the line too -- its read and
 /// write concern, and WiredTiger's statistics for its sessions. Placed in
 /// mongod's order by `opdebug::PROFILE_ORDER`.
-fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: &mut Document) {
+fn execution(
+    name: &str,
+    doc: &Document,
+    reply: &Document,
+    ok: bool,
+    ctx: &CommandContext,
+    entry: &mut Document,
+) {
     if let Some(shape) = crate::query_shape::hash(&ctx.db_name, doc) {
         entry.insert("queryShapeHash", shape);
     }
@@ -760,7 +773,10 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
             .as_ref()
             .and_then(|e| e.originating_command.as_ref())
             .unwrap_or(shaped.as_ref());
-        let info = crate::explain::summary::plan_info(planned, ctx);
+        let info = match crate::opdebug::explained(doc) {
+            Some(inner) => crate::opdebug::explained_plan(inner, reply, ctx),
+            None => crate::explain::summary::plan_info(planned, ctx),
+        };
         if let Some((shape, key)) = info.hashes {
             entry.insert("planCacheShapeHash", shape.clone());
             entry.insert("queryHash", shape);
@@ -792,7 +808,13 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
     if ok
         && matches!(
             name,
-            "find" | "aggregate" | "count" | "distinct" | "findAndModify" | "findandmodify"
+            "find"
+                | "aggregate"
+                | "count"
+                | "distinct"
+                | "findAndModify"
+                | "findandmodify"
+                | "explain"
         )
     {
         if let Some(micros) = ctx.planning_micros {

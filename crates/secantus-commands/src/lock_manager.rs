@@ -1182,6 +1182,20 @@ pub fn statement_rounds(
                 "update" | "delete" | "findAndModify" | "findandmodify" => {
                     Some(vec![write_round(target)])
                 }
+                // The locks the read itself takes: a view's and a
+                // time-series collection's are found out first, and so are
+                // the buckets of one read raw (measured 8.2.11, 2027-01-02).
+                "find" | "count" | "distinct" | "aggregate" => {
+                    if crate::raw_data::asked(inner)
+                        && target.is_some_and(|c| facts.is_time_series(c))
+                    {
+                        return Some(vec![vec![(Resource::Global, Is)]; 2]);
+                    }
+                    if verb == "aggregate" && ends_in_write(inner) {
+                        return read();
+                    }
+                    statement_rounds(inner, db, facts)
+                }
                 _ => read(),
             }
         }
@@ -1203,11 +1217,7 @@ pub fn statement_rounds(
             Some(vec![opening, hashing])
         }
         "aggregate" => {
-            let writes = matches!(doc.get("pipeline"), Some(bson::Bson::Array(stages))
-            if stages.iter().any(|s| s.as_document().is_some_and(|d| {
-                d.contains_key("$out") || d.contains_key("$merge")
-            })));
-            if !writes {
+            if !ends_in_write(doc) {
                 // A collectionless aggregate (`aggregate: 1`: `$documents`,
                 // `$currentOp`, `$listLocalSessions`) takes no lock of its
                 // own (measured 8.2.11, 2026-11-09).
@@ -1426,6 +1436,14 @@ pub fn statement_rounds(
         }
         _ => None,
     }
+}
+
+/// Whether an `aggregate` writes what it reads (`$out`, `$merge`).
+fn ends_in_write(doc: &bson::Document) -> bool {
+    matches!(doc.get("pipeline"), Some(bson::Bson::Array(stages))
+    if stages.iter().any(|s| s.as_document().is_some_and(|d| {
+        d.contains_key("$out") || d.contains_key("$merge")
+    })))
 }
 
 /// Stages that read a collection or the oplog, at any depth of a pipeline.

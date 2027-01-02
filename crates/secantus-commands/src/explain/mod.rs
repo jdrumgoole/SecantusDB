@@ -3170,6 +3170,12 @@ fn documents_through(
             }
         })
         .collect();
+    // An explain writes nothing, whatever its verbosity: the stage that would
+    // hands on what it is given (measured 8.2.11, 2027-01-02).
+    let stages: Vec<Bson> = stages
+        .into_iter()
+        .filter(|stage| !stage.as_document().is_some_and(writes))
+        .collect();
     let mut cmd = doc! {
         "aggregate": target.clone(),
         "pipeline": stages,
@@ -3204,6 +3210,35 @@ fn documents_through(
         }
     }
     cursor.get_array("firstBatch").cloned().unwrap_or_default()
+}
+
+/// How many `$unionWith` stages a pipeline has, those within one counted.
+fn unions_in(stages: &[Bson]) -> usize {
+    stages
+        .iter()
+        .filter_map(|s| s.as_document()?.get("$unionWith"))
+        .map(|union| {
+            let within = union
+                .as_document()
+                .and_then(|u| u.get_array("pipeline").ok());
+            1 + within.map_or(0, |stages| unions_in(stages))
+        })
+        .sum()
+}
+
+/// Whether a stage writes what it is given to a collection.
+fn writes(stage: &Document) -> bool {
+    stage.contains_key("$out") || stage.contains_key("$merge")
+}
+
+/// What an explained `stage` returned, its run having come to `n`: a stage
+/// that would write returns nothing.
+fn handed_on(stage: &Document, n: i64) -> i64 {
+    if writes(stage) {
+        0
+    } else {
+        n
+    }
 }
 
 /// Whether a stage hands each document on as it reads it.
@@ -3438,7 +3473,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 };
                 stage_spills.push(report.less(&before));
                 before = report;
-                n
+                handed_on(&r.pipeline[taken + i], n)
             })
             .collect()
     } else {
@@ -6181,7 +6216,37 @@ pub fn explain(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 crate::opdebug::read_namespaces(storage, &ctx.db_name, Some(coll), pipeline)
             }))
         });
-    let reply = explain_reply(doc, ctx)?;
+    // What it reads to explain takes no lock that mongod's does not -- but
+    // for what a `$unionWith` reads when the explain runs it.
+    let runs = verbosity_of(doc).is_ok_and(|v| v != Verbosity::QueryPlanner);
+    let stages = doc
+        .get_document("explain")
+        .and_then(|inner| inner.get_array("pipeline"));
+    let unions = stages.map_or(0, |stages| unions_in(stages));
+    let reply = if runs && unions > 0 {
+        explain_reply(doc, ctx)?
+    } else {
+        crate::lock_manager::untaken(|| explain_reply(doc, ctx))?
+    };
+    // Each union's own pipeline is locked to plan, and its cursor stage
+    // again to explain it; one that ran has been.
+    for _ in 0..if runs { 0 } else { 2 * unions } {
+        crate::lock_manager::global_read()?;
+    }
+    // A pipeline that keeps a cursor stage let its locks go once it was
+    // built: that stage takes the global lock again to explain its plan, and
+    // to read through it when the explain runs it (measured 8.2.11,
+    // 2027-01-02).
+    if reply
+        .get_array("stages")
+        .ok()
+        .and_then(|s| s.first()?.as_document())
+        .is_some_and(|s| s.contains_key("$cursor"))
+    {
+        for _ in 0..1 + usize::from(runs) {
+            crate::lock_manager::global_read()?;
+        }
+    }
     if let (Ok(storage), Ok(inner)) = (ctx.storage(), doc.get_document("explain")) {
         looks::note(storage, &ctx.db_name, inner);
     }
@@ -7037,7 +7102,7 @@ fn own_source_reply(
             let (n, report) = count_and_spills(ctx, target, &through, &options);
             spills.push(report.less(&before));
             before = report;
-            counts.push(n);
+            counts.push(handed_on(&run[i], n));
         }
         first = Some(
             match pulled_counts(ctx, target, &run, 1, &options, &mut counts) {
