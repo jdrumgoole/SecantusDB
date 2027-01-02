@@ -4513,8 +4513,8 @@ pub(crate) struct Counted {
 /// whose group reads no field ([`super::pipeline_reads_no_field`]), over a
 /// plan of one index scan its documents need not be fetched for. The scan
 /// counts the index's keys and reads no document; each key is an empty
-/// document for the group to count. `large`: it is all left to
-/// [`Counted::rest`]. `None`: mongod keeps the plan.
+/// document for the group to count. `large` as [`find_counted`] has it.
+/// `None`: mongod keeps the plan.
 fn keys_counted(
     storage: &dyn Storage,
     ask: &Ask,
@@ -4554,10 +4554,10 @@ fn keys_counted(
     if ask.asked.sbe {
         stream.pings_as_sbe();
     }
-    let (all, rest) = if large {
-        (Default::default(), Some(Box::new(stream)))
+    let (all, ended) = if large {
+        stream.read_held(storage)?
     } else {
-        (stream.read_all(storage)?, None)
+        (stream.read_all(storage)?, true)
     };
     let mut summary = Vec::new();
     super::summary::leaves_of(&named, &mut summary);
@@ -4567,7 +4567,7 @@ fn keys_counted(
         docs_examined: all.docs_examined,
         summary: Some(summary.join(", ")),
         sort_input: None,
-        rest,
+        rest: (!ended).then(|| Box::new(stream)),
         unsorted: false,
         project: None,
         sorts: false,

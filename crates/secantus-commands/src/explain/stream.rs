@@ -3563,6 +3563,10 @@ impl Stream {
             out.keys_examined += batch.keys_examined;
             out.docs_examined += batch.docs_examined;
             bytes += batch.docs.iter().map(Vec::len).sum::<usize>();
+            if self.keys_only {
+                // Each stands for a document.
+                bytes += batch.docs.len() * (EMPTY.len() + std::mem::size_of::<Vec<u8>>());
+            }
             out.rids.extend(batch.rids);
             out.docs.extend(batch.docs);
             out.keys.extend(batch.keys);
