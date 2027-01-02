@@ -2430,6 +2430,24 @@ pub fn global_reads(n: usize) {
     }
 }
 
+thread_local! {
+    /// The reads made take no lock and let none go ([`untaken`]).
+    static UNTAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `read`, a read mongod does not make, for what it examines: it takes
+/// no global lock and keeps the statement's ticket.
+pub(crate) fn untaken<R>(read: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNTAKEN.with(|u| u.set(self.0));
+        }
+    }
+    let _restore = Restore(UNTAKEN.with(|u| u.replace(true)));
+    read()
+}
+
 /// One global IS from the running statement's lock manager, taken and let
 /// go: what mongod's aggregation cursor stage takes for each buffer it
 /// fills (`DocumentSourceCursor::loadBatch`, RM-360). Refused -- killed,
@@ -2438,7 +2456,7 @@ pub fn global_read() -> Result<(), crate::CommandError> {
     // A transaction's statement holds its global lock to the end: the
     // acquisition is recursive, no grant and no check (`Locker::_lockBegin`,
     // measured 8.2.11, 2026-12-11).
-    if in_transaction_command() {
+    if in_transaction_command() || UNTAKEN.with(std::cell::Cell::get) {
         return Ok(());
     }
     let Some(lm) = CURRENT.with(|c| c.borrow().clone()) else {
@@ -2459,7 +2477,7 @@ pub fn global_read() -> Result<(), crate::CommandError> {
 pub fn let_statement_ticket_go() {
     // A transaction's ticket is the transaction's, kept between its
     // statements, not the statement's to return.
-    if in_transaction_command() {
+    if in_transaction_command() || UNTAKEN.with(std::cell::Cell::get) {
         return;
     }
     let held = CURRENT

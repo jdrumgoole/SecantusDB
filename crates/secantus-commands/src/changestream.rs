@@ -69,6 +69,8 @@ const KNOWN_STAGES: &[&str] = &[
     "$listSearchIndexes",
     "$querySettings",
     "$shardedDataDistribution",
+    "$listCatalog",
+    crate::cluster_catalog::STAGE,
 ];
 
 /// The storage-backed producer stored in a change-stream cursor. Each `produce`
@@ -396,44 +398,9 @@ pub fn open_change_stream(doc: &Document, ctx: &mut CommandContext) -> HandlerRe
     if let Some(problem) = spec_problem(&cs_spec) {
         return Ok(problem.into_reply());
     }
-    // allChangesForCluster takes the admin database and no collection; the
-    // internal databases and collections take no change stream at all.
-    let all_changes = cs_spec.get_bool("allChangesForCluster").unwrap_or(false);
     let on_collection = doc.get("aggregate").and_then(Bson::as_str);
-    if all_changes && (ctx.db_name != "admin" || on_collection.is_some()) {
-        return Ok(CommandError::new(
-            72,
-            "InvalidOptions",
-            format!(
-                "A $changeStream with 'allChangesForCluster:true' may only be opened on the \
-                 'admin' database, and with no collection name; found {}.{}",
-                ctx.db_name,
-                on_collection.unwrap_or("$cmd.aggregate")
-            ),
-        )
-        .into_reply());
-    }
-    if !all_changes && matches!(ctx.db_name.as_str(), "admin" | "local" | "config") {
-        return Ok(CommandError::new(
-            73,
-            "InvalidNamespace",
-            format!(
-                "$changeStream may not be opened on the internal {} database",
-                ctx.db_name
-            ),
-        )
-        .into_reply());
-    }
-    if let Some(coll) = on_collection.filter(|c| c.starts_with("system.")) {
-        return Ok(CommandError::new(
-            73,
-            "InvalidNamespace",
-            format!(
-                "$changeStream may not be opened on the internal {}.{coll} collection",
-                ctx.db_name
-            ),
-        )
-        .into_reply());
+    if let Some(problem) = namespace_problem(&cs_spec, &ctx.db_name, on_collection) {
+        return Ok(problem.into_reply());
     }
 
     // mongod filters the oplog by a regex built from the namespace it
@@ -820,6 +787,61 @@ fn first_change_stream_value(doc: &Document) -> Option<Bson> {
     first.get("$changeStream").cloned()
 }
 
+/// What mongod refuses of a `$changeStream` as it parses one over `coll`.
+pub(crate) fn stage_problem(spec: &Bson, db: &str, coll: Option<&str>) -> Result<(), CommandError> {
+    let Bson::Document(spec) = spec else {
+        return Ok(());
+    };
+    match spec_problem(spec).or_else(|| namespace_problem(spec, db, coll)) {
+        Some(problem) => Err(problem),
+        None => Ok(()),
+    }
+}
+
+/// The databases and collections no change stream may be opened on.
+fn namespace_problem(
+    spec: &Document,
+    db: &str,
+    on_collection: Option<&str>,
+) -> Option<CommandError> {
+    // allChangesForCluster takes the admin database and no collection; the
+    // internal databases and collections take no change stream at all.
+    let all_changes = spec.get_bool("allChangesForCluster").unwrap_or(false);
+    if all_changes && (db != "admin" || on_collection.is_some()) {
+        return Some(CommandError::new(
+            72,
+            "InvalidOptions",
+            format!(
+                "A $changeStream with 'allChangesForCluster:true' may only be opened on the \
+                 'admin' database, and with no collection name; found {}.{}",
+                db,
+                on_collection.unwrap_or("$cmd.aggregate")
+            ),
+        ));
+    }
+    if !all_changes && matches!(db, "admin" | "local" | "config") {
+        return Some(CommandError::new(
+            73,
+            "InvalidNamespace",
+            format!(
+                "$changeStream may not be opened on the internal {} database",
+                db
+            ),
+        ));
+    }
+    if let Some(coll) = on_collection.filter(|c| c.starts_with("system.")) {
+        return Some(CommandError::new(
+            73,
+            "InvalidNamespace",
+            format!(
+                "$changeStream may not be opened on the internal {}.{coll} collection",
+                db
+            ),
+        ));
+    }
+    None
+}
+
 /// What mongod 8.2.11 refuses in a `$changeStream` spec, in its words.
 fn spec_problem(spec: &Document) -> Option<CommandError> {
     const FIELDS: &[&str] = &[
@@ -1141,7 +1163,10 @@ fn stage_not_permitted(name: &str) -> Option<CommandError> {
         CommandError::new(
             20,
             "IllegalOperation",
-            format!("{name} is not permitted in a $changeStream pipeline"),
+            format!(
+                "{} is not permitted in a $changeStream pipeline",
+                crate::stage_parse::runs_as(name)
+            ),
         )
     })
 }

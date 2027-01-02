@@ -479,6 +479,38 @@ fn fcv_refusal(name: &str) -> Option<CommandError> {
     Some(err(224, msg))
 }
 
+/// What mongod refuses of a fusion stage as it first reads the pipeline: the
+/// fields it has and their types, then its input pipelines' stages. What the
+/// inputs must begin with, and the weights, wait (`stage_lite`).
+pub(crate) fn lite_parse(name: &str, spec: &Bson, db: &str) -> Result<(), CommandError> {
+    if let Err(e) = fusion(name, spec, "", None) {
+        if matches!(e.code, 2 | 9 | 14 | 40414 | 40415) {
+            return Err(e);
+        }
+    }
+    let inputs = spec
+        .as_document()
+        .and_then(|d| d.get_document("input").ok())
+        .and_then(|d| d.get_document("pipelines").ok());
+    inputs
+        .into_iter()
+        .flat_map(Document::values)
+        .filter_map(Bson::as_array)
+        .try_for_each(|stages| crate::aggregate::lite_parse_pipeline(stages, db))
+}
+
+/// A `$rankFusion` or `$scoreFusion` anywhere but first, or over no
+/// collection.
+pub(crate) fn place_problem(pipeline: &[Bson], coll: Option<&str>) -> Result<(), CommandError> {
+    let misplaced = pipeline.iter().enumerate().any(|(i, stage)| {
+        matches!(stage_name(stage), "$rankFusion" | "$scoreFusion") && (i > 0 || coll.is_none())
+    });
+    if misplaced {
+        return Err(err(10170100, NOT_FIRST));
+    }
+    Ok(())
+}
+
 /// A fusion stage as the stages that run it, its input pipelines reading
 /// `coll`.
 fn fusion(
@@ -584,7 +616,20 @@ fn fusion(
     let names: Vec<String> = pipelines.iter().map(|(n, _)| n.clone()).collect();
     let (weights, _) = weights(name, &names, combination.get("weights"))?;
     let names_written = &names;
-    let details = matches!(spec.get("scoreDetails"), Some(Bson::Boolean(true)));
+    let details = match spec.get("scoreDetails") {
+        None | Some(Bson::Null) => false,
+        Some(Bson::Boolean(details)) => *details,
+        Some(other) => {
+            return Err(err(
+                14,
+                format!(
+                    "BSON field '{name}.scoreDetails' is the wrong type '{}', expected type \
+                     'bool'",
+                    secantus_core::query::bson_type_name(other)
+                ),
+            ))
+        }
+    };
 
     let mut out: Vec<Bson> = Vec::new();
     for (i, (_, stages)) in pipelines.iter().enumerate() {
@@ -672,6 +717,16 @@ pub(crate) fn mentions_hybrid(pipeline: &[Bson]) -> bool {
     pipeline
         .iter()
         .any(|s| names_stage(s) || mentions(s, "score") || mentions(s, "scoreDetails"))
+}
+
+/// Whether `pipeline`, or one it holds, has one of `names`.
+pub(crate) fn holds(pipeline: &[Bson], names: &[&str]) -> bool {
+    pipeline.iter().any(|stage| {
+        names.contains(&stage_name(stage))
+            || crate::aggregate::sub_pipelines(stage)
+                .iter()
+                .any(|(_, held, _)| holds(held, names))
+    })
 }
 
 /// What a pipeline is prepared for.

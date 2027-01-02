@@ -26,6 +26,7 @@ use secantus_core::vars::Vars;
 use crate::cursors::{StreamCursor, StreamedBatch};
 use crate::explain::stream::{projects_once, Projected, Stream};
 use crate::storage::Storage;
+use crate::union_reads::{Ahead, Examined};
 use crate::CommandError;
 
 type R<T> = Result<T, CommandError>;
@@ -113,10 +114,26 @@ enum Kind {
     /// pipeline.
     Union {
         opened: Option<Union>,
+        /// What it examined, until a stage behind closes it
+        /// ([`crate::union_reads`]).
+        examined: Examined,
+        end: End,
     },
     Facet {
         done: bool,
     },
+}
+
+/// Whether what a `$unionWith` examined is counted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Not until it runs out.
+    Open,
+    /// It ran out, which counted it.
+    Counted,
+    /// It is counted apart from the run ([`Pipe::unions_counted`]), which
+    /// does not say that it ran out.
+    Apart,
 }
 
 /// A document on its way through stages that make several of one, a part at
@@ -204,14 +221,19 @@ pub(crate) struct Pipe {
     pub(crate) begun: Vec<Vec<u8>>,
     /// What its `$lookup`s' queries found in the plan cache is counted.
     pub(crate) joins: crate::agg_stream::JoinNotes,
-    /// The places of the `$lookup`s run already, for documents before: what
-    /// one reads once has been read.
     pub(crate) ran: Ran,
     ended: bool,
 }
 
-/// See [`Pipe::ran`].
-pub(crate) type Ran = std::cell::RefCell<BTreeSet<usize>>;
+/// What its stages came to so far.
+#[derive(Default)]
+pub(crate) struct Ran {
+    /// The places of the `$lookup`s run already, for documents before: what
+    /// one reads once has been read.
+    pub joins: std::cell::RefCell<BTreeSet<usize>>,
+    /// A stage needed no more of what is ahead of it, which it closed.
+    pub closed: std::cell::Cell<bool>,
+}
 
 fn name_of(stage: &Bson) -> &str {
     stage
@@ -375,7 +397,11 @@ impl Pipe {
                         keep: keep(end),
                     }
                 }
-                "$unionWith" => Kind::Union { opened: None },
+                "$unionWith" => Kind::Union {
+                    opened: None,
+                    examined: (0, 0),
+                    end: End::Open,
+                },
                 "$facet" => Kind::Facet { done: false },
                 "$skip" if paging("$skip").is_some() => Kind::Page {
                     skip: paging("$skip").unwrap_or(0),
@@ -414,6 +440,24 @@ impl Pipe {
             joins: Default::default(),
             ran: Default::default(),
             ended: false,
+        }
+    }
+
+    /// What the unions ahead of the first stage that waits examined is
+    /// counted, but for what closing them adds: `counted`.
+    fn unions_counted(&mut self, counted: Ahead) {
+        let waits = |op: &Op| matches!(op.kind, Kind::Blocking { .. } | Kind::Facet { .. });
+        let at = self.ops.iter().position(waits).unwrap_or(self.ops.len());
+        let last = counted.last.unwrap_or_default();
+        let mut open = (counted.open.0 - last.0, counted.open.1 - last.1);
+        for (behind, op) in self.ops[..at].iter_mut().rev().enumerate() {
+            if let Kind::Union { examined, end, .. } = &mut op.kind {
+                if behind == 0 && counted.last.is_some() {
+                    (*examined, *end) = (last, End::Counted);
+                } else {
+                    (*examined, *end) = (std::mem::take(&mut open), End::Apart);
+                }
+            }
         }
     }
 
@@ -612,6 +656,9 @@ impl<'e> Cx<'e, '_> {
                 let Some(chunk) = self.pull(ahead)? else {
                     return Ok(None);
                 };
+                let sorted = ahead
+                    .last()
+                    .is_some_and(|op| name_of(&self.stages[op.at.start]) == "$sort");
                 let page = |len: usize, skip: &mut usize, limit: &mut Option<usize>| {
                     let from = (*skip).min(len);
                     *skip -= from;
@@ -621,14 +668,12 @@ impl<'e> Cx<'e, '_> {
                     }
                     from..to
                 };
-                match chunk {
+                let chunk = match chunk {
                     Chunk::Raw(mut blobs) => {
                         let part = page(blobs.len(), skip, limit);
                         blobs.truncate(part.end);
                         blobs.drain(..part.start);
-                        if !blobs.is_empty() {
-                            return Ok(Some(Chunk::Raw(blobs)));
-                        }
+                        (!blobs.is_empty()).then_some(Chunk::Raw(blobs))
                     }
                     Chunk::Docs(mut docs, mut stores) => {
                         let part = page(docs.len(), skip, limit);
@@ -638,10 +683,15 @@ impl<'e> Cx<'e, '_> {
                             st.truncate(part.end);
                             st.drain(..part.start);
                         }
-                        if !docs.is_empty() {
-                            return Ok(Some(Chunk::Docs(docs, stores)));
-                        }
+                        (!docs.is_empty()).then_some(Chunk::Docs(docs, stores))
                     }
+                };
+                // A `$sort` takes the `$limit` behind it in.
+                if *limit == Some(0) && !sorted {
+                    self.close(ahead);
+                }
+                if chunk.is_some() {
+                    return Ok(chunk);
                 }
             },
             Kind::Blocking {
@@ -672,9 +722,17 @@ impl<'e> Cx<'e, '_> {
                         made.insert(self.made(done, order, at.start))
                     }
                 };
-                self.give(made, at.start, *keep, op.reads.as_ref(), ahead)
+                let given = self.give(made, at.start, *keep, op.reads.as_ref(), ahead)?;
+                if given.is_none() && crate::union_reads::closes(name_of(&self.stages[at.start])) {
+                    self.close(ahead);
+                }
+                Ok(given)
             }
-            Kind::Union { opened } => {
+            Kind::Union {
+                opened,
+                examined,
+                end,
+            } => {
                 if opened.is_none() {
                     if let Some(chunk) = self.pull(ahead)? {
                         return Ok(Some(chunk));
@@ -684,19 +742,30 @@ impl<'e> Cx<'e, '_> {
                     }
                 }
                 let env = self.env;
-                let union = match opened {
-                    Some(union) => union,
-                    None => opened.insert(crate::aggregate::open_union(
-                        Some(spec_of(&self.stages[at.start])),
-                        &env.db,
-                        &env.vars,
-                        self.storage,
-                        env.collation.as_ref(),
-                    )?),
-                };
-                Ok(union
-                    .next(self.storage)?
-                    .map(|docs| Chunk::Docs(docs, None)))
+                let spec = spec_of(&self.stages[at.start]);
+                let (next, read) = crate::foreign_reads::apart(|| {
+                    let union = match opened {
+                        Some(union) => union,
+                        None => opened.insert(crate::aggregate::open_union(
+                            Some(spec),
+                            &env.db,
+                            &env.vars,
+                            self.storage,
+                            env.collation.as_ref(),
+                        )?),
+                    };
+                    union.next(self.storage)
+                });
+                let next = next?;
+                if *end == End::Open {
+                    examined.0 += read.0;
+                    examined.1 += read.1;
+                    if next.is_none() {
+                        *end = End::Counted;
+                        crate::foreign_reads::note(examined.0, examined.1);
+                    }
+                }
+                Ok(next.map(|docs| Chunk::Docs(docs, None)))
             }
             Kind::Facet { done } => {
                 if std::mem::replace(done, true) {
@@ -706,6 +775,17 @@ impl<'e> Cx<'e, '_> {
                     .map(|doc| Some(Chunk::Raw(vec![doc])))
             }
         }
+    }
+
+    /// A stage needs no more of what the stages `ahead` of it make.
+    fn close(&self, ahead: &mut [Op]) {
+        for op in ahead {
+            if let Kind::Union { examined, .. } = &mut op.kind {
+                let (keys, docs) = std::mem::take(examined);
+                crate::foreign_reads::note(keys, docs);
+            }
+        }
+        self.ran.closed.set(true);
     }
 
     /// The sort of the blocking stage at `at`.
@@ -1071,9 +1151,11 @@ impl<'e> Cx<'e, '_> {
     /// The stages at `at` are about to run, its `$lookup`s for the first time
     /// or for more documents.
     fn joining(&self, at: Range<usize>) -> crate::foreign_reads::Flag {
-        let mut joins = at.filter(|i| name_of(&self.stages[*i]) == "$lookup").peekable();
+        let mut joins = at
+            .filter(|i| name_of(&self.stages[*i]) == "$lookup")
+            .peekable();
         let any = joins.peek().is_some();
-        let mut ran = self.ran.borrow_mut();
+        let mut ran = self.ran.joins.borrow_mut();
         // Each is noted.
         let new = joins.filter(|i| ran.insert(*i)).count();
         crate::foreign_reads::continued(any && new == 0)
@@ -1083,14 +1165,17 @@ impl<'e> Cx<'e, '_> {
     /// stages are to run again over the same documents.
     fn within<T>(&self, most: usize, run: impl FnOnce() -> R<T>) -> R<Option<T>> {
         let joins = crate::agg_stream::joins_run();
-        let (ran, read) = (self.ran.borrow().clone(), crate::foreign_reads::so_far());
+        let (ran, read) = (
+            self.ran.joins.borrow().clone(),
+            crate::foreign_reads::so_far(),
+        );
         let limit = secantus_core::memlimit::limit_made(most);
         let made = run();
         if made.is_ok() || !limit.hit() {
             return made.map(Some);
         }
         crate::agg_stream::joins_run_again(&joins);
-        self.ran.replace(ran);
+        self.ran.joins.replace(ran);
         crate::foreign_reads::back_to(read);
         Ok(None)
     }
@@ -1302,10 +1387,8 @@ impl Cx<'_, '_> {
             ..self.env.clone()
         };
         let mut facets = Vec::new();
-        for (name, stages) in pipelines {
-            if let Some(problem) = crate::aggregate::facet_pipeline_problem(stages) {
-                return Err(problem);
-            }
+        for (name, stages) in &pipelines {
+            crate::stage_parse::facet_problem(stages, false)?;
             let mut pipe = Pipe::new(env.clone(), stages, None, None);
             let blocks = pipe
                 .ops
@@ -1325,7 +1408,8 @@ impl Cx<'_, '_> {
         }
         // The size of the document being built (RM-211).
         let mut used = 0usize;
-        let first = self.feed(&mut facets, &mut used, reads.as_ref(), ahead)?;
+        let (first, input) = self.feed(&mut facets, &mut used, reads.as_ref(), ahead)?;
+        self.facets_read(&pipelines, input, ahead);
         let among = facets.len();
         for i in (first..among).chain(0..first) {
             let facet = &mut facets[i];
@@ -1382,15 +1466,43 @@ impl Cx<'_, '_> {
         Ok(out)
     }
 
+    /// What the unions `ahead` of a `$facet` of `pipelines`, which took
+    /// `input` documents, count for it.
+    fn facets_read(&self, pipelines: &[(&str, &[Bson])], input: usize, ahead: &mut [Op]) {
+        let mut open = (0, 0);
+        let mut last = None;
+        for op in ahead.iter() {
+            match &op.kind {
+                Kind::Union { examined, end, .. } => {
+                    open.0 += examined.0;
+                    open.1 += examined.1;
+                    last = (*end == End::Counted).then_some(*examined);
+                }
+                Kind::Blocking { .. } | Kind::Facet { .. } => last = None,
+                _ => {}
+            }
+        }
+        let pipelines: Vec<&[Bson]> = pipelines.iter().map(|(_, stages)| *stages).collect();
+        if crate::union_reads::Tally::over(open, last).facet(&pipelines, input) {
+            for op in ahead {
+                if let Kind::Union { examined, .. } = &mut op.kind {
+                    *examined = (0, 0);
+                }
+            }
+            self.ran.closed.set(true);
+        }
+    }
+
     /// Give every facet the whole input, each up to its first blocking stage:
-    /// which of them finds first that there is no more, and goes on.
+    /// which of them finds first that there is no more, and goes on. With how
+    /// many documents that was.
     fn feed(
         &mut self,
         facets: &mut [Facet],
         used: &mut usize,
         reads: Option<&BTreeSet<String>>,
         ahead: &mut [Op],
-    ) -> R<usize> {
+    ) -> R<(usize, usize)> {
         let storage = self.storage;
         let among = facets.len();
         let mut sides = Vec::with_capacity(facets.len());
@@ -1447,6 +1559,7 @@ impl Cx<'_, '_> {
         // Past its `$limit`, so that no more input can add to its answer.
         let mut done = vec![false; among];
         let mut given = 0;
+        let mut input = 0;
         let mut sizes: Vec<Vec<usize>> = sides.iter().map(|_| Vec::new()).collect();
         let mut failed: Option<CommandError> = None;
         let mut over = false;
@@ -1457,10 +1570,11 @@ impl Cx<'_, '_> {
                 None => self.pull(ahead)?,
                 rest => rest,
             };
-            let ended = chunk.is_none();
+            let mut ended = chunk.is_none();
             if let Some(whole) = chunk {
                 let chunk;
                 (chunk, rest) = whole.upto(&mut given, reads)?;
+                input += chunk.len();
                 let mut chunk = Some(chunk);
                 let mut behind = turns.len();
                 for (nth, &i) in turns.iter().enumerate() {
@@ -1512,8 +1626,16 @@ impl Cx<'_, '_> {
                 // Those behind one that failed take no more.
                 turns.truncate(behind);
             }
-            let full = failed.is_none() && done.iter().all(|done| *done);
-            if ended || full || given >= FACET_BUFFER {
+            // mongod reads on past the last `$limit`, for what it examines
+            // (measured 8.2.11, 2027-01-01).
+            if !ended && failed.is_none() && done.iter().all(|done| *done) {
+                input += rest.take().map_or(0, |rest| rest.len());
+                while let Some(chunk) = self.pull(ahead)? {
+                    input += chunk.len();
+                }
+                ended = true;
+            }
+            if ended || given >= FACET_BUFFER {
                 if over {
                     let mut sum = *used - sizes.iter().flatten().sum::<usize>();
                     for size in turns.iter().flat_map(|&i| &sizes[i]) {
@@ -1528,7 +1650,7 @@ impl Cx<'_, '_> {
                     let last = turns[turns.len() - 1];
                     turns = (last..among).chain(0..last).collect();
                 }
-                if ended || full {
+                if ended {
                     break;
                 }
                 turns.retain(|&i| !done[i]);
@@ -1565,7 +1687,7 @@ impl Cx<'_, '_> {
                 *made = Some(now);
             }
         }
-        Ok(turns[0])
+        Ok((turns[0], input))
     }
 
     /// `chunk` as a facet lists it, each document with what it adds to the
@@ -1589,6 +1711,13 @@ impl Cx<'_, '_> {
 const FACET_BUFFER: usize = 100 << 20;
 
 impl Chunk {
+    fn len(&self) -> usize {
+        match self {
+            Chunk::Raw(blobs) => blobs.len(),
+            Chunk::Docs(docs, _) => docs.len(),
+        }
+    }
+
     /// The first of its documents, of which it reads `reads`: those it takes
     /// for `given` to pass 100 MB, and those left. mongod sizes each as it
     /// comes.
@@ -1642,9 +1771,7 @@ impl Chunk {
                 stores.as_mut().map(|s| s.split_off(taken)),
             ),
         };
-        let left = !matches!(&rest, Chunk::Raw(b) if b.is_empty())
-            && !matches!(&rest, Chunk::Docs(d, _) if d.is_empty());
-        Ok((self, left.then_some(rest)))
+        Ok((self, (rest.len() > 0).then_some(rest)))
     }
 }
 
@@ -1697,11 +1824,17 @@ pub(crate) struct Nested {
     pub(crate) trial: bool,
     /// What it examines is the command's too ([`crate::foreign_reads`]).
     counts: bool,
+    /// Its database, and what its query found in the plan cache: put back if
+    /// its sort is refused on trial.
+    noted: Option<(String, crate::agg_stream::Noted)>,
+    /// What the scan of an index examines that answers its `$group`, in
+    /// place of what this read of the documents does.
+    grouped: Option<(i64, i64)>,
 }
 
 impl Nested {
     /// `stages` over the documents of `from` (a collection or a view) that
-    /// match `filter`.
+    /// match `filter`. `counts`: mongod counts what it examines.
     pub(crate) fn open(
         storage: &dyn Storage,
         (db, from): (&str, &str),
@@ -1709,19 +1842,14 @@ impl Nested {
         stages: &[Bson],
         vars: &Vars,
         collation: Option<&Collation>,
+        counts: bool,
     ) -> R<Nested> {
         let (base, mut all) = crate::aggregate::resolve_view(storage, db, from, Vec::new())?;
-        let nothing = Document::new();
-        let filter = if all.is_empty() || filter.is_empty() {
-            filter
-        } else {
+        if !filter.is_empty() {
             all.push(Bson::Document(bson::doc! { "$match": filter.clone() }));
-            &nothing
-        };
+        }
         all.extend_from_slice(stages);
         let ns = crate::aggregate::command_namespace(db);
-        // A collation decides only what a filter matches.
-        let comparing = collation.filter(|_| !filter.is_empty());
         let read_error = |e| crate::util::read_error_on_namespace(e, "aggregate", &ns);
         let env = |base: String| Env {
             db: db.to_string(),
@@ -1742,7 +1870,14 @@ impl Nested {
             keys,
             examined,
         };
-        let none = Vars::new();
+        let nested = |pipe: Pipe, read: Reading| Nested {
+            pipe,
+            read,
+            trial: false,
+            counts,
+            noted: None,
+            grouped: None,
+        };
         let front = Self::sorted_front(storage, (db, &base), &all, vars, collation);
         if let Some((counted, sort_at)) = front.map_err(read_error)? {
             all.drain(..sort_at);
@@ -1753,57 +1888,122 @@ impl Nested {
                 _ => (counted.docs, counted.unsorted),
             };
             let examined = (counted.keys_examined, counted.docs_examined);
-            let env = env(base);
-            return Ok(Nested {
-                pipe: Pipe::new(env, &all, Some((blocking, false)), counted.project),
-                read: reading(docs, counted.rest, examined),
-                trial: false,
-                counts: false,
-            });
+            return Ok(nested(
+                Pipe::new(env(base), &all, Some((blocking, false)), counted.project),
+                reading(docs, counted.rest, examined),
+            ));
         }
-        let counted = crate::explain::order::find_counted(
-            storage,
-            &crate::explain::order::Ask {
-                db,
-                coll: &base,
-                filter,
-                sort: None,
-                hint: None,
-                collation: comparing,
-                vars: &none,
-                limit: 0,
-                asked: Default::default(),
-            },
-            None,
-            false,
-            true,
-        )
-        .map_err(read_error)?;
-        let (docs, stream, examined) = match counted {
+        // What the planner sees of the stages is not how each is run.
+        let marked = |s: &Bson| name_of(s) == secantus_core::sbe::ENGINE_STAGE;
+        let whole: Vec<Bson> = all.iter().filter(|s| !marked(s)).cloned().collect();
+        let whole = crate::explain::hoist::hoist_runnable(&whole);
+        let grouped = counts
+            .then(|| {
+                let over = (db, base.as_str());
+                crate::foreign_reads::grouped_by_an_index(storage, over, &whole, vars, collation)
+            })
+            .flatten();
+        let query = crate::explain::pipeline_canonical(&base, &whole);
+        // A collation decides only what a filter matches.
+        let comparing = collation.filter(|_| !query.filter.is_empty());
+        let front = Self::planned_front(storage, (db, &base), &whole, &query, vars, comparing);
+        let (docs, stream, examined) = match front.map_err(read_error)? {
             Some(counted) => {
+                // Its documents have only the fields the stages behind the
+                // filter read, which is done with.
+                if !all.iter().any(marked) {
+                    all = whole;
+                }
+                let filters = all
+                    .iter()
+                    .filter(|s| !marked(s))
+                    .take_while(|s| name_of(s) == "$match")
+                    .count();
+                let mut left = filters;
+                all.retain(|s| {
+                    let drop = left > 0 && !marked(s);
+                    left -= usize::from(drop);
+                    !drop
+                });
                 let examined = (counted.keys_examined, counted.docs_examined);
                 (counted.docs, counted.rest, examined)
             }
             None => {
                 let docs = storage
-                    .find_collated(db, &base, filter, None, None, comparing, &none)
+                    .find_collated(db, &base, &query.filter, None, None, comparing, vars)
                     .map_err(read_error)?;
                 let found = docs.len() as i64;
                 (docs, None, (found, found))
             }
         };
-        Ok(Nested {
-            pipe: Pipe::new(env(base), &all, None, None),
-            read: reading(docs, stream, examined),
-            trial: false,
-            counts: false,
-        })
+        let mut nested = nested(
+            Pipe::new(env(base), &all, None, None),
+            reading(docs, stream, examined),
+        );
+        nested.grouped = grouped;
+        Ok(nested)
     }
 
-    /// The same, whose read mongod counts where `counts`.
-    pub(crate) fn counting(mut self, counts: bool) -> Nested {
-        self.counts = counts;
-        self
+    /// The read of a pipeline that begins with no `$sort`, by the plan of
+    /// its `query`: its filter, the fields it reads and the order a leading
+    /// `$setWindowFields` asks for, where an index has it.
+    fn planned_front(
+        storage: &dyn Storage,
+        (db, base): (&str, &str),
+        whole: &[Bson],
+        query: &crate::explain::PipelineQuery,
+        vars: &Vars,
+        collation: Option<&Collation>,
+    ) -> Result<Option<crate::explain::order::Counted>, crate::storage::StorageError> {
+        use crate::explain::{order, Node};
+        let projection = query.projection.as_ref();
+        let limit = match query.limit {
+            0 => 0,
+            n => query.skip.saturating_add(n),
+        };
+        let ask = |sort| order::Ask {
+            db,
+            coll: base,
+            filter: &query.filter,
+            sort,
+            hint: None,
+            collation,
+            vars,
+            limit,
+            asked: crate::near::Asked {
+                skip: query.skip,
+                limit: query.limit,
+                sort,
+                projection,
+                pipeline: true,
+                no_fields: crate::explain::pipeline_reads_no_field(
+                    storage, db, base, whole, None, collation,
+                ),
+                ..Default::default()
+            },
+        };
+        let behind = whole.iter().position(|s| name_of(s) != "$match");
+        let window = behind
+            .and_then(|at| crate::aggregate::window_sort(&whole[at..]).flatten())
+            .filter(|sort| limit == 0 && query.skip == 0 && order::plain_sort(sort));
+        if let Some(window) = &window {
+            let flags = order::StreamFlags {
+                sorts_documents: true,
+                ..Default::default()
+            };
+            let plan =
+                order::stream_plan(storage, &ask(Some(window)), 0, 0, projection, false, flags)?;
+            if plan.is_some_and(|plan| !matches!(plan.without_paging(), Node::Sort { .. })) {
+                return order::find_counted(storage, &ask(Some(window)), projection, false, true);
+            }
+        }
+        order::find_counted(storage, &ask(None), projection, false, true)
+    }
+
+    /// It is a `$lookup`'s query on `db`, whose plan is on `trial`.
+    pub(crate) fn noted(&mut self, db: &str, trial: bool, noted: crate::agg_stream::Noted) {
+        self.trial = trial;
+        self.noted = Some((db.to_string(), noted));
     }
 
     /// The read of a pipeline that begins with a `$sort`, behind any
@@ -1869,10 +2069,18 @@ impl Nested {
             std::mem::take(&mut self.read.keys),
             std::mem::take(&mut self.read.examined),
         );
+        // All of it with the first documents, which the group waits for.
+        let examined = match &mut self.grouped {
+            Some(grouped) => std::mem::take(grouped),
+            None => examined,
+        };
         if self.counts {
             crate::foreign_reads::note(examined.0, examined.1);
         }
-        chunk
+        chunk.map_err(|e| match self.noted.take() {
+            Some((db, noted)) => noted.refused(storage, &db, self.trial, e),
+            None => e,
+        })
     }
 
     pub(crate) fn next(&mut self, storage: &dyn Storage) -> R<Option<Vec<Document>>> {
@@ -1920,6 +2128,9 @@ pub(crate) struct PipeCursor {
     /// The collection the cursor reads was dropped, or an index its plan
     /// reads: mongod's 175 message.
     pub gone: Option<String>,
+    /// What the stages up to the first that waits examine, counted apart
+    /// from this run of them ([`crate::union_reads::cut_short`]).
+    pub counted: Option<Examined>,
 }
 
 /// A plan's read, part of it made.
@@ -1955,6 +2166,8 @@ impl Reading {
         }
         /// How much is read before the plan gives up its place.
         const READ: usize = 8 * CHUNK;
+        /// How many keys that stand for documents.
+        const KEYS: usize = 10_000;
         while !self.ended {
             if let Some(reason) = gone {
                 return Err(CommandError::new(175, "QueryPlanKilled", reason));
@@ -1963,9 +2176,14 @@ impl Reading {
                 break;
             };
             let _engine = secantus_core::sbe::enter(self.sbe);
-            let read = stream
-                .next_batch(storage, 0, READ)
+            let keys = stream.counts_keys();
+            let mut read = stream
+                .next_batch(storage, if keys { KEYS } else { 0 }, READ)
                 .map_err(|e| crate::util::read_error_on_namespace(e, "aggregate", &self.ns))?;
+            if keys {
+                let counted = read.docs.len();
+                read.docs = vec![crate::explain::stream::EMPTY.to_vec(); counted];
+            }
             self.keys += read.keys_examined;
             self.examined += read.docs_examined;
             self.ended = read.exhausted;
@@ -1992,11 +2210,19 @@ impl StreamCursor for PipeCursor {
             want,
             max_bytes,
         )?;
+        let read = (
+            std::mem::take(&mut self.read.keys),
+            std::mem::take(&mut self.read.examined),
+        );
+        let (keys_examined, docs_examined) = match &mut self.counted {
+            Some(counted) => std::mem::take(counted),
+            None => read,
+        };
         Ok(StreamedBatch {
             docs,
             exhausted,
-            keys_examined: std::mem::take(&mut self.read.keys),
-            docs_examined: std::mem::take(&mut self.read.examined),
+            keys_examined,
+            docs_examined,
         })
     }
 
@@ -2038,6 +2264,9 @@ pub(crate) struct Large<'a> {
     pub stages: &'a [Bson],
     pub leading: Option<(bool, bool)>,
     pub batch_size: i64,
+    /// What the stages up to the first that waits examine, where a `$limit`
+    /// cuts a union among them short.
+    pub ahead: Option<(Examined, Ahead)>,
 }
 
 /// Run a large pipeline for its first batch, and register its cursor.
@@ -2060,8 +2289,12 @@ pub(crate) fn open(ctx: &mut crate::CommandContext, large: Large) -> R<Document>
         budgets: crate::aggregate::budgets_of(ctx),
         facet: None,
     };
+    let mut pipe = Pipe::new(env, large.stages, large.leading, counted.project);
+    if let Some((_, ahead)) = large.ahead {
+        pipe.unions_counted(ahead);
+    }
     let cursor = PipeCursor {
-        pipe: Pipe::new(env, large.stages, large.leading, counted.project),
+        pipe,
         read: Reading {
             docs: counted.docs.into(),
             stream: Some(large.stream),
@@ -2075,6 +2308,7 @@ pub(crate) fn open(ctx: &mut crate::CommandContext, large: Large) -> R<Document>
             .summary
             .or_else(|| crate::explain::summary::plan_summary(large.command, ctx)),
         gone: None,
+        counted: large.ahead.map(|(examined, _)| examined),
     };
     let cursor_reads = (
         (large.asked != read.coll).then(|| format!("{}.{}", read.db, read.coll)),
@@ -2101,6 +2335,8 @@ pub(crate) struct Expanded<'a> {
     pub stages: &'a [Bson],
     pub leading: Option<(bool, bool)>,
     pub batch_size: i64,
+    /// The unions ahead of the first stage that waits are counted.
+    pub unions_counted: Option<Ahead>,
 }
 
 /// Run it for its first batch, and register its cursor. What it read is
@@ -2120,8 +2356,12 @@ pub(crate) fn open_held(ctx: &mut crate::CommandContext, held: Expanded) -> R<Do
         budgets: crate::aggregate::budgets_of(ctx),
         facet: None,
     };
+    let mut pipe = Pipe::new(env, held.stages, held.leading, None);
+    if let Some(ahead) = held.unions_counted {
+        pipe.unions_counted(ahead);
+    }
     let cursor = PipeCursor {
-        pipe: Pipe::new(env, held.stages, held.leading, None),
+        pipe,
         read: Reading {
             docs: held.docs.into(),
             stream: None,
@@ -2133,6 +2373,7 @@ pub(crate) fn open_held(ctx: &mut crate::CommandContext, held: Expanded) -> R<Do
         },
         summary: crate::explain::summary::plan_summary(held.command, ctx),
         gone: None,
+        counted: None,
     };
     begin(
         ctx,

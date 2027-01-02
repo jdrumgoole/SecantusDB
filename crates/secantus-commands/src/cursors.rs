@@ -402,6 +402,10 @@ pub struct CursorCounts {
     /// A read run whole whose plan's examining each batch reports as far
     /// as that batch went (RM-708).
     pub examined: Option<BatchExamined>,
+    /// What its `$unionWith`s examined, counted as the cursor comes to the
+    /// end of each, and how many documents it has returned.
+    pub unions: Vec<crate::union_reads::Later>,
+    pub returned: usize,
     /// A `$sort` read through mongod's cursor stage after the stages its
     /// slot-based engine took (RM-360): the pipeline interrupt checker's
     /// ticks to its next check, which each `getMore` goes on counting.
@@ -2168,12 +2172,23 @@ pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 write_run: None,
             });
         } else if let Some(origin) = counts.origin {
+            let mut unions = counts.unions;
+            let (keys_examined, docs_examined) = crate::union_reads::take_due(
+                &mut unions,
+                counts.returned,
+                batch.len(),
+                batch_size.unwrap_or(0).max(0) as usize,
+            );
+            cursors.update_counts(cursor_id, |c| {
+                c.unions = unions;
+                c.returned += batch.len();
+            });
             // A cursor whose documents were all read for its first batch: its
             // `getMore` names the command that opened it, and examines nothing
             // (measured 8.2.11).
             ctx.exec_stats = Some(crate::ExecStats {
-                keys_examined: 0,
-                docs_examined: 0,
+                keys_examined,
+                docs_examined,
                 cursor_id,
                 exhausted,
                 plan_summary: counts.plan_summary,

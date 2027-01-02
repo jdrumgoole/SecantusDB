@@ -45,6 +45,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// One read of a collection.
+#[derive(Clone, Copy)]
 pub(crate) struct Ask<'a> {
     pub db: &'a str,
     pub coll: &'a str,
@@ -4512,11 +4513,13 @@ pub(crate) struct Counted {
 /// whose group reads no field ([`super::pipeline_reads_no_field`]), over a
 /// plan of one index scan its documents need not be fetched for. The scan
 /// counts the index's keys and reads no document; each key is an empty
-/// document for the group to count. `None`: mongod keeps the plan.
+/// document for the group to count. `large`: it is all left to
+/// [`Counted::rest`]. `None`: mongod keeps the plan.
 fn keys_counted(
     storage: &dyn Storage,
     ask: &Ask,
     plan: &Node,
+    large: bool,
 ) -> Result<Option<Counted>, StorageError> {
     // A skip or a limit in front keeps the IXSCAN, one interval or not.
     let paged = ask.limit != 0 || ask.asked.skip != 0 || ask.asked.limit != 0;
@@ -4551,18 +4554,20 @@ fn keys_counted(
     if ask.asked.sbe {
         stream.pings_as_sbe();
     }
-    let all = stream.read_all(storage)?;
-    // An empty BSON document: its length, 5, and its terminator.
-    let empty = vec![5_u8, 0, 0, 0, 0];
+    let (all, rest) = if large {
+        (Default::default(), Some(Box::new(stream)))
+    } else {
+        (stream.read_all(storage)?, None)
+    };
     let mut summary = Vec::new();
     super::summary::leaves_of(&named, &mut summary);
     Ok(Some(Counted {
-        docs: vec![empty; all.docs.len()],
+        docs: vec![super::stream::EMPTY.to_vec(); all.docs.len()],
         keys_examined: all.keys_examined,
         docs_examined: all.docs_examined,
         summary: Some(summary.join(", ")),
         sort_input: None,
-        rest: None,
+        rest,
         unsorted: false,
         project: None,
         sorts: false,
@@ -4602,7 +4607,7 @@ pub(crate) fn find_counted(
         return Ok(None);
     };
     if ask.asked.no_fields {
-        if let Some(counted) = keys_counted(storage, ask, &plan)? {
+        if let Some(counted) = keys_counted(storage, ask, &plan, large)? {
             return Ok(Some(counted));
         }
     }

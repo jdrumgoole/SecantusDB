@@ -389,8 +389,8 @@ impl<'a> Searches<'a> {
                 &[],
                 self.vars,
                 self.collation,
-            )?
-            .counting(true);
+                true,
+            )?;
             while let Some(docs) = found.next(self.storage)? {
                 for doc in docs {
                     self.take(Rc::new(doc), asked, walk)?;

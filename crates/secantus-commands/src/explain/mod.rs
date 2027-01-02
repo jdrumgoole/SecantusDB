@@ -741,7 +741,18 @@ pub(crate) fn sbe_pushdown(
         .iter()
         .position(shape::is_exclusion_stage)
         .is_some_and(|at| deps::takes_exclusion(&stages[at + 1..]) == Some(true));
-    secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine, takes_exclusion)
+    let end =
+        secantus_core::sbe::pushdown_under(hoisted, &is_view, try_sbe_engine, takes_exclusion)?;
+    // A pipeline over a time-series collection runs its `$lookup`s in the
+    // classic engine, each row's join a read of its own, behind a `$group`
+    // too (measured 8.2.11, 2027-01-01).
+    let joins = stages.iter().position(|s| s.contains_key("$lookup"));
+    match joins.filter(|at| *at < end) {
+        Some(at) if crate::ts_store::layout_of(storage, db, coll).is_some() => {
+            (at > 0).then_some(at)
+        }
+        _ => Some(end),
+    }
 }
 
 /// Whether a hinted `$group` runs in the classic engine: one a DISTINCT_SCAN
@@ -7105,6 +7116,18 @@ fn listed_aggregate(
                 && e.errmsg.ends_with(&format!(".{DRY} does not exist")) => {}
         other => other?,
     }
+    // The stage that would write is parsed too.
+    for stage in pipeline
+        .iter()
+        .filter(|s| s.contains_key("$out") || s.contains_key("$merge"))
+    {
+        let source = crate::stage_parse::Source {
+            db: &ctx.db_name,
+            coll: target_coll.as_deref(),
+            view: false,
+        };
+        crate::stage_parse::stage(&Bson::Document(stage.clone()), source)?;
+    }
     // A leading `$geoNear` no index can plan is refused as the aggregate
     // refuses it (a hint plans the index it names).
     if let (Some(coll), Some(spec)) = (
@@ -7349,6 +7372,12 @@ fn own_source_reply(
                 let behind = if given { &[][..] } else { &after };
                 head = crate::vector_pipeline::explained(ctx.storage()?, &db, coll, spec, behind)?;
             }
+            let clustered = source.get(crate::cluster_catalog::STAGE);
+            if let Some(spec) = clustered {
+                let mut whole = crate::cluster_catalog::listed(spec);
+                whole.append(&mut after);
+                after = whole;
+            }
             if source.contains_key("$listLocalSessions") {
                 let caller = crate::session::authenticated(ctx);
                 for stage in &mut head {
@@ -7358,20 +7387,41 @@ fn own_source_reply(
                     }
                 }
             }
-            let after: Vec<Document> = hoist::hoist_matches(&after)
+            let mut after: Vec<Document> = hoist::hoist_matches(&after)
                 .into_iter()
                 .filter_map(|b| match b {
                     Bson::Document(d) => Some(d),
                     _ => None,
                 })
                 .collect();
+            if clustered.is_some() {
+                let (listed, taken, rest) = crate::cluster_catalog::source(after);
+                head = vec![listed];
+                absorbed = taken.is_some();
+                run_head.extend(taken);
+                after = rest;
+            }
             (head, run_head, after)
         }
     };
     // What each stage returns: the pipeline run through it, the first under
     // what a `$limit` downstream pulls ([`pulled_counts`]).
     let mut run = run_head.clone();
-    run.extend(after.iter().cloned());
+    // `$listClusterCatalog` makes its entries whole: what its own stages
+    // would add passes every one.
+    let own: Vec<Bson> = pipeline
+        .first()
+        .and_then(|s| s.get(crate::cluster_catalog::STAGE))
+        .map(crate::cluster_catalog::listed)
+        .unwrap_or_default();
+    let is_own = |s: &Document| own.iter().any(|o| o.as_document() == Some(s));
+    run.extend(after.iter().map(|s| {
+        if is_own(s) {
+            doc! { "$match": {} }
+        } else {
+            s.clone()
+        }
+    }));
     let mut counts: Vec<i64> = Vec::new();
     let mut spills: Vec<secantus_core::memlimit::SpillReport> = Vec::new();
     let mut first = None;
@@ -7430,17 +7480,25 @@ fn own_source_reply(
             }
             if let Some(n) = counts.get(offset + i) {
                 let input = &run[..run_head.len() + i];
-                let behind =
-                    sub_stages::Behind::of(stage, &after[i + 1..], &counts[offset + i + 1..]);
-                sub_stages::fill(
-                    ctx,
-                    target,
-                    input,
-                    &Document::new(),
-                    stage,
-                    &mut listed,
-                    behind.as_ref(),
-                )?;
+                if !is_own(stage) {
+                    let behind =
+                        sub_stages::Behind::of(stage, &after[i + 1..], &counts[offset + i + 1..]);
+                    sub_stages::fill(
+                        ctx,
+                        target,
+                        input,
+                        &Document::new(),
+                        stage,
+                        &mut listed,
+                        behind.as_ref(),
+                    )?;
+                } else if stage.contains_key("$lookup") {
+                    // The sharding collections are not there on one node.
+                    for sum in ["totalDocsExamined", "totalKeysExamined", "collectionScans"] {
+                        listed.insert(sum, Bson::Int64(0));
+                    }
+                    listed.insert("indexesUsed", Bson::Array(Vec::new()));
+                }
                 counted(&mut listed, *n);
             }
             stages.push(Bson::Document(listed));

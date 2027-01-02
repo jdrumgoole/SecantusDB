@@ -73,10 +73,13 @@ pub(crate) fn scores(pipeline: &[Bson]) -> bool {
 }
 
 /// What mongod refuses of a `$vectorSearch` or `$listSearchIndexes` as it
-/// parses the stage.
+/// parses the stage; any other stage is not its to refuse.
 pub(crate) fn stage_problem(name: &str, spec: &Bson) -> Result<(), CommandError> {
     if name == LIST_STAGE {
         return crate::search_index::ListSpec::parse(spec).map(drop);
+    }
+    if name != STAGE {
+        return Ok(());
     }
     let spec = match spec {
         Bson::Document(d) => d,
@@ -113,26 +116,6 @@ pub(crate) fn stage_problem(name: &str, spec: &Bson) -> Result<(), CommandError>
                 return Err(err(10065, "invalid parameter: expected an object (filter)"))
             }
             _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// [`stage_problem`] of the stages of `pipeline` and of the pipelines in
-/// them, and a search in one of those that is not first.
-pub(crate) fn problems(pipeline: &[Bson]) -> Result<(), CommandError> {
-    for s in pipeline {
-        if let Some((name @ (STAGE | LIST_STAGE), spec)) = stage(s) {
-            stage_problem(name, spec)?;
-        }
-        for (_, inner, _) in crate::aggregate::sub_pipelines(s) {
-            problems(inner)?;
-            if let Some((name, _)) = inner.iter().skip(1).filter_map(stage).find(is_search) {
-                return Err(err(
-                    40602,
-                    format!("{name} is only valid as the first stage in a pipeline"),
-                ));
-            }
         }
     }
     Ok(())

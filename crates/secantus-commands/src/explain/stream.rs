@@ -1413,6 +1413,9 @@ enum Stage {
 /// mongod reports of the stage worked out from it.
 pub(crate) const LARGE: usize = 16 << 20;
 
+/// An empty BSON document: its length, and its terminator.
+pub(crate) const EMPTY: [u8; 5] = [5, 0, 0, 0, 0];
+
 /// A blocking sort of documents whose input is not held.
 #[derive(Default)]
 enum Outside {
@@ -3787,6 +3790,12 @@ impl Stream {
             }
             (result, _) => result.map(|()| out),
         }
+    }
+
+    /// Whether it counts an index's keys ([`Self::of_count`]), each of whose
+    /// results stands for an [`EMPTY`] document.
+    pub(crate) fn counts_keys(&self) -> bool {
+        self.keys_only
     }
 
     /// The next batch: up to `want` results (0: as many as fit) within

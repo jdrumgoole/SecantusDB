@@ -255,10 +255,13 @@ pub fn check_for_interrupt() -> Result<(), MaxTimeMsExpired> {
 
 /// Run `f`, whose interrupt checks are another thread's in mongod (an index
 /// build's, which the build thread's line counts): they are not added to the
-/// running operation's count. A kill or an expired budget still ends them.
+/// running operation's count, and its pipeline's checker is where it was.
+/// A kill or an expired budget still ends them.
 pub fn without_counting<R>(f: impl FnOnce() -> R) -> R {
     let before = interrupt_checks();
+    let ticks = ticks_to_check();
     let out = f();
+    resume_ticks(ticks);
     CHECKS.with(|c| c.store(before, std::sync::atomic::Ordering::Relaxed));
     out
 }

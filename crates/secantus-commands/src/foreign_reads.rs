@@ -25,8 +25,6 @@ thread_local! {
     static MODELLED: Cell<bool> = const { Cell::new(false) };
     /// A cursor has run the stages before, for the documents ahead of these.
     static CONTINUED: Cell<bool> = const { Cell::new(false) };
-    /// The running stages are a `$facet`'s or a `$lookup`'s.
-    static NESTED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Restores what a flag was when dropped.
@@ -62,14 +60,8 @@ pub(crate) fn is_continued() -> bool {
 
 /// The stages run until the guard drops are a `$facet`'s or a `$lookup`'s,
 /// which begin there, wherever the stage they are in goes on from.
-pub(crate) fn nested() -> (Flag, Flag) {
-    let fresh = continued(false);
-    (Flag(&NESTED, NESTED.with(|n| n.replace(true))), fresh)
-}
-
-/// Whether the running stages are [`nested`].
-pub(crate) fn is_nested() -> bool {
-    NESTED.with(Cell::get)
+pub(crate) fn nested() -> Flag {
+    continued(false)
 }
 
 /// What a read made by its plan came to.
@@ -105,6 +97,14 @@ pub(crate) fn note(keys: i64, docs: i64) {
 /// same documents: mongod runs them once.
 pub(crate) fn back_to(before: (i64, i64)) {
     EXAMINED.with(|e| e.set(before));
+}
+
+/// What the reads made in `read` counted, taken out of the command's count.
+pub(crate) fn apart<T>(read: impl FnOnce() -> T) -> (T, (i64, i64)) {
+    let before = take();
+    let made = read();
+    let own = EXAMINED.with(|e| e.replace(before));
+    (made, own)
 }
 
 /// What the command's reads of other collections examined, taken.
@@ -148,6 +148,110 @@ fn own_source(stage: &Bson) -> bool {
     )
 }
 
+/// Count what the read of the time-series collection `db.coll` at the front
+/// of `stages` examines: the buckets, and the keys of an index over them.
+pub(crate) fn time_series_front(
+    storage: &dyn Storage,
+    db: &str,
+    coll: &str,
+    stages: &[Bson],
+    hint: Option<&Bson>,
+    vars: &Vars,
+    collation: Option<&Collation>,
+) -> Option<(i64, i64)> {
+    use crate::agg_stream::stage_name;
+    let waiting = stages
+        .iter()
+        .position(|s| crate::union_reads::waits(stage_name(s)))
+        .unwrap_or(stages.len());
+    // A sort the buckets' order answers waits for nothing, and a `$limit`
+    // behind it ends the read early: no count rather than every bucket's.
+    if let Some(by) = (stages.get(waiting))
+        .and_then(Bson::as_document)
+        .and_then(|s| s.get_document("$sort").ok())
+    {
+        let layout = crate::ts_store::layout_of(storage, db, coll)?;
+        let ordered = by.keys().next().is_some_and(|k| {
+            let root = k.split('.').next().unwrap_or(k);
+            *k == layout.time || layout.meta.as_deref() == Some(root)
+        });
+        let limited = (stages[waiting + 1..].iter())
+            .map(stage_name)
+            .take_while(|name| !crate::union_reads::waits(name))
+            .any(|name| name == "$limit");
+        if ordered && limited {
+            return None;
+        }
+    }
+    let joins = stages
+        .iter()
+        .position(|s| {
+            matches!(
+                stage_name(s),
+                "$lookup" | "$graphLookup" | "$unionWith" | "$facet"
+            )
+        })
+        .unwrap_or(stages.len());
+    // The stage that waits may choose the read (a `$group` of each series'
+    // first document, a `$sort`); one that cannot be run so is left off.
+    let ends = [(waiting + 1).min(stages.len()), waiting, joins.min(waiting)];
+    let mut tried = None;
+    for end in ends.into_iter().filter(|end| *end <= joins) {
+        if tried == Some(end) {
+            continue;
+        }
+        tried = Some(end);
+        let ask = crate::agg_stream::Ask {
+            db,
+            coll,
+            ns: &format!("{db}.{coll}"),
+            pipeline: &stages[..end],
+            hint,
+            vars,
+            batch_size: 0,
+            command: &Document::new(),
+            collation,
+            direct: true,
+            kept: 0,
+            reads: None,
+            in_union: false,
+        };
+        if let Some((examined, _)) = crate::agg_stream::examined_by(storage, &ask) {
+            return Some(examined);
+        }
+    }
+    None
+}
+
+/// What the query at the front of `stages` reads, in its plan's order, for
+/// the stages to run over: the collection beneath a view, the stages with
+/// the view's own, and the documents. `None` where the plan reads the
+/// collection in its own order.
+pub(crate) type Front = Option<(String, Vec<Bson>, Vec<Document>)>;
+
+/// [`read`], with the documents the whole of `stages` is to run over.
+pub(crate) fn read_front(
+    storage: &dyn Storage,
+    db: &str,
+    from: &str,
+    stages: &[Bson],
+    vars: &Vars,
+    collation: Option<&Collation>,
+) -> Result<Front, CommandError> {
+    let mut front = None;
+    read_as(
+        storage,
+        db,
+        from,
+        stages,
+        vars,
+        collation,
+        false,
+        Some(&mut front),
+    )?;
+    Ok(front)
+}
+
 /// Count the read that `stages`, a pipeline over `db.from`, makes. Where its
 /// plan reads an index and hands over whole documents, they are returned, in
 /// the plan's order: all the pipeline would read.
@@ -160,24 +264,92 @@ pub(crate) fn read(
     collation: Option<&Collation>,
     sbe: bool,
 ) -> Result<Read, CommandError> {
+    read_as(storage, db, from, stages, vars, collation, sbe, None)
+}
+
+/// What the read of `whole`, a pipeline over `db.base`, examines when an
+/// index answers its `$group`: only the keys that needs.
+pub(crate) fn grouped_by_an_index(
+    storage: &dyn Storage,
+    (db, base): (&str, &str),
+    whole: &[Bson],
+    vars: &Vars,
+    collation: Option<&Collation>,
+) -> Option<(i64, i64)> {
+    if !crate::explain::tries_distinct_group(storage, db, base, whole) {
+        return None;
+    }
+    let grouped = whole
+        .iter()
+        .position(|s| crate::agg_stream::stage_name(s) == "$group")
+        .map_or(whole, |at| &whole[..=at]);
+    let ask = crate::agg_stream::Ask {
+        db,
+        coll: base,
+        ns: &format!("{db}.{base}"),
+        pipeline: grouped,
+        hint: None,
+        vars,
+        batch_size: 0,
+        command: &Document::new(),
+        collation,
+        direct: false,
+        kept: 0,
+        reads: None,
+        in_union: false,
+    };
+    crate::agg_stream::examined_by(storage, &ask).map(|(examined, _)| examined)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_as(
+    storage: &dyn Storage,
+    db: &str,
+    from: &str,
+    stages: &[Bson],
+    vars: &Vars,
+    collation: Option<&Collation>,
+    sbe: bool,
+    front: Option<&mut Front>,
+) -> Result<Read, CommandError> {
     if is_modelled() || crate::explain::order::is_uncounted() {
         return Ok(Read::nothing_to_count());
     }
     let viewed = crate::views::is_view(storage, db, from);
-    let (base, whole) = if viewed {
+    let (base, written) = if viewed {
         resolve_view(storage, db, from, stages.to_vec())?
     } else {
         (from.to_string(), stages.to_vec())
     };
-    if whole.first().is_some_and(own_source)
-        || crate::text_pipeline::searches(&whole)
-        || crate::ts_store::layout_of(storage, db, &base).is_some()
+    if written.first().is_some_and(own_source)
+        || crate::text_pipeline::searches(&written)
         || !storage.collection_exists(db, &base).unwrap_or(false)
     {
         return Ok(Read::nothing_to_count());
     }
-    let whole = crate::explain::hoist::hoist_runnable(&whole);
-    let q = crate::explain::pipeline_canonical(&base, &whole);
+    if crate::ts_store::layout_of(storage, db, &base).is_some() {
+        let examined = time_series_front(storage, db, &base, &written, None, vars, collation);
+        if let Some((keys, docs)) = examined {
+            note(keys, docs);
+        }
+        return Ok(Read::nothing_to_count());
+    }
+    let whole = crate::explain::hoist::hoist_runnable(&written);
+    if let Some((keys, docs)) = grouped_by_an_index(storage, (db, &base), &whole, vars, collation) {
+        note(keys, docs);
+        return Ok(Read::nothing_to_count());
+    }
+    let mut q = crate::explain::pipeline_canonical(&base, &whole);
+    // A `$setWindowFields` behind nothing but `$match`es sorts in the plan.
+    if q.sort.is_none() && q.limit == 0 && q.skip == 0 {
+        let behind = whole
+            .iter()
+            .position(|s| crate::agg_stream::stage_name(s) != "$match")
+            .unwrap_or(whole.len());
+        q.sort = crate::aggregate::window_sort(&whole[behind..])
+            .flatten()
+            .filter(crate::explain::order::plain_sort);
+    }
     let ask = Ask {
         db,
         coll: &base,
@@ -198,6 +370,9 @@ pub(crate) fn read(
             projection: q.projection.as_ref(),
             cached: true,
             sbe,
+            no_fields: crate::explain::pipeline_reads_no_field(
+                storage, db, &base, &whole, None, collation,
+            ),
             ..Default::default()
         },
     };
@@ -224,9 +399,33 @@ pub(crate) fn read(
             if whole_scan {
                 return Ok(Some((0, records(storage, db, &base), None)));
             }
-            let Some(counted) = find_counted(storage, &ask, q.projection.as_ref(), false, false)? else {
+            let Some(mut counted) =
+                find_counted(storage, &ask, q.projection.as_ref(), front.is_some(), false)?
+            else {
                 return Ok(None);
             };
+            // A plan that answers from index keys hands over no whole
+            // documents: the stages are to have them all the same.
+            if front.is_some() && (q.projection.is_some() || ask.asked.no_fields) {
+                let whole = Ask {
+                    asked: crate::near::Asked {
+                        no_fields: false,
+                        ..ask.asked
+                    },
+                    vars,
+                    ..ask
+                };
+                if let Some(fetched) = find_counted(storage, &whole, None, true, false)? {
+                    counted.docs = fetched.docs;
+                    counted.sort_input = fetched.sort_input;
+                }
+            }
+            if front.is_some() {
+                // What a sort in memory took in is sorted by the stage.
+                let input = counted.sort_input.take().unwrap_or(counted.docs);
+                let examined = (counted.keys_examined, counted.docs_examined);
+                return Ok(Some((examined.0, examined.1, Some(input))));
+            }
             let rows = (!viewed && q.skip == 0 && q.projection.is_none()).then_some(counted.docs);
             Ok::<_, crate::storage::StorageError>(Some((
                 counted.keys_examined,
@@ -250,9 +449,13 @@ pub(crate) fn read(
         return Ok(Read::default());
     };
     note(keys, docs);
+    let mut rows = rows.map(crate::util::decode_docs).transpose()?;
+    if let Some(front) = front {
+        *front = rows.take().map(|rows| (base, written, rows));
+    }
     Ok(Read {
         counted: true,
-        rows: rows.map(crate::util::decode_docs).transpose()?,
+        rows,
     })
 }
 
@@ -477,7 +680,7 @@ pub(crate) fn so_far() -> (i64, i64) {
 }
 
 /// Whether a `$limit` ends `pipeline` within its first `input` documents.
-fn ends_early(pipeline: &[Bson], input: usize) -> bool {
+pub(crate) fn ends_early(pipeline: &[Bson], input: usize) -> bool {
     use crate::agg_stream::stage_name;
     let mut skipped = 0i64;
     for stage in pipeline {

@@ -8,8 +8,8 @@ use secantus_core::deadline::MaxTimeMsExpired;
 use secantus_core::vars::Vars;
 
 use crate::aggregate::{
-    bad_value, enforce_validator, insert_or_fail, is_internal_db, merge_fail_rounds, merge_spec,
-    merge_validate_on, out_target, stage_name, target_validator, wrap_pipeline_error,
+    bad_value, enforce_validator, insert_or_fail, merge_fail_rounds, merge_spec, merge_validate_on,
+    out_cannot_create, out_target, stage_name, target_validator, wrap_pipeline_error,
     write_error_of, MergeSpec, WhenMatched, MERGE_BATCH,
 };
 use crate::argtypes;
@@ -362,6 +362,14 @@ impl<'a> Out<'a> {
     }
 
     fn swap(&self) -> Result<(), CommandError> {
+        // Found when the replacement is renamed, with every document written
+        // beside it.
+        if let Some(mut refused) = out_cannot_create(&self.db, &self.coll, self.time_series) {
+            if refused.code == 73 {
+                refused.errmsg = wrap_pipeline_error(refused.errmsg, false, Some(&self.ns));
+            }
+            return Err(refused);
+        }
         if self.time_series {
             self.storage
                 .finish_time_series_create(&self.db, &self.tmp)
@@ -479,22 +487,6 @@ impl<'a> Merge<'a> {
             bypass,
         } = place;
         let merge = merge_spec(spec, db)?;
-        // mongod checks the target's namespace as it parses the stage, so these
-        // refuse a pipeline that produces no document (measured 8.2.11).
-        if merge.coll.starts_with("system.") {
-            return Err(CommandError::new(
-                31319,
-                "Location31319",
-                format!("Cannot $merge to special collection: {}", merge.coll),
-            ));
-        }
-        if is_internal_db(&merge.db) {
-            return Err(CommandError::new(
-                31320,
-                "Location31320",
-                format!("Cannot $merge to internal database: {}", merge.db),
-            ));
-        }
         // A `let` that names a variable nobody defined.
         if let Some(bindings) = &merge.let_vars {
             let bound: Vec<String> = vars.keys().cloned().collect();
@@ -521,13 +513,6 @@ impl<'a> Merge<'a> {
         // mongod requires a unique index covering a non-`_id` `on` so the match is
         // guaranteed to hit at most one target doc.
         merge_validate_on(storage, &merge.db, &merge.coll, &merge.on, collation)?;
-        if merge.coll.starts_with('.') {
-            return Err(CommandError::new(
-                73,
-                "InvalidNamespace",
-                format!("Collection names cannot start with '.': {}", merge.coll),
-            ));
-        }
         Ok(Merge {
             storage,
             vars,

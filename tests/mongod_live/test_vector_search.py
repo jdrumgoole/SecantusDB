@@ -24,6 +24,7 @@ from tests.backlog.test_rm_storage_model import (
     _validation_findings,
 )
 from tests.mongod_live.conftest import same
+from tests.mongod_live.test_stage_first_pass import _HOLDERS, _RUNS
 
 SEARCH = {
     "$vectorSearch": {
@@ -134,6 +135,32 @@ def test_a_refusal(searched: Any, beside_mongot: Any, pipeline: Any) -> None:
     ours, theirs = (_batch(client, pipeline) for client in (searched, beside_mongot))
     assert theirs[0] == "err"
     same(ours, theirs)
+
+
+@pytest.mark.parametrize("target", ["c", 1])
+@pytest.mark.parametrize("stage", [SEARCH, LIST], ids=["search", "list"])
+@pytest.mark.parametrize("holder", [*_HOLDERS, *_RUNS])
+def test_where_a_stage_may_not_stand(
+    searched: Any, beside_mongot: Any, holder: str, stage: dict[str, Any], target: Any
+) -> None:
+    """Ahead of a stage refused for what it holds, and behind one."""
+    bad: dict[str, Any] = {"$project": {}}
+    _, command, before, after = _RUNS.get(holder, ("", {}, [], []))
+    ran = _HOLDERS.get(holder, lambda s: [*before, s, *after])(stage)
+    answers: list[dict[str, Any]] = []
+    for client in (searched, beside_mongot):
+        found = {}
+        for name, pipeline in (
+            ("alone", ran),
+            ("ahead", [*ran, bad]),
+            ("behind", [bad, *ran]),
+            ("in a change stream", [{"$changeStream": {}}, *ran]),
+        ):
+            # Each server's own service finds its own documents.
+            answer = _batch(client, pipeline, **{**command, "aggregate": target})
+            found[name] = answer if answer[0] == "err" else "ran"
+        answers.append(found)
+    same(*answers)
 
 
 def test_a_field_not_given_is_for_mongot_to_refuse(searched: Any, beside_mongot: Any) -> None:

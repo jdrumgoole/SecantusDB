@@ -168,8 +168,10 @@ fn staged_union(
         ),
         _ => return None,
     };
-    // One too large to hold is pulled.
-    if crate::pipe::outgrows(storage, db, from, crate::explain::stream::LARGE).unwrap_or(true) {
+    // Refused where it is read whole; one too large to hold is pulled.
+    if from.is_empty()
+        || crate::pipe::outgrows(storage, db, from, crate::explain::stream::LARGE).unwrap_or(true)
+    {
         return None;
     }
     let (base, mut pipeline) = resolve_from(storage, db, from)?;
@@ -1007,6 +1009,7 @@ pub(crate) fn note_join(
         collation,
         direct: false,
         kept: 0,
+        reads: None,
         in_union: false,
     };
     let entry = plan_cache::forced_entry(storage, (db, &sub.from), &key);
@@ -1874,6 +1877,9 @@ pub(crate) struct Ask<'a> {
     /// (r8.2.11, `$unionWith`'s debug lines; the same pipeline over a
     /// collection that may hold mixed data counts the same at the top level).
     pub in_union: bool,
+    /// The fields the stages behind these read, where the read is planned for
+    /// them too.
+    pub(crate) reads: Option<&'a Document>,
 }
 
 /// An opened cursor: the reply, and the first batch that goes in it.
@@ -1975,6 +1981,51 @@ pub(crate) fn open(ctx: &CommandContext, ask: &Ask) -> Result<Option<Opened>, Co
     }))
 }
 
+/// What the stages of `ask` examine, run as a cursor runs them, and what the
+/// unions among them that a stage behind would close did. `None` where they
+/// do not stream.
+pub(crate) fn examined_by(
+    storage: &dyn Storage,
+    ask: &Ask,
+) -> Option<((i64, i64), crate::union_reads::Ahead)> {
+    let quiet = crate::topstats::uncounted();
+    let own = secantus_core::deadline::own_checks_only();
+    let (made, _) = crate::foreign_reads::apart(|| {
+        secantus_core::memlimit::captured(|| {
+            secantus_core::deadline::without_counting(|| {
+                crate::lock_manager::untaken(|| {
+                    crate::explain::order::uncounted(|| {
+                        let (mut cursor, _) = build(storage, ask, false).ok()??;
+                        // A batch that is full ends the buffer it reads from
+                        // early: no more of them than holding it all asks.
+                        const HELD: usize = 4 * crate::explain::stream::LARGE;
+                        let mut examined = (0, 0);
+                        loop {
+                            let read = cursor.next_batch(storage, 0, HELD).ok()?;
+                            examined.0 += read.keys_examined;
+                            examined.1 += read.docs_examined;
+                            if read.exhausted {
+                                break;
+                            }
+                        }
+                        Some((
+                            examined,
+                            crate::union_reads::Ahead {
+                                open: cursor.unions_read,
+                                last: cursor.union_ended,
+                            },
+                        ))
+                    })
+                })
+            })
+        })
+        .0
+    });
+    drop(own);
+    drop(quiet);
+    made
+}
+
 /// `ask`'s cursor, unread, and the indexes its plan reads, when its
 /// pipeline streams. `buffered`: read through a cursor stage whatever the
 /// planner takes (a `$unionWith`'s collection).
@@ -2000,6 +2051,7 @@ fn build(
         collation: ask.collation,
         direct: ask.direct,
         kept: 0,
+        reads: None,
         in_union: false,
     };
     build_read(storage, &ask, buffered)
@@ -2194,6 +2246,7 @@ fn group_over_lookups(
     if pushed != Some(hoisted.len()) || hoisted.last().map(stage_name) != Some("$group") {
         return Ok(None);
     }
+    let reads = crate::explain::pipeline_canonical(ask.coll, ask.pipeline).projection;
     let inner = Ask {
         pipeline: head,
         db: ask.db,
@@ -2206,6 +2259,7 @@ fn group_over_lookups(
         collation: ask.collation,
         direct: ask.direct,
         kept: 0,
+        reads: reads.as_ref(),
         in_union: false,
     };
     let Some((mut cursor, indexes)) = build_read(storage, &inner, false)? else {
@@ -2247,6 +2301,7 @@ fn blocking_behind_lookups(
     {
         return Ok(None);
     }
+    let reads = crate::explain::pipeline_canonical(ask.coll, ask.pipeline).projection;
     let head = Ask {
         pipeline: front,
         db: ask.db,
@@ -2259,6 +2314,7 @@ fn blocking_behind_lookups(
         collation: ask.collation,
         direct: ask.direct,
         kept: 0,
+        reads: reads.as_ref(),
         in_union: false,
     };
     let Some((mut cursor, indexes)) = build_read(storage, &head, false)? else {
@@ -2410,6 +2466,7 @@ fn build_read(
     }
     let per_batch = !buffered && (query.rest.is_empty() || (sbe && !mixed));
     let limit = query.limit;
+    let projection = query.projection.as_ref().or(ask.reads);
     // A plan two or more indexes contest is chosen by mongod's trial, run
     // through its plan cache when the command runs (RM-363, as a `find`'s
     // since RM-349): the pipeline's own read in the classic engine. The
@@ -2432,7 +2489,7 @@ fn build_read(
             skip: query.skip,
             limit,
             sort: query.sort.as_ref(),
-            projection: query.projection.as_ref(),
+            projection,
             cached: tries,
             with_stages: sbe,
             ..Default::default()
@@ -2449,23 +2506,11 @@ fn build_read(
     };
     let planned = if tries {
         crate::explain::order::stream_tried(
-            storage,
-            &order,
-            query.skip,
-            limit,
-            query.projection.as_ref(),
-            false,
-            flags,
+            storage, &order, query.skip, limit, projection, false, flags,
         )
     } else {
         crate::explain::order::stream_plan(
-            storage,
-            &order,
-            query.skip,
-            limit,
-            query.projection.as_ref(),
-            false,
-            flags,
+            storage, &order, query.skip, limit, projection, false, flags,
         )
         .map(|plan| plan.map(|plan| (plan, None)))
     };
@@ -5152,6 +5197,21 @@ struct AggStream {
     /// The `$unionWith` stages not reached yet, by position: each one's
     /// documents run through the stages after it.
     unions: VecDeque<usize>,
+    /// What the `$unionWith` being read has examined so far. mongod adds it
+    /// to what the command examined when the union runs out, not as it is
+    /// read (measured 8.2.11, 2027-01-01).
+    union_open: Option<(i64, i64)>,
+    /// What the unions that ran out examined, which a stage behind them that
+    /// closes them, as a met `$limit` does, counts once more.
+    unions_read: (i64, i64),
+    /// The last of them, until it is closed.
+    union_ended: Option<(i64, i64)>,
+    /// How the blocking stages close them.
+    closing: crate::union_reads::Closing,
+    /// What the unions of stages run whole examined, still to be counted as
+    /// the cursor, which returned `returned` documents, comes to their ends.
+    unions_later: Vec<crate::union_reads::Later>,
+    returned: usize,
     /// The stages whose end the cursor found when it reached a
     /// `$unionWith` (the call that opens the union asks each stage ahead of
     /// it, down to the cursor stage, and they answer with their ends): the
@@ -5461,6 +5521,12 @@ impl AggStream {
             unions: (0..stages.len())
                 .filter(|i| stage_name(&stages[*i]) == "$unionWith")
                 .collect(),
+            union_open: None,
+            unions_read: (0, 0),
+            union_ended: None,
+            closing: crate::union_reads::Closing::Never,
+            unions_later: Vec::new(),
+            returned: 0,
             start: 0,
             counts,
             stages,
@@ -5602,6 +5668,12 @@ impl AggStream {
         lazy: bool,
     ) -> Result<(), CommandError> {
         let _model = crate::foreign_reads::modelled();
+        // What the join itself is given, a `getMore`'s as the first batch's:
+        // a sort refused in the one is refused in the other.
+        let _disk_use = secantus_core::memlimit::allow_disk_use(
+            self.command.get_bool("allowDiskUse").unwrap_or(true),
+        );
+        let _budgets = secantus_core::memlimit::with_budgets(self.budgets);
         // The one before it, of the same `$lookup`, is read to its end.
         self.close_sub_pipeline(storage, at)?;
         // The `$lookup` the plan runs in the slot-based engine, ahead of
@@ -5723,6 +5795,7 @@ impl AggStream {
             collation: self.collation.as_ref(),
             direct: false,
             kept: 0,
+            reads: None,
             in_union: false,
         };
         // A `$group` an index's keys answer reads one document for each group,
@@ -6007,6 +6080,7 @@ impl AggStream {
             collation: self.collation.as_ref(),
             direct: false,
             kept: 0,
+            reads: None,
             in_union: false,
         };
         let mut inner = AggStream::new(Feed::Read(docs), Some(FIRST_BUFFER), front.to_vec(), &ask);
@@ -6368,6 +6442,7 @@ impl AggStream {
             collation: self.collation.as_ref(),
             direct: false,
             kept: 0,
+            reads: None,
             in_union: false,
         };
         let mut inner = if !union.exists {
@@ -6509,6 +6584,7 @@ impl AggStream {
                     collation: self.collation.as_ref(),
                     direct: false,
                     kept: 0,
+                    reads: None,
                     in_union: false,
                 };
                 let queue = crate::util::encode_docs(vec![Document::new()])?;
@@ -6569,6 +6645,7 @@ impl AggStream {
                     collation: self.collation.as_ref(),
                     direct: false,
                     kept,
+                    reads: None,
                     in_union: classic,
                 };
                 crate::explain::plans_again();
@@ -6640,7 +6717,8 @@ impl AggStream {
         // One that is a search is read whole.
         let plain = self.notablescan.is_none()
             && !crate::text_pipeline::searches(&pipeline)
-            && from.is_some_and(|c| {
+            // One with no name is refused there.
+            && from.filter(|c| !c.is_empty()).is_some_and(|c| {
                 storage
                     .get_collection_options(&self.db, c)
                     .map_or(true, |o| {
@@ -6662,6 +6740,7 @@ impl AggStream {
                 collation: self.collation.as_ref(),
                 direct: false,
                 kept: 0,
+                reads: None,
                 in_union: false,
             };
             let counted =
@@ -6705,6 +6784,24 @@ impl AggStream {
         })
     }
 
+    /// Close the unions read so far, as the stage behind them does once it
+    /// needs no more of them: what they examined, counted again for the ones
+    /// that ran out and for the first time for the one that did not.
+    fn close_unions(&mut self) -> (i64, i64) {
+        let (mut keys, mut docs) = std::mem::take(&mut self.unions_read);
+        self.union_ended = None;
+        if let Some((k, d)) = self.union_open.take() {
+            keys += k;
+            docs += d;
+            if let Feed::Union(inner) = &mut self.feed {
+                let (k, d) = inner.close_unions();
+                keys += k;
+                docs += d;
+            }
+        }
+        (keys, docs)
+    }
+
     /// The feed's next documents: a cursor-stage buffer, or what the batch
     /// still wants (`left`, 0: as many as fit) when the read is the batch's.
     fn read_feed(
@@ -6713,7 +6810,18 @@ impl AggStream {
         left: usize,
         max_bytes: usize,
     ) -> Result<StreamedBatch, CommandError> {
-        let read = self.read_feed_from(storage, left, max_bytes)?;
+        let read = if self.union_open.is_some() {
+            let (read, (k, d)) =
+                crate::foreign_reads::apart(|| self.read_feed_from(storage, left, max_bytes));
+            let mut read = read?;
+            if let Some(open) = self.union_open.as_mut() {
+                open.0 += k + std::mem::take(&mut read.keys_examined);
+                open.1 += d + std::mem::take(&mut read.docs_examined);
+            }
+            read
+        } else {
+            self.read_feed_from(storage, left, max_bytes)?
+        };
         if let Some(joined) = self.joined.as_mut() {
             joined.pulled += read.docs.len();
             // Kept for the counts [`check_joined`](Self::check_joined) makes,
@@ -7357,6 +7465,7 @@ impl AggStream {
         // in it: the rest is drained by the first.
         let answered: u64 = answers.iter().sum();
         self.tail_end = answers.last().copied().unwrap_or(0);
+        self.closing = crate::union_reads::closing(&tail);
         self.tick(calls.saturating_sub(answered) as usize + drained as usize)?;
         let pulls: Vec<Pull> = answers
             .iter()
@@ -7398,7 +7507,9 @@ impl AggStream {
             .collect();
         let mut pipe = Pipe::new(env, &stages, None, None);
         if !self.ran.borrow().is_empty() {
-            pipe.ran = (0..stages.len()).collect::<std::collections::BTreeSet<_>>().into();
+            pipe.ran.joins = (0..stages.len())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into();
         }
         pipe.joins = JoinNotes {
             read: self.joins_read.take(),
@@ -7440,12 +7551,24 @@ impl AggStream {
                 examined += read.docs_examined;
                 self.source_done = read.exhausted;
                 self.read.extend(read.docs);
+                if let Some((k, d)) = self.union_open.take_if(|_| read.exhausted) {
+                    keys += k;
+                    examined += d;
+                    self.unions_read.0 += k;
+                    self.unions_read.1 += d;
+                }
             },
             want,
             max_bytes,
         );
+        let closed = pipe.ran.closed.take();
         self.large = Some(pipe);
         let (docs, exhausted) = batch?;
+        if closed {
+            let (k, d) = self.close_unions();
+            keys += k;
+            examined += d;
+        }
         Ok(StreamedBatch {
             docs,
             exhausted,
@@ -7499,6 +7622,22 @@ impl AggStream {
         if docs.is_empty() || stages.is_empty() {
             return Ok(docs);
         }
+        self.run_taken(storage, docs, stages, from)
+    }
+
+    /// Run `stages` over no document, for what they read all the same.
+    fn run_empty(&self, storage: &dyn Storage, stages: &mut Vec<Bson>) -> Result<(), CommandError> {
+        self.run_taken(storage, Vec::new(), std::mem::take(stages), 0)
+            .map(drop)
+    }
+
+    fn run_taken(
+        &self,
+        storage: &dyn Storage,
+        docs: Vec<Document>,
+        stages: Vec<Bson>,
+        from: usize,
+    ) -> Result<Vec<Document>, CommandError> {
         // The stages run here are the pipeline's from `from`: what came
         // before decides the document a run-time error names (RM-809).
         let _behind = secantus_core::aggregate::behind_stages(&self.stages[..from]);
@@ -7611,6 +7750,9 @@ impl StreamCursor for AggStream {
                 }
             }
             if self.limited(self.start) {
+                let (k, d) = self.close_unions();
+                keys += k;
+                examined += d;
                 self.read.clear();
                 self.read_extra.clear();
                 self.source_done = true;
@@ -7628,6 +7770,13 @@ impl StreamCursor for AggStream {
                     self.source_done = true;
                 }
                 if self.source_done {
+                    if let Some((k, d)) = self.union_open.take() {
+                        keys += k;
+                        examined += d;
+                        self.union_ended = Some((k, d));
+                        self.unions_read.0 += k;
+                        self.unions_read.1 += d;
+                    }
                     // The next `$unionWith`, opened as the cursor reaches it.
                     let Some(at) = self.unions.pop_front() else {
                         // A blocking `$sort` that was handed nothing ran
@@ -7654,9 +7803,11 @@ impl StreamCursor for AggStream {
                         );
                         self.tick(ends + cursor as usize)?;
                         self.paid = Some(at);
-                        self.feed = self
-                            .open_union(storage, at)
-                            .map_err(|e| crate::aggregate::joined_error(e, &self.ns))?;
+                        let (feed, examined_to_open) =
+                            crate::foreign_reads::apart(|| self.open_union(storage, at));
+                        self.feed =
+                            feed.map_err(|e| crate::aggregate::joined_error(e, &self.ns))?;
+                        self.union_open = Some(examined_to_open);
                         self.start = at + 1;
                         self.source_done = false;
                     }
@@ -7722,17 +7873,21 @@ impl StreamCursor for AggStream {
                 self.joins_found.clear();
                 self.joins_read.take();
                 let before = (self.ran.borrow().clone(), crate::foreign_reads::so_far());
-                let ran = match (self.ticking(), self.blocking) {
-                    (true, Some(at)) => self.drain_blocking(storage, all, at),
-                    _ => self
-                        .run_stages(storage, all, &mut self.stages.clone(), 0)
-                        .and_then(|ran| {
+                let blocking = self.blocking.filter(|_| self.ticking());
+                let ran = match blocking {
+                    Some(at) => self.drain_blocking(storage, all, at),
+                    None => {
+                        crate::union_reads::batched(None);
+                        let ran = self.run_stages(storage, all, &mut self.stages.clone(), 0);
+                        self.unions_later = crate::union_reads::later();
+                        ran.and_then(|ran| {
                             self.out_calls
                                 .extend(std::iter::repeat_n(Pull::default(), ran.len()));
                             crate::util::check_results(&ran, &self.ns)?;
                             self.out.extend(crate::util::encode_docs(ran)?);
                             Ok(())
-                        }),
+                        })
+                    }
                 };
                 let hit = limit.as_ref().is_some_and(|limit| limit.hit());
                 drop(limit);
@@ -7746,6 +7901,11 @@ impl StreamCursor for AggStream {
                         return self.next_large(storage, want, max_bytes);
                     }
                     (ran, _) => ran?,
+                }
+                if blocking.is_some() && self.closing == crate::union_reads::Closing::AtOnce {
+                    let (k, d) = self.close_unions();
+                    keys += k;
+                    examined += d;
                 }
                 continue;
             }
@@ -7803,11 +7963,38 @@ impl StreamCursor for AggStream {
             self.out.extend(crate::util::encode_docs(ran)?);
             self.joined(take);
         }
+        let (k, d) =
+            crate::union_reads::take_due(&mut self.unions_later, self.returned, out.len(), want);
+        keys += k;
+        examined += d;
+        self.returned += out.len();
+        // A `$limit` closes what is ahead of it as it returns its last document.
+        if self.out.is_empty() && self.limited(self.start) {
+            let (k, d) = self.close_unions();
+            keys += k;
+            examined += d;
+        }
         if self.block_rows {
             self.block_tick(out.len() + usize::from(eof))?;
         }
         if self.agg_rows {
             self.agg_tick(out.len() + usize::from(eof))?;
+        }
+        if eof && self.closing == crate::union_reads::Closing::AtEnd {
+            let (k, d) = self.close_unions();
+            keys += k;
+            examined += d;
+        }
+        // The slot-based engine scans for a hash join though no row comes to
+        // it, unless the collection is not there.
+        if eof && self.sbe && !self.nothing_there && self.ran.borrow().is_empty() {
+            let mut joins: Vec<Bson> = (self.stages.iter())
+                .filter(|s| matches!(stage_name(s), "$lookup" | secantus_core::sbe::ENGINE_STAGE))
+                .cloned()
+                .collect();
+            if joins.iter().any(|s| stage_name(s) == "$lookup") {
+                self.run_empty(storage, &mut joins)?;
+            }
         }
         if eof {
             self.tick(self.calls_at_eof() as usize)?;
