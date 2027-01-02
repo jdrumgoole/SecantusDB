@@ -425,6 +425,12 @@ pub fn pipeline_counted() {
     PIPELINE_COUNTED.with(|u| u.set(true));
 }
 
+/// Set what [`is_pipeline_counted`] says: what a pipeline of a stage's own
+/// counted is not the command's.
+pub fn set_pipeline_counted(counted: bool) {
+    PIPELINE_COUNTED.with(|u| u.set(counted));
+}
+
 /// Whether [`pipeline_counted`] was called since the operation began.
 pub fn is_pipeline_counted() -> bool {
     PIPELINE_COUNTED.with(Cell::get)

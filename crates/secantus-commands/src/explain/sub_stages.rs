@@ -297,7 +297,9 @@ fn lookup(
             inner.insert("collation", c.clone());
         }
         let cmd = doc! { "explain": inner, "verbosity": "executionStats" };
-        let Ok(reply) = super::explain_reply(&cmd, ctx) else {
+        // Its stages counted with the pipeline that holds them.
+        let explained = crate::operator_counters::quietly(|| super::explain_reply(&cmd, ctx));
+        let Ok(reply) = explained else {
             return Ok(());
         };
         let stats = reply

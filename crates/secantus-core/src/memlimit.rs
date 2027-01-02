@@ -341,6 +341,12 @@ pub struct Budgets {
     pub sort: usize,
     /// `internalDocumentSourceBucketAutoMaxMemoryBytes`: `$bucketAuto`'s sort.
     pub bucket_auto: usize,
+    /// `internalDocumentSourceDensifyMaxMemoryBytes`: the partitions a
+    /// `$densify` remembers.
+    pub densify: usize,
+    /// `internalQueryMaxAllowedDensifyDocs`: how many documents a `$densify`
+    /// may make.
+    pub densify_docs: usize,
 }
 
 impl Default for Budgets {
@@ -358,13 +364,15 @@ impl Default for Budgets {
             facet: MAX_BYTES,
             sort: MAX_BYTES,
             bucket_auto: MAX_BYTES,
+            densify: MAX_BYTES,
+            densify_docs: 500_000,
         }
     }
 }
 
 impl Budgets {
     /// The parameter names, each with the field it sets.
-    pub const PARAMETERS: [&'static str; 12] = [
+    pub const PARAMETERS: [&'static str; 14] = [
         "internalQueryMaxBlockingSortMemoryUsageBytes",
         "internalDocumentSourceBucketAutoMaxMemoryBytes",
         "internalDocumentSourceGroupMaxMemoryBytes",
@@ -377,6 +385,8 @@ impl Budgets {
         "internalLookupStageIntermediateDocumentMaxSizeBytes",
         "internalQueryFacetMaxOutputDocSizeBytes",
         "internalQuerySlotBasedExecutionHashAggApproxMemoryUseInBytesBeforeSpill",
+        "internalDocumentSourceDensifyMaxMemoryBytes",
+        "internalQueryMaxAllowedDensifyDocs",
     ];
 
     /// Set the budget the parameter `name` names; false for another name.
@@ -396,6 +406,8 @@ impl Budgets {
             "internalQueryFacetMaxOutputDocSizeBytes" => &mut self.facet,
             "internalQueryMaxBlockingSortMemoryUsageBytes" => &mut self.sort,
             "internalDocumentSourceBucketAutoMaxMemoryBytes" => &mut self.bucket_auto,
+            "internalDocumentSourceDensifyMaxMemoryBytes" => &mut self.densify,
+            "internalQueryMaxAllowedDensifyDocs" => &mut self.densify_docs,
             _ => return false,
         };
         *slot = bytes;
@@ -436,6 +448,8 @@ thread_local! {
         facet: MAX_BYTES,
         sort: MAX_BYTES,
         bucket_auto: MAX_BYTES,
+        densify: MAX_BYTES,
+        densify_docs: 500_000,
     }) };
     static ALLOW_DISK_USE: Cell<bool> = const { Cell::new(true) };
     static REPORT: RefCell<SpillReport> = RefCell::new(SpillReport::default());
@@ -725,25 +739,95 @@ pub struct CursorRead {
     /// end. mongod pulls a document at a time through them, so these are
     /// what the cursor stage must load for a batch (RM-326).
     pub reads: std::collections::BTreeMap<usize, Vec<usize>>,
+    /// The place of the first stage behind those the slot-based engine ran,
+    /// and the size of each document it is given.
+    pub engine: Option<(usize, Vec<usize>)>,
 }
 
-pub(crate) fn note_cursor_read(read: CursorRead) {
+thread_local! {
+    /// The place in the command's pipeline of the first stage the run on
+    /// this thread has, and `None` while a pipeline of a stage of it runs
+    /// (a `$lookup`'s, a `$facet`'s), whose stages are not the command's.
+    static READS_BASE: Cell<Option<usize>> = const { Cell::new(Some(0)) };
+}
+
+/// Restores [`READS_BASE`].
+pub struct ReadsBase(Option<usize>);
+
+impl Drop for ReadsBase {
+    fn drop(&mut self) {
+        READS_BASE.with(|b| b.set(self.0));
+    }
+}
+
+/// The stages run until this drops stand from `base` on in the command's
+/// pipeline, or are none of its.
+pub fn reads_base(base: Option<usize>) -> ReadsBase {
+    ReadsBase(READS_BASE.with(|b| b.replace(base)))
+}
+
+/// Keep what each stage of the command's pipeline reads, from its first: the
+/// query layer hands it documents through mongod's cursor stage, with no
+/// sort of its own to count.
+pub fn keep_reads() {
+    CURSOR_READ.with(|c| *c.borrow_mut() = Some(CursorRead::default()));
+}
+
+/// Put back what [`take_cursor_read`] took, for the run around the one that
+/// kept its own.
+pub fn put_cursor_read(read: Option<CursorRead>) {
+    CURSOR_READ.with(|c| *c.borrow_mut() = read);
+}
+
+pub(crate) fn note_cursor_read(mut read: CursorRead) {
+    let Some(base) = READS_BASE.with(Cell::get) else {
+        return;
+    };
+    read.at += base;
     CURSOR_READ.with(|c| *c.borrow_mut() = Some(read));
 }
 
 /// Whether the stage at `index` of the pipeline running reads documents a
 /// query-layer sort hands on, so its reads are kept (RM-326).
 pub(crate) fn tracks_reads(index: usize) -> bool {
+    let Some(index) = READS_BASE.with(Cell::get).map(|base| base + index) else {
+        return false;
+    };
     CURSOR_READ.with(|c| c.borrow().as_ref().is_some_and(|read| index >= read.at))
+}
+
+/// The slot-based engine hands `docs` to the stage behind `index`.
+pub(crate) fn note_engine_rows(index: usize, docs: &[bson::Document]) {
+    let Some(index) = READS_BASE.with(Cell::get).map(|base| base + index) else {
+        return;
+    };
+    CURSOR_READ.with(|c| {
+        if let Some(read) = c.borrow_mut().as_mut() {
+            read.engine = Some((index + 1, docs.iter().map(bson_len).collect()));
+        }
+    });
 }
 
 /// Keep what the stage at `index` read for each of its outputs.
 pub(crate) fn note_stage_reads(index: usize, reads: Vec<usize>) {
+    let Some(index) = READS_BASE.with(Cell::get).map(|base| base + index) else {
+        return;
+    };
     CURSOR_READ.with(|c| {
         if let Some(read) = c.borrow_mut().as_mut().filter(|read| index >= read.at) {
             read.reads.insert(index - read.at, reads);
         }
     });
+}
+
+/// What the stage at `index` of the command's pipeline had read when it gave
+/// each of its outputs, when that was kept.
+pub fn stage_reads(index: usize) -> Option<Vec<usize>> {
+    CURSOR_READ.with(|c| {
+        let c = c.borrow();
+        let read = c.as_ref()?;
+        read.reads.get(&index.checked_sub(read.at)?).cloned()
+    })
 }
 
 /// The query-layer sort of the pipeline just run, when it spilled.

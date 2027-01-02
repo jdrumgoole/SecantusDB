@@ -48,6 +48,8 @@ const KEEPS_SORT_METADATA: &[&str] = &[
     "$skip",
     "$unwind",
     "$_internalSetWindowFields",
+    // The documents it makes have none (RM-631).
+    "$_internalDensify",
     "$replaceRoot",
     "$replaceWith",
     "$lookup",
@@ -75,7 +77,8 @@ const KEEPS_SORT_METADATA: &[&str] = &[
 fn window_sort_key(spec: &Bson) -> Option<Bson> {
     let spec = spec.as_document()?;
     let sort_by = match spec.get("sortBy") {
-        None => None,
+        None | Some(Bson::Null) => None,
+        Some(Bson::Document(by)) if by.is_empty() => None,
         // A `sortBy` the stage refuses is left for it to refuse.
         Some(by) => {
             secantus_core::aggregate::sort_fields(by).ok()?;
@@ -118,28 +121,8 @@ fn window_sort_key(spec: &Bson) -> Option<Bson> {
 /// key it is handed (measured 8.2.11, 2026-11-23, RM-632).
 fn fill_sort_key(spec: &Bson) -> Option<Bson> {
     let spec = spec.as_document()?;
-    let output = spec.get_document("output").ok()?;
-    let windowed = output
-        .values()
-        .any(|o| o.as_document().is_some_and(|o| o.contains_key("method")));
-    if !windowed {
-        return None;
-    }
-    let mut window = Document::new();
-    if let Some(by) = spec.get("partitionBy") {
-        window.insert("partitionBy", by.clone());
-    } else if let Ok(fields) = spec.get_array("partitionByFields") {
-        let mut by = Document::new();
-        for f in fields {
-            let f = f.as_str()?;
-            by.insert(f, format!("${f}"));
-        }
-        window.insert("partitionBy", by);
-    }
-    if let Some(by) = spec.get("sortBy") {
-        window.insert("sortBy", by.clone());
-    }
-    window_sort_key(&Bson::Document(window))
+    let (window, _) = secantus_core::fill::fill_stages(spec);
+    window_sort_key(&Bson::Document(window?))
 }
 
 /// The stages whose documents carry no sort key at all, not even the empty
@@ -349,7 +332,8 @@ pub(crate) fn ranks_with_no_sort_key(stages: &[Bson]) -> bool {
     stages.iter().enumerate().any(|(i, s)| {
         ranks_by_sort_key(s)
             && stages[..i].iter().any(|b| {
-                DROPS_SORT_KEY.contains(&name(b)) || matches!(name(b), "$unionWith" | "$densify")
+                DROPS_SORT_KEY.contains(&name(b))
+                    || matches!(name(b), "$unionWith" | "$densify" | "$_internalDensify")
             })
     })
 }
@@ -884,39 +868,34 @@ pub(crate) fn rewrite_sort_metadata(
                     spec.insert("fields", fields);
                 }
             }
-            // mongod 8.2.11 gives each document `$densify` passes on the
-            // key of the field it densified by, `[n]` (not its partition's,
-            // and over any key it was handed), and the documents it makes
+            // mongod 8.2.11 gives each document a `$densify` passes on the
+            // key of the `$sort` it fills behind, and the documents it makes
             // none at all: `{$meta: "sortKey"}` is missing on them and a
             // rank refuses them (2026-11-18, RM-631).
-            "$densify" => {
-                let field = stage
+            "$densify" | "$_internalDensify" => {
+                let by = stage
                     .as_document()
                     .and_then(|d| d.get_document("$densify").ok())
-                    .and_then(|spec| match spec.get("field") {
-                        Some(Bson::String(f)) if !f.is_empty() && !f.starts_with('$') => {
-                            Some(f.clone())
-                        }
-                        _ => None,
-                    });
-                if let Some(field) = field {
+                    .and_then(secantus_core::densify::densify_stages)
+                    .map(|(sort, _)| sort);
+                if let Some(by) = by {
                     out.push(Bson::Document(bson::doc! {
-                        "$_secantusSortKey": { "into": SORT_KEY, "by": { field: 1 } }
+                        "$_secantusSortKey": { "into": SORT_KEY, "by": by }
                     }));
-                    out.push(stage);
-                    if all_ranks_ahead[i] {
-                        out.push(Bson::Document(bson::doc! { "$set": { NO_SORT_KEY: {
-                            "$cond": [
-                                { "$eq": [{ "$type": format!("${SORT_KEY}") }, "missing"] },
-                                true,
-                                "$$REMOVE",
-                            ]
-                        } } }));
-                        marked = true;
-                    }
                     sort_live = true;
-                    continue;
                 }
+                out.push(stage);
+                if sort_live && all_ranks_ahead[i] {
+                    out.push(Bson::Document(bson::doc! { "$set": { NO_SORT_KEY: {
+                        "$cond": [
+                            { "$eq": [{ "$type": format!("${SORT_KEY}") }, "missing"] },
+                            true,
+                            "$$REMOVE",
+                        ]
+                    } } }));
+                    marked = true;
+                }
+                continue;
             }
             "$setWindowFields" => {
                 if let Some(key) = stage

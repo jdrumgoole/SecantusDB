@@ -70,6 +70,7 @@ const COUNTED_STAGES: &[&str] = &[
     "$unwind",
     "$skip",
     "$limit",
+    secantus_core::aggregate::INHIBIT_OPTIMIZATION,
 ];
 
 /// Whether a stage reads metadata this cursor rewrites into stages of its
@@ -1537,7 +1538,7 @@ fn blocking_ticks(
 
 /// Whether the `$lookup` at `at` takes the `$unwind` after it in: one of its
 /// `as` path (the stage the `$unwind` names is the only thing that decides).
-fn absorbs_unwind(stages: &[Bson], at: usize) -> bool {
+pub(crate) fn absorbs_unwind(stages: &[Bson], at: usize) -> bool {
     let Some(spec) = stages
         .get(at)
         .and_then(Bson::as_document)
@@ -5176,7 +5177,13 @@ pub(crate) fn stage_name(s: &Bson) -> &str {
 }
 
 impl AggStream {
-    fn new(feed: Feed, buffer: Option<usize>, stages: Vec<Bson>, ask: &Ask) -> AggStream {
+    fn new(mut feed: Feed, buffer: Option<usize>, stages: Vec<Bson>, ask: &Ask) -> AggStream {
+        if let (Feed::Plan(source), Some(_)) = (&mut feed, buffer) {
+            source.hand_over(match ask.reads {
+                Some(reads) => Some(crate::explain::Handed::Fields(reads.clone())),
+                None => crate::explain::handed(ask.coll, ask.pipeline),
+            });
+        }
         let stages_len = stages.len();
         let stages_copy = stages.clone();
         let counts = stages

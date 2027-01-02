@@ -1193,6 +1193,12 @@ mod tests {
 ///   keys 9, an unknown name 31138.
 /// - Anything else (a string, a bool, null) is 15974.
 pub(crate) fn sort_spec_problem(sort: &Document) -> Option<(i32, String)> {
+    sort_keys_problem(sort)
+        .or_else(|| (sort.len() > 32).then(|| (TOO_MANY_KEYS.0, TOO_MANY_KEYS.1.to_string())))
+}
+
+/// What is wrong with a key of a `$sort`, however many it has.
+pub(crate) fn sort_keys_problem(sort: &Document) -> Option<(i32, String)> {
     const DOLLAR: &str =
         "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: ";
     for (field, v) in sort {
@@ -1324,6 +1330,9 @@ pub(crate) fn normalise_pipeline_sorts(pipeline: &mut [Bson]) {
             ("$sort", Bson::Document(d)) if sort_spec_problem(d).is_none() => {
                 *d = normalise_sort_spec(d);
             }
+            ("$setWindowFields" | "$_internalSetWindowFields", Bson::Document(d)) => {
+                normalise_window_sort(d);
+            }
             ("$facet", Bson::Document(facets)) => {
                 for (_, sub) in facets.iter_mut() {
                     if let Bson::Array(sub) = sub {
@@ -1340,6 +1349,23 @@ pub(crate) fn normalise_pipeline_sorts(pipeline: &mut [Bson]) {
         }
     }
 }
+
+/// A `$setWindowFields`' `sortBy` as [`normalise_sort_spec`] writes a sort; a
+/// null one is an absent one.
+pub(crate) fn normalise_window_sort(spec: &mut Document) {
+    match spec.get_mut("sortBy") {
+        Some(Bson::Document(by)) if sort_spec_problem(by).is_none() => {
+            *by = normalise_sort_spec(by);
+        }
+        Some(Bson::Null) => {
+            spec.remove("sortBy");
+        }
+        _ => {}
+    }
+}
+
+/// A sort key of more parts than a compound key may have.
+pub(crate) const TOO_MANY_KEYS: (i32, &str) = (13103, "too many compound keys");
 
 /// The first bad `$sort` spec inside a `$facet`, `$lookup` or `$unionWith`
 /// sub-pipeline, at any depth. `stage_spec_error` checks the top level only,
@@ -4052,18 +4078,52 @@ fn stage_field_problem(name: &str, spec: &Bson) -> Option<(i32, String)> {
 /// `$densify.range` as mongod 8.2.11's IDL reads it: an unknown field when
 /// reached, then a missing `bounds`, then a missing `step` (RM-716).
 fn densify_range_problem(range: &bson::Document) -> Option<(i32, String)> {
-    if let Some(field) = range
-        .keys()
-        .find(|k| !matches!(k.as_str(), "step" | "unit" | "bounds"))
-    {
-        return Some((
-            40415,
-            format!("BSON field '$densify.range.{field}' is an unknown field."),
-        ));
+    for (field, value) in range {
+        match (field.as_str(), value) {
+            ("bounds", _) | ("unit", Bson::String(_) | Bson::Null) => {}
+            ("unit", other) => {
+                return Some((
+                    14,
+                    format!(
+                        "BSON field '$densify.range.unit' is the wrong type '{}', expected type \
+                         'string'",
+                        bson_type_name(other)
+                    ),
+                ))
+            }
+            (
+                "step",
+                Bson::Int32(_)
+                | Bson::Int64(_)
+                | Bson::Double(_)
+                | Bson::Decimal128(_)
+                | Bson::Null,
+            ) => {}
+            ("step", other) => {
+                return Some((
+                    14,
+                    format!(
+                        "BSON field '$densify.range.step' is the wrong type '{}', expected types \
+                         '[long, int, decimal, double]'",
+                        bson_type_name(other)
+                    ),
+                ))
+            }
+            _ => {
+                return Some((
+                    40415,
+                    format!("BSON field '$densify.range.{field}' is an unknown field."),
+                ))
+            }
+        }
     }
+    // A null step is an absent one, and null bounds are bounds.
     ["bounds", "step"]
         .into_iter()
-        .find(|f| !range.contains_key(*f))
+        .find(|f| match range.get(*f) {
+            None => true,
+            Some(v) => *f == "step" && *v == Bson::Null,
+        })
         .map(|f| {
             (
                 40414,
@@ -4098,7 +4158,22 @@ pub(crate) fn window_stage_field_type_problem(
         _ => "",
     };
     if expected.contains(&actual) {
-        return None;
+        // `partitionByFields` holds strings.
+        let (at, held) = match value {
+            Bson::Array(fields) if field == "partitionByFields" => fields
+                .iter()
+                .enumerate()
+                .find(|(_, f)| !matches!(f, Bson::String(_)))?,
+            _ => return None,
+        };
+        return Some((
+            14,
+            format!(
+                "BSON field '{name}.partitionByFields.{at}' is the wrong type '{}', expected type \
+                 'string'",
+                bson_type_name(held)
+            ),
+        ));
     }
     let expected = match expected {
         [one] => format!("type '{one}'"),

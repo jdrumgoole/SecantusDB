@@ -336,6 +336,15 @@ const SETTABLE: &[(&str, ParamKind)] = &[
         "internalDocumentSourceGroupMaxMemoryBytes",
         ParamKind::IntAbove(0, false),
     ),
+    // `$densify`'s two are ints (mongod 8.2.11, 2027-01-02).
+    (
+        "internalDocumentSourceDensifyMaxMemoryBytes",
+        ParamKind::IntAbove(0, true),
+    ),
+    (
+        "internalQueryMaxAllowedDensifyDocs",
+        ParamKind::IntAbove(0, true),
+    ),
     (
         "internalDocumentSourceSetWindowFieldsMaxMemoryBytes",
         ParamKind::IntAbove(0, false),

@@ -94,6 +94,7 @@ pub(crate) fn waits(name: &str) -> bool {
                 | "$setWindowFields"
                 | "$_internalSetWindowFields"
                 | "$densify"
+                | "$_internalDensify"
                 | "$fill"
                 | "$sample"
                 | "$facet"

@@ -195,6 +195,9 @@ fn operand_path_error(operand: &str) -> Option<Fallback> {
     let Some(of_variable) = path.strip_prefix('$') else {
         return sort_path_error(path);
     };
+    if of_variable.is_empty() || of_variable.starts_with('.') {
+        return Some(Fallback::mongo(9, "empty variable names are not allowed").bare());
+    }
     // The variable's own name is checked where it is looked up.
     let (variable, _) = of_variable.split_once('.')?;
     if variable.is_empty() || variable.starts_with('$') {

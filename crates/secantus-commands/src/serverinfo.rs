@@ -856,6 +856,16 @@ fn listed(test_commands: bool) -> Vec<(&'static str, bool, Bson)> {
             Bson::Int64(104_857_600),
         ),
         (
+            "internalDocumentSourceDensifyMaxMemoryBytes",
+            true,
+            Bson::Int32(104_857_600),
+        ),
+        (
+            "internalQueryMaxAllowedDensifyDocs",
+            true,
+            Bson::Int32(500_000),
+        ),
+        (
             "internalDocumentSourceSetWindowFieldsMaxMemoryBytes",
             true,
             Bson::Int64(104_857_600),

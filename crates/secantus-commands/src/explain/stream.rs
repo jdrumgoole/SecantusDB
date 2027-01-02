@@ -2718,6 +2718,9 @@ pub(crate) struct Stream {
     /// The last batch ended on the result that reached the limit, with the
     /// cursor still open for the call that finds it at its end.
     limit_open: bool,
+    /// What a cursor stage over the plan is handed of each result, when it
+    /// is not the whole.
+    handed: Option<super::Handed>,
     /// The read is a `$lookup` sub-pipeline's query, whose executor is its
     /// own (a tracker of its own) and runs the plan under the plan cache
     /// (`setForcePlanCache`): the results the trial period buffers before the
@@ -3071,6 +3074,7 @@ impl Stream {
             sbe_find: false,
             tracker: 0,
             limit_open: false,
+            handed: None,
         }))
     }
 
@@ -3142,6 +3146,7 @@ impl Stream {
             sbe_find: false,
             tracker: 0,
             limit_open: false,
+            handed: None,
         }
     }
 
@@ -3212,6 +3217,7 @@ impl Stream {
             sbe_find: false,
             tracker: 0,
             limit_open: false,
+            handed: None,
         }))
     }
 
@@ -3553,6 +3559,11 @@ impl Stream {
             return Ok(());
         }
         self.ping_works()
+    }
+
+    /// The cursor stage over the plan is handed `handed` of each result.
+    pub(crate) fn hand_over(&mut self, handed: Option<super::Handed>) {
+        self.handed = handed;
     }
 
     /// The read is a `$lookup` sub-pipeline's query ([`Stream::as_trial_executor`]).
@@ -4149,6 +4160,9 @@ impl Stream {
         let weighing = weigh.filter(|_| reaching);
         let mut out: Vec<Found> = Vec::new();
         let mut bytes = 0usize;
+        // The size of what was read, and, once that is past the buffer's,
+        // whether `bytes` counts what is handed over of it.
+        let (mut whole, mut projected) = (0usize, false);
         let left = |out: &Vec<Found>, limit: Option<i64>| -> usize {
             let by_limit = limit.map(|l| l.max(0) as usize);
             let by_want = (want > 0).then(|| want - out.len());
@@ -4211,8 +4225,15 @@ impl Stream {
                     _ => ask,
                 };
                 // A buffer stops reading at the document that fills it.
-                let budget = (reaching && self.skip <= 0 && weighing.is_none())
-                    .then(|| max_bytes.saturating_sub(bytes));
+                // One that counts less than it reads goes a buffer's worth at
+                // a time.
+                let budget = (reaching && self.skip <= 0 && weighing.is_none()).then(|| {
+                    if projected {
+                        max_bytes
+                    } else {
+                        max_bytes.saturating_sub(bytes)
+                    }
+                });
                 self.holding = self.boundaries && !self.staged && !out.is_empty();
                 fresh = self.read(storage, ask, budget)?.into();
                 if fresh.is_empty() && !self.paused {
@@ -4246,10 +4267,18 @@ impl Stream {
                     self.stashed = fresh;
                     break 'fill;
                 }
-                let weight = weighing
-                    .and_then(|w| w(&found.doc))
-                    .unwrap_or(found.doc.len());
-                bytes += weight + self.held_bytes();
+                whole += found.doc.len();
+                let handed = self.handed.as_ref().filter(|_| reaching);
+                if let Some(h) = handed.filter(|_| !projected && whole >= max_bytes) {
+                    projected = true;
+                    bytes = out.iter().map(|f| h.size(&f.doc)).sum();
+                }
+                let weight = match (weighing, handed) {
+                    (Some(w), _) => w(&found.doc),
+                    (None, Some(h)) if projected => Some(h.size(&found.doc)),
+                    _ => None,
+                };
+                bytes += weight.unwrap_or(found.doc.len()) + self.held_bytes();
                 out.push(found);
                 self.produced += 1;
                 if self.is_trial_mark(self.produced) {

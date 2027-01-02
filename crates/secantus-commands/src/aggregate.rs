@@ -305,6 +305,14 @@ pub(crate) fn contents_problem(
     pipeline: &[Bson],
     let_names: &[String],
 ) -> Result<(), CommandError> {
+    // A `$fill` is parsed as the stages it stands for.
+    match crate::fills::parsed_as(pipeline) {
+        Some(stages) => parsed_contents_problem(&stages, let_names),
+        None => parsed_contents_problem(pipeline, let_names),
+    }
+}
+
+fn parsed_contents_problem(pipeline: &[Bson], let_names: &[String]) -> Result<(), CommandError> {
     // `$where` in a `$match` is refused with the aggregation-context code on
     // every mongod, script engine or not -- and it must be refused before the
     // leading-`$match` lift hands the filter to the query matcher.
@@ -499,7 +507,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         .skip(1)
         .any(|s| matches!(stage_name(s), "$out" | "$merge"));
     let counted = !explained && !misplaced;
-    let mut pipeline = pipeline;
+    let mut pipeline = crate::fills::expanded(pipeline);
     argtypes::normalise_pipeline_sorts(&mut pipeline);
     // Every `$sort` has parsed: one a later `$sort` overrides goes, as
     // mongod's optimizer erases it (RM-524).
@@ -830,6 +838,9 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let mut leading_guard: Option<secantus_core::aggregate::LeadingSort> = None;
     // The pipeline's front runs in mongod's slot-based engine (RM-355).
     let mut sbe_front = false;
+    // What the query layer hands a cursor stage whose loads nothing else
+    // counts: the size of each document, and whether it took a `$limit`.
+    let mut feed: Option<(Vec<usize>, bool)> = None;
     // The pipeline's last stage reads what mongod's slot-based engine
     // ran through its cursor stage: a `$sort` after a `$group`, or the
     // `$sort` or `$project` of a `$bucket`, `$sortByCount` or `$count`
@@ -883,7 +894,8 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             let (base_coll, mut pipeline) = if derived {
                 (c.clone(), pipeline)
             } else {
-                resolve_view(storage, &ctx.db_name, c, pipeline)?
+                let (base, whole) = resolve_view(storage, &ctx.db_name, c, pipeline)?;
+                (base, crate::fills::expanded(whole))
             };
             // A view's last `$sort` is overridden by the caller's first, as
             // any other (RM-524).
@@ -1660,8 +1672,37 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 // only the survivors that reach the first heavier stage are
                 // decoded (tasks/rust-perf-findings.md).
                 let read_whole = bytes.len();
-                let (reduced, remaining) =
-                    reduce_raw_prefix(bytes, &rest, &vars, collation.as_ref());
+                let through_cursor_stage = !sbe_read
+                    && !over_nothing
+                    && !crate::explain::order::is_uncounted()
+                    && !doc.contains_key("autocommit")
+                    && crate::ts_buckets::bucketed(storage, &ctx.db_name, c).is_none()
+                    && !crate::explain::query_layer_takes_whole(
+                        storage,
+                        &ctx.db_name,
+                        c,
+                        &read_pipeline,
+                        hint,
+                        collation.as_ref(),
+                    );
+                // A `$match` behind a `$skip` or a `$limit` is a stage the
+                // cursor stage feeds: it runs as one, for what it reads.
+                let feeds_match = through_cursor_stage
+                    && rest
+                        .iter()
+                        .take_while(|s| matches!(stage_name(s), "$skip" | "$limit" | "$match"))
+                        .any(|s| stage_name(s) == "$match");
+                let (reduced, remaining) = if feeds_match {
+                    (bytes, rest.clone())
+                } else {
+                    reduce_raw_prefix(bytes, &rest, &vars, collation.as_ref())
+                };
+                if through_cursor_stage {
+                    feed = Some((
+                        handed_over(&reduced, crate::explain::handed(c, &read_pipeline).as_ref()),
+                        front.limit > 0 && !feeds_match,
+                    ));
+                }
                 // Stages behind the plan read it through a cursor stage,
                 // which loads buffers of 32 results, then twice as many, and
                 // starts the plan executor's yield tracker again at the end
@@ -1763,6 +1804,34 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let _engine = secantus_core::sbe::enter(false);
     // Whatever an earlier run on this thread left unread.
     secantus_core::memlimit::take_cursor_read();
+    if feed.is_some() || working_pipeline.iter().any(ends_engine) {
+        secantus_core::memlimit::keep_reads();
+    }
+    // Which of its stages sort, as mongod lists them.
+    let order = if crate::stage_locks::Order::matters(&working_pipeline) {
+        let read = if read_pipeline.is_empty() {
+            &working_pipeline
+        } else {
+            &read_pipeline
+        };
+        let listed = crate::explain::behind_the_query(coll.as_deref().unwrap_or(""), read);
+        crate::stage_locks::Order::of(&listed, &working_pipeline)
+    } else {
+        Default::default()
+    };
+    crate::stage_locks::set_order(order.clone());
+    TOP_RUN.with(|t| t.set(true));
+    crate::stage_locks::hold_first();
+    // A transaction's statement holds its lock to the end: no read under it
+    // takes another.
+    let in_transaction = doc.contains_key("autocommit");
+    let join_loads = JoinLoads::set(unioned.is_none() && !in_transaction);
+    if in_transaction || crate::explain::order::is_uncounted() {
+        crate::stage_locks::set_results(None);
+    } else {
+        crate::stage_locks::keep_results();
+    }
+    let counted_already = secantus_core::deadline::is_pipeline_counted();
     let input_len = input.len();
     // What a `$facet` is fed, for the stages of its pipelines to be run
     // one at a time (see [`FacetShape::ticks`]).
@@ -1841,6 +1910,21 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         }
         e
     })?;
+    drop(join_loads);
+    secantus_core::deadline::set_pipeline_counted(counted_already);
+    // How many buffers a stage that drains the cursor stage has it load,
+    // where what the query hands over is known: fewer documents than a
+    // buffer may hold fill one of 4 MB.
+    let drained = feed.as_ref().and_then(|(sizes, limited)| {
+        let loads = crate::agg_executor::cursor_loads(
+            &[],
+            sizes,
+            *limited,
+            &std::collections::BTreeMap::new(),
+            usize::MAX,
+        );
+        Some((sizes.len(), loads?))
+    });
 
     let mut passed = watch.as_ref().and_then(|_| secantus_core::passed::take());
     drop(watch);
@@ -1902,30 +1986,80 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     // loaded from it for this batch (RM-326): in the operation's own counts,
     // never in what `explain` says of its stages. A cursor left open loads
     // on at each `getMore` (RM-400).
-    let read = secantus_core::memlimit::take_cursor_read()
+    let mut read = secantus_core::memlimit::take_cursor_read()
         .filter(|_| !crate::explain::order::is_uncounted());
     let mut loads = None;
-    if let Some(read) = read {
+    let fed = feed.is_some();
+    let mut settled = false;
+    let mut foreign = crate::stage_locks::take_results();
+    // How many documents the batch asked the pipeline for.
+    let asked = first_batch.len()
+        + usize::from(
+            batch_size < 0 && first_batch.len() < DEFAULT_BATCH_SIZE as usize
+                || batch_size >= 0 && first_batch.len() < batch_size as usize,
+        );
+    // What the slot-based engine handed the stages behind it, and what
+    // those read, by their places.
+    let handed_rows = read.as_mut().and_then(|read| {
+        let rows = read.engine.take()?;
+        let reads = read
+            .reads
+            .iter()
+            .filter_map(|(i, n)| Some(((read.at + i).checked_sub(rows.0)?, n.clone())))
+            .collect();
+        Some((rows, reads))
+    });
+    if let Some(mut read) = read {
         let wanted = if batch_size < 0 {
             DEFAULT_BATCH_SIZE as usize
         } else {
             batch_size as usize
         };
         // A batch that came up short asked the pipeline for one more.
-        let pulls = first_batch.len() + usize::from(first_batch.len() == total && total < wanted);
-        let downstream = working_pipeline.get(read.at..).unwrap_or_default();
+        // So did one that the next document would have taken past 16 MB: it
+        // is held for the `getMore` (measured 8.2.11, 2027-01-02).
+        let pulls = first_batch.len() + usize::from(first_batch.len() < wanted);
+        let mut downstream = working_pipeline.get(read.at..).unwrap_or_default().to_vec();
+        let locks = feed.is_some()
+            && !(sorted_after_sbe.is_some()
+                || projected_after_sbe.is_some()
+                || (cursor_id == 0
+                    && (faceted.is_some() || unioned.is_some() || sampled_at_random.is_some())))
+            && !secantus_core::deadline::is_pipeline_counted();
+        if let Some((sizes, limited)) = feed.take().filter(|_| read.at == 0) {
+            (read.sizes, read.limited) = (sizes, limited);
+            sorted_by_the_query(&mut downstream);
+        }
+        order.apply(&mut downstream, read.at, &mut read.reads);
         if !downstream.is_empty() {
             let mut stage = crate::cursors::CursorLoads {
                 sort: read.sort,
-                downstream: downstream.to_vec(),
+                downstream,
                 sizes: read.sizes,
                 limited: read.limited,
                 reads: read.reads,
                 pulled: 0,
                 loaded: 1,
+                locks,
             };
-            if let Some(more) = stage.pull(pulls).filter(|n| *n > 0) {
+            let more = stage.pull(pulls);
+            if let Some(more) = more.filter(|n| *n > 0) {
                 secantus_core::memlimit::add_sort_counts(&stage.sort, more);
+            }
+            stage.locks &= more.is_some();
+            if stage.locks {
+                // The plan of a collection that is not there gives its
+                // cursor stage nothing to load (measured 8.2.11, 2027-01-02).
+                let there = match coll.as_deref().filter(|_| stage.sizes.is_empty()) {
+                    Some(c) => storage
+                        .collection_exists(&ctx.db_name, c)
+                        .map_err(command_error)?,
+                    None => true,
+                };
+                crate::cursors::take_loads(if there { stage.loaded } else { 0 })?;
+                if cursor_id != 0 {
+                    ctx.cursors()?.set_locks_internally(cursor_id);
+                }
             }
             loads = Some(stage);
         }
@@ -2017,9 +2151,12 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         // buffer the cursor stage loads takes it again recursively, which
         // is no grant and so no check (`Locker::_lockBegin`), and its ticket
         // is the transaction's (measured 8.2.11, 2026-12-11).
-        while !doc.contains_key("autocommit") {
-            crate::lock_manager::let_statement_ticket_go();
-            crate::lock_manager::global_read()?;
+        let known = drained.filter(|(given, _)| *given == total && !doc.contains_key("autocommit"));
+        if let Some((_, loads)) = known {
+            crate::cursors::take_loads(loads)?;
+        }
+        while known.is_none() && !doc.contains_key("autocommit") {
+            crate::cursors::take_loads(1)?;
             loaded = loaded.saturating_add(asked);
             if loaded > total {
                 break;
@@ -2171,9 +2308,12 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         };
         let found_end = first_batch.len() < wanted;
         let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
-        loop {
-            crate::lock_manager::let_statement_ticket_go();
-            crate::lock_manager::global_read()?;
+        let known = drained.filter(|(given, _)| *given == input_len);
+        if let Some((_, loads)) = known {
+            crate::cursors::take_loads(loads)?;
+        }
+        while known.is_none() {
+            crate::cursors::take_loads(1)?;
             loaded += asked;
             if loaded > input_len {
                 break;
@@ -2219,8 +2359,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let loads = |docs: usize| -> Result<(), CommandError> {
             let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
             loop {
-                crate::lock_manager::let_statement_ticket_go();
-                crate::lock_manager::global_read()?;
+                crate::cursors::take_loads(1)?;
                 loaded += asked;
                 if loaded > docs {
                     return Ok(());
@@ -2230,8 +2369,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         };
         loads(input_len)?;
         // The sub-pipeline's own lock.
-        crate::lock_manager::let_statement_ticket_go();
-        crate::lock_manager::global_read()?;
+        crate::cursors::take_loads(1)?;
         let _ = from;
         loads(sub)?;
         secantus_core::deadline::resume_ticks(secantus_core::deadline::FRESH_TICKS);
@@ -2259,8 +2397,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         let found_end = first_batch.len() < wanted;
         let (mut loaded, mut asked) = (0usize, CURSOR_STAGE_FIRST_BUFFER);
         while loaded < total.max(1) {
-            crate::lock_manager::let_statement_ticket_go();
-            crate::lock_manager::global_read()?;
+            crate::cursors::take_loads(1)?;
             loaded += asked;
             asked *= 2;
         }
@@ -2320,11 +2457,50 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             None
         };
         if let Some(pulls) = groups {
+            settled = true;
             let mut loads =
                 crate::cursors::GroupLoads::new(pulls.saturating_sub(1), CURSOR_STAGE_FIRST_BUFFER);
             loads.pull(pulls)?;
         }
     }
+    // So do other stages behind those the slot-based engine ran.
+    let counts_loads = group_loads.is_some() || ticks_left.is_some();
+    if let Some((stage, read_to)) = handed_rows.filter(|((at, _), _)| {
+        !(*at >= working_pipeline.len()
+            || in_transaction
+            || settled
+            || other_loader
+            || counts_loads
+            || fed
+            || crate::explain::order::is_uncounted()
+            || secantus_core::deadline::is_pipeline_counted())
+    }) {
+        let (at, sizes) = stage;
+        let mut downstream = working_pipeline.get(at..).unwrap_or_default().to_vec();
+        let mut read_to = read_to;
+        order.apply(&mut downstream, at, &mut read_to);
+        let mut stage = crate::cursors::CursorLoads {
+            sort: Default::default(),
+            downstream,
+            sizes,
+            limited: first_buffer > CURSOR_STAGE_FIRST_BUFFER,
+            reads: read_to,
+            pulled: 0,
+            loaded: 0,
+            locks: true,
+        };
+        if stage.pull(asked).is_some() {
+            crate::cursors::take_loads(stage.loaded)?;
+            if cursor_id != 0 {
+                ctx.cursors()?.set_locks_internally(cursor_id);
+                loads = Some(stage);
+            }
+        }
+    }
+    if let Some(each) = foreign.as_mut() {
+        crate::cursors::take_loads(each.pull(asked))?;
+    }
+    let foreign = foreign.filter(|each| !each.is_over());
     // Every document was read for the first batch: the cursor's `getMore`s
     // name the command that opened it and repeat its plan (RM-400).
     if cursor_id != 0 {
@@ -2338,6 +2514,7 @@ pub fn aggregate(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             c.plan_summary = plan_summary;
             c.has_sort_stage = has_sort_stage;
             c.loads = loads;
+            c.foreign = foreign;
             c.ticks = ticks_left;
             c.tick_streams = group_streams
                 .unwrap_or_else(|| sorted_after_sbe.as_ref().map_or(1, |a| a.passing + 1));
@@ -3482,7 +3659,9 @@ pub(crate) fn validate_parse_in(
                 // `$sort` the stage runs behind reads them first (RM-332).
                 let presorted = name == "$_internalSetWindowFields";
                 let outcome = window_fields_parse(s).and_then(|()| {
-                    let whole = Bson::Document(s.clone());
+                    let mut whole = s.clone();
+                    argtypes::normalise_window_sort(&mut whole);
+                    let whole = Bson::Document(whole);
                     match secantus_core::set_window_fields_spec_refusal(&whole, presorted) {
                         Some(f) => Err(f),
                         None => Ok(()),
@@ -3545,15 +3724,42 @@ fn window_fields_parse(spec: &Document) -> Result<(), Fallback> {
     if let Some(v) = spec.get("partitionBy") {
         operand(v)?;
     }
+    let refuse = |code, message: String| Err(Fallback::mongo(code, message).bare());
+    let partition = spec
+        .get("partitionBy")
+        .filter(|by| !secantus_core::aggregate::is_constant_expression(by, &[]));
     if let Some(Bson::Document(sort)) = spec.get("sortBy") {
-        let refused = sort
-            .keys()
-            .find_map(|by| secantus_core::expr_parse::sort_path_error(by));
-        refused.map_or(Ok(()), Err)?;
+        if let Some((code, message)) = argtypes::sort_spec_problem(sort) {
+            return refuse(code, message);
+        }
+        // The stage sorts by its partition too.
+        let sorted = match partition {
+            Some(Bson::String(by)) => sort.contains_key(by.trim_start_matches('$')),
+            other => other.is_none(),
+        };
+        if sort.len() + usize::from(!sorted) > 32 {
+            let (code, message) = argtypes::TOO_MANY_KEYS;
+            return refuse(code, message.into());
+        }
     }
     let Some(Bson::Document(output)) = spec.get("output") else {
         return Ok(());
     };
+    let under = |a: &str, b: &str| {
+        a.strip_prefix(b)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    let fields: Vec<&String> = output.keys().collect();
+    let conflict = fields
+        .iter()
+        .enumerate()
+        .any(|(i, a)| fields[..i].iter().any(|b| under(a, b) || under(b, a)));
+    if conflict {
+        return refuse(
+            6307900,
+            "$setWindowFields 'output' specification contains two conflicting paths".into(),
+        );
+    }
     for (name, field) in output {
         secantus_core::expr_parse::field_path_error(name).map_or(Ok(()), Err)?;
         let Bson::Document(f) = field else { continue };
@@ -3654,6 +3860,14 @@ pub(crate) fn lite_parse_pipeline(pipeline: &[Bson], db: &str) -> Result<(), Com
         // mongod knows the Atlas stages; it refuses them as they run.
         if ATLAS_STAGES.contains(&name) {
             continue;
+        }
+        // mongod knows the stage, and takes it from no client (8.2.11).
+        if name == crate::fills::INTERNAL_DENSIFY {
+            return Err(CommandError::new(
+                5491300,
+                "Location5491300",
+                format!("{name}' is not allowed in user requests"),
+            ));
         }
         if !recognized_stage(name) && !crate::hybrid::is_prepared_stage(name) {
             return Err(CommandError::new(
@@ -3764,8 +3978,8 @@ pub(crate) fn validate_stage_specs<'a>(
             "$sample" => validate_sample(d.get(name))?,
             "$unwind" => validate_unwind(d.get(name))?,
             "$bucket" => validate_bucket(d.get(name))?,
-            "$densify" => validate_densify(d.get(name))?,
-            "$fill" => validate_fill(d.get(name))?,
+            "$densify" => validate_densify(stage, d.get(name))?,
+            "$fill" => validate_fill(stage, d.get(name))?,
             "$queryStats" => validate_query_stats(d.get(name))?,
             INHIBIT_OPTIMIZATION => validate_inhibit_optimization(d.get(name))?,
             "$querySettings" => {
@@ -4142,148 +4356,56 @@ fn validate_bucket(spec: Option<&Bson>) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// `$densify`'s `range`: a strictly positive `step`; a `unit` that is one of
-/// mongod's time units, with a whole `step`; and `bounds` that are two
-/// ascending numbers without a unit or two ascending dates with one
-/// (measured 8.2.11, 2026-12-20).
-fn validate_densify(spec: Option<&Bson>) -> Result<(), CommandError> {
-    let Some(range) = spec
-        .and_then(Bson::as_document)
-        .and_then(|d| d.get("range"))
-        .and_then(Bson::as_document)
-    else {
+/// A `$densify`'s fields as the IDL reads them, then what its range may not
+/// say.
+fn validate_densify(stage: &Bson, spec: Option<&Bson>) -> Result<(), CommandError> {
+    fields_of(stage)?;
+    let Some(spec) = spec.and_then(Bson::as_document) else {
         return Ok(());
     };
-    let unit = match range.get("unit") {
-        None | Some(Bson::Null) => None,
-        Some(Bson::String(u)) => {
-            const UNITS: &[&str] = &[
-                "year",
-                "quarter",
-                "month",
-                "week",
-                "day",
-                "hour",
-                "minute",
-                "second",
-                "millisecond",
-            ];
-            if !UNITS.contains(&u.as_str()) {
-                return Err(CommandError::new(
-                    9,
-                    "FailedToParse",
-                    format!("unknown time unit value: {u}"),
-                ));
-            }
-            Some(u.as_str())
-        }
-        Some(other) => {
-            return Err(CommandError::new(
-                14,
-                "TypeMismatch",
-                format!(
-                    "BSON field '$densify.range.unit' is the wrong type '{}', expected type \
-                     'string'",
-                    secantus_core::query::bson_type_name(other)
-                ),
-            ));
-        }
-    };
-    let step = match range.get("step") {
-        Some(Bson::Int32(v)) => f64::from(*v),
-        Some(Bson::Int64(v)) => *v as f64,
-        Some(Bson::Double(v)) => *v,
-        Some(Bson::Decimal128(v)) => v.to_string().parse().unwrap_or(f64::NAN),
-        Some(_) => f64::NAN,
-        None => return Ok(()),
-    };
-    // NaN spelled out rather than written as `!(step > 0.0)`: that form relies
-    // on NaN comparing false, which clippy rejects as a negated comparison on a
-    // partially-ordered type. A non-numeric `step` lands here as NaN above.
-    if step.is_nan() || step <= 0.0 {
-        return Err(CommandError::new(
-            5733401,
-            "Location5733401",
-            "The step parameter in a range statement must be a strictly positive numeric value",
-        ));
+    let partitioned = spec
+        .get_array("partitionByFields")
+        .is_ok_and(|by| !by.is_empty());
+    let refused = spec
+        .get_document("range")
+        .ok()
+        .and_then(|range| secantus_core::densify::range_refusal(range, partitioned));
+    match refused {
+        Some((code, message)) => Err(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            message,
+        )),
+        None => Ok(()),
     }
-    if unit.is_some() && step.fract() != 0.0 {
-        return Err(CommandError::new(
-            6586400,
-            "Location6586400",
-            "The step parameter in a range statement must be a whole number when densifying a \
-             date range",
-        ));
-    }
-    if let Some(Bson::Array(bounds)) = range.get("bounds") {
-        let ascending = CommandError::new(
-            5733402,
-            "Location5733402",
-            "A bounding array must be an ascending array of either two dates or two numbers",
-        );
-        let number = |b: &Bson| match b {
-            Bson::Int32(v) => Some(f64::from(*v)),
-            Bson::Int64(v) => Some(*v as f64),
-            Bson::Double(v) => Some(*v),
-            Bson::Decimal128(v) => v.to_string().parse().ok(),
-            _ => None,
-        };
-        match bounds.as_slice() {
-            [Bson::DateTime(lo), Bson::DateTime(hi)] => {
-                if lo > hi {
-                    return Err(ascending);
-                }
-                if unit.is_none() {
-                    return Err(CommandError::new(
-                        5733410,
-                        "Location5733410",
-                        "A bounding array of dates must specify a unit",
-                    ));
-                }
-            }
-            [lo, hi] => match (number(lo), number(hi)) {
-                (Some(lo), Some(hi)) if lo <= hi => {
-                    if unit.is_some() {
-                        return Err(CommandError::new(
-                            5733409,
-                            "Location5733409",
-                            "Numeric bounds may not have unit parameter",
-                        ));
-                    }
-                }
-                _ => return Err(ascending),
-            },
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
-/// `$fill`'s per-field `method`, when given, is `locf` or `linear`.
-fn validate_fill(spec: Option<&Bson>) -> Result<(), CommandError> {
-    let Some(output) = spec
+/// A `$fill`'s fields as the IDL reads them, then its outputs.
+fn validate_fill(stage: &Bson, spec: Option<&Bson>) -> Result<(), CommandError> {
+    fields_of(stage)?;
+    match spec
         .and_then(Bson::as_document)
-        .and_then(|d| d.get("output"))
-        .and_then(Bson::as_document)
-    else {
-        return Ok(());
-    };
-    for (_field, field_spec) in output.iter() {
-        let Some(fs) = field_spec.as_document() else {
-            continue;
-        };
-        if let Some(m) = fs.get("method") {
-            let ok = matches!(m.as_str(), Some("locf") | Some("linear"));
-            if !ok {
-                return Err(CommandError::new(
-                    6050202,
-                    "Location6050202",
-                    "Method must be either locf or linear",
-                ));
-            }
-        }
+        .and_then(secantus_core::fill::fill_refusal)
+    {
+        Some((code, message)) => Err(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            message,
+        )),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// What is wrong with the types and names of a stage's own fields.
+fn fields_of(stage: &Bson) -> Result<(), CommandError> {
+    match argtypes::stage_spec_error(std::slice::from_ref(stage)) {
+        Some((code, message)) => Err(CommandError::new(
+            code,
+            crate::util::error_code_name(code),
+            message,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `$setWindowFields`'s own fields. Anything else is REJECTED rather than
@@ -4327,7 +4449,7 @@ fn validate_set_window_fields(stage: &str, spec: Option<&Bson>) -> Result<(), Co
 }
 
 /// The stage operator name (the single key of a stage document), or `""`.
-fn stage_name(stage: &Bson) -> &str {
+pub(crate) fn stage_name(stage: &Bson) -> &str {
     stage
         .as_document()
         .and_then(|d| d.keys().next())
@@ -4361,10 +4483,21 @@ pub(crate) fn run_segmented(
         .with(|n| n.borrow().clone())
         .unwrap_or_else(|| format!("{db}.{}", coll.unwrap_or("")));
     let _constant_vars = secantus_core::expr_rewrite::constant_vars(vars);
+    let order = crate::stage_locks::take_order();
+    // What a stage's own pipeline reads is not what the command's stages do.
+    let top = TOP_RUN.with(|t| t.replace(false));
+    let _own = top.then(|| secantus_core::memlimit::reads_base(None));
+    // What the joins of the command's own pipeline take, by its results.
+    let mut each = top
+        .then(crate::stage_locks::take_results)
+        .flatten()
+        .map(|_| crate::stage_locks::Each::new(input.len()));
     let mut docs = input;
     // The storage of each document in `docs`, when the run of stages that
     // made them kept it (a `$unionWith` hands it on).
-    let mut carried: Option<Vec<secantus_core::docstore::Stored>> = None;
+    let mut carried = HANDED_STORES
+        .with(|h| h.borrow_mut().take())
+        .filter(|st| st.len() == docs.len());
     let _keep = pipeline
         .iter()
         .any(|s| stage_name(s) == "$unionWith")
@@ -4489,9 +4622,18 @@ pub(crate) fn run_segmented(
                 let _after = secantus_core::aggregate::downstream(&pipeline[at..]);
                 secantus_core::aggregate::carry_stores(carried.take());
                 let input = docs.len();
+                let base = top.then(|| at.saturating_sub(buffer.len()));
+                let _base = top.then(|| secantus_core::memlimit::reads_base(base));
+                let first = at.saturating_sub(buffer.len());
+                let unwound = each
+                    .as_ref()
+                    .and_then(|_| crate::stage_locks::unwound(pipeline, first, &docs));
                 docs = core_run(docs, &buffer, vars, collation, Some(&ns))?;
                 if let Some(unions) = unions.as_mut() {
                     unions.ran(&buffer, input, docs.len());
+                }
+                if let Some(each) = each.as_mut() {
+                    each.through(&buffer, (first, &order), unwound, docs.len());
                 }
                 carried = secantus_core::aggregate::take_left_stores();
                 buffer.clear();
@@ -4513,6 +4655,16 @@ pub(crate) fn run_segmented(
                     unions.take_all();
                 }
             }
+            // One that a `$limit` behind it ends before the documents ahead
+            // of it do is never read.
+            let _unread = (name == "$unionWith"
+                && secantus_core::aggregate::limit_for_pushdown(&pipeline[at + 1..])
+                    .is_some_and(|k| k <= before))
+            .then(|| JoinLoads::set(false));
+            // A join the slot-based engine runs is part of its one read.
+            let _joined_there = (in_sbe && name == "$lookup").then(|| JoinLoads::set(false));
+            let joins = matches!(name, "$lookup" | "$graphLookup" | "$unionWith");
+            let keeping = (each.is_some() && joins).then(crate::stage_locks::keep);
             let run = || {
                 apply_storage_stage(
                     name,
@@ -4540,6 +4692,14 @@ pub(crate) fn run_segmented(
                 "$lookup" | "$graphLookup" | "$unionWith" => joined_error(e, &ns),
                 _ => e,
             })?;
+            match (each.as_mut(), keeping) {
+                (Some(each), Some(kept)) if name == "$unionWith" => {
+                    each.united(&kept.all(), docs.len());
+                }
+                (Some(each), Some(kept)) => each.joined(kept.by_document()),
+                (Some(each), None) => each.waited(docs.len()),
+                (None, _) => {}
+            }
             // A `$unionWith` passes the documents ahead of it on as they
             // are and adds those its pipeline made, each as stored.
             let added = secantus_core::aggregate::take_left_stores();
@@ -4613,13 +4773,25 @@ pub(crate) fn run_segmented(
         let _after = secantus_core::aggregate::downstream(&[]);
         secantus_core::aggregate::carry_stores(carried.take());
         let input = docs.len();
+        let base = top.then(|| pipeline.len().saturating_sub(buffer.len()));
+        let _base = top.then(|| secantus_core::memlimit::reads_base(base));
+        let first = pipeline.len().saturating_sub(buffer.len());
+        let unwound = each
+            .as_ref()
+            .and_then(|_| crate::stage_locks::unwound(pipeline, first, &docs));
         docs = core_run(docs, &buffer, vars, collation, Some(&ns))?;
         if let Some(unions) = unions.as_mut() {
             unions.ran(&buffer, input, docs.len());
         }
+        if let Some(each) = each.as_mut() {
+            each.through(&buffer, (first, &order), unwound, docs.len());
+        }
     }
     if let Some(unions) = unions {
         unions.end();
+    }
+    if each.is_some() {
+        crate::stage_locks::set_results(each);
     }
     Ok(docs)
 }
@@ -4909,6 +5081,163 @@ impl Drop for InSubPipeline {
             s.borrow_mut().pop();
         });
     }
+}
+
+thread_local! {
+    /// The next [`run_segmented`] runs the command's own pipeline, not one
+    /// of a stage of it.
+    static TOP_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The locks the reads of a `$unionWith`'s or a `$lookup`'s collection
+    /// take are counted as the stage runs.
+    static JOIN_LOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The storages of the documents the next [`run_segmented`] is given.
+    static HANDED_STORES: std::cell::RefCell<Option<Vec<secantus_core::docstore::Stored>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the stages behind this one are not the slot-based engine's.
+fn ends_engine(stage: &Bson) -> bool {
+    stage
+        .as_document()
+        .is_some_and(|d| d.get_bool(secantus_core::sbe::ENGINE_STAGE) == Ok(false))
+}
+
+/// Restores [`JOIN_LOADS`].
+struct JoinLoads(bool);
+
+impl JoinLoads {
+    fn set(counted: bool) -> Self {
+        Self(JOIN_LOADS.with(|u| u.replace(counted)))
+    }
+}
+
+impl Drop for JoinLoads {
+    fn drop(&mut self) {
+        JOIN_LOADS.with(|u| u.set(self.0));
+    }
+}
+
+/// A `$sort` the stages `downstream` of a cursor stage lead with is the
+/// query's: the cursor stage is read in its order, a document at a time.
+fn sorted_by_the_query(downstream: &mut [Bson]) {
+    if let Some(first) = downstream.first_mut().filter(|s| stage_name(s) == "$sort") {
+        *first = Bson::Document(doc! { INHIBIT_OPTIMIZATION: {} });
+    }
+}
+
+/// Runs stages over documents, as the pipeline that holds them does.
+type RunStages<'a> = dyn Fn(Vec<Document>, &[Bson]) -> Result<Vec<Document>, CommandError> + 'a;
+
+/// Run `sub`, a `$unionWith`'s pipeline over the documents `foreign` of
+/// `from`, and take the locks its reads take: the collection's, and one for
+/// each buffer its cursor stage loads for the stages mongod runs behind it
+/// (measured 8.2.11, 2027-01-02). `pushed`: the stages its slot-based engine
+/// runs, of the `all` it optimized the pipeline to.
+fn run_union(
+    mut foreign: Vec<Document>,
+    sub: &[Bson],
+    (pushed, all): (Option<usize>, usize),
+    limited: bool,
+    handed: Option<crate::explain::Handed>,
+    listed: &[Bson],
+    run: &RunStages<'_>,
+) -> Result<Vec<Document>, CommandError> {
+    use secantus_core::{memlimit, sbe::ENGINE_STAGE};
+    let joining = crate::stage_locks::joining();
+    let whole = |docs: &[Document]| docs.iter().map(memlimit::bson_len).collect::<Vec<_>>();
+    if pushed == Some(all) {
+        let made = run(foreign, sub)?;
+        let sizes = whole(&made);
+        joining.document(crate::stage_locks::taken_by(made.len(), |pulls| {
+            crate::agg_executor::cursor_loads(&[], &sizes, limited, &Default::default(), pulls)
+        }))?;
+        return Ok(made);
+    }
+    // What the query, or the engine, gives the cursor stage.
+    let ahead = match pushed {
+        Some(_) => sub
+            .iter()
+            .position(|s| {
+                s.as_document()
+                    .is_some_and(|d| d.get_bool(ENGINE_STAGE) == Ok(false))
+            })
+            .map_or(0, |at| at + 1),
+        None => sub.iter().take_while(|s| stage_name(s) == "$match").count(),
+    };
+    let (front, rest) = sub.split_at(ahead);
+    let order = crate::stage_locks::Order::of(listed, rest);
+    if !front.is_empty() {
+        foreign = run(foreign, front)?;
+        let stores = secantus_core::aggregate::take_left_stores();
+        HANDED_STORES.with(|h| *h.borrow_mut() = stores.filter(|st| st.len() == foreign.len()));
+    }
+    let mut sizes = whole(&foreign);
+    if let Some(handed) = handed.filter(|_| {
+        pushed.is_none() && sizes.iter().sum::<usize>() > crate::agg_executor::LOAD_BYTES
+    }) {
+        sizes = crate::util::encode_docs_ref(&foreign)?
+            .iter()
+            .map(|d| handed.size(d))
+            .collect();
+    }
+    let outer = memlimit::take_cursor_read();
+    memlimit::keep_reads();
+    let given = foreign.len();
+    TOP_RUN.with(|t| t.set(true));
+    crate::stage_locks::set_order(order.clone());
+    // What its own joins take is kept by its results, as the command's is.
+    let around = crate::stage_locks::take_results();
+    crate::stage_locks::keep_results();
+    let made = run(foreign, rest);
+    let joined = crate::stage_locks::take_results();
+    crate::stage_locks::set_results(around);
+    let read = memlimit::take_cursor_read().unwrap_or_default();
+    memlimit::put_cursor_read(outer);
+    let made = made?;
+    debug_assert!(read.at <= rest.len() && given == sizes.len());
+    let mut read = read;
+    let mut downstream = rest.get(read.at..).unwrap_or_default().to_vec();
+    if read.at == 0 {
+        sorted_by_the_query(&mut downstream);
+    } else {
+        sizes = read.sizes;
+    }
+    order.apply(&mut downstream, read.at, &mut read.reads);
+    let mut took = crate::stage_locks::taken_by(made.len(), |pulls| {
+        crate::agg_executor::cursor_loads(&downstream, &sizes, limited, &read.reads, pulls)
+    });
+    took.extend(joined.iter().flat_map(crate::stage_locks::Each::places));
+    joining.document(took)?;
+    Ok(made)
+}
+
+/// The BSON size of each of `docs` as mongod's query layer hands it to the
+/// cursor stage, with the fields `handed` (what the stages behind it
+/// read) keeps. A buffer stops by size only past 4 MB: below that in all,
+/// the projection changes nothing and is not made.
+fn handed_over(docs: &[Vec<u8>], handed: Option<&crate::explain::Handed>) -> Vec<usize> {
+    let whole: Vec<usize> = docs.iter().map(Vec::len).collect();
+    match handed.filter(|_| whole.iter().sum::<usize>() > crate::agg_executor::LOAD_BYTES) {
+        Some(handed) => docs.iter().map(|doc| handed.size(doc)).collect(),
+        None => whole,
+    }
+}
+
+/// A search or a sub-pipeline of a stage that reads `sizes`, the documents
+/// of another collection, to their end: mongod takes that collection's lock,
+/// then one for each buffer its cursor stage loads.
+fn foreign_loads(sizes: &[usize]) -> Result<(), CommandError> {
+    if crate::explain::order::is_uncounted() {
+        return Ok(());
+    }
+    let loads = crate::agg_executor::cursor_loads(
+        &[],
+        sizes,
+        false,
+        &std::collections::BTreeMap::new(),
+        usize::MAX,
+    );
+    crate::cursors::take_loads(1 + loads.unwrap_or(1))
 }
 
 /// Whether the running `aggregate` is collectionless (`aggregate: 1`),
@@ -5382,6 +5711,20 @@ fn apply_lookup(
             ),
         ));
     }
+    // One with a `localField` matches what the view makes.
+    if let (Some(Bson::String(from)), Some(Bson::Array(stages)), None) = (
+        spec.get("from"),
+        spec.get("pipeline"),
+        spec.get("localField"),
+    ) {
+        if let Some((base, whole)) = with_window_view(storage, db, from, stages)? {
+            let mut resolved = spec.clone();
+            resolved.insert("from", base);
+            resolved.insert("pipeline", whole);
+            let resolved = Bson::Document(resolved);
+            return apply_lookup(Some(&resolved), docs, db, coll, vars, storage, collation);
+        }
+    }
     // No `from`: the pipeline makes its own documents (`lookup_lite_parse`
     // has refused any other shape), and reads no collection (RM-413).
     let from = match spec.get("from") {
@@ -5475,7 +5818,16 @@ fn apply_lookup(
     // in that stage (RM-357).
     let joins = local_field.zip(foreign_field);
     let correlated = joins.is_some() || reads_variable_first(written_pipeline, let_spec);
-    if !docs.is_empty() && command_holds_no_lock() {
+    let counted = JOIN_LOADS.with(std::cell::Cell::get) && !crate::explain::order::is_uncounted();
+    let joining = crate::stage_locks::joining();
+    let took = |rows: &[Document]| -> Vec<usize> {
+        if !counted {
+            return Vec::new();
+        }
+        let sizes: Vec<usize> = rows.iter().map(secantus_core::memlimit::bson_len).collect();
+        crate::stage_locks::rows_read(&sizes)
+    };
+    if !docs.is_empty() && command_holds_no_lock() && !counted {
         let reads = if correlated { docs.len() } else { 1 };
         for _ in 0..reads {
             unlocked_foreign_read()?;
@@ -5595,6 +5947,7 @@ fn apply_lookup(
                 crate::foreign_reads::note(joined.len() as i64, joined.len() as i64);
             }
             lookup_budget(&joined, from)?;
+            joining.document(took(&joined))?;
             let mut new = doc;
             let arr = Bson::Array(joined.into_iter().map(Bson::Document).collect());
             set_field_path(&mut new, as_field, arr);
@@ -5628,6 +5981,31 @@ fn apply_lookup(
     }
 
     let read_from = sub_source(storage, db, from, sub)?;
+    // What the read of `rows` for the pipeline `stages` takes: a cursor
+    // stage that loads fewer documents than a buffer holds loads once,
+    // whatever the stages behind it ask for.
+    let took_by = |rows: &[Document], stages: &[Bson]| -> Result<Vec<usize>, CommandError> {
+        if !counted {
+            return Ok(Vec::new());
+        }
+        let bytes: usize = rows.iter().map(secantus_core::memlimit::bson_len).sum();
+        if rows.len() < CURSOR_STAGE_FIRST_BUFFER && bytes <= crate::agg_executor::LOAD_BYTES {
+            return Ok(vec![1, 1]);
+        }
+        let query = crate::explain::pipeline_canonical(from, stages);
+        if query.limit > 0 && bytes <= crate::agg_executor::LOAD_BYTES {
+            return Ok(vec![1, 1]);
+        }
+        let filtered;
+        let rows = match stages.first().and_then(Bson::as_document) {
+            Some(first) if first.contains_key("$match") => {
+                filtered = documents_matching(rows, &query.filter, vars, collation)?;
+                &filtered
+            }
+            _ => rows,
+        };
+        Ok(vec![1; took(rows).len()])
+    };
     // The stages that come to the same for every outer document run once,
     // and what they made is kept, as mongod's sub-pipeline cache does.
     let once = runs_once(sub, let_spec, docs.len());
@@ -5639,6 +6017,7 @@ fn apply_lookup(
         // plan gives, or the whole collection (the documents the join
         // fields pair, with both).
         let sub_vars = bind(&doc)?;
+        crate::operator_counters::joined_again(written_pipeline.map_or(&[][..], Vec::as_slice));
         let read = |counted: bool| -> Result<Option<Vec<Document>>, CommandError> {
             if !counted {
                 return Ok(None);
@@ -5657,6 +6036,10 @@ fn apply_lookup(
         let _sub = InSubPipeline::enter(SubPipeline::Lookup);
         let _nested = crate::foreign_reads::nested();
         let run = |input: Vec<Document>, stages: &[Bson]| {
+            let fronted = std::ptr::eq(stages.as_ptr(), sub.as_ptr());
+            let _sorted = fronted
+                .then(|| indexed_window(storage, db, from, stages, &sub_vars, collation))
+                .flatten();
             run_segmented(
                 input,
                 stages,
@@ -5669,6 +6052,9 @@ fn apply_lookup(
                 None,
             )
         };
+        // The query's rows are what its cursor stage loads, unless the
+        // slot-based engine takes its stages in.
+        let mut reads = Vec::new();
         let joined: Vec<Document> = if correlated {
             let input = match (read(true)?, joins) {
                 (Some(rows), _) => rows,
@@ -5685,6 +6071,7 @@ fn apply_lookup(
                     }
                 }
             };
+            reads = took_by(&input, &stages_for(&doc, &sub_vars))?;
             run(input, sub)?
         } else {
             if foreign.is_none() && kept.is_none() {
@@ -5692,6 +6079,9 @@ fn apply_lookup(
                     Some(rows) => rows,
                     None => whole()?,
                 });
+            }
+            if out.is_empty() {
+                reads = took_by(foreign.as_deref().unwrap_or_default(), sub)?;
             }
             if once == 0 {
                 run(foreign.clone().unwrap_or_default(), sub)?
@@ -5707,6 +6097,7 @@ fn apply_lookup(
             }
         };
         lookup_budget(&joined, from)?;
+        joining.document(reads)?;
         let mut new = doc;
         let arr = Bson::Array(joined.into_iter().map(Bson::Document).collect());
         set_field_path(&mut new, as_field, arr);
@@ -5764,6 +6155,16 @@ fn apply_graph_lookup(
     let connect_from = spec.get_str("connectFromField").map_err(|_| strs_err())?;
     let connect_to = spec.get_str("connectToField").map_err(|_| strs_err())?;
     let as_field = spec.get_str("as").map_err(|_| strs_err())?;
+    // mongod parses the search's pipeline as it searches, so one with no
+    // document to search for is not refused (8.2.11, 2027-01-02).
+    if !docs.is_empty() {
+        if let Some(refused) = crate::session::view_refusal(storage, db, from) {
+            let ns = COMMAND_NS
+                .with(|n| n.borrow().clone())
+                .unwrap_or_else(|| db.to_string());
+            return Err(executor_error(&ns, refused));
+        }
+    }
     let start_with = spec
         .get("startWith")
         .ok_or_else(|| bad_value("$graphLookup requires 'startWith'"))?;
@@ -5850,12 +6251,16 @@ fn apply_graph_lookup(
         }
         let read = crate::foreign_reads::read(storage, db, from, &[stage], vars, collation, false)
             .map_err(running_error)?;
+        let weigh = |rows: &[Document]| -> Vec<usize> {
+            rows.iter().map(secantus_core::memlimit::bson_len).collect()
+        };
         if let Some(r) = restrict.filter(|_| !leading && !for_nothing) {
             if read.rows.as_ref().is_none_or(Vec::is_empty) {
                 crate::foreign_reads::ruled_out(storage, db, from, &filter, r);
             }
         }
         if let Some(rows) = read.rows {
+            foreign_loads(&weigh(&rows))?;
             return Ok(rows);
         }
         if foreign.is_none() {
@@ -5868,11 +6273,14 @@ fn apply_graph_lookup(
             )?);
         }
         let all = foreign.as_deref().unwrap_or_default();
-        documents_matching(all, &filter, vars, collation).map_err(running_error)
+        let rows = documents_matching(all, &filter, vars, collation).map_err(running_error)?;
+        foreign_loads(&weigh(&rows))?;
+        Ok(rows)
     };
 
     let mut out = Vec::with_capacity(docs.len());
     let mut walk = GraphWalk::default();
+    let joining = crate::stage_locks::joining();
     for doc in docs {
         let seed = secantus_core::expressions::evaluate_field(&doc, start_with, vars)
             .map_err(|f| running_error(crate::ts_store::match_error(f)))?;
@@ -5894,6 +6302,7 @@ fn apply_graph_lookup(
             depth_field,
             &mut search,
         )?;
+        joining.document(Vec::new())?;
         let mut new = doc;
         set_field_path(
             &mut new,
@@ -6028,6 +6437,63 @@ pub(crate) fn executor_error(ns: &str, mut error: CommandError) -> CommandError 
     error
 }
 
+/// That the window leading `stages`, a join's pipeline over `from`, is handed
+/// its documents in the order of an index, which it does not sort again: a
+/// second sort moves what ties (measured 8.2.11, 2027-01-02).
+fn indexed_window(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    from: &str,
+    stages: &[Bson],
+    vars: &Vars,
+    collation: Option<&Collation>,
+) -> Option<secantus_core::aggregate::LeadingSort> {
+    let at = stages.iter().position(|s| stage_name(s) != "$match")?;
+    let sort = window_sort(&stages[at..])??;
+    let query = crate::explain::pipeline_canonical(from, &stages[..at]);
+    let read = crate::explain::order::Ask {
+        db,
+        coll: from,
+        filter: &query.filter,
+        sort: Some(&sort),
+        hint: None,
+        collation,
+        vars,
+        limit: 0,
+        asked: Default::default(),
+    };
+    let sorted = crate::explain::order::plain_sort(&sort)
+        && !crate::explain::order::sorts_in_memory(storage, &read);
+    sorted.then(|| secantus_core::aggregate::leading_sort(false, false))
+}
+
+/// What a join's `pipeline` over the view `from` runs, when the view has a
+/// window: the collection beneath, and the view's stages with the join's
+/// behind them as mongod's optimizer leaves them. The `$sort` a window runs
+/// behind takes in one that follows it in the join's own pipeline, and
+/// orders what ties in the window (measured 8.2.11, 2027-01-02).
+fn with_window_view(
+    storage: &dyn crate::storage::Storage,
+    db: &str,
+    from: &str,
+    pipeline: &[Bson],
+) -> Result<Option<(String, Vec<Bson>)>, CommandError> {
+    if !crate::views::is_view(storage, db, from) {
+        return Ok(None);
+    }
+    let (base, whole) = resolve_view(storage, db, from, pipeline.to_vec())?;
+    // A namespace this server derives is a view of itself.
+    if base == from {
+        return Ok(None);
+    }
+    let mut whole = crate::fills::expanded(whole);
+    if !whole.iter().any(|s| stage_name(s) == "$setWindowFields") {
+        return Ok(None);
+    }
+    crate::explain::hoist::drop_overridden_sorts_everywhere(&mut whole);
+    Ok(Some((base, whole)))
+}
+
 fn apply_union_with(
     spec: Option<&Bson>,
     mut docs: Vec<Document>,
@@ -6045,6 +6511,20 @@ fn apply_union_with(
             .with(|n| n.borrow().clone())
             .unwrap_or_else(|| db.to_string());
         return Err(executor_error(&ns, refused));
+    }
+    let named = match spec {
+        Some(Bson::String(from)) => Some((from.as_str(), &[][..])),
+        Some(Bson::Document(d)) => d.get_str("coll").ok().map(|from| {
+            let stages = d.get_array("pipeline").map_or(&[][..], Vec::as_slice);
+            (from, stages)
+        }),
+        _ => None,
+    };
+    if let Some((from, stages)) = named {
+        if let Some((base, whole)) = with_window_view(storage, db, from, stages)? {
+            let resolved = Bson::Document(doc! { "coll": base, "pipeline": whole });
+            return apply_union_with(Some(&resolved), docs, db, vars, storage, collation);
+        }
     }
     let sys = vars.clone();
     let (from, sub_pipeline): (Option<&str>, Option<&Vec<Bson>>) = match spec {
@@ -6114,7 +6594,8 @@ fn apply_union_with(
     }
     // Read under no lock of a collectionless `aggregate`'s own: the global
     // IS twice, as a `$lookup`'s read (RM-357).
-    if command_holds_no_lock() {
+    let counted = JOIN_LOADS.with(std::cell::Cell::get) && !crate::explain::order::is_uncounted();
+    if command_holds_no_lock() && !counted {
         unlocked_foreign_read()?;
     }
     let stages = sub_pipeline.map_or(&[][..], Vec::as_slice);
@@ -6164,7 +6645,9 @@ fn apply_union_with(
         // own pushdown into SBE (measured 8.2.11: `$mod` by zero in a
         // `$group` there is SBE's 4848403).
         let hoisted = crate::explain::hoist::hoist_runnable(&rewritten);
-        let sub = match crate::explain::sbe_pushdown(storage, db, from, &hoisted, None, collation) {
+        let all = hoisted.len();
+        let pushed = crate::explain::sbe_pushdown(storage, db, from, &hoisted, None, collation);
+        let sub = match pushed {
             Some(end) => {
                 if storage.collection_exists(db, from).unwrap_or(false) {
                     secantus_core::sbe::build_check(&hoisted[..end], &Vars::new())
@@ -6174,17 +6657,43 @@ fn apply_union_with(
             }
             None => hoisted,
         };
-        foreign = run_segmented(
-            foreign,
-            &sub,
-            db,
-            Some(&read_from),
-            &sys,
-            storage,
-            collation,
-            &Document::new(),
-            None,
-        )?;
+        let front = sub.as_ptr();
+        let run = |docs: Vec<Document>, stages: &[Bson]| {
+            let _sorted = std::ptr::eq(stages.as_ptr(), front)
+                .then(|| indexed_window(storage, db, from, stages, &sys, collation))
+                .flatten();
+            run_segmented(
+                docs,
+                stages,
+                db,
+                Some(&read_from),
+                &sys,
+                storage,
+                collation,
+                &Document::new(),
+                None,
+            )
+        };
+        foreign = if counted {
+            let query = crate::explain::pipeline_canonical(from, &rewritten);
+            // A query that takes the whole pipeline hands over its results.
+            let pushed = if query.rest.is_empty() {
+                Some(all)
+            } else {
+                pushed
+            };
+            run_union(
+                foreign,
+                &sub,
+                (pushed, all),
+                query.limit > 0,
+                crate::explain::handed(from, &rewritten),
+                &crate::explain::behind_the_query(from, &rewritten),
+                &run,
+            )?
+        } else {
+            run(foreign, &sub)?
+        };
         // What the pipeline's documents are stored as, for the stages after
         // this one to size them (the `$group` that holds one whole).
         let kept =
@@ -6192,6 +6701,13 @@ fn apply_union_with(
         docs.append(&mut foreign);
         secantus_core::aggregate::set_left_stores(kept);
         return Ok(docs);
+    }
+    if counted {
+        let sizes: Vec<usize> = foreign
+            .iter()
+            .map(secantus_core::memlimit::bson_len)
+            .collect();
+        crate::stage_locks::joining().document(crate::stage_locks::rows_read(&sizes))?;
     }
     docs.append(&mut foreign);
     secantus_core::aggregate::set_left_stores(None);
@@ -6592,6 +7108,8 @@ pub(crate) fn collection_documents(
         tail.push(Bson::Document(doc! { "$match": filter.clone() }));
     }
     let (base, pipeline) = resolve_view(storage, db, coll, tail)?;
+    let mut pipeline = crate::fills::expanded(pipeline);
+    crate::explain::hoist::drop_overridden_sorts_everywhere(&mut pipeline);
     let input = decode_docs(
         storage
             .find(db, &base, &Document::new(), None, None)
@@ -9582,6 +10100,16 @@ mod geo_near_candidate_tests {
     }
 }
 
+/// A `$top`, `$topN`, `$bottom` or `$bottomN` whose sort has more keys than
+/// a compound key may.
+fn long_sort_by(accumulator: &Bson) -> Option<Fallback> {
+    let (name, arg) = accumulator.as_document()?.iter().next()?;
+    let by = arg.as_document()?.get_document("sortBy").ok()?;
+    let (code, message) = argtypes::TOO_MANY_KEYS;
+    (matches!(name.as_str(), "$top" | "$topN" | "$bottom" | "$bottomN") && by.len() > 32)
+        .then(|| Fallback::mongo(code, message))
+}
+
 /// The error mongod raises optimizing one stage's expressions, as `(code,
 /// message)`: every expression the stage holds, folded bottom-up
 /// (`expr_rewrite::constant_expr_fault`), and the pipelines a `$facet` or
@@ -9608,7 +10136,7 @@ fn stage_fold_error(stage: &bson::Document, vars: &Vars) -> Option<(i32, String)
             if k == "_id" {
                 expression_fault(v, vars)
             } else {
-                accumulator_fault(v, vars)
+                accumulator_fault(v, vars).or_else(|| long_sort_by(v))
             }
         }),
         ("$bucket" | "$bucketAuto", Bson::Document(d)) => d

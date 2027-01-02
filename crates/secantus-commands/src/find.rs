@@ -780,6 +780,9 @@ fn find_body(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
             .unwrap_or(false)
     };
     if is_view {
+        if let Some(refused) = crate::session::view_refusal(ctx.storage()?, &ctx.db_name, &coll) {
+            return Err(refused);
+        }
         if let Some(refused) = aggregation_refusal(doc) {
             return Ok(refused.into_reply());
         }

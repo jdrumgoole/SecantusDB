@@ -438,8 +438,22 @@ fn query_ahead(ahead: &[Bson]) -> bool {
             !paged && !reshaped
         } else {
             reshaped = true;
-            keeps_count(d)
+            keeps_count(d) || d.contains_key("$graphLookup")
         }
+    })
+}
+
+/// Whether a `$skip` or `$limit` behind `stages[i]` may go ahead of it: a
+/// stage that keeps the count, or a `$graphLookup` that does not take in the
+/// `$unwind` behind it (measured 8.2.11, 2027-01-02).
+fn lets_paging_by(stages: &[Bson], i: usize) -> bool {
+    stages[i].as_document().is_some_and(|d| {
+        keeps_count(d)
+            || (d.contains_key("$graphLookup")
+                && secantus_core::aggregate::swaps_with_skip_and_limit(
+                    &stages[i],
+                    stages.get(i + 1),
+                ))
     })
 }
 
@@ -450,9 +464,7 @@ fn pull_paging(stages: &mut [Bson]) -> bool {
     let mut moved = false;
     let mut i = 1;
     while i < stages.len() {
-        if is_paging(&doc(&stages[i]))
-            && keeps_count(&doc(&stages[i - 1]))
-            && query_ahead(&stages[..i])
+        if is_paging(&doc(&stages[i])) && lets_paging_by(stages, i - 1) && query_ahead(&stages[..i])
         {
             stages.swap(i - 1, i);
             moved = true;
@@ -623,15 +635,14 @@ pub(crate) fn absorb(shape: &mut Shape, pipeline: &[Document]) {
     // when they read the sort key the query then computes (measured
     // 8.2.11, RM-428: `[{$addFields}, {$project: {x: 1}}, {$setWindowFields
     // ... $rank}]` reads `SORT_KEY_GENERATOR <- COLLSCAN`).
-    let computes_sort_key = shape.sort.as_ref().is_none_or(Document::is_empty)
-        && super::deps::reads_sort_key(
-            &shape
-                .rest
-                .iter()
-                .cloned()
-                .map(Bson::Document)
-                .collect::<Vec<_>>(),
-        );
+    let computes_sort_key = super::deps::reads_sort_key(
+        &shape
+            .rest
+            .iter()
+            .cloned()
+            .map(Bson::Document)
+            .collect::<Vec<_>>(),
+    );
     if shape.projection.is_none() && !shape.rest.is_empty() && !computes_sort_key {
         shape.projection = super::deps::projection(&shape.rest);
     }
@@ -679,6 +690,8 @@ pub(super) fn constified(v: &Bson) -> Bson {
             }
             Bson::Document(doc! { "$convert": out })
         }
+        // An empty object is a constant.
+        Bson::Document(d) if d.is_empty() => Bson::Document(doc! { "$const": {} }),
         Bson::Document(d) if d.keys().next().is_some_and(|k| k.starts_with('$')) => Bson::Document(
             d.iter()
                 .map(|(op, arg)| {
@@ -839,22 +852,47 @@ pub(crate) fn desugared_window(spec: &Document) -> Vec<Document> {
     out
 }
 
-/// `pipeline` with each `$setWindowFields` as the stages mongod parses it
-/// into ([`desugared_window`]).
+/// `pipeline` with each `$setWindowFields`, `$fill` and `$densify` as the
+/// stages mongod parses it into ([`desugared_window`], [`desugared_fill`],
+/// [`desugared_densify`]).
 pub(crate) fn desugared(pipeline: &[Bson]) -> Vec<Bson> {
     pipeline
         .iter()
         .flat_map(|stage| match stage.as_document() {
-            Some(d) if d.len() == 1 => match d.get("$setWindowFields") {
-                Some(Bson::Document(spec)) => desugared_window(spec)
-                    .into_iter()
-                    .map(Bson::Document)
-                    .collect(),
+            Some(d) if d.len() == 1 => match d.iter().next() {
+                Some((name, Bson::Document(spec))) => match name.as_str() {
+                    "$setWindowFields" => desugared_window(spec),
+                    "$fill" => desugared_fill(spec),
+                    "$densify" => desugared_densify(spec),
+                    _ => return vec![stage.clone()],
+                }
+                .into_iter()
+                .map(Bson::Document)
+                .collect(),
                 _ => vec![stage.clone()],
             },
             _ => vec![stage.clone()],
         })
         .collect()
+}
+
+/// `$densify` as mongod parses it (measured 8.2.11): a `$sort`, then the
+/// `$_internalDensify` that fills over what it sorted. The partition's
+/// fields are sorted on first, unless the bounds are `"full"`.
+pub(crate) fn desugared_densify(spec: &Document) -> Vec<Document> {
+    match secantus_core::densify::densify_stages(spec) {
+        Some((sort, fill)) => vec![doc! { "$sort": sort }, doc! { "$_internalDensify": fill }],
+        None => vec![doc! { "$densify": spec.clone() }],
+    }
+}
+
+/// `$fill` as mongod parses it (measured 8.2.11): its methods as a window
+/// stage, then its values as an `$addFields`.
+pub(crate) fn desugared_fill(spec: &Document) -> Vec<Document> {
+    let (window, values) = secantus_core::fill::fill_stages(spec);
+    let mut out = window.map_or_else(Vec::new, |w| desugared_window(&w));
+    out.extend(values.map(|v| doc! { "$addFields": v }));
+    out
 }
 
 /// The window functions that take no window, which mongod lists without one.
@@ -1172,10 +1210,13 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
             "sortKey": spec.clone(),
             "outputSortKeyMetadata": true,
         } }),
-        ("$setWindowFields", Bson::Document(spec)) => desugared_window(spec)
-            .iter()
-            .flat_map(|stage| listed_stage(stage, db))
-            .collect(),
+        ("$setWindowFields" | "$fill" | "$densify", Bson::Document(_)) => {
+            desugared(&[Bson::Document(stage.clone())])
+                .iter()
+                .filter_map(Bson::as_document)
+                .flat_map(|stage| listed_stage(stage, db))
+                .collect()
+        }
         ("$_internalSetWindowFields", Bson::Document(spec)) => {
             one(doc! { "$_internalSetWindowFields": listed_internal_window(spec) })
         }
@@ -1196,6 +1237,15 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
         }
         (super::hoist::REDACT_MATCH, Bson::Document(filter)) => {
             one(doc! { "$match": super::parsed::parsed_match_stage(filter) })
+        }
+        // A window's partition that is an object prints as the expression it
+        // is, not as fields inside the partition's (measured 8.2.11).
+        ("$addFields", Bson::Document(fields))
+            if matches!(fields.get(PARTITION_KEY), Some(Bson::Document(by))
+                if !by.keys().any(|k| k.starts_with('$'))) =>
+        {
+            let by = fields.get(PARTITION_KEY).map(constified);
+            one(doc! { "$addFields": { PARTITION_KEY: { "$expr": by } } })
         }
         ("$addFields" | "$set", Bson::Document(fields)) => {
             one(doc! { name.clone(): nested_fields(fields, &constified) })
@@ -1357,6 +1407,33 @@ pub(crate) fn listed_stage(stage: &Document, db: &str) -> Vec<Document> {
                 }
             }
             one(doc! { "$lookup": out })
+        }
+        // In mongod's order, its constants wrapped (measured 8.2.11).
+        ("$graphLookup", Bson::Document(spec)) => {
+            let mut out = Document::new();
+            for k in [
+                "from",
+                "as",
+                "connectToField",
+                "connectFromField",
+                "startWith",
+                "depthField",
+                "maxDepth",
+                "restrictSearchWithMatch",
+            ] {
+                match (k, spec.get(k)) {
+                    ("startWith", Some(v)) => out.insert(k, constified(v)),
+                    ("maxDepth", Some(v)) => out.insert(k, wide(v)),
+                    (_, Some(v)) => out.insert(k, v.clone()),
+                    (_, None) => None,
+                };
+            }
+            for (k, v) in spec {
+                if !out.contains_key(k) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            one(doc! { "$graphLookup": out })
         }
         ("$merge", into) => {
             let spec = match into {
