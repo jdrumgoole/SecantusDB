@@ -1336,7 +1336,10 @@ fn absorbed(before: &[Bson], at: &[Bson]) -> Option<(Bson, usize)> {
 /// Whether two stages are written alike. A NaN in one is no number that
 /// equals itself, so those are compared as they are encoded.
 fn same_stage(a: &Bson, b: &Bson) -> bool {
-    let bytes = |s: &Bson| s.as_document().and_then(|d| bson::to_vec(d).ok());
+    let bytes = |s: &Bson| {
+        s.as_document()
+            .and_then(|d| secantus_core::bsondoc::to_vec(d).ok())
+    };
     a == b || bytes(a).is_some_and(|a| bytes(b).is_some_and(|b| a == b))
 }
 

@@ -4100,14 +4100,16 @@ fn densify_range_problem(range: &bson::Document) -> Option<(i32, String)> {
                 | Bson::Null,
             ) => {}
             ("step", other) => {
+                // The order is the Linux build's: a macOS mongod 8.2.11 lists
+                // `long, int, decimal, double`.
                 return Some((
                     14,
                     format!(
                         "BSON field '$densify.range.step' is the wrong type '{}', expected types \
-                         '[long, int, decimal, double]'",
+                         '[decimal, int, long, double]'",
                         bson_type_name(other)
                     ),
-                ))
+                ));
             }
             _ => {
                 return Some((

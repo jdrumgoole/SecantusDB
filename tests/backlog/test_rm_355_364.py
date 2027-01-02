@@ -2008,7 +2008,8 @@ _FIND_AND_MODIFY_UNCOUNTED = {
         d.command("create", "cap", capped=True, size=10000),
         d.cap.insert_one({"_id": 1}),
         _expect_error(
-            lambda: _w1(_plain(d)).database.cap.find_one_and_update({"_id": 1}, {"$set": {"a": 1}})
+            # Under `w: 1`: a wait for the majority makes two checks or none.
+            lambda: _w1_on(d, "cap").find_one_and_update({"_id": 1}, {"$set": {"a": 1}})
         ),
     ),
 }

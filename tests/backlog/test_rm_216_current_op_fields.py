@@ -51,15 +51,23 @@ def _running_row(client: Any) -> set:
     thread = threading.Thread(target=lambda: slow.run({"find": "c", "filter": SLOW, "lsid": lsid}))
     thread.start()
     try:
-        time.sleep(0.5)
-        rows = slow.run(
-            {
-                "aggregate": 1,
-                "pipeline": [{"$currentOp": {}}, {"$match": {"ns": "live_interrupts.c"}}],
-                "cursor": {},
-            },
-            db="admin",
-        )["cursor"]["firstBatch"]
+        # Asked until the `find` shows or has ended, however long it takes to
+        # start or to run.
+        rows: list = []
+        while not rows and thread.is_alive():
+            time.sleep(0.05)
+            rows = [
+                row
+                for row in slow.run(
+                    {
+                        "aggregate": 1,
+                        "pipeline": [{"$currentOp": {}}, {"$match": {"ns": "live_interrupts.c"}}],
+                        "cursor": {},
+                    },
+                    db="admin",
+                )["cursor"]["firstBatch"]
+                if "planSummary" in row
+            ]
     finally:
         thread.join()
     assert len(rows) == 1, rows

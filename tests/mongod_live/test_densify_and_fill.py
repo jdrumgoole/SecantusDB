@@ -5,6 +5,8 @@ they run under, and how `explain` lists them."""
 from __future__ import annotations
 
 import datetime
+import re
+import sys
 from typing import Any
 
 import pytest
@@ -56,6 +58,20 @@ def seeded(rust_mongo: Any, mongod_rs: Any) -> tuple[Any, Any]:
         db.indexed.create_index([("a", 1), ("v", 1)])
         db.create_collection("empty")
     return rust_mongo[_DB], mongod_rs[_DB]
+
+
+def _sorted_types(answer: tuple) -> tuple:
+    """`answer` with the types its message accepts in alphabetical order."""
+    return tuple(
+        re.sub(
+            r"(?<=expected types '\[)[^\]]*",
+            lambda m: ", ".join(sorted(m[0].split(", "))),
+            part,
+        )
+        if isinstance(part, str)
+        else part
+        for part in answer
+    )
 
 
 def _answers(seeded: tuple[Any, Any], coll: str, pipeline: list[Any]) -> None:
@@ -118,7 +134,13 @@ _REFUSED_DENSIFY: dict[str, Any] = {
 @pytest.mark.parametrize("coll", ["c", "empty"])
 @pytest.mark.parametrize("name", _REFUSED_DENSIFY)
 def test_what_densify_refuses(seeded: tuple[Any, Any], name: str, coll: str) -> None:
-    _answers(seeded, coll, [_REFUSED_DENSIFY[name]])
+    pipeline = [_REFUSED_DENSIFY[name]]
+    ours, theirs = (mongo_answer(lambda db=db: list(db[coll].aggregate(pipeline))) for db in seeded)
+    if not sys.platform.startswith("linux"):
+        # The accepted types are a set that each build of mongod prints in its
+        # own order; this server prints the Linux build's (CI, 2027-01-02).
+        ours, theirs = _sorted_types(ours), _sorted_types(theirs)
+    same(ours, theirs)
 
 
 _FILLS: dict[str, Any] = {
