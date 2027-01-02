@@ -686,7 +686,7 @@ impl Handed {
         match self {
             // An empty document.
             Self::Nothing => 5,
-            Self::Fields(projection) => Document::from_reader(doc)
+            Self::Fields(projection) => secantus_core::bsondoc::from_bytes(doc)
                 .ok()
                 .and_then(|d| {
                     secantus_core::projection::apply_projection(&d, projection, None).ok()
