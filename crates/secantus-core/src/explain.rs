@@ -143,7 +143,7 @@ pub fn path_and_pred(clause: &Document) -> Option<(&String, &Bson)> {
 
 /// A bitwise operator's argument as mongod echoes it: set-bit positions. So
 /// `$bitsAllSet: 1` parses back as `$bitsAllSet: [0]`.
-fn bit_positions(arg: &Bson) -> Bson {
+pub fn bit_positions(arg: &Bson) -> Bson {
     let n = match arg {
         Bson::Int32(v) => i64::from(*v),
         Bson::Int64(v) => *v,

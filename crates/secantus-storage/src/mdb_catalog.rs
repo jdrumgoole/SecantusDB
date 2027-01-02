@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use bson::{doc, Bson, Document};
 use secantus_wt::Session;
 
-use crate::{decode_doc, encode_doc, new_uuid_bytes, Result};
+use crate::{decode_doc, encode_doc, new_uuid_bytes, Result, StorageError};
 
 /// mongod's catalog table.
 pub const CATALOG_TABLE: &str = "table:_mdb_catalog";
@@ -240,7 +240,7 @@ pub fn read_placement(session: &Session, db: &str, coll: &str) -> Result<Option<
     };
     cur.set_key_ss(db, coll);
     match cur.search() {
-        Ok(()) => Ok(Placement::from_doc(&decode_doc(&cur.get_value_u()?)?)),
+        Ok(()) => Ok(Placement::from_doc(&decode_row(&cur.get_value_u()?)?)),
         Err(e) if e.is_not_found() => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -271,7 +271,7 @@ pub fn all_placements(session: &Session) -> Result<Vec<(String, String, Placemen
     let mut out = Vec::new();
     while cur.next()? {
         let (db, coll) = cur.get_key_ss()?;
-        if let Some(p) = Placement::from_doc(&decode_doc(&cur.get_value_u()?)?) {
+        if let Some(p) = Placement::from_doc(&decode_row(&cur.get_value_u()?)?) {
             out.push((db, coll, p));
         }
     }
@@ -319,12 +319,63 @@ pub fn remove_entry(session: &Session, id: i64) -> Result<()> {
     }
 }
 
+/// A catalog row as a document. mongod writes the partial filter of a
+/// time-series index in two parts that can both be an `$and` (8.2.11), two
+/// fields of one name, of which a [`Document`] keeps the last: here one
+/// `$and` holds what both ask.
+pub fn decode_row(bytes: &[u8]) -> Result<Document> {
+    let mut row = decode_doc(bytes)?;
+    const FILTER: &str = "partialFilterExpression";
+    if !bytes.windows(FILTER.len()).any(|w| w == FILTER.as_bytes()) {
+        return Ok(row);
+    }
+    let raw =
+        bson::RawDocument::from_bytes(bytes).map_err(|e| StorageError::Bson(e.to_string()))?;
+    let whole = |filter: &bson::RawDocument| -> Option<Document> {
+        let mut clauses = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        let mut twice = false;
+        for field in filter {
+            let (name, value) = field.ok()?;
+            twice |= !names.insert(name.to_string());
+            let value = bson::Bson::try_from(value.to_raw_bson()).ok()?;
+            match (name, value) {
+                ("$and", bson::Bson::Array(items)) => clauses.extend(items),
+                (_, value) => clauses.push(bson::Bson::Document(
+                    std::iter::once((name.to_string(), value)).collect(),
+                )),
+            }
+        }
+        twice.then(|| bson::doc! { "$and": clauses })
+    };
+    let raw_indexes = (raw.get_document("md").ok())
+        .and_then(|md| md.get_array("indexes").ok())
+        .into_iter()
+        .flatten();
+    let filters: Vec<Option<Document>> = raw_indexes
+        .map(|ix| {
+            let spec = ix.ok()?.as_document()?.get_document("spec").ok()?;
+            whole(spec.get_document(FILTER).ok()?)
+        })
+        .collect();
+    let indexes = (row.get_document_mut("md").ok()).and_then(|md| md.get_array_mut("indexes").ok());
+    for (ix, filter) in indexes.into_iter().flatten().zip(filters) {
+        let spec = ix
+            .as_document_mut()
+            .and_then(|ix| ix.get_document_mut("spec").ok());
+        if let (Some(spec), Some(filter)) = (spec, filter) {
+            spec.insert(FILTER, filter);
+        }
+    }
+    Ok(row)
+}
+
 /// Read `_mdb_catalog` row `id`.
 pub fn read_entry(session: &Session, id: i64) -> Result<Option<Document>> {
     let cur = session.open_cursor(CATALOG_TABLE, None)?;
     cur.set_key_q(id);
     match cur.search() {
-        Ok(()) => Ok(Some(decode_doc(&cur.get_value_u()?)?)),
+        Ok(()) => Ok(Some(decode_row(&cur.get_value_u()?)?)),
         Err(e) if e.is_not_found() => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -336,7 +387,7 @@ pub fn all_entries(session: &Session) -> Result<Vec<Document>> {
     let cur = session.open_cursor(CATALOG_TABLE, None)?;
     let mut out = Vec::new();
     while cur.next()? {
-        out.push(decode_doc(&cur.get_value_u()?)?);
+        out.push(decode_row(&cur.get_value_u()?)?);
     }
     Ok(out)
 }
@@ -351,7 +402,7 @@ pub fn ident_of_ns(session: &Session, ns: &str) -> Result<Option<String>> {
 pub fn catalog_id_of_ns(session: &Session, ns: &str) -> Result<Option<i64>> {
     let cur = session.open_cursor(CATALOG_TABLE, None)?;
     while cur.next()? {
-        let entry = decode_doc(&cur.get_value_u()?)?;
+        let entry = decode_row(&cur.get_value_u()?)?;
         if entry.get_str("ns") == Ok(ns) {
             return Ok(Some(cur.get_key_q()?));
         }
@@ -363,7 +414,7 @@ pub fn catalog_id_of_ns(session: &Session, ns: &str) -> Result<Option<i64>> {
 pub fn entry_of_ns(session: &Session, ns: &str) -> Result<Option<Document>> {
     let cur = session.open_cursor(CATALOG_TABLE, None)?;
     while cur.next()? {
-        let entry = decode_doc(&cur.get_value_u()?)?;
+        let entry = decode_row(&cur.get_value_u()?)?;
         if entry.get_str("ns") == Ok(ns) {
             return Ok(Some(entry));
         }
@@ -501,6 +552,41 @@ pub fn multikey_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_filter_of_two_ands_keeps_both() {
+        let and = |clauses: Vec<Document>| {
+            let mut a = bson::RawArrayBuf::new();
+            for c in clauses {
+                a.push(bson::RawDocumentBuf::try_from(&c).unwrap());
+            }
+            a
+        };
+        let mut filter = bson::RawDocumentBuf::new();
+        filter.append("$and", and(vec![bson::doc! {"meta": {"$gt": 1}}]));
+        filter.append("$and", and(vec![bson::doc! {"control.max.x": {"$gt": 2}}]));
+        let mut spec = bson::RawDocumentBuf::new();
+        spec.append("name", "i");
+        spec.append("partialFilterExpression", filter);
+        let mut ix = bson::RawDocumentBuf::new();
+        ix.append("spec", spec);
+        let mut indexes = bson::RawArrayBuf::new();
+        indexes.push(ix);
+        let mut md = bson::RawDocumentBuf::new();
+        md.append("indexes", indexes);
+        let mut row = bson::RawDocumentBuf::new();
+        row.append("md", md);
+        let read = decode_row(row.as_bytes()).unwrap();
+        assert_eq!(
+            read,
+            bson::doc! {"md": {"indexes": [{"spec": {
+                "name": "i",
+                "partialFilterExpression": {"$and": [
+                    {"meta": {"$gt": 1}}, {"control.max.x": {"$gt": 2}},
+                ]},
+            }}]}}
+        );
+    }
 
     #[test]
     fn idents_are_named_as_mongod_names_them() {

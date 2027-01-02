@@ -115,6 +115,7 @@ mod query_executor;
 pub mod query_settings;
 mod query_shape;
 pub mod query_stats;
+mod raw_data;
 pub mod rbac;
 mod replset_admin;
 mod request_dump;
@@ -135,6 +136,7 @@ mod timeseries;
 mod tomcrypt_md5;
 mod ts_bucket_ns;
 mod ts_buckets;
+mod ts_partial;
 mod ts_store;
 pub use ts_buckets::{BUCKETS_PREFIX, BUCKETS_STAGE, VIEWS_STAGE};
 pub use ts_store::create_missing_buckets;
@@ -356,6 +358,12 @@ pub struct CommandContext {
     /// The command named its collection by UUID, and is running under the
     /// name that UUID has.
     pub by_uuid: Option<ByUuid>,
+    /// The time-series collection a `rawData` command named, which runs on
+    /// its buckets; on a `getMore`, the one its cursor's command did.
+    pub raw_data: Option<String>,
+    /// The specs of a `createIndexes` on a time-series collection's buckets,
+    /// as sent: it runs on the collection, keyed as the collection is.
+    pub bucket_specs: Option<Vec<bson::Bson>>,
     /// The collection a command worked through rather than the one it
     /// named: a `convertToCapped`'s temporary copy, which mongod 8.2.11's
     /// line names (RM-596).
@@ -502,6 +510,8 @@ impl CommandContext {
             refused_out_view: None,
             unacquired: false,
             by_uuid: None,
+            raw_data: None,
+            bucket_specs: None,
             worked_through: None,
             modified: None,
             write_concern_wait: None,
@@ -1130,7 +1140,13 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     // concern as a write that logged its own entry does (RM-355).
     let counted_write = counted_write || lock_manager::committing();
     let logged = logged || lock_manager::committing();
-    let wait_shape = lastop::wait_shape(client_wc, default_wc.as_ref());
+    // mongod waits for no write concern in `local`, and takes no lock to
+    // (measured 8.2.11, 2027-01-01).
+    let replicated = ctx.db_name != "local";
+    let wait_shape = match replicated {
+        true => lastop::wait_shape(client_wc, default_wc.as_ref()),
+        false => lastop::WaitShape::None,
+    };
     if counted_write && wait_shape == lastop::WaitShape::Unmatched {
         secantus_core::deadline::unmatched();
     }
@@ -1152,13 +1168,15 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     ) {
         if let Some(storage) = &ctx.storage {
             let waited = std::time::Instant::now();
-            let wait_locks = lock_manager::journal_wait(ctx.locks.as_ref());
+            let wait_locks = replicated
+                .then(|| lock_manager::journal_wait(ctx.locks.as_ref()))
+                .flatten();
             let mut flushed = None;
             // The wait is for the connection's last op (mongod's
             // `ReplClientInfo::getLastOp`), not the newest entry.
             let last_op = ctx.last_op_seq;
             let mut flush = || flushed = Some(storage.flush_journal_for(last_op));
-            if counted_write {
+            if counted_write && replicated {
                 lastop::write_concern_checks(wait_shape, logged, &mut flush);
             }
             // Flushed whatever the checks found: an acknowledged `j` write
@@ -2532,6 +2550,15 @@ fn dispatch_inner(
             // A time-series bucket namespace and a view answer here.
             // (A statement of a transaction is refused inside it, in
             // `session`, because the refusal aborts the transaction.)
+            let sent = doc;
+            let on_buckets = match &ctx.storage {
+                Some(storage) => raw_data::routed(storage.as_ref(), &ctx.db_name, sent),
+                None => None,
+            };
+            if on_buckets.is_some() {
+                ctx.raw_data = sent.get_str(name).ok().map(str::to_string);
+            }
+            let doc = on_buckets.as_ref().unwrap_or(sent);
             if doc.get("autocommit") == Some(&Bson::Boolean(false)) {
                 if let (Some(storage), Ok(coll)) = (ctx.storage.clone(), doc.get_str(name)) {
                     if matches!(
@@ -2542,7 +2569,7 @@ fn dispatch_inner(
                     }
                 }
             } else {
-                if let Some(reply) = collection_uuid::refusal(name, doc, ctx) {
+                if let Some(reply) = collection_uuid::refusal(name, sent, ctx) {
                     return reply;
                 }
                 // `system.buckets.<name>` of a time-series collection.
@@ -2563,6 +2590,7 @@ fn dispatch_inner(
                             storage: ctx.storage.as_ref(),
                             db: &ctx.db_name,
                             replica_set: ctx.replica_set_name.is_some(),
+                            raw_data: false,
                         };
                         let locks = lock_manager::Guard::statement(
                             ctx.locks.as_ref(),
@@ -2605,6 +2633,10 @@ fn dispatch_inner(
                 profiler::mark_reached(ctx);
             }
             let mut reply = session::run(name, handler, doc, ctx);
+            if let (Some(coll), Some(_)) = (&ctx.raw_data, &on_buckets) {
+                let cursors = ctx.cursors.as_deref();
+                raw_data::answered(name, coll, &mut reply, cursors, &ctx.db_name);
+            }
             // A failpoint-configured writeConcernError attaches to a successful reply,
             // AND so do the failpoint's errorLabels. The labels are what make the
             // write retryable in the driver's eyes: without `RetryableWriteError`
@@ -3224,6 +3256,7 @@ fn run_handler_locked(handler: Handler, doc: &Document, ctx: &mut CommandContext
             storage: ctx.storage.as_ref(),
             db: &ctx.db_name,
             replica_set: ctx.replica_set_name.is_some(),
+            raw_data: ctx.raw_data.is_some() && command_name(doc) != "getMore",
         };
         match lock_manager::Guard::statement(ctx.locks.as_ref(), doc, &ctx.db_name, &facts) {
             Some(Ok(guard)) => Some(guard),

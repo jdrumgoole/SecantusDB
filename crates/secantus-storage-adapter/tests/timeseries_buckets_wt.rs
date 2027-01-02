@@ -220,7 +220,9 @@ fn the_buckets_take_no_document_by_hand() {
         let count = dispatch(&doc! {"count": "w"}, c);
         assert_eq!(count.get_i32("n").ok(), Some(4));
         let dropped = dispatch(&doc! {"drop": "system.buckets.w"}, c);
-        assert_eq!(dropped, doc! {"nIndexesWas": 1, "ok": 1.0});
+        // It names the collection, not the buckets (measured 8.2.11,
+        // 2027-01-01).
+        assert_eq!(dropped, doc! {"nIndexesWas": 1, "ns": "t.w", "ok": 1.0});
         // The collection's definition goes with it; `system.views` stays, as
         // mongod 8.2.11 keeps it once its last view is gone (measured
         // 2026-11-21: after every view and time-series collection was

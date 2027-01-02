@@ -190,6 +190,8 @@ fn plan_info_with(
     request: &Document,
     hashes: bool,
 ) -> PlanInfo {
+    let on_buckets = crate::raw_data::routed(storage, db, request);
+    let request = on_buckets.as_ref().unwrap_or(request);
     let name = request.keys().next().map(String::as_str).unwrap_or("");
     let mut out = PlanInfo::default();
     // A read of a view is the view's pipeline over its collection, with the
@@ -415,17 +417,7 @@ fn plan_info_with(
     let unkeyed =
         distinct_scan || matches!(node, Node::Express { .. } | Node::IdHack(_) | Node::Eof(_));
     if hashes && !unkeyed {
-        // A `distinct` of every document keys the cache as a `find` of
-        // them does: its key is no part of the shape (measured 8.2.11:
-        // `distinct("z")` over no index on `z` prints the empty find's
-        // hashes, `distinct("z", {y: 1})` its own).
-        let keyed = if matches!(s.kind, Kind::Distinct(_)) && s.filter.is_empty() {
-            let mut find = s.clone();
-            find.kind = Kind::Find;
-            find
-        } else {
-            s.clone()
-        };
+        let keyed = s.keyed(false);
         out.hashes = super::cache_hashes(storage, db, &keyed, collation.as_ref(), &stages);
     }
     out

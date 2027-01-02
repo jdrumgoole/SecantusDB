@@ -28,6 +28,7 @@ pub(crate) fn intercept(name: &str, doc: &Document, ctx: &mut CommandContext) ->
             | "dropIndexes"
             | "deleteIndexes"
             | "drop"
+            | "validate"
     );
     if !handled {
         return None;
@@ -47,14 +48,12 @@ pub(crate) fn intercept(name: &str, doc: &Document, ctx: &mut CommandContext) ->
             None
         }
         "listIndexes" => {
-            let listed: Vec<Bson> = match bucket_indexes(storage.as_ref(), &db, &base, &layout) {
-                Ok(indexes) => indexes.into_iter().map(Bson::Document).collect(),
-                Err(e) => return Some(e.into_reply()),
-            };
-            Some(doc! {
-                "cursor": { "id": 0_i64, "ns": ns, "firstBatch": listed },
-                "ok": 1.0,
-            })
+            let listed =
+                bucket_indexes(storage.as_ref(), &db, &base, &layout).and_then(|indexes| {
+                    let indexes = indexes.into_iter().map(crate::admin::listed_spec).collect();
+                    crate::admin::index_cursor(doc, indexes, &ns, ctx)
+                });
+            Some(listed.unwrap_or_else(CommandError::into_reply))
         }
         "createIndexes" => {
             let mut specs = Vec::new();
@@ -79,11 +78,28 @@ pub(crate) fn intercept(name: &str, doc: &Document, ctx: &mut CommandContext) ->
                 specs.push(Bson::Document(spec));
             }
             let mut redirected = doc.clone();
+            redirected.remove("rawData");
             redirected.insert(name, base);
             redirected.insert("indexes", specs);
-            Some(dispatch(&redirected, ctx))
+            ctx.bucket_specs = doc.get_array("indexes").ok().cloned();
+            let reply = dispatch(&redirected, ctx);
+            ctx.bucket_specs = None;
+            Some(reply)
         }
         "dropIndexes" | "deleteIndexes" => {
+            let mut redirected = doc.clone();
+            redirected.remove("rawData");
+            redirected.insert(name, base);
+            // An index named by its key is named by its key on the buckets.
+            if let Ok(key) = doc.get_document("index") {
+                if let Some(key) = ts_buckets::measurement_key(key, &layout) {
+                    redirected.insert("index", key);
+                }
+            }
+            Some(dispatch(&redirected, ctx))
+        }
+        // The collection is validated as its buckets.
+        "validate" => {
             let mut redirected = doc.clone();
             redirected.insert(name, base);
             Some(dispatch(&redirected, ctx))
@@ -99,12 +115,17 @@ pub(crate) fn intercept(name: &str, doc: &Document, ctx: &mut CommandContext) ->
                 })
                 .unwrap_or(0);
             let mut redirected = doc.clone();
-            redirected.insert(name, base);
+            redirected.remove("rawData");
+            redirected.insert(name, base.clone());
             let reply = dispatch(&redirected, ctx);
             if reply.ok_number().ok() != Some(1.0) {
                 return Some(reply);
             }
-            Some(doc! { "nIndexesWas": indexes as i32, "ok": 1.0 })
+            Some(doc! {
+                "nIndexesWas": indexes as i32,
+                "ns": format!("{db}.{base}"),
+                "ok": 1.0,
+            })
         }
     }
 }
@@ -129,11 +150,11 @@ pub(crate) fn bucket_indexes(
 }
 
 /// One index of a time-series collection as mongod lists it on the buckets
-/// (8.2.11): `v`, the key on the buckets, the name, the partial filter over
-/// the buckets, the other options, and the spec as asked (`originalSpec`)
-/// for a partial index. A TTL index on the time field is keyed on
+/// (8.2.11): `v`, the key on the buckets, the name, the other options, a
+/// partial filter over the buckets, and the spec as asked (`originalSpec`)
+/// where it was kept ([`original_spec`]). A TTL index on the time field is keyed on
 /// `control.min.<time>` alone, the field the TTL monitor reads.
-fn listed_on_buckets(ix: Document, layout: &Layout) -> Document {
+pub(crate) fn listed_on_buckets(ix: Document, layout: &Layout) -> Document {
     let mut out = Document::new();
     if let Some(v) = ix.get("v") {
         out.insert("v", v.clone());
@@ -156,8 +177,83 @@ fn listed_on_buckets(ix: Document, layout: &Layout) -> Document {
     if let Some(name) = ix.get("name") {
         out.insert("name", name.clone());
     }
-    if let Ok(filter) = ix.get_document("partialFilterExpression") {
-        // `createIndexes` refuses a filter that has none.
+    let original = ix.get_document(crate::admin::TS_ORIGINAL_SPEC).ok();
+    let given_on_buckets = original.is_some_and(Document::is_empty);
+    for (k, v) in &ix {
+        if let ("partialFilterExpression", Bson::Document(filter)) = (k.as_str(), v) {
+            if given_on_buckets {
+                out.insert(k.clone(), filter.clone());
+                continue;
+            }
+            // `createIndexes` refuses a filter that has none.
+            if let Ok(over_buckets) = crate::timeseries::index_bucket_filter(
+                filter,
+                &layout.time,
+                layout.meta.as_deref(),
+                layout.span_ms,
+            ) {
+                out.insert(k.clone(), over_buckets);
+            }
+            continue;
+        }
+        let skip = matches!(k.as_str(), "v" | "key" | "name")
+            || crate::admin::INDEX_CATALOG_ONLY.contains(&k.as_str());
+        if !skip {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(original) = original.filter(|o| !o.is_empty()) {
+        out.insert("originalSpec", original.clone());
+    }
+    out
+}
+
+/// The spec asked for, which mongod keeps beside the one on the buckets when
+/// that does not say it all: an index on a measurement's own fields or a
+/// partial one (measured 8.2.11, 2027-01-01). Its fields are as sent but for
+/// `ns`, then `v`; the collation the index has goes last.
+pub(crate) fn original_spec(
+    asked: &Document,
+    collation: Option<&Bson>,
+    layout: &Layout,
+) -> Option<Document> {
+    let of_measurements = asked.get_document("key").is_ok_and(|key| {
+        key.keys().any(|field| {
+            let of_meta = layout.meta.as_deref().is_some_and(|meta| {
+                field
+                    .strip_prefix(meta)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            });
+            field != &layout.time && !of_meta
+        })
+    });
+    if !of_measurements && !asked.contains_key("partialFilterExpression") {
+        return None;
+    }
+    let mut original: Document = asked
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "ns" | "collation" | "originalSpec"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if !original.contains_key("v") {
+        original.insert("v", 2_i32);
+    }
+    if let Some(collation) = collation {
+        original.insert("collation", collation.clone());
+    }
+    Some(original)
+}
+
+/// A spec of a time-series collection's index as mongod quotes it when it
+/// refuses it: the fields as sent, then the key on the buckets, then the spec
+/// as sent when that is kept ([`original_spec`]).
+pub(crate) fn quoted_spec(asked: &Document, layout: &Layout) -> Document {
+    let mut out: Document = asked
+        .iter()
+        .filter(|(k, _)| k.as_str() != "key")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Ok(filter) = asked.get_document("partialFilterExpression") {
         if let Ok(over_buckets) = crate::timeseries::index_bucket_filter(
             filter,
             &layout.time,
@@ -167,25 +263,11 @@ fn listed_on_buckets(ix: Document, layout: &Layout) -> Document {
             out.insert("partialFilterExpression", over_buckets);
         }
     }
-    for (k, v) in &ix {
-        let skip = matches!(k.as_str(), "v" | "key" | "name" | "partialFilterExpression")
-            || crate::admin::INDEX_CATALOG_ONLY.contains(&k.as_str());
-        if !skip {
-            out.insert(k.clone(), v.clone());
-        }
+    if let Ok(key) = asked.get_document("key") {
+        out.insert("key", ts_buckets::bucket_key(key, layout));
     }
-    if let Ok(original) = ix.get_document(crate::admin::TS_ORIGINAL_SPEC) {
-        out.insert("originalSpec", original.clone());
-    } else if out.get_document("key").is_ok_and(|key| {
-        key.values()
-            .any(|kind| kind.as_str() == Some("2dsphere_bucket"))
-    }) {
-        // Its key on the buckets does not say what was asked for.
-        let asked: Document = ["name", "key", "v"]
-            .iter()
-            .filter_map(|k| Some((k.to_string(), ix.get(k)?.clone())))
-            .collect();
-        out.insert("originalSpec", asked);
+    if original_spec(asked, None, layout).is_some() {
+        out.insert("originalSpec", asked.clone());
     }
     out
 }

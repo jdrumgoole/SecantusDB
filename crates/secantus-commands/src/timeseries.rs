@@ -438,37 +438,35 @@ pub(crate) fn find_and_modify_problem(command: &Document) -> Option<String> {
 }
 
 /// Why an index cannot be built on a time-series collection.
-pub(crate) fn index_problem(spec: &Document, fields: &Fields) -> Option<CommandError> {
+///
+/// mongod translates the spec to the buckets before it checks anything else of
+/// it, and these are refused on the way, in this order (measured 8.2.11,
+/// 2027-01-01). `raw`: the spec came as one for the buckets, which takes no
+/// translation.
+pub(crate) fn index_problem(spec: &Document, fields: &Fields, raw: bool) -> Option<CommandError> {
     let truthy = |k: &str| spec.get(k).is_some_and(secantus_core::expressions::truthy);
-    if truthy("unique") {
-        return Some(invalid(
-            "Unique indexes are not supported on time-series collections",
-        ));
+    let not_an_object = |field: &str| {
+        CommandError::new(
+            10065,
+            "Location10065",
+            format!("invalid parameter: expected an object ({field})"),
+        )
+    };
+    let filter = spec.get("partialFilterExpression");
+    if !raw && filter.is_some_and(|f| f.as_document().is_none()) {
+        return Some(not_an_object("partialFilterExpression"));
     }
-    let key = spec.get_document("key").ok()?;
-    // A wildcard key becomes two on the buckets (the lower and the upper
-    // bound), and an index takes one wildcard field.
-    if key.keys().any(|k| k == "$**" || k.ends_with(".$**")) {
-        if let Some(layout) = crate::ts_buckets::Layout::of(&doc! {"timeseries": {
-            "timeField": fields.time.clone(),
-            "metaField": fields.meta.clone(),
-        }}) {
-            let mut shown = Document::new();
-            if let Some(name) = spec.get("name") {
-                shown.insert("name", name.clone());
-            }
-            shown.insert("key", crate::ts_buckets::bucket_key(key, &layout));
-            shown.insert("originalSpec", spec.clone());
-            return Some(CommandError::new(
-                7246201,
-                "Location7246201",
-                format!(
-                    "Error in specification {} :: caused by :: Index Key can contain only one \
-                     wildcard index field",
-                    secantus_core::query::bson_object_repr(&shown)
-                ),
-            ));
-        }
+    let key = match spec.get("key") {
+        Some(Bson::Document(key)) => key,
+        None if !raw => return Some(not_an_object("")),
+        _ => return None,
+    };
+    if !raw && key.is_empty() {
+        return Some(CommandError::new(
+            67,
+            "CannotCreateIndex",
+            "BadValue: Empty object is not a valid index spec",
+        ));
     }
     if key.values().any(|v| v.as_str() == Some("text")) {
         return Some(invalid(
@@ -503,6 +501,40 @@ pub(crate) fn index_problem(spec: &Document, fields: &Fields) -> Option<CommandE
             ),
         ));
     }
+    // `sparse` in any form, where the key has a measurement (measured 8.2.11,
+    // 2027-01-01): a bucket's bounds are there whatever is missing in it.
+    let of_measurements = key.keys().any(|field| {
+        field != &fields.time && !fields.meta.as_deref().is_some_and(|m| in_meta(field, m))
+    });
+    if !raw && of_measurements && spec.contains_key("sparse") {
+        return Some(invalid(
+            "Sparse indexes are not supported on time-series measurements",
+        ));
+    }
+    if truthy("unique") {
+        return Some(invalid(
+            "Unique indexes are not supported on time-series collections",
+        ));
+    }
+    if let Some(filter) = filter.and_then(Bson::as_document).filter(|_| !raw) {
+        // mongod parses it once before it reads the spec, and quotes none.
+        if let Some((code, why)) = crate::admin::partial_filter_parse_problem(filter) {
+            return Some(CommandError::new(
+                code,
+                crate::util::error_code_name(code),
+                why,
+            ));
+        }
+        match index_bucket_filter(filter, &fields.time, fields.meta.as_deref(), 0) {
+            Ok(over_buckets) if crate::ts_partial::tests_on_buckets(&over_buckets) => {
+                if let Some(e) = crate::admin::partial_filter_error(spec, &over_buckets) {
+                    return Some(e);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return Some(e),
+        }
+    }
     if spec.contains_key("expireAfterSeconds") {
         let on_meta = |filter: &Document| {
             fields
@@ -525,112 +557,31 @@ pub(crate) fn index_problem(spec: &Document, fields: &Fields) -> Option<CommandE
             ));
         }
     }
-    None
-}
-
-/// A partial filter mongod cannot translate to the buckets (RM-854): a
-/// predicate on a measurement or the time field that bounds no bucket --
-/// `$type`, `$exists: false`, `$ne`, `$regex`, `$not`, `$nin`, an equality
-/// with null -- is refused with code 5916301, quoting the predicate as
-/// mongod serializes its parsed form (`$ne` as `$not: {$eq}`, `$exists:
-/// false` as `$not: {$exists: true}`, a `$type` as an array). Measured on
-/// mongod 8.2.11, 2026-11-28; mongod translates the spec to the buckets
-/// first, so this comes before every other check of the spec (code 67).
-pub(crate) fn untranslatable_partial(filter: &Document, fields: &Fields) -> Option<CommandError> {
-    let refuse = |what: &str, path: &str, op: &str, value: Bson| {
-        let shown = secantus_core::query::bson_object_repr(&pred(path, op, value));
-        Some(CommandError::new(
-            5916301,
-            "Location5916301",
-            format!(
-                "Error translating non-metadata time-series predicate to operate on buckets: \
-                 {what}: {shown}"
-            ),
-        ))
-    };
-    const PRED: &str = "can't handle this predicate";
-    for (key, value) in filter {
-        if key == "$and" || key == "$or" {
-            for item in value.as_array().into_iter().flatten() {
-                if let Some(e) = item
-                    .as_document()
-                    .and_then(|d| untranslatable_partial(d, fields))
-                {
-                    return Some(e);
-                }
+    // A wildcard key becomes two on the buckets (the lower and the upper
+    // bound), and an index takes one wildcard field.
+    if key.keys().any(|k| k == "$**" || k.ends_with(".$**")) {
+        if let Some(layout) = crate::ts_buckets::Layout::of(&doc! {"timeseries": {
+            "timeField": fields.time.clone(),
+            "metaField": fields.meta.clone(),
+        }}) {
+            let mut shown = Document::new();
+            if let Some(name) = spec.get("name") {
+                shown.insert("name", name.clone());
             }
-            continue;
-        }
-        if key.starts_with('$')
-            || fields
-                .meta
-                .as_deref()
-                .is_some_and(|meta| in_meta(key, meta))
-        {
-            continue;
-        }
-        let ops = match value {
-            Bson::Document(d) if d.keys().next().is_some_and(|k| k.starts_with('$')) => d,
-            Bson::Null => return refuse("can't handle comparison to null", key, "$eq", Bson::Null),
-            Bson::RegularExpression(re) => return refuse(PRED, key, "$regex", regex_shown(re)),
-            _ => continue,
-        };
-        for (op, arg) in ops {
-            match op.as_str() {
-                "$eq" | "$gt" | "$gte" | "$lt" | "$lte" if matches!(arg, Bson::Null) => {
-                    return refuse("can't handle comparison to null", key, op, Bson::Null);
-                }
-                "$type" => {
-                    let list = match arg {
-                        Bson::Array(_) => arg.clone(),
-                        other => Bson::Array(vec![other.clone()]),
-                    };
-                    return refuse(PRED, key, "$type", list);
-                }
-                "$exists" if !crate::util::truthy(arg) => {
-                    return refuse(PRED, key, "$not", Bson::Document(doc! {"$exists": true}));
-                }
-                "$ne" => {
-                    return refuse(PRED, key, "$not", Bson::Document(pred_value("$eq", arg)));
-                }
-                "$regex" => {
-                    let pattern = match arg {
-                        Bson::RegularExpression(re) => re.pattern.clone(),
-                        Bson::String(s) => s.clone(),
-                        _ => continue,
-                    };
-                    let options = ops.get_str("$options").unwrap_or_default();
-                    let mut shown = doc! {"$regex": pattern};
-                    if !options.is_empty() {
-                        shown.insert("$options", options);
-                    }
-                    let mut out = Document::new();
-                    out.insert(key.clone(), shown);
-                    let text = secantus_core::query::bson_object_repr(&out);
-                    return Some(CommandError::new(
-                        5916301,
-                        "Location5916301",
-                        format!(
-                            "Error translating non-metadata time-series predicate to operate \
-                             on buckets: {PRED}: {text}"
-                        ),
-                    ));
-                }
-                _ => {}
-            }
+            shown.insert("key", crate::ts_buckets::bucket_key(key, &layout));
+            shown.insert("originalSpec", spec.clone());
+            return Some(CommandError::new(
+                7246201,
+                "Location7246201",
+                format!(
+                    "Error in specification {} :: caused by :: Index Key can contain only one \
+                     wildcard index field",
+                    secantus_core::query::bson_object_repr(&shown)
+                ),
+            ));
         }
     }
     None
-}
-
-fn pred_value(op: &str, value: &Bson) -> Document {
-    let mut d = Document::new();
-    d.insert(op, value.clone());
-    d
-}
-
-fn regex_shown(re: &bson::Regex) -> Bson {
-    Bson::String(re.pattern.clone())
 }
 
 /// Apply `collMod`'s `timeseries` document to a stored definition.
@@ -759,7 +710,6 @@ pub(crate) fn bucket_filter(
         time,
         meta,
         span_ms: span_secs.saturating_mul(1000),
-        index: false,
         extended,
         overflow: Cell::new(None),
     };
@@ -850,27 +800,20 @@ fn takes(value: &Bson, name: &str) -> bool {
 }
 
 /// A partial index's filter on a time-series collection as mongod keeps it
-/// on the buckets (measured 8.2.11, 2026-11-15): each top-level field's
-/// bucket predicates, an `$and` when there are several; the meta field's
-/// renamed `meta`, an implicit equality spelled `$eq`; a measurement's
-/// equality as `control.min <=` then `control.max >=`; and no bound on the
-/// bucket `_id`, which the query form adds for the time field (RM-548).
+/// on the buckets ([`crate::ts_partial`]); one that no index takes is as sent.
 pub(crate) fn index_bucket_filter(
     filter: &Document,
     time: &str,
     meta: Option<&str>,
     span_ms: i64,
 ) -> Result<Document, CommandError> {
-    let fields = BucketFields {
+    let buckets = crate::ts_partial::Buckets {
         time,
         meta,
         span_ms,
-        index: true,
-        extended: true,
-        overflow: Cell::new(None),
     };
-    let out = fields.index_clauses(filter);
-    fields.checked(out)
+    let kept = crate::ts_partial::on_buckets(filter, &buckets)?;
+    Ok(kept.unwrap_or_else(|| filter.clone()))
 }
 
 /// An `$expr` that compares a field path with a constant, as `(path, the
@@ -921,8 +864,6 @@ struct BucketFields<'a> {
     time: &'a str,
     meta: Option<&'a str>,
     span_ms: i64,
-    /// A partial index's filter rather than a query's.
-    index: bool,
     /// The collection holds dates outside what a bucket `_id` orders.
     extended: bool,
     /// The first bound no date can hold: the span added, and what it came to.
@@ -973,34 +914,6 @@ fn pred(path: &str, op: &str, value: Bson) -> Document {
 }
 
 impl BucketFields<'_> {
-    fn index_clauses(&self, filter: &Document) -> Document {
-        let mut out = Document::new();
-        for (key, value) in filter {
-            if key == "$and" {
-                if let Bson::Array(items) = value {
-                    for item in items.iter().filter_map(Bson::as_document) {
-                        out.extend(self.index_clauses(item));
-                    }
-                    continue;
-                }
-            }
-            if key.starts_with('$') {
-                out.insert(key.clone(), value.clone());
-                continue;
-            }
-            let clauses = self.field(key, value);
-            match clauses.len() {
-                0 => {}
-                1 => out.extend(clauses.into_iter().next().expect("one")),
-                _ => {
-                    let list: Vec<Bson> = clauses.into_iter().map(Bson::Document).collect();
-                    out.insert("$and", list);
-                }
-            }
-        }
-        out
-    }
-
     fn clauses(&self, filter: &Document) -> Vec<Document> {
         let mut out = Vec::new();
         for (key, value) in filter {
@@ -1076,15 +989,7 @@ impl BucketFields<'_> {
                 .filter(|r| r.is_empty() || r.starts_with('.'))
             {
                 let mut out = Document::new();
-                let implicit_eq = !matches!(
-                    value,
-                    Bson::Document(ops) if ops.keys().next().is_some_and(|k| k.starts_with('$'))
-                );
-                if self.index && implicit_eq {
-                    out.insert(format!("meta{rest}"), doc! { "$eq": value.clone() });
-                } else {
-                    out.insert(format!("meta{rest}"), value.clone());
-                }
+                out.insert(format!("meta{rest}"), value.clone());
                 return vec![out];
             }
         }
@@ -1156,10 +1061,6 @@ impl BucketFields<'_> {
             "$gte" => vec![pred(&max, "$_internalExprGte", v())],
             "$lt" => vec![pred(&min, "$_internalExprLt", v())],
             "$lte" => vec![pred(&min, "$_internalExprLte", v())],
-            _ if self.index => vec![
-                pred(&min, "$_internalExprLte", v()),
-                pred(&max, "$_internalExprGte", v()),
-            ],
             _ => vec![
                 pred(&max, "$_internalExprGte", v()),
                 pred(&min, "$_internalExprLte", v()),
@@ -1195,34 +1096,6 @@ impl BucketFields<'_> {
             })
         };
         let (low, high) = (bound(-self.span_ms), bound(self.span_ms));
-        if self.index {
-            // As the index catalog keeps it: `control.min` ahead of
-            // `control.max` where the operator bounds both from above.
-            return match op {
-                "$gt" => vec![
-                    pred(max, "$_internalExprGt", date(at)),
-                    pred(min, "$_internalExprGt", date(low)),
-                ],
-                "$gte" => vec![
-                    pred(max, "$_internalExprGte", date(at)),
-                    pred(min, "$_internalExprGte", date(low)),
-                ],
-                "$lt" => vec![
-                    pred(min, "$_internalExprLt", date(at)),
-                    pred(max, "$_internalExprLt", date(high)),
-                ],
-                "$lte" => vec![
-                    pred(min, "$_internalExprLte", date(at)),
-                    pred(max, "$_internalExprLte", date(high)),
-                ],
-                _ => vec![
-                    pred(min, "$_internalExprLte", date(at)),
-                    pred(min, "$_internalExprGte", date(low)),
-                    pred(max, "$_internalExprGte", date(at)),
-                    pred(max, "$_internalExprLte", date(high)),
-                ],
-            };
-        }
         if !self.extended && !(0..=LAST_ID_MS).contains(&at) {
             let holds = match op {
                 "$gt" | "$gte" => at < 0,
@@ -1343,7 +1216,6 @@ mod tests {
                 time: "t",
                 meta: Some("m"),
                 span_ms: 3_600_000,
-                index: false,
                 extended: false,
                 overflow: Cell::new(None),
             };
@@ -1372,35 +1244,6 @@ mod tests {
         assert_eq!(
             f(doc! {"$and": [{"$gte": ["$v", 0]}, {"$lt": ["$v", 100]}]}),
             f(doc! {"$gte": ["$v", 0]}),
-        );
-    }
-
-    /// A partial index's filter on the buckets, as mongod 8.2.11 lists it
-    /// (RM-548).
-    #[test]
-    fn index_filters_on_the_buckets() {
-        let f = |filter: Document| index_bucket_filter(&filter, "t", Some("m"), 3_600_000).unwrap();
-        assert_eq!(f(doc! {"m": "a"}), doc! {"meta": {"$eq": "a"}});
-        assert_eq!(f(doc! {"m": {"$gt": 1}}), doc! {"meta": {"$gt": 1}});
-        assert_eq!(
-            f(doc! {"m": "a", "x": {"$gte": 2}}),
-            doc! {"meta": {"$eq": "a"}, "control.max.x": {"$_internalExprGte": 2}}
-        );
-        assert_eq!(
-            f(doc! {"x": 3}),
-            doc! {"$and": [
-                {"control.min.x": {"$_internalExprLte": 3}},
-                {"control.max.x": {"$_internalExprGte": 3}},
-            ]}
-        );
-        let at = bson::DateTime::from_millis(1_767_225_600_000);
-        let hour_before = bson::DateTime::from_millis(1_767_225_600_000 - 3_600_000);
-        assert_eq!(
-            f(doc! {"t": {"$gt": at}}),
-            doc! {"$and": [
-                {"control.max.t": {"$_internalExprGt": at}},
-                {"control.min.t": {"$_internalExprGt": hour_before}},
-            ]}
         );
     }
 
@@ -1570,7 +1413,7 @@ mod tests {
             time: "t".into(),
             meta: Some("m".into()),
         };
-        let problem = |spec: Document| index_problem(&spec, &fields).map(|e| e.errmsg);
+        let problem = |spec: Document| index_problem(&spec, &fields, false).map(|e| e.errmsg);
         assert_eq!(problem(doc! {"key": {"v": 1}}), None);
         assert!(problem(doc! {"key": {"m": 1}, "unique": true})
             .unwrap()
@@ -1591,33 +1434,6 @@ mod tests {
         .unwrap()
         .contains("non-time fields"));
         assert_eq!(fields.default_index().unwrap().0, "m_1_t_1");
-    }
-
-    /// mongod 8.2.11's answers to partial filters it cannot put on the
-    /// buckets (RM-854); a meta field's and a comparison's translate.
-    #[test]
-    fn untranslatable_partial_filters() {
-        let fields = Fields {
-            time: "t".into(),
-            meta: Some("m".into()),
-        };
-        let msg = |f: Document| untranslatable_partial(&f, &fields).map(|e| e.errmsg);
-        let pre = "Error translating non-metadata time-series predicate to operate on buckets: ";
-        assert_eq!(
-            msg(doc! {"v": {"$ne": 3}}).unwrap(),
-            format!("{pre}can't handle this predicate: {{ v: {{ $not: {{ $eq: 3 }} }} }}")
-        );
-        assert_eq!(
-            msg(doc! {"v": {"$type": "number"}}).unwrap(),
-            format!("{pre}can't handle this predicate: {{ v: {{ $type: [ \"number\" ] }} }}")
-        );
-        assert_eq!(
-            msg(doc! {"v": null}).unwrap(),
-            format!("{pre}can't handle comparison to null: {{ v: {{ $eq: null }} }}")
-        );
-        assert_eq!(msg(doc! {"v": {"$gt": 1}}), None);
-        assert_eq!(msg(doc! {"v": {"$exists": true}}), None);
-        assert_eq!(msg(doc! {"m": {"$type": "string"}}), None);
     }
 
     /// What mongod 8.2.11 printed over the buckets (2026-10-20).

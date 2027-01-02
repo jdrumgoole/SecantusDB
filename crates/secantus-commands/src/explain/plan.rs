@@ -5147,7 +5147,13 @@ pub(crate) fn distinct(q: &Query, catalog: &[Arc<IndexInfo>], key: &str, asked: 
 /// The DISTINCT_SCAN of `key` over `ix`, whose first `width` fields it
 /// reads.
 fn scan_of_key(ix: IxScan, width: usize, key: &str) -> Node {
-    if ix.index.collation.is_some() {
+    // A collated index keeps the sort keys of text, not the text.
+    if ix.index.collation.is_some()
+        && ix
+            .bounds
+            .get(width - 1)
+            .is_none_or(|b| b.iter().any(can_hold_collatable))
+    {
         return Node::DistinctScan(ix, width, true);
     }
     Node::Projection {
@@ -5172,7 +5178,6 @@ fn distinct_of(found: Access, key: &str, bare: &Query) -> Node {
     match (&found.scan, position, &found.fetch_filter) {
         (Node::IxScan(ix), Some(pos), None)
             if ix.filter.is_none()
-                && !collation_differs(&ix.index, bare.collation)
                 && ix.index.multikey_paths.get(pos).is_none_or(Vec::is_empty) =>
         {
             scan_of_key(ix.clone(), pos + 1, key)

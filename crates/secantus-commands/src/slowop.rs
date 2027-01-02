@@ -377,7 +377,8 @@ fn line_kind(
     db: &str,
     coll: Option<&str>,
 ) -> &'static str {
-    let looked_up = ok && (is_read(name) || name == "explain");
+    // One over a time-series collection's buckets finds no view.
+    let looked_up = ok && ctx.raw_data.is_none() && (is_read(name) || name == "explain");
     crate::opdebug::line_collection_type(ctx, db, coll.unwrap_or("$cmd"), looked_up)
 }
 
@@ -425,14 +426,18 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
         out.insert("ns", ns.clone());
     }
     // Or to the buckets a time-series collection's DDL runs on (RM-484).
-    let buckets = coll.and_then(|coll| crate::opdebug::buckets_of(ctx, name, db, coll));
+    // or a `rawData` command.
+    let buckets = crate::raw_data::line_collection(ctx, name)
+        .or_else(|| coll.and_then(|coll| crate::opdebug::buckets_of(ctx, name, db, coll)));
     if let Some(buckets) = &buckets {
         out.insert("ns", format!("{db}.{buckets}"));
     }
-    let coll = buckets.as_deref().or(coll);
+    // The statements of an `update` and a `delete` name the collection, and
+    // the command itself `<db>.$cmd`.
+    let coll = (buckets.as_deref().or(coll)).filter(|_| !matches!(name, "update" | "delete"));
     out.insert("collectionType", line_kind(name, ok, ctx, db, coll));
     // A query that parsed has its shape, whether or not it then ran (RM-358).
-    if let Some(shape) = crate::query_shape::hash(&ctx.db_name, request) {
+    if let Some(shape) = crate::raw_data::shape_hash(ctx, request) {
         out.insert("queryShapeHash", shape);
     }
     // The views it resolved, whether or not it then failed (RM-362).

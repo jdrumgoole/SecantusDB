@@ -118,7 +118,7 @@ impl Authz {
         let mut unmet: Vec<&str> = actions.to_vec();
         for pattern in search_list(target) {
             if let Some(held) = self.privileges.actions_on(&pattern) {
-                unmet.retain(|a| !held.iter().any(|h| h == a));
+                unmet.retain(|a| !held.iter().any(|h| h == a || h == "anyAction"));
             }
             if unmet.is_empty() {
                 return true;

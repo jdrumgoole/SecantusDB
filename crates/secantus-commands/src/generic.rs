@@ -539,7 +539,7 @@ pub(crate) fn check_explained(doc: &Document, command: &str) -> Result<(), (usiz
 
 /// `distinct` reads its fields from under `rawData` when that is asked for.
 fn from_raw_data(doc: &Document, command: &str, mut e: CommandError) -> CommandError {
-    if command == "distinct" && matches!(e.code, 14 | 40415) && asks_for_raw_data(doc) {
+    if command == "distinct" && matches!(e.code, 14 | 40415) && crate::raw_data::asked(doc) {
         e.errmsg = e.errmsg.replacen("distinctCommandRequest", "rawData", 1);
     }
     e
@@ -1214,7 +1214,7 @@ pub(crate) fn refuse_buckets_flag(doc: &Document) -> Result<(), CommandError> {
 
 /// The commands that take `rawData`, which asks for a time-series
 /// collection's buckets in place of its measurements.
-fn takes_raw_data(command: &str) -> bool {
+pub(crate) fn takes_raw_data(command: &str) -> bool {
     matches!(
         struct_name(command),
         "aggregate"
@@ -1233,13 +1233,9 @@ fn takes_raw_data(command: &str) -> bool {
     )
 }
 
-fn asks_for_raw_data(doc: &Document) -> bool {
-    doc.get("rawData") == Some(&Bson::Boolean(true))
-}
-
 /// `rawData: true` on a command that has no raw data to give.
 pub(crate) fn refuse_raw_data(doc: &Document, command: &str) -> Result<(), CommandError> {
-    if asks_for_raw_data(doc) && !takes_raw_data(command) {
+    if crate::raw_data::asked(doc) && !takes_raw_data(command) {
         return Err(invalid_options(
             "Command does not support the rawData option",
         ));

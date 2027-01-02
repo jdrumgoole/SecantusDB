@@ -929,6 +929,11 @@ pub trait Facts {
     fn replica_set(&self) -> bool {
         false
     }
+    /// The command names a time-series collection and runs on its buckets:
+    /// mongod looks the collection up under a global IS of its own first.
+    fn raw_data(&self) -> bool {
+        false
+    }
     /// The collection is a view.
     fn is_view(&self, _coll: &str) -> bool {
         false
@@ -947,9 +952,15 @@ pub struct StorageFacts<'a> {
     pub db: &'a str,
     /// The server runs as a replica set's primary (`--replSet`).
     pub replica_set: bool,
+    /// The command named a time-series collection and runs on its buckets
+    /// (`rawData`).
+    pub raw_data: bool,
 }
 
 impl Facts for StorageFacts<'_> {
+    fn raw_data(&self) -> bool {
+        self.raw_data
+    }
     fn replica_set(&self) -> bool {
         self.replica_set
     }
@@ -2739,6 +2750,14 @@ impl Guard {
         let lm = lm?;
         let mut rounds =
             statement_rounds(doc, db, facts).unwrap_or_else(|| vec![statement_chain(doc, db)]);
+        // mongod's `insert` and `findAndModify` look it up under none.
+        let looks_up = !matches!(
+            doc.keys().next().map(String::as_str),
+            Some("insert" | "findAndModify" | "findandmodify")
+        );
+        if facts.raw_data() && looks_up {
+            rounds.insert(0, vec![(Resource::Global, Mode::Is)]);
+        }
         let chain = rounds.pop().unwrap_or_default();
         // mongod's `update` and `delete` take each statement's round as the
         // statement runs and let it go before its line is written
@@ -3462,6 +3481,7 @@ mod tests {
             storage: None,
             db: "db",
             replica_set: false,
+            raw_data: false,
         };
         let rounds = statement_rounds(&bson::doc! {"findAndModify": "c"}, "db", &facts).unwrap();
         assert_eq!(rounds.len(), 1);
@@ -3484,6 +3504,7 @@ mod tests {
             storage: None,
             db: "db",
             replica_set: false,
+            raw_data: false,
         };
         let doc = bson::doc! {"findAndModify": "c", "remove": true};
         let rounds = statement_rounds(&doc, "db", &facts).unwrap();
@@ -3509,6 +3530,7 @@ mod tests {
             storage: None,
             db: "db",
             replica_set: false,
+            raw_data: false,
         };
         begin_operation();
         let held = hold_to_end();

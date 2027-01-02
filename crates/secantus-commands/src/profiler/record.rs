@@ -328,8 +328,10 @@ pub(crate) fn finish(
         }
     }
     // A time-series collection's DDL is filed under its buckets (RM-484).
+    // And a `rawData` command's.
     if let Some((db, coll)) = pending.ns.split_once('.') {
-        if let Some(buckets) = crate::opdebug::buckets_of(ctx, name, db, coll) {
+        let raw = crate::raw_data::line_collection(ctx, name);
+        if let Some(buckets) = raw.or_else(|| crate::opdebug::buckets_of(ctx, name, db, coll)) {
             pending.ns = format!("{db}.{buckets}");
         }
     }
@@ -362,6 +364,12 @@ pub(crate) fn finish(
         // its plan (RM-023; measured 8.2.11, 2026-10-24).
         if let Some(command) = exec.and_then(|e| e.originating_command.as_ref()) {
             entry.insert("originatingCommand", abbreviated(command));
+            // And has its `comment`, unless it has one of its own (measured
+            // 8.2.11, 2027-01-01).
+            if let (Some(comment), false) = (command.get("comment"), doc.contains_key("comment")) {
+                let inherited = with_comment(doc.clone(), Some(comment));
+                entry.insert("command", abbreviated(&inherited));
+            }
         }
         if let Some(views) = &ctx.resolved_views {
             entry.insert("resolvedViews", views.clone());
@@ -1156,9 +1164,11 @@ impl Statement {
             "isFromUserConnection": true,
             "ns": self.ns.clone(),
             // A write acquires its namespace as a collection: mongod names
-            // it `normal` whatever it is, a view or a time-series
-            // collection included (measured 8.2.11, RM-380).
-            "collectionType": "normal",
+            // it by its name alone, `normal` for a view or a time-series
+            // collection too (measured 8.2.11, RM-380).
+            "collectionType": (self.ns.split_once('.'))
+                .and_then(|(db, coll)| crate::opdebug::namespace_kind(db, coll))
+                .unwrap_or("normal"),
             "command": self.command.clone(),
         };
         self.counts(&mut attr);

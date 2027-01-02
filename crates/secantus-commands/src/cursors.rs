@@ -183,6 +183,9 @@ struct Entry {
     /// The collection the cursor reads, when it is not the one it names (a
     /// view's): its drops, and its indexes', are the ones that kill it.
     reads: Option<String>,
+    /// The time-series collection the command that opened the cursor named,
+    /// when it read its buckets (`rawData`).
+    raw: Option<String>,
     /// Where the read that opened the cursor read, when not simply the latest
     /// data; its getMores read there too (RM-210).
     read_at: Option<ReadPoint>,
@@ -895,6 +898,7 @@ impl CursorRegistry {
                 dropped: None,
                 plan_indexes: Vec::new(),
                 reads: None,
+                raw: None,
                 read_at: crate::snapshot::current(),
                 await_data: false,
                 no_cursor_timeout: false,
@@ -946,6 +950,7 @@ impl CursorRegistry {
                 dropped: None,
                 plan_indexes: Vec::new(),
                 reads: None,
+                raw: None,
                 // A change stream delivers majority-committed events
                 // whatever the read concern it was opened with.
                 read_at: if opts.change_stream {
@@ -1407,6 +1412,27 @@ impl CursorRegistry {
         }
     }
 
+    /// The cursor reads the buckets of time-series collection `coll`, which
+    /// its command named; `named` is the namespace it is then known by, when
+    /// that is not the buckets'.
+    pub(crate) fn set_raw(&self, cursor_id: i64, coll: &str, named: Option<String>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = inner.cursors.get_mut(&cursor_id) {
+            e.raw = Some(coll.to_string());
+            if let Some(ns) = named {
+                let read = std::mem::replace(&mut e.namespace, ns);
+                e.reads.get_or_insert(read);
+            }
+        }
+    }
+
+    /// The time-series collection whose buckets the cursor reads
+    /// ([`Self::set_raw`]).
+    pub(crate) fn raw_of(&self, cursor_id: i64) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cursors.get(&cursor_id).and_then(|e| e.raw.clone())
+    }
+
     /// Kill every cursor on `namespace` whose plan reads index `index`, which
     /// was dropped: the next `getMore` is mongod's `175 query plan killed ::
     /// index '<name>' dropped` (measured 8.2.11, 2026-10-14). A cursor on a
@@ -1861,6 +1887,24 @@ fn op_time(field: &str, value: &Bson) -> Result<(), CommandError> {
 /// `getMore` — pull the next batch from a cursor. Non-tailable path; the
 /// tailable change-stream path is deferred (see the module docs).
 pub fn get_more(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
+    let id = doc.get("getMore").and_then(as_i64).unwrap_or(0);
+    ctx.raw_data = ctx.cursors()?.raw_of(id);
+    let reply = read_on(doc, ctx);
+    // Its line and entry name the command that opened it as it was sent.
+    if let Some(coll) = &ctx.raw_data {
+        if let Some(opened) = ctx
+            .exec_stats
+            .as_mut()
+            .and_then(|e| e.originating_command.as_mut())
+        {
+            *opened = crate::raw_data::as_sent(std::mem::take(opened), coll);
+        }
+    }
+    reply
+}
+
+/// [`get_more`], the cursor's own namespace aside.
+fn read_on(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
     let cursor_id = get_more_parse(doc)?;
     let coll = doc.get("collection").and_then(Bson::as_str).unwrap_or("");
     // Tri-state like `find`'s, but the absent-default differs: mongod's 101
