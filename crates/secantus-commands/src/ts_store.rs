@@ -870,7 +870,7 @@ fn meta_path(path: &str, meta: &str) -> Option<String> {
 }
 
 /// A meta-only filter as a filter on the buckets.
-fn bucket_meta_filter(filter: &Document, meta: &str) -> Document {
+pub(crate) fn bucket_meta_filter(filter: &Document, meta: &str) -> Document {
     let mut out = Document::new();
     for (k, v) in filter {
         match (k.as_str(), v) {
@@ -897,6 +897,50 @@ fn bucket_meta_filter(filter: &Document, meta: &str) -> Document {
     out
 }
 
+/// A meta-only update statement's update as one of the buckets' `meta`, and
+/// its `arrayFilters`.
+fn meta_update(statement: &Document, meta: &str) -> (Document, Vec<Document>) {
+    let mut update = Document::new();
+    for (op, targets) in statement.get_document("u").cloned().unwrap_or_default() {
+        let Bson::Document(targets) = targets else {
+            update.insert(op, targets);
+            continue;
+        };
+        let mut moved = Document::new();
+        for (path, value) in targets {
+            let path = meta_path(&path, meta).unwrap_or(path);
+            let value = match (op.as_str(), value) {
+                ("$rename", Bson::String(to)) => Bson::String(meta_path(&to, meta).unwrap_or(to)),
+                (_, v) => v,
+            };
+            moved.insert(path, value);
+        }
+        update.insert(op, moved);
+    }
+    let array_filters: Vec<Document> = statement
+        .get_array("arrayFilters")
+        .map(|a| a.iter().filter_map(Bson::as_document).cloned().collect())
+        .unwrap_or_default();
+    (update, array_filters)
+}
+
+/// Why mongod refuses the update of a statement on a time-series collection
+/// as it parses it, on the buckets: before its query is planned, and whether
+/// or not that matches one (measured 8.2.11, 2027-01-02).
+pub(crate) fn meta_update_problem(statement: &Document, meta: &str) -> Option<(i32, String)> {
+    let (update, array_filters) = meta_update(statement, meta);
+    crate::crud::update_spec_error(&update)
+        .or_else(|| {
+            crate::argtypes::array_filters_refusal(&update, &array_filters)
+                .map(|e| (e.code, e.errmsg))
+        })
+        .or_else(|| {
+            Some(&update)
+                .filter(|u| secantus_core::update::operands_need_a_check(u))
+                .and_then(|u| secantus_core::update::update_parse_error(u, &array_filters))
+        })
+}
+
 /// `update`'s one statement on a time-series collection, which mongod
 /// 8.2.11 takes only as a multi update of the meta field
 /// (`timeseries::update_problem` has refused the rest): an update of the
@@ -919,27 +963,7 @@ pub(crate) fn update_meta(
     let ns = buckets_ns(coll);
     let q = statement.get_document("q").cloned().unwrap_or_default();
     let filter = bucket_meta_filter(&q, meta);
-    let mut update = Document::new();
-    for (op, targets) in statement.get_document("u").cloned().unwrap_or_default() {
-        let Bson::Document(targets) = targets else {
-            update.insert(op, targets);
-            continue;
-        };
-        let mut moved = Document::new();
-        for (path, value) in targets {
-            let path = meta_path(&path, meta).unwrap_or(path);
-            let value = match (op.as_str(), value) {
-                ("$rename", Bson::String(to)) => Bson::String(meta_path(&to, meta).unwrap_or(to)),
-                (_, v) => v,
-            };
-            moved.insert(path, value);
-        }
-        update.insert(op, moved);
-    }
-    let array_filters: Vec<Document> = statement
-        .get_array("arrayFilters")
-        .map(|a| a.iter().filter_map(Bson::as_document).cloned().collect())
-        .unwrap_or_default();
+    let (update, array_filters) = meta_update(statement, meta);
     let rows = storage
         .find_collated(db, &ns, &filter, None, None, collation, let_vars)
         .map_err(crate::util::command_error)?;

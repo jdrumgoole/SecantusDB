@@ -18,6 +18,8 @@ difference rather than an equal Python value.
 from __future__ import annotations
 
 import pathlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -54,3 +56,15 @@ def same(ours: Any, theirs: Any) -> None:
     """Exact, type-aware equality, with both renderings in the message."""
     a, b = canonical(ours), canonical(theirs)
     assert a == b, f"\n  secantusd-mdb: {a}\n  mongod:       {b}"
+
+
+@contextmanager
+def unyielding(client: Any) -> Iterator[None]:
+    """Hold off the yields a read makes every 10 ms: each takes its locks
+    again, so a loaded machine would count more of them."""
+    parameter = "internalQueryExecYieldPeriodMS"
+    was = client.admin.command("setParameter", 1, **{parameter: 86_400_000})["was"]
+    try:
+        yield
+    finally:
+        client.admin.command("setParameter", 1, **{parameter: was})

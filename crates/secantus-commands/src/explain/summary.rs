@@ -106,6 +106,15 @@ fn leaves(stage: &Document, buckets: Option<&Layout>, out: &mut Vec<String>) {
     });
 }
 
+/// The `planSummary` of the winning plan a reply's `queryPlanner` shows.
+pub(crate) fn summary_of_reply(planner: &Document) -> Option<String> {
+    let winning = planner.get_document("winningPlan").ok()?;
+    let plan = winning.get_document("queryPlan").unwrap_or(winning);
+    let mut out = Vec::new();
+    leaves(plan, None, &mut out);
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
 /// The `planSummary` of `plan`, the plan a read of `coll` on `db` ran:
 /// its leaves, named as [`leaves`] names them. A read that chose its plan
 /// by trial names the plan that won, which the catalog alone cannot say

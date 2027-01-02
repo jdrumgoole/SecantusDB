@@ -3212,6 +3212,56 @@ fn documents_through(
     cursor.get_array("firstBatch").cloned().unwrap_or_default()
 }
 
+/// How many buffers the cursor stage of an executed explain loaded from the
+/// plan below it: 32 documents, then twice as many after each that filled,
+/// until one found the plan's end or the stages above asked for no more. A
+/// plan that took a `$limit` is read to its end in one, and that of a
+/// collection that is not there is not read (measured 8.2.11, 2027-01-02).
+fn buffers_loaded(cursor: &Document) -> usize {
+    let plan = cursor
+        .get_document("queryPlanner")
+        .and_then(|p| p.get_document("winningPlan"))
+        .and_then(|plan| plan.get_str("stage"));
+    match plan {
+        Ok("EOF") => return 0,
+        Ok("LIMIT") => return 1,
+        _ => {}
+    }
+    let number = |d: &Document, field: &str| d.get(field).and_then(crate::util::as_i64);
+    let Ok(stats) = cursor.get_document("executionStats") else {
+        return 1;
+    };
+    let returned = number(stats, "nReturned")
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let ended = stats
+        .get_document("executionStages")
+        .ok()
+        .and_then(|root| number(root, "isEOF"))
+        != Some(0);
+    let (mut loads, mut read, mut buffer) = (1, 32, 32_usize);
+    while read < returned || (ended && read == returned) {
+        buffer = buffer.saturating_mul(2);
+        read = read.saturating_add(buffer);
+        loads += 1;
+    }
+    loads
+}
+
+/// How many `$unionWith` stages a pipeline has, those within one counted.
+fn unions_in(stages: &[Bson]) -> usize {
+    stages
+        .iter()
+        .filter_map(|s| s.as_document()?.get("$unionWith"))
+        .map(|union| {
+            let within = union
+                .as_document()
+                .and_then(|u| u.get_array("pipeline").ok());
+            1 + within.map_or(0, |stages| unions_in(stages))
+        })
+        .sum()
+}
+
 /// Whether a stage writes what it is given to a collection.
 fn writes(stage: &Document) -> bool {
     stage.contains_key("$out") || stage.contains_key("$merge")
@@ -6137,6 +6187,126 @@ fn refuse_view(coll: &str, ctx: &CommandContext) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// The one statement of an explained `update`, `delete` or `findAndModify`,
+/// as an update's or a delete's.
+fn written(inner: &Document, name: &str) -> Document {
+    let first = |field: &str| {
+        inner
+            .get_array(field)
+            .ok()
+            .and_then(|s| s.first()?.as_document().cloned())
+            .unwrap_or_default()
+    };
+    match name {
+        "update" => first("updates"),
+        "delete" => first("deletes"),
+        _ => {
+            let mut statement = inner.clone();
+            for (from, to) in [("query", "q"), ("update", "u")] {
+                if let Some(v) = statement.remove(from) {
+                    statement.insert(to, v);
+                }
+            }
+            statement
+        }
+    }
+}
+
+/// What mongod finds wrong with a write it explains once it has read its
+/// query: the same as when it runs one (measured 8.2.11, 2027-01-02).
+fn write_refusal(
+    statement: &Document,
+    bound: &[String],
+    expr_upsert: bool,
+    coll: &str,
+    ctx: &CommandContext,
+) -> Result<(), CommandError> {
+    let refuse = |(code, message): (i32, String)| {
+        Err(err(code, &crate::util::error_code_name(code), message))
+    };
+    let storage = ctx.storage()?;
+    let multi = statement.get("multi").is_some_and(crate::util::truthy);
+    let fields = storage
+        .get_collection_options(&ctx.db_name, coll)
+        .ok()
+        .and_then(|o| crate::timeseries::Fields::of(&o));
+    if let (Some(fields), Some(Bson::Document(_))) = (&fields, statement.get("u")) {
+        if let Some(problem) = fields
+            .meta
+            .as_deref()
+            .and_then(|meta| crate::ts_store::meta_update_problem(statement, meta))
+        {
+            return refuse(problem);
+        }
+    }
+    if fields.is_none() {
+        match statement.get("u") {
+            Some(Bson::Document(u)) => {
+                let filters: Vec<Document> = statement
+                    .get_array("arrayFilters")
+                    .map(|a| a.iter().filter_map(Bson::as_document).cloned().collect())
+                    .unwrap_or_default();
+                if statement.get_document("c").is_ok() {
+                    return refuse((
+                        51198,
+                        "Constant values may only be specified for pipeline updates".into(),
+                    ));
+                }
+                if multi && !u.keys().any(|k| k.starts_with('$')) {
+                    return refuse((
+                        9,
+                        "multi update is not supported for replacement-style update".into(),
+                    ));
+                }
+                if let Some(problem) = crate::crud::update_spec_error(u) {
+                    return refuse(problem);
+                }
+                if let Some(problem) = crate::argtypes::array_filters_refusal(u, &filters) {
+                    return Err(problem);
+                }
+                if let Some(problem) = Some(u)
+                    .filter(|u| secantus_core::update::operands_need_a_check(u))
+                    .and_then(|u| secantus_core::update::update_parse_error(u, &filters))
+                {
+                    return refuse(problem);
+                }
+            }
+            Some(update @ Bson::Array(stages)) => {
+                if let Some((code, message, stage)) =
+                    crate::argtypes::expression_problem_in_update(update, bound)
+                {
+                    let message = crate::argtypes::wrap_expression_problem(&message, &stage);
+                    return refuse((code, message));
+                }
+                if let Some(problem) =
+                    crate::findandmodify::pipeline_update_problem(stages, &ctx.db_name)
+                {
+                    return Err(problem);
+                }
+            }
+            _ => {}
+        }
+    }
+    if expr_upsert {
+        return refuse((
+            224,
+            "$expr is not allowed in the query predicate for an upsert".into(),
+        ));
+    }
+    let sort = statement.get_document("sort").ok();
+    if let Some(problem) = sort.and_then(crate::argtypes::sort_spec_problem) {
+        return refuse(problem);
+    }
+    crate::argtypes::require_natural_hint(statement.get("hint"))?;
+    // The buckets' plan names the hint it was not given.
+    let q = statement.get_document("q").cloned().unwrap_or_default();
+    if let Some((buckets, q)) = fields.as_ref().and_then(|f| f.meta_query(coll, &q)) {
+        let query = CanonicalQuery::plain(&ctx.db_name, &buckets, &q);
+        crate::util::validate_hint(storage, &ctx.db_name, coll, statement.get("hint"), &query)?;
+    }
+    Ok(())
+}
+
 /// The command with its collection swapped for one that does not exist.
 /// What depends on the real collection's indexes is checked by the planner.
 fn dry(inner: &Document, name: &str) -> Document {
@@ -6202,7 +6372,42 @@ pub fn explain(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
                 crate::opdebug::read_namespaces(storage, &ctx.db_name, Some(coll), pipeline)
             }))
         });
-    let reply = explain_reply(doc, ctx)?;
+    // What it reads to explain takes no lock that mongod's does not -- but
+    // for what a `$unionWith` reads when the explain runs it.
+    let runs = verbosity_of(doc).is_ok_and(|v| v != Verbosity::QueryPlanner);
+    let stages = doc
+        .get_document("explain")
+        .and_then(|inner| inner.get_array("pipeline"));
+    let unions = stages.map_or(0, |stages| unions_in(stages));
+    let reply = if runs && unions > 0 {
+        explain_reply(doc, ctx)?
+    } else {
+        crate::lock_manager::untaken(|| explain_reply(doc, ctx))?
+    };
+    // Each union's own pipeline is locked to plan, and its cursor stage
+    // again to explain it; one that ran has been.
+    for _ in 0..if runs { 0 } else { 2 * unions } {
+        crate::lock_manager::global_read()?;
+    }
+    // A pipeline that keeps a cursor stage let its locks go once it was
+    // built: that stage takes the global lock again to explain its plan, and
+    // to read through it when the explain runs it (measured 8.2.11,
+    // 2027-01-02).
+    if let Some(cursor) = reply
+        .get_array("stages")
+        .ok()
+        .and_then(|s| s.first()?.as_document()?.get_document("$cursor").ok())
+    {
+        // One that ran a union has taken the buffers' locks as it ran.
+        let loads = match (runs, unions) {
+            (false, _) => 0,
+            (true, 0) => buffers_loaded(cursor),
+            (true, _) => 1,
+        };
+        for _ in 0..1 + loads {
+            crate::lock_manager::global_read()?;
+        }
+    }
     if let (Ok(storage), Ok(inner)) = (ctx.storage(), doc.get_document("explain")) {
         looks::note(storage, &ctx.db_name, inner);
     }
@@ -6605,15 +6810,41 @@ fn explain_reply(doc: &Document, ctx: &mut CommandContext) -> HandlerResult {
         for (name, value) in constants.into_iter().flatten() {
             stmt_vars.insert(name.clone(), value.clone());
         }
-        let found =
-            crate::argtypes::expression_problem_in_filter_with(&shape.filter, &bound, &stmt_vars);
+        if lowered == "findandmodify" {
+            crate::findandmodify::contradiction(&inner)?;
+        }
+        let statement = written(&inner, &name);
+        let expr_upsert = statement.get("upsert").is_some_and(crate::util::truthy)
+            && secantus_core::update::upsert_query_has_expr(&shape.filter);
+        let found = (!expr_upsert).then_some(&shape.filter).and_then(|q| {
+            crate::argtypes::expression_problem_in_filter_with(q, &bound, &stmt_vars)
+        });
         if let Some((code, message)) = found {
             return Err(err(code, &crate::util::error_code_name(code), message));
         }
+        write_refusal(&statement, &bound, expr_upsert, &shape.coll, ctx)?;
         if let Some(refused) =
             crate::crud::text_query_problem(storage, &db, &shape.coll, &shape.filter)
         {
             return Err(text_error(refused));
+        }
+        if lowered == "findandmodify" {
+            if !storage.list_databases().is_ok_and(|all| all.contains(&db)) {
+                return Err(err(
+                    26,
+                    "NamespaceNotFound",
+                    format!("database {db} does not exist"),
+                ));
+            }
+            let exists = storage.collection_exists(&db, &shape.coll).unwrap_or(true);
+            if let (Some(Bson::Document(spec)), true) = (inner.get("fields"), exists) {
+                let new = inner.get("new").is_some_and(crate::util::truthy);
+                let refused =
+                    crate::findandmodify::projection_refusal(spec, new, inner.get("let"), ctx);
+                if let Some(refused) = refused {
+                    return Err(refused);
+                }
+            }
         }
     }
     // A `find` of a view or a time-series collection becomes an aggregation,
@@ -7363,5 +7594,43 @@ mod bucket_access_tests {
                 "control.min.v": { "$lt": 3000 }
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::buffers_loaded;
+    use bson::{doc, Document};
+
+    fn cursor(stage: &str, returned: i32, ended: bool) -> Document {
+        doc! {
+            "queryPlanner": { "winningPlan": { "stage": stage } },
+            "executionStats": {
+                "nReturned": returned,
+                "executionStages": { "isEOF": i32::from(ended) },
+            },
+        }
+    }
+
+    /// 32 documents, then 64, 128, ...: one that fills asks for another
+    /// unless the stages above have had enough (measured 8.2.11).
+    #[test]
+    fn a_cursor_stage_loads_twice_as_many_each_time() {
+        for (returned, loads) in [
+            (0, 1),
+            (31, 1),
+            (32, 2),
+            (50, 2),
+            (96, 3),
+            (200, 3),
+            (1000, 6),
+        ] {
+            let found = buffers_loaded(&cursor("COLLSCAN", returned, true));
+            assert_eq!(found, loads, "{returned}");
+        }
+        assert_eq!(buffers_loaded(&cursor("COLLSCAN", 32, false)), 1);
+        assert_eq!(buffers_loaded(&cursor("COLLSCAN", 96, false)), 2);
+        assert_eq!(buffers_loaded(&cursor("LIMIT", 1000, true)), 1);
+        assert_eq!(buffers_loaded(&cursor("EOF", 0, true)), 0);
     }
 }

@@ -376,10 +376,14 @@ fn line_kind(
     ctx: &CommandContext,
     db: &str,
     coll: Option<&str>,
+    raw: bool,
 ) -> &'static str {
     // One over a time-series collection's buckets finds no view.
     let looked_up = ok && ctx.raw_data.is_none() && (is_read(name) || name == "explain");
-    crate::opdebug::line_collection_type(ctx, db, coll.unwrap_or("$cmd"), looked_up)
+    match crate::opdebug::line_collection_type(ctx, db, coll.unwrap_or("$cmd"), looked_up) {
+        "timeseries" if raw => "normal",
+        kind => kind,
+    }
 }
 
 /// Whether `name` plans a query of its own, so its line has the planner's
@@ -387,7 +391,7 @@ fn line_kind(
 fn plans(name: &str) -> bool {
     matches!(
         name,
-        "find" | "aggregate" | "count" | "distinct" | "findAndModify" | "findandmodify"
+        "find" | "aggregate" | "count" | "distinct" | "findAndModify" | "findandmodify" | "explain"
     )
 }
 
@@ -428,6 +432,7 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
     // Or to the buckets a time-series collection's DDL runs on (RM-484).
     // or a `rawData` command.
     let buckets = crate::raw_data::line_collection(ctx, name)
+        .or_else(|| crate::raw_data::explained_count(ctx, request))
         .or_else(|| coll.and_then(|coll| crate::opdebug::buckets_of(ctx, name, db, coll)));
     if let Some(buckets) = &buckets {
         out.insert("ns", format!("{db}.{buckets}"));
@@ -435,7 +440,10 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
     // The statements of an `update` and a `delete` name the collection, and
     // the command itself `<db>.$cmd`.
     let coll = (buckets.as_deref().or(coll)).filter(|_| !matches!(name, "update" | "delete"));
-    out.insert("collectionType", line_kind(name, ok, ctx, db, coll));
+    let raw = request
+        .get_document("explain")
+        .is_ok_and(crate::raw_data::asked);
+    out.insert("collectionType", line_kind(name, ok, ctx, db, coll, raw));
     // A query that parsed has its shape, whether or not it then ran (RM-358).
     if let Some(shape) = crate::raw_data::shape_hash(ctx, request) {
         out.insert("queryShapeHash", shape);
@@ -445,6 +453,19 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
         out.insert("resolvedViews", views.clone());
     }
     let exec = ctx.exec_stats.as_ref().filter(|_| ok);
+    if !ok {
+        if let Some((summary, hashes)) = crate::opdebug::failed_write_plan(name, request, ctx) {
+            out.insert("planSummary", summary);
+            if let Some((shape, key)) = hashes {
+                out.insert("planCacheShapeHash", shape.clone());
+                out.insert("queryHash", shape);
+                out.insert("planCacheKey", key);
+            }
+        }
+        if let Some(micros) = crate::opdebug::failed_planning(name, reply, ctx) {
+            out.insert("planningTimeMicros", micros);
+        }
+    }
     if ok {
         // A cursor's `getMore` names the command that opened it, and
         // repeats its plan.
@@ -457,7 +478,10 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
         let planned = exec
             .and_then(|e| e.originating_command.as_ref())
             .unwrap_or(shaped.as_ref());
-        let info = crate::explain::summary::plan_info(planned, ctx);
+        let info = match crate::opdebug::explained(request) {
+            Some(inner) => crate::opdebug::explained_plan(inner, reply, ctx),
+            None => crate::explain::summary::plan_info(planned, ctx),
+        };
         let summary = exec.and_then(|e| e.plan_summary.clone()).or(info.summary);
         if let Some(summary) = summary {
             out.insert("planSummary", summary);
@@ -473,7 +497,11 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
         {
             out.insert("queryFramework", framework);
         }
+        // An explain never says that it sorted (measured 8.2.11).
         spills(exec.is_some_and(|e| e.has_sort_stage), &mut out);
+        if crate::opdebug::explained(request).is_some() {
+            out.remove("hasSortStage");
+        }
         // How the read chose its plan (RM-599): mongod prints each flag
         // only when it is true.
         if let Some(planned) = ctx.planned {
@@ -484,7 +512,12 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
                 out.insert("fromPlanCache", true);
             }
         }
-        if let (true, Some(micros)) = (plans(name), ctx.planning_micros) {
+        // A write of a collection that is not there, run or explained, is
+        // planned in no time, and says so.
+        let in_no_time = name.eq_ignore_ascii_case("findAndModify")
+            || (name == "explain" && !explains_an_aggregate(request));
+        let planning = ctx.planning_micros.or(in_no_time.then_some(0));
+        if let (true, Some(micros)) = (plans(name), planning) {
             out.insert("planningTimeMicros", micros);
         }
         // What the read examined, in mongod's order.
@@ -702,6 +735,13 @@ fn command_shown(request: &Document) -> Document {
         .collect()
 }
 
+/// An `explain` of an `aggregate`.
+fn explains_an_aggregate(request: &Document) -> bool {
+    request
+        .get_document("explain")
+        .is_ok_and(|inner| inner.keys().next().is_some_and(|k| k == "aggregate"))
+}
+
 /// The attributes of one `Slow query` line. `ns` is `db.collection` for a
 /// command that names a collection, `db.$cmd.aggregate` for an aggregate
 /// that names none, and `db.$cmd` otherwise, as mongod has it (a
@@ -740,7 +780,9 @@ pub fn attributes(
         Some(coll) => format!("{db}.{coll}"),
         // A collectionless aggregate runs on its own namespace (measured
         // 8.2.11, 2026-11-09).
-        None if name == "aggregate" => format!("{db}.$cmd.aggregate"),
+        None if name == "aggregate" || explains_an_aggregate(request) => {
+            format!("{db}.$cmd.aggregate")
+        }
         None => format!("{db}.$cmd"),
     };
     let mut attr = Document::new();
@@ -878,7 +920,9 @@ pub fn with_interrupt_checks(
     };
     // The checks of a yield the pings of which are not modelled are not
     // counted either (RM-355): no figure rather than a wrong one.
+    // Nor are an explain's: its plan is made without mongod's checks.
     if counted
+        && crate::opdebug::explained(request).is_none()
         && !secantus_core::deadline::is_unmatched()
         && secantus_core::deadline::reported_yields().is_some()
     {

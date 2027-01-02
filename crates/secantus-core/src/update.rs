@@ -2249,6 +2249,28 @@ pub fn current_date_operand_error(update: &Document) -> Option<(i32, String)> {
     None
 }
 
+/// Whether an update's operands can be refused as it is parsed, so that
+/// [`update_parse_error`] is worth its cost before the update runs. Those of
+/// most updates cannot: any value may be set or unset, and a number added.
+pub fn operands_need_a_check(update: &Document) -> bool {
+    let plain = |v: &Bson| !matches!(v, Bson::Document(d) if d.keys().any(|k| k.starts_with('$')));
+    let number = |v: &Bson| {
+        matches!(
+            v,
+            Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_)
+        )
+    };
+    is_operator_form(update)
+        && update
+            .iter()
+            .any(|(op, operand)| match (op.as_str(), operand) {
+                ("$set" | "$setOnInsert" | "$unset", _) => false,
+                ("$inc" | "$mul", Bson::Document(d)) => !d.values().all(number),
+                ("$push" | "$addToSet", Bson::Document(d)) => !d.values().all(plain),
+                _ => true,
+            })
+}
+
 /// Every error mongod raises while PARSING an update, before it reads a
 /// document: so it reports them when the query matches nothing, or the
 /// collection does not exist (probed 8.2.11, 2026-10-16, 39 shapes: the same
@@ -2789,6 +2811,35 @@ fn addtoset_eq(a: &Bson, b: &Bson) -> Result<bool, Fallback> {
 mod tests {
     /// The half of mongod's `nModified` rule the stored bytes cannot show.
     /// Every one of these has a byte-identical before and after image.
+    /// The filter spares an update the check only when the check could not
+    /// have found anything.
+    #[test]
+    fn an_update_the_filter_spares_has_no_parse_error() {
+        let refused = [
+            doc! { "$inc": { "a": "x" } },
+            doc! { "$mul": { "a": 1, "b": "x" } },
+            doc! { "$pop": { "a": 5 } },
+            doc! { "$bit": { "a": 1 } },
+            doc! { "$push": { "a": { "$each": 1 } } },
+            doc! { "$rename": { "a": 1 } },
+            doc! { "$currentDate": { "a": 1 } },
+        ];
+        for u in &refused {
+            assert!(operands_need_a_check(u), "{u}");
+            assert!(update_parse_error(u, &[]).is_some(), "{u}");
+        }
+        let spared = [
+            doc! { "$set": { "a": { "$x": 1 } }, "$unset": { "b": "" } },
+            doc! { "$inc": { "a": 1, "b": 2_i64, "c": 1.5 } },
+            doc! { "$push": { "a": { "b": 1 } }, "$addToSet": { "c": [1] } },
+            doc! { "a": 1 },
+        ];
+        for u in &spared {
+            assert!(!operands_need_a_check(u), "{u}");
+            assert_eq!(update_parse_error(u, &[]), None, "{u}");
+        }
+    }
+
     #[test]
     fn arith_wrote_nan_only_fires_for_an_arithmetic_nan() {
         assert!(super::arith_wrote_nan(

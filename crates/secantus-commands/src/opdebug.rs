@@ -433,6 +433,126 @@ pub(crate) fn planned_request(request: &Document) -> std::borrow::Cow<'_, Docume
     std::borrow::Cow::Owned(find)
 }
 
+/// The command `request` explains: an `explain`'s, or an `aggregate` with
+/// its own `explain: true`.
+pub(crate) fn explained(request: &Document) -> Option<&Document> {
+    match request.keys().next().map(String::as_str) {
+        Some("explain") => request.get_document("explain").ok(),
+        Some("aggregate") if request.get("explain") == Some(&Bson::Boolean(true)) => Some(request),
+        _ => None,
+    }
+}
+
+/// What the line and profile entry of an `explain` that succeeded say of
+/// the plan it explained: what its `reply` says (measured 8.2.11,
+/// 2027-01-02). The plan's summary is there for an `aggregate`, and for a
+/// read of a view or a time-series collection, which runs as one. The
+/// cache key's hashes are those of the command's own line, which an express
+/// plan and a `distinct` by a DISTINCT_SCAN have none on. The engine is
+/// named as on that line too, and never for a write.
+pub(crate) fn explained_plan(
+    inner: &Document,
+    reply: &Document,
+    ctx: &CommandContext,
+) -> crate::explain::summary::PlanInfo {
+    let name = inner.keys().next().map(String::as_str).unwrap_or("");
+    let kind = collection_type(ctx, &ctx.db_name, inner.get_str(name).unwrap_or_default());
+    let read = matches!(name, "find" | "count" | "distinct" | "aggregate");
+    let as_aggregate = name == "aggregate"
+        || (read && (kind == "view" || (kind == "timeseries" && !crate::raw_data::asked(inner))));
+    let mut info = crate::explain::summary::PlanInfo::default();
+    // The plan shown for a time-series collection is not yet the one over
+    // its buckets that mongod names here: nothing rather than another plan.
+    if kind == "timeseries" && !crate::raw_data::asked(inner) {
+        return info;
+    }
+    let planner = reply.get_document("queryPlanner").ok().or_else(|| {
+        let first = reply.get_array("stages").ok()?.first()?.as_document()?;
+        first
+            .values()
+            .next()?
+            .as_document()?
+            .get_document("queryPlanner")
+            .ok()
+    });
+    let summary = planner.and_then(crate::explain::summary::summary_of_reply);
+    let scans_distinct = summary
+        .as_deref()
+        .is_some_and(|s| s.contains("DISTINCT_SCAN"))
+        && name == "distinct"
+        && !as_aggregate;
+    let express = name != "count"
+        && summary
+            .as_deref()
+            .is_some_and(|s| s.starts_with("EXPRESS_"));
+    if let (Some(planner), false) = (planner, scans_distinct || express) {
+        let hash = |key: &str| planner.get_str(key).ok().map(str::to_string);
+        info.hashes = hash("planCacheShapeHash").zip(hash("planCacheKey"));
+    }
+    if summary.as_deref() == Some("RECORD_STORE_FAST_COUNT") {
+        info.hashes = crate::explain::summary::plan_info(inner, ctx).hashes;
+    }
+    if read && !scans_distinct && (as_aggregate || name != "count") {
+        info.framework = match reply.get_str("explainVersion") {
+            Ok("1") => Some("classic"),
+            Ok("2") => Some("sbe"),
+            _ => None,
+        };
+    }
+    info.summary = summary.filter(|_| as_aggregate);
+    info
+}
+
+/// The plan and the cache key's hashes of a `findAndModify` that failed as
+/// it ran its plan: mongod names them all the same, and nothing it counted
+/// (measured 8.2.11, 2027-01-02). `None` for one that succeeded, or that
+/// was refused before it had a plan.
+#[allow(clippy::type_complexity)]
+pub(crate) fn failed_write_plan(
+    name: &str,
+    request: &Document,
+    ctx: &CommandContext,
+) -> Option<(String, Option<(String, String)>)> {
+    if !name.eq_ignore_ascii_case("findAndModify") {
+        return None;
+    }
+    let summary = ctx.exec_stats.as_ref()?.plan_summary.clone()?;
+    let hashes = crate::explain::summary::plan_info(&planned_request(request), ctx).hashes;
+    Some((summary, hashes))
+}
+
+/// The planning time of an operation that failed though it was planned: a
+/// `findAndModify` with a plan, or one the planner refused for its hint or
+/// its projection (measured 8.2.11, 2027-01-02).
+pub(crate) fn failed_planning(name: &str, reply: &Document, ctx: &CommandContext) -> Option<i64> {
+    if crate::util::reply_ok(reply) {
+        return None;
+    }
+    let refused = || {
+        reply
+            .get_str("errmsg")
+            .is_ok_and(|m| m.contains("planner returned error"))
+    };
+    let planned = match name {
+        "findAndModify" | "findandmodify" => {
+            ctx.projection_refused
+                || refused()
+                || (ctx.exec_stats.as_ref()).is_some_and(|e| e.plan_summary.is_some())
+        }
+        "explain" => refused(),
+        _ => false,
+    };
+    planned.then(|| ctx.planning_micros.unwrap_or(0))
+}
+
+/// Forget what the reads an `explain` made noted of themselves: its own
+/// line and profile entry have no counts of what it examined.
+pub(crate) fn forget_examined(ctx: &mut CommandContext) {
+    ctx.exec_stats = None;
+    let _ = (take_examined(), take_planned());
+    let _ = crate::foreign_reads::take();
+}
+
 /// The CPU time this thread has spent, in nanoseconds, where mongod
 /// reports an operation's (`cpuNanos`): on Linux, from the thread's CPU
 /// clock. mongod 8.2 reads none elsewhere, and prints none.
@@ -735,10 +855,15 @@ pub(crate) fn refused_before_acquiring(name: &str, reply: &Document) -> bool {
     match name {
         "dropIndexes" | "deleteIndexes" => matches!(code, Ok(26 | 166)),
         "collMod" => code == Ok(26),
-        // A `findAndModify` refused as it parses (FailedToParse: neither
-        // `update` nor `remove`) has acquired nothing (measured 8.2.11,
-        // RM-595).
-        "findAndModify" | "findandmodify" => code == Ok(9),
+        // A `findAndModify` whose options contradict each other (FailedToParse:
+        // neither `update` nor `remove`) has acquired nothing (measured
+        // 8.2.11, RM-595). One whose update does not parse has.
+        "findAndModify" | "findandmodify" => {
+            code == Ok(9)
+                && reply.get_str("errmsg").is_ok_and(|m| {
+                    m.starts_with("Cannot specify ") || m.starts_with("Either an update ")
+                })
+        }
         _ => false,
     }
 }
@@ -826,8 +951,21 @@ mod tests {
         assert!(refused_before_acquiring("collMod", &refused(26)));
         assert!(!refused_before_acquiring("collMod", &refused(72)));
         assert!(!refused_before_acquiring("collMod", &doc! {"ok": 1.0}));
-        assert!(refused_before_acquiring("findAndModify", &refused(9)));
         assert!(!refused_before_acquiring("findAndModify", &refused(2)));
+        // Options that contradict each other, and an update that does not
+        // parse, share a code; only the first has acquired nothing.
+        for (msg, acquired_nothing) in [
+            ("Either an update or remove=true must be specified", true),
+            ("Cannot specify both an update and remove=true", true),
+            (
+                "Unknown modifier: $foo. Expected a valid update modifier",
+                false,
+            ),
+        ] {
+            let reply = doc! {"ok": 0.0, "code": 9, "errmsg": msg};
+            let found = refused_before_acquiring("findAndModify", &reply);
+            assert_eq!(found, acquired_nothing, "{msg}");
+        }
     }
 
     #[test]

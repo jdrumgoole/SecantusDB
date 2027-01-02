@@ -203,6 +203,7 @@ fn target(name: &str, doc: &Document, db: &str) -> Option<(String, String)> {
             }
             match coll {
                 Bson::String(c) if !c.is_empty() => format!("{db}.{c}"),
+                _ if verb == "aggregate" => format!("{db}.$cmd.aggregate"),
                 _ => return None,
             }
         }
@@ -242,6 +243,20 @@ fn ends_in_out(doc: &Document) -> bool {
     last_stage(doc, "$out").is_some()
 }
 
+/// Whether a `findAndModify` with `remove` was refused as its query, sort,
+/// hint, collation or `let` was parsed, which mongod does before it has the
+/// collection to profile it under: an update's is read later, and so are the
+/// projection and the plan (measured 8.2.11, 2027-01-02). One stopped as it
+/// ran was not refused.
+fn refused_remove(name: &str, doc: &Document, reply: &Document, ctx: &CommandContext) -> bool {
+    const STOPPED: [i32; 7] = [50, 112, 202, 237, 11600, 11601, 11602];
+    name.eq_ignore_ascii_case("findAndModify")
+        && doc.get("remove").is_some_and(crate::util::truthy)
+        && !crate::util::reply_ok(reply)
+        && !STOPPED.contains(&reply.get_i32("code").unwrap_or(0))
+        && crate::opdebug::failed_planning(name, reply, ctx).is_none()
+}
+
 /// A refusal mongod gives before it has a namespace, so before profiling:
 /// an argument of the wrong type, an unknown or missing field, an unknown
 /// pipeline stage, or a `getMore` of a cursor that does not exist. `find`
@@ -276,23 +291,18 @@ fn refused_unprofiled(name: &str, reply: &Document) -> bool {
         return false;
     }
     // Refusals mongod gives before it locks the database (so before it
-    // profiles): a `findAndModify` query naming an undefined `$$variable`,
-    // a `createIndexes` spec it cannot read, a capped `create` without its
+    // profiles): a `createIndexes` spec it cannot read, a capped `create` without its
     // size, a write to a `system.` namespace it does not take, an `explain`
     // of a command it cannot explain (measured 8.2.11, RM-607).
     if matches!(
         (name, code),
-        ("findAndModify" | "findandmodify", 17276)
-            | ("createIndexes", 9)
-            | ("create", 72)
-            | ("insert", 73)
-            | ("explain", 20)
+        ("createIndexes", 9) | ("create", 72) | ("insert", 73) | ("explain", 20)
     ) {
         return true;
     }
     msg.starts_with("BSON field '")
         || msg.starts_with("Expected field ")
-        || matches!(code, 40323 | 40324)
+        || (matches!(code, 40323 | 40324) && !name.eq_ignore_ascii_case("findAndModify"))
         || (name == "getMore" && code == 43)
 }
 
@@ -314,7 +324,12 @@ pub(crate) fn finish(
     let Some(mut pending) = ctx.profiling.take() else {
         return;
     };
-    if !pending.reached || pending.existed || ctx.unacquired || refused_unprofiled(name, reply) {
+    if !pending.reached
+        || pending.existed
+        || ctx.unacquired
+        || refused_unprofiled(name, reply)
+        || refused_remove(name, doc, reply, ctx)
+    {
         return;
     }
     if let Some(ns) = noted_ns {
@@ -330,7 +345,8 @@ pub(crate) fn finish(
     // A time-series collection's DDL is filed under its buckets (RM-484).
     // And a `rawData` command's.
     if let Some((db, coll)) = pending.ns.split_once('.') {
-        let raw = crate::raw_data::line_collection(ctx, name);
+        let raw = crate::raw_data::line_collection(ctx, name)
+            .or_else(|| crate::raw_data::explained_count(ctx, doc));
         if let Some(buckets) = raw.or_else(|| crate::opdebug::buckets_of(ctx, name, db, coll)) {
             pending.ns = format!("{db}.{buckets}");
         }
@@ -379,14 +395,27 @@ pub(crate) fn finish(
         entry.insert("protocol", if ctx.op_query { "op_query" } else { "op_msg" });
         entry.insert("millis", int32(millis));
         let summary = exec.and_then(|e| e.plan_summary.clone()).or_else(|| {
+            if let Some(inner) = crate::opdebug::explained(doc) {
+                return ok
+                    .then(|| crate::opdebug::explained_plan(inner, reply, ctx).summary)
+                    .flatten();
+            }
+            if !ok {
+                if let Some((summary, _)) = crate::opdebug::failed_write_plan(name, doc, ctx) {
+                    return Some(summary);
+                }
+            }
             (ok || failed_planned(name, ok, ctx))
-                .then(|| crate::explain::summary::plan_summary(doc, ctx))
+                .then(|| {
+                    let planned = crate::opdebug::planned_request(doc);
+                    crate::explain::summary::plan_summary(&planned, ctx)
+                })
                 .flatten()
         });
         if let Some(summary) = summary {
             entry.insert("planSummary", summary);
         }
-        execution(name, doc, ok, ctx, &mut entry);
+        execution(name, doc, reply, ok, ctx, &mut entry);
         // A `findAndModify`'s stages: its write's, over the read of its
         // document (RM-359).
         if let Some(run) = exec.and_then(|e| e.write_run.as_ref()) {
@@ -725,7 +754,14 @@ fn outcome(
 /// read its storage statistics when it writes the line too -- its read and
 /// write concern, and WiredTiger's statistics for its sessions. Placed in
 /// mongod's order by `opdebug::PROFILE_ORDER`.
-fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: &mut Document) {
+fn execution(
+    name: &str,
+    doc: &Document,
+    reply: &Document,
+    ok: bool,
+    ctx: &CommandContext,
+    entry: &mut Document,
+) {
     if let Some(shape) = crate::query_shape::hash(&ctx.db_name, doc) {
         entry.insert("queryShapeHash", shape);
     }
@@ -752,6 +788,10 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
             ctx.exec_stats.as_ref().is_some_and(|e| e.has_sort_stage),
             entry,
         );
+        // An explain never says that it sorted (measured 8.2.11).
+        if crate::opdebug::explained(doc).is_some() {
+            entry.remove("hasSortStage");
+        }
     }
     if ok {
         let shaped = crate::opdebug::planned_request(doc);
@@ -760,7 +800,10 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
             .as_ref()
             .and_then(|e| e.originating_command.as_ref())
             .unwrap_or(shaped.as_ref());
-        let info = crate::explain::summary::plan_info(planned, ctx);
+        let info = match crate::opdebug::explained(doc) {
+            Some(inner) => crate::opdebug::explained_plan(inner, reply, ctx),
+            None => crate::explain::summary::plan_info(planned, ctx),
+        };
         if let Some((shape, key)) = info.hashes {
             entry.insert("planCacheShapeHash", shape.clone());
             entry.insert("queryHash", shape);
@@ -770,6 +813,12 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
             (info.framework, name.eq_ignore_ascii_case("findAndModify"))
         {
             entry.insert("queryFramework", framework);
+        }
+    } else if let Some((_, hashes)) = crate::opdebug::failed_write_plan(name, doc, ctx) {
+        if let Some((shape, key)) = hashes {
+            entry.insert("planCacheShapeHash", shape.clone());
+            entry.insert("queryHash", shape);
+            entry.insert("planCacheKey", key);
         }
     } else if failed_planned(name, ok, ctx) {
         let shaped = crate::opdebug::planned_request(doc);
@@ -789,13 +838,23 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
     if let Some(micros) = crate::opdebug::oplog_slot_micros(ctx.op_counts.as_ref()) {
         entry.insert("totalOplogSlotDurationMicros", micros);
     }
+    if let Some(micros) = crate::opdebug::failed_planning(name, reply, ctx) {
+        entry.insert("planningTimeMicros", micros);
+    }
     if ok
         && matches!(
             name,
-            "find" | "aggregate" | "count" | "distinct" | "findAndModify" | "findandmodify"
+            "find"
+                | "aggregate"
+                | "count"
+                | "distinct"
+                | "findAndModify"
+                | "findandmodify"
+                | "explain"
         )
     {
-        if let Some(micros) = ctx.planning_micros {
+        let in_no_time = name.eq_ignore_ascii_case("findAndModify").then_some(0);
+        if let Some(micros) = ctx.planning_micros.or(in_no_time) {
             entry.insert("planningTimeMicros", micros);
         }
     }
@@ -847,9 +906,12 @@ fn execution(name: &str, doc: &Document, ok: bool, ctx: &CommandContext, entry: 
     if let Some(n) = ctx.cpu_nanos {
         entry.insert("cpuNanos", n);
     }
-    if let Some(storage) =
-        crate::opdebug::storage_section(ctx.op_counts.as_ref(), Some(&ctx.execution_admission))
-    {
+    // mongod reads them for the operation's `Slow query` line: an entry has
+    // them only when that is written too (measured 8.2.11, 2027-01-02).
+    if let (Some(storage), true) = (
+        crate::opdebug::storage_section(ctx.op_counts.as_ref(), Some(&ctx.execution_admission)),
+        command_line_logged(ctx, entry),
+    ) {
         entry.insert("storage", storage);
     }
 }
@@ -1368,6 +1430,19 @@ pub(crate) struct Statements<'a> {
     /// The operation's locks when the next statement starts: the command's
     /// start, then the end of each statement's profile write (RM-1083).
     lock_base: crate::lock_manager::OperationLockBase,
+    request: &'a Document,
+    /// The statement now being read, until it opens.
+    reading: Option<Reading<'a>>,
+}
+
+/// A statement that has not started to execute: one refused meanwhile has a
+/// `Slow query` line and no profile entry.
+struct Reading<'a> {
+    db: &'a str,
+    coll: &'a str,
+    op: &'static str,
+    spec: &'a Document,
+    errors: usize,
 }
 
 struct Open {
@@ -1428,7 +1503,7 @@ pub(crate) fn note_examined_more(keys: i64, docs: i64) {
 impl<'a> Statements<'a> {
     pub(crate) fn start(
         storage: Option<&'a dyn crate::storage::Storage>,
-        request: &Document,
+        request: &'a Document,
     ) -> Self {
         let profiled = STATEMENTS.with(|s| s.borrow().is_some());
         Statements {
@@ -1442,10 +1517,32 @@ impl<'a> Statements<'a> {
             comment: request.get("comment").cloned(),
             planning_mark: crate::explain::planning_spent(),
             lock_base: crate::lock_manager::first_statement_lock_base(),
+            request,
+            reading: None,
         }
     }
 
+    /// The statement `spec` of `db.coll` is next, `errors` of the command's
+    /// statements having failed before it.
+    pub(crate) fn reading(
+        &mut self,
+        db: &'a str,
+        coll: &'a str,
+        op: &'static str,
+        spec: &'a Document,
+        errors: usize,
+    ) {
+        self.reading = self.armed.then_some(Reading {
+            db,
+            coll,
+            op,
+            spec,
+            errors,
+        });
+    }
+
     fn open(&mut self, open: Open) {
+        self.reading = None;
         self.open = Some(open);
     }
 
@@ -1521,7 +1618,12 @@ impl<'a> Statements<'a> {
             (n, t) => n.or(t),
         };
         let then = open.counts;
+        // One the planner refused has no plan, and so no key.
+        let planned = !matches!(outcome, StatementOutcome::Failed(e) if planner_refused(e));
         let exec = STATEMENT_EXEC.with(|s| s.borrow_mut().take()).or_else(|| {
+            if !planned {
+                return None;
+            }
             // A write to a collection that is not there reads nothing.
             let there = self.storage?.collection_exists(&open.db, &open.coll);
             (!there.unwrap_or(true)).then(|| StatementExec {
@@ -1531,14 +1633,19 @@ impl<'a> Statements<'a> {
         });
         let planning = match (crate::explain::planning_spent(), open.planning) {
             (Some(a), b) if Some(a) != b => Some((a - b.unwrap_or_default()).as_micros() as i64),
-            _ => None,
+            // A write of a collection that is not there is planned in no time.
+            _ => (!planned
+                || exec
+                    .as_ref()
+                    .is_some_and(|e| e.summary.as_deref() == Some("EOF")))
+            .then_some(0),
         };
         let entry_locks = crate::lock_manager::transaction_statement_locks();
         let in_txn = entry_locks.is_some();
         let locks = crate::lock_manager::operation_locks(false);
         let own_locks = (!in_txn).then(|| crate::lock_manager::operation_locks_since(&open.locks));
         // The statement's query keys the plan cache as a `find` of it does.
-        let hashes = self.storage.and_then(|s| {
+        let hashes = self.storage.filter(|_| planned).and_then(|s| {
             let mut query = doc! { "find": open.coll.clone(), "filter": open.command.get("q").cloned().unwrap_or(Bson::Document(Document::new())) };
             for key in ["hint", "collation"] {
                 if let Some(v) = open.command.get(key) {
@@ -1599,9 +1706,44 @@ impl<'a> Statements<'a> {
         // its command's or the next statement's (RM-901).
         let planned = crate::opdebug::take_planned();
         let sorted = secantus_core::memlimit::take_statement_sort();
-        let Some(open) = self.open.take() else {
+        let reading = self.reading.take();
+        let refused = reading
+            .filter(|r| errors.len() > r.errors)
+            .zip(errors.last().and_then(Bson::as_document));
+        // One the planner refused had started to execute.
+        let planning = refused.as_ref().filter(|(_, e)| planner_refused(e));
+        let open = self.open.take().or_else(|| {
+            planning.map(|(r, _)| Open {
+                db: r.db.to_string(),
+                coll: r.coll.to_string(),
+                op: r.op,
+                command: with_comment(
+                    if r.op == "update" {
+                        update_statement(r.spec)
+                    } else {
+                        delete_statement(r.spec)
+                    },
+                    self.comment.as_ref(),
+                ),
+                start: Instant::now(),
+                n: 0,
+                modified: 0,
+                upserted: 0,
+                errors: r.errors,
+                planning: self.planning_mark,
+                counts: self.storage.as_ref().and_then(|s| s.operation_counts()),
+                cpu: crate::opdebug::thread_cpu_nanos(),
+                locks: self.lock_base.clone(),
+            })
+        });
+        let Some(open) = open else {
             // What a statement that never opened noted is not the next's.
             STATEMENT_EXEC.with(|s| *s.borrow_mut() = None);
+            if let Some((r, error)) = refused {
+                crate::lock_manager::statement_done();
+                refused_statement(r.db, r.coll, r.op, r.spec, error, self.request, false);
+                self.lock_base = crate::lock_manager::operation_lock_base();
+            }
             self.planning_mark = crate::explain::planning_spent();
             return;
         };
@@ -1664,7 +1806,7 @@ impl<'a> Statements<'a> {
             ran.keys_deleted = None;
         }
         self.planning_mark = crate::explain::planning_spent();
-        let statement = Statement {
+        let mut statement = Statement {
             ns: format!("{}.{}", open.db, open.coll),
             db: open.db,
             op: open.op,
@@ -1675,6 +1817,9 @@ impl<'a> Statements<'a> {
         };
         if logged {
             crate::slowop::statement_line("WRITE", statement.log_attributes(), worked);
+        }
+        if !logged {
+            statement.ran.storage = None;
         }
         if self.profiled {
             // mongod writes the statement's entry now, under locks its
@@ -1750,15 +1895,26 @@ fn hint(spec: &Document, out: &mut Document) {
     }
 }
 
+/// Whether `error` is the query planner's: no index answers the hint, or the
+/// `$near`. Only then did a refused statement plan anything.
+fn planner_refused(error: &Document) -> bool {
+    error
+        .get_str("errmsg")
+        .is_ok_and(|m| m.contains("planner returned error"))
+}
+
 /// An `update` or `delete` statement `spec` of `db.coll` refused with
-/// `error` because the namespace is a view (RM-487). mongod acquires the
-/// namespace for the write, finds a view, refuses the statement and writes
+/// `error` before it ran: for what it asks, or because the namespace is a
+/// view (RM-487). mongod acquires the
+/// namespace for the write, refuses the statement and writes
 /// its `Slow query` line (`<db>.v`, `normal`, `ok: 0`, the refusal) before
 /// the command's, one line per statement it tried: the first alone of an
 /// ordered batch, each of an unordered one. Its acquisition is a write
 /// round (`round`), which a transaction's statement does not take here:
 /// its locks are the transaction's. The statement has no plan, so the line
-/// has no plan, hashes or counts, and no profile entry (measured 8.2.11).
+/// has no plan, hashes or counts, and no profile entry. (One the planner
+/// refused has its planning time, and an entry: [`Statements::close`].
+/// Measured 8.2.11, 72 refusals, 2027-01-02.)
 pub(crate) fn refused_statement(
     db: &str,
     coll: &str,
