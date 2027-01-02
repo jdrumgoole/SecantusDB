@@ -3170,6 +3170,12 @@ fn documents_through(
             }
         })
         .collect();
+    // An explain writes nothing, whatever its verbosity: the stage that would
+    // hands on what it is given (measured 8.2.11, 2027-01-02).
+    let stages: Vec<Bson> = stages
+        .into_iter()
+        .filter(|stage| !stage.as_document().is_some_and(writes))
+        .collect();
     let mut cmd = doc! {
         "aggregate": target.clone(),
         "pipeline": stages,
@@ -3204,6 +3210,21 @@ fn documents_through(
         }
     }
     cursor.get_array("firstBatch").cloned().unwrap_or_default()
+}
+
+/// Whether a stage writes what it is given to a collection.
+fn writes(stage: &Document) -> bool {
+    stage.contains_key("$out") || stage.contains_key("$merge")
+}
+
+/// What an explained `stage` returned, its run having come to `n`: a stage
+/// that would write returns nothing.
+fn handed_on(stage: &Document, n: i64) -> i64 {
+    if writes(stage) {
+        0
+    } else {
+        n
+    }
 }
 
 /// Whether a stage hands each document on as it reads it.
@@ -3438,7 +3459,7 @@ fn reply_for(r: &Request, verbosity: Verbosity, ctx: &mut CommandContext) -> Han
                 };
                 stage_spills.push(report.less(&before));
                 before = report;
-                n
+                handed_on(&r.pipeline[taken + i], n)
             })
             .collect()
     } else {
@@ -7037,7 +7058,7 @@ fn own_source_reply(
             let (n, report) = count_and_spills(ctx, target, &through, &options);
             spills.push(report.less(&before));
             before = report;
-            counts.push(n);
+            counts.push(handed_on(&run[i], n));
         }
         first = Some(
             match pulled_counts(ctx, target, &run, 1, &options, &mut counts) {
