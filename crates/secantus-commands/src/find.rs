@@ -2634,7 +2634,19 @@ pub(crate) fn projection_parse(spec: &Document) -> Result<(), secantus_core::fal
 
 /// The refusal of a projected field's `{$elemMatch: condition}`.
 fn elem_match_error(value: &Document) -> Option<CommandError> {
-    let cond = value.get_document("$elemMatch").ok()?;
+    let cond = match value.get("$elemMatch")? {
+        Bson::Document(cond) => cond,
+        other => {
+            return Some(CommandError::new(
+                31274,
+                "Location31274",
+                format!(
+                    "elemMatch: Invalid argument, object required, but got {}",
+                    secantus_core::query::bson_type_name(other)
+                ),
+            ))
+        }
+    };
     let (code, message) = secantus_core::query::elem_match_projection_refusal(cond)?;
     let name = crate::util::error_code_name(code);
     Some(CommandError::new(code, name, message))

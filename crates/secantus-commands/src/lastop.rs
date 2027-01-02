@@ -177,7 +177,13 @@ pub(crate) fn finish_write(
             .is_some_and(|i| last_logged && !failed_statements(reply).any(|f| f == i as i64)),
         _ => true,
     };
-    if ran && matches!(name, "insert" | "update" | "delete") && !moved {
+    // One whose statement failed the whole command has a fixer as well.
+    let fixes = match name {
+        "insert" => ran,
+        "update" | "delete" => ran || statement.is_some(),
+        _ => false,
+    };
+    if fixes && !moved {
         set_last_op_to_system(ctx);
     }
     if ctx.last_op_seq == before {

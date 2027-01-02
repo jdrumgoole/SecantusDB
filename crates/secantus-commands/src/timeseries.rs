@@ -35,6 +35,19 @@ impl Fields {
         })
     }
 
+    /// The query on its buckets that an update or delete of `coll` by the
+    /// meta field alone is planned as, and their collection's name.
+    pub(crate) fn meta_query(&self, coll: &str, q: &Document) -> Option<(String, Document)> {
+        let meta = self.meta.as_deref()?;
+        query_is_meta_only(q, meta).ok().filter(|only| *only)?;
+        let mut on_buckets = crate::ts_store::bucket_meta_filter(q, meta);
+        on_buckets.insert("control.closed", doc! { "$not": { "$eq": true } });
+        Some((
+            format!("{}{coll}", crate::ts_buckets::BUCKETS_PREFIX),
+            on_buckets,
+        ))
+    }
+
     /// The default index a collection with a meta field is created with:
     /// `(name, key)`.
     pub(crate) fn default_index(&self) -> Option<(String, Document)> {
@@ -332,6 +345,16 @@ fn in_meta(path: &str, meta: &str) -> bool {
 
 /// Whether a query names only the meta field. `Err` is the `$expr` refusal.
 fn query_is_meta_only(query: &Document, meta: &str) -> Result<bool, &'static str> {
+    const KNOWN: [&str; 8] = [
+        "$and",
+        "$or",
+        "$nor",
+        "$where",
+        "$text",
+        "$jsonSchema",
+        "$comment",
+        "$sampleRate",
+    ];
     for (k, v) in query {
         match k.as_str() {
             "$expr" => {
@@ -340,6 +363,9 @@ fn query_is_meta_only(query: &Document, meta: &str) -> Result<bool, &'static str
                      collection",
                 )
             }
+            // An operator that does not exist names no field: the query
+            // is refused as it is parsed, after this.
+            op if op.starts_with('$') && !KNOWN.contains(&op) => {}
             "$and" | "$or" | "$nor" => {
                 for part in v.as_array().into_iter().flatten() {
                     if let Bson::Document(d) = part {

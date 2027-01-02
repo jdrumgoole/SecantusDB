@@ -453,6 +453,19 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
         out.insert("resolvedViews", views.clone());
     }
     let exec = ctx.exec_stats.as_ref().filter(|_| ok);
+    if !ok {
+        if let Some((summary, hashes)) = crate::opdebug::failed_write_plan(name, request, ctx) {
+            out.insert("planSummary", summary);
+            if let Some((shape, key)) = hashes {
+                out.insert("planCacheShapeHash", shape.clone());
+                out.insert("queryHash", shape);
+                out.insert("planCacheKey", key);
+            }
+        }
+        if let Some(micros) = crate::opdebug::failed_planning(name, reply, ctx) {
+            out.insert("planningTimeMicros", micros);
+        }
+    }
     if ok {
         // A cursor's `getMore` names the command that opened it, and
         // repeats its plan.
@@ -484,7 +497,11 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
         {
             out.insert("queryFramework", framework);
         }
+        // An explain never says that it sorted (measured 8.2.11).
         spills(exec.is_some_and(|e| e.has_sort_stage), &mut out);
+        if crate::opdebug::explained(request).is_some() {
+            out.remove("hasSortStage");
+        }
         // How the read chose its plan (RM-599): mongod prints each flag
         // only when it is true.
         if let Some(planned) = ctx.planned {
@@ -495,11 +512,11 @@ pub fn read_attributes(request: &Document, reply: &Document, ctx: &CommandContex
                 out.insert("fromPlanCache", true);
             }
         }
-        // An explained write of a collection that is not there is planned in
-        // no time, and says so.
-        let planning = ctx
-            .planning_micros
-            .or((name == "explain" && !explains_an_aggregate(request)).then_some(0));
+        // A write of a collection that is not there, run or explained, is
+        // planned in no time, and says so.
+        let in_no_time = name.eq_ignore_ascii_case("findAndModify")
+            || (name == "explain" && !explains_an_aggregate(request));
+        let planning = ctx.planning_micros.or(in_no_time.then_some(0));
         if let (true, Some(micros)) = (plans(name), planning) {
             out.insert("planningTimeMicros", micros);
         }

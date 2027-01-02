@@ -503,6 +503,48 @@ pub(crate) fn explained_plan(
     info
 }
 
+/// The plan and the cache key's hashes of a `findAndModify` that failed as
+/// it ran its plan: mongod names them all the same, and nothing it counted
+/// (measured 8.2.11, 2027-01-02). `None` for one that succeeded, or that
+/// was refused before it had a plan.
+#[allow(clippy::type_complexity)]
+pub(crate) fn failed_write_plan(
+    name: &str,
+    request: &Document,
+    ctx: &CommandContext,
+) -> Option<(String, Option<(String, String)>)> {
+    if !name.eq_ignore_ascii_case("findAndModify") {
+        return None;
+    }
+    let summary = ctx.exec_stats.as_ref()?.plan_summary.clone()?;
+    let hashes = crate::explain::summary::plan_info(&planned_request(request), ctx).hashes;
+    Some((summary, hashes))
+}
+
+/// The planning time of an operation that failed though it was planned: a
+/// `findAndModify` with a plan, or one the planner refused for its hint or
+/// its projection (measured 8.2.11, 2027-01-02).
+pub(crate) fn failed_planning(name: &str, reply: &Document, ctx: &CommandContext) -> Option<i64> {
+    if crate::util::reply_ok(reply) {
+        return None;
+    }
+    let refused = || {
+        reply
+            .get_str("errmsg")
+            .is_ok_and(|m| m.contains("planner returned error"))
+    };
+    let planned = match name {
+        "findAndModify" | "findandmodify" => {
+            ctx.projection_refused
+                || refused()
+                || (ctx.exec_stats.as_ref()).is_some_and(|e| e.plan_summary.is_some())
+        }
+        "explain" => refused(),
+        _ => false,
+    };
+    planned.then(|| ctx.planning_micros.unwrap_or(0))
+}
+
 /// Forget what the reads an `explain` made noted of themselves: its own
 /// line and profile entry have no counts of what it examined.
 pub(crate) fn forget_examined(ctx: &mut CommandContext) {
@@ -813,10 +855,15 @@ pub(crate) fn refused_before_acquiring(name: &str, reply: &Document) -> bool {
     match name {
         "dropIndexes" | "deleteIndexes" => matches!(code, Ok(26 | 166)),
         "collMod" => code == Ok(26),
-        // A `findAndModify` refused as it parses (FailedToParse: neither
-        // `update` nor `remove`) has acquired nothing (measured 8.2.11,
-        // RM-595).
-        "findAndModify" | "findandmodify" => code == Ok(9),
+        // A `findAndModify` whose options contradict each other (FailedToParse:
+        // neither `update` nor `remove`) has acquired nothing (measured
+        // 8.2.11, RM-595). One whose update does not parse has.
+        "findAndModify" | "findandmodify" => {
+            code == Ok(9)
+                && reply.get_str("errmsg").is_ok_and(|m| {
+                    m.starts_with("Cannot specify ") || m.starts_with("Either an update ")
+                })
+        }
         _ => false,
     }
 }

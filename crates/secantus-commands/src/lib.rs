@@ -345,6 +345,9 @@ pub struct CommandContext {
     /// The time spent planning the operation's query, for the line's and
     /// profile entry's `planningTimeMicros`.
     pub planning_micros: Option<i64>,
+    /// The running `findAndModify` was refused for its projection, which
+    /// mongod reads as it plans.
+    pub projection_refused: bool,
     /// The views the operation resolved, as its line's and profile entry's
     /// `resolvedViews` list them (RM-362).
     pub resolved_views: Option<Vec<Bson>>,
@@ -505,6 +508,7 @@ impl CommandContext {
             op_locks: None,
             flow_control_tickets: 0,
             planning_micros: None,
+            projection_refused: false,
             pipeline_optimized: false,
             resolved_views: None,
             refused_out_view: None,
@@ -1084,6 +1088,7 @@ fn dispatch_named(doc: &Document, ctx: &mut CommandContext) -> Document {
     ctx.op_locks = None;
     ctx.flow_control_tickets = 0;
     ctx.planning_micros = None;
+    ctx.projection_refused = false;
     ctx.resolved_views = None;
     ctx.refused_out_view = None;
     ctx.unacquired = false;

@@ -1179,6 +1179,14 @@ pub fn statement_rounds(
             let verb = inner.keys().next().map(String::as_str)?;
             let target = inner.get_str(verb).ok().filter(|s| !s.is_empty());
             match verb {
+                // One of several statements is refused before it locks.
+                "update" | "delete"
+                    if ["updates", "deletes"]
+                        .iter()
+                        .any(|k| inner.get_array(k).is_ok_and(|s| s.len() != 1)) =>
+                {
+                    Some(Vec::new())
+                }
                 "update" | "delete" | "findAndModify" | "findandmodify" => {
                     Some(vec![write_round(target)])
                 }
@@ -2580,6 +2588,25 @@ pub fn read_round(db: &str, coll: &str) -> Result<(), MaxTimeMsExpired> {
     acquire_chain(&lm, owner, &round)?;
     lm.release(owner);
     Ok(())
+}
+
+/// The grants of a [`read_round`] that a statement holding its collection's
+/// write lock makes of the same collection, counted and not waited for: a
+/// second owner would queue behind a `drop` that waits for the first.
+/// A transaction's statement has every one of them already.
+pub(crate) fn note_read_round_within() {
+    if in_transaction_command() {
+        return;
+    }
+    for (kind, mode) in [
+        ("ReplicationStateTransition", Mode::Ix),
+        ("Global", Mode::Is),
+        ("Database", Mode::Is),
+        ("Collection", Mode::Is),
+    ] {
+        note_operation_lock(kind, mode, false);
+    }
+    secantus_core::deadline::count_checks(4);
 }
 
 /// Take a chain in order; a link that fails (the deadline spent mid-chain)

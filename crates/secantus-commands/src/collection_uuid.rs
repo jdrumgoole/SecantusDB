@@ -188,7 +188,12 @@ pub(crate) fn refusal(name: &str, doc: &Document, ctx: &CommandContext) -> Optio
         }
         "count" => reply(sample_id_problem(doc)),
         "findAndModify" | "findandmodify" => {
-            reply(crate::findandmodify::contradiction(doc).and_then(|()| sample_id_problem(doc)))
+            reply(
+                crate::findandmodify::contradiction(doc)
+                    // Refused once the command runs, which checks first.
+                    .inspect_err(|_| secantus_core::deadline::count_check())
+                    .and_then(|()| sample_id_problem(doc)),
+            )
         }
         _ => None,
     }
