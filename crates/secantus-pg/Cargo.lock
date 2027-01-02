@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-auth"
-version = "0.5.3-beta.205"
+version = "0.5.3-beta.206"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -2195,14 +2195,14 @@ dependencies = [
 
 [[package]]
 name = "secantus-compressors"
-version = "0.5.3-beta.205"
+version = "0.5.3-beta.206"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "secantus-core"
-version = "0.5.3-beta.205"
+version = "0.5.3-beta.206"
 dependencies = [
  "bson",
  "chrono",
@@ -2219,14 +2219,14 @@ dependencies = [
 
 [[package]]
 name = "secantus-icu"
-version = "0.5.3-beta.205"
+version = "0.5.3-beta.206"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "secantus-pg"
-version = "0.1.0-beta.24"
+version = "0.1.0-beta.25"
 dependencies = [
  "aes",
  "async-trait",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-pg-query"
-version = "0.1.0-beta.24"
+version = "0.1.0-beta.25"
 dependencies = [
  "bindgen",
  "cc",
@@ -2280,14 +2280,14 @@ dependencies = [
 
 [[package]]
 name = "secantus-pgcatalog"
-version = "0.1.0-beta.24"
+version = "0.1.0-beta.25"
 dependencies = [
  "bson",
 ]
 
 [[package]]
 name = "secantus-pgplan"
-version = "0.1.0-beta.24"
+version = "0.1.0-beta.25"
 dependencies = [
  "aes",
  "blowfish 0.9.1",
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-pgwire"
-version = "0.1.0-beta.24"
+version = "0.1.0-beta.25"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2356,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-storage"
-version = "0.5.3-beta.205"
+version = "0.5.3-beta.206"
 dependencies = [
  "bson",
  "flate2",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wiredtiger-sys"
-version = "0.5.3-beta.205"
+version = "0.5.3-beta.206"
 dependencies = [
  "cc",
  "cmake",
@@ -2379,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "secantus-wt"
-version = "0.5.3-beta.205"
+version = "0.5.3-beta.206"
 dependencies = [
  "secantus-compressors",
  "secantus-wiredtiger-sys",
