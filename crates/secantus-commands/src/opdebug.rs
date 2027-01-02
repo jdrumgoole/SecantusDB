@@ -951,8 +951,21 @@ mod tests {
         assert!(refused_before_acquiring("collMod", &refused(26)));
         assert!(!refused_before_acquiring("collMod", &refused(72)));
         assert!(!refused_before_acquiring("collMod", &doc! {"ok": 1.0}));
-        assert!(refused_before_acquiring("findAndModify", &refused(9)));
         assert!(!refused_before_acquiring("findAndModify", &refused(2)));
+        // Options that contradict each other, and an update that does not
+        // parse, share a code; only the first has acquired nothing.
+        for (msg, acquired_nothing) in [
+            ("Either an update or remove=true must be specified", true),
+            ("Cannot specify both an update and remove=true", true),
+            (
+                "Unknown modifier: $foo. Expected a valid update modifier",
+                false,
+            ),
+        ] {
+            let reply = doc! {"ok": 0.0, "code": 9, "errmsg": msg};
+            let found = refused_before_acquiring("findAndModify", &reply);
+            assert_eq!(found, acquired_nothing, "{msg}");
+        }
     }
 
     #[test]
